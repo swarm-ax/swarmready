@@ -35,6 +35,8 @@ void test("preferredSlot is deterministic and bounded by slotCount", () => {
   assert.ok(Number.isSafeInteger(first) && first >= 0 && first < 800);
   assert.throws(() => preferredSlot("", "/work/trees/wt-a", 10));
   assert.throws(() => preferredSlot("demo-app", "/work/trees/wt-a", 0));
+  assert.throws(() => preferredSlot("demo-app", "relative/wt-a", 10));
+  assert.throws(() => preferredSlot("demo-app", "/work/trees/../wt-a", 10));
 });
 
 void test("portsForSlot computes base + slot and validates port bounds", () => {
@@ -42,6 +44,10 @@ void test("portsForSlot computes base + slot and validates port bounds", () => {
   assert.deepEqual(ports, { api: 4003, web: 5003 });
   assert.throws(() => portsForSlot(sampleProfile.ports, -1));
   assert.throws(() => portsForSlot([{ name: "high", base: 65535 }], 1));
+  assert.throws(() => portsForSlot([{ name: "zero", base: 0 }], 1));
+  assert.throws(() => portsForSlot([{ name: "neg", base: -5 }], 10));
+  assert.throws(() => portsForSlot([{ name: "", base: 4000 }], 1));
+  assert.throws(() => portsForSlot([{ name: "a".repeat(129), base: 4000 }], 1));
   assert.throws(() =>
     portsForSlot(
       [
@@ -180,6 +186,17 @@ void test("selectExplicitSlot allocates free slot and fails in one attempt with 
   assert.equal(busy.inspectCommand, sampleCommands.inspectResource);
   assert.ok(busy.diagnostic.includes(sampleCommands.inspectResource));
   assert.deepEqual(probed, [4002, 5002]);
+
+  // Negative zero is normalized to +0.
+  const negZero = await selectExplicitSlot({
+    profile: { ...sampleProfile, sharedReservedSlots: [] },
+    requestedSlot: -0,
+    existingRecords: [],
+    isPortAvailable: () => true,
+    commands: sampleCommands,
+  });
+  assert.equal(negZero.ok, true);
+  assert.equal(Object.is(negZero.slot, 0), true);
 });
 
 void test("withResourcePoolLock uses rank-2 key, releases hold on error, and maps timeout", async () => {

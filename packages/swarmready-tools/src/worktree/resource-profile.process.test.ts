@@ -22,7 +22,12 @@ import {
   createLinuxAdmissionProvider,
   resourcePoolAdmissionKey,
 } from "./admission.ts";
-import { ensureProfile, inspectProfile, profileEnvVars } from "./resource-profile.ts";
+import {
+  defaultRunProfileCommand,
+  ensureProfile,
+  inspectProfile,
+  profileEnvVars,
+} from "./resource-profile.ts";
 import {
   computeCheckoutId,
   computeProfileConfigDigest,
@@ -379,6 +384,61 @@ void test("WL-resource-reuse: deleted cache repaired; config change deferred whi
   assert.equal(deferredThrow.reason, "profile-change-deferred");
   assert.equal(deferredThrow.live, true);
 
+  // Deferred (fail closed) when isPortAvailable throws during config replacement (M9).
+  const deferredPortThrow = await ensureProfile({
+    config: configV2,
+    identity,
+    stateRoot,
+    lockDir,
+    apply: true,
+    hasLiveResource: () => false,
+    isPortAvailable: () => {
+      throw new Error("port probe socket failure");
+    },
+    now: clock,
+  });
+  assert.equal(deferredPortThrow.ok, false);
+  assert.equal(deferredPortThrow.reason, "profile-change-deferred");
+  assert.equal(deferredPortThrow.live, true);
+
+  // Case 2: failing profile.command preserves previous durable record and cache without leaking secrets (M14).
+  const replaceSecret = "CASE2_REPLACE_SECRET_42";
+  const configV2FailCmd = makeConfig({
+    ports: [
+      { name: "api", base: 4000 },
+      { name: "web", base: 5000 },
+      { name: "metrics", base: 6000 },
+    ],
+    command: [
+      process.execPath,
+      "-e",
+      `console.error(${JSON.stringify(replaceSecret)}); process.exit(1);`,
+    ],
+    timeoutMs: 5000,
+  });
+  const replaceCmdFail = await ensureProfile({
+    config: configV2FailCmd,
+    identity,
+    stateRoot,
+    lockDir,
+    apply: true,
+    hasLiveResource: () => false,
+    isPortAvailable: () => true,
+    now: clock,
+  });
+  assert.equal(replaceCmdFail.ok, false);
+  assert.equal(replaceCmdFail.reason, "profile-command-failed");
+  assert.equal(replaceCmdFail.diagnostic.includes(replaceSecret), false);
+  const storedAfterCmdFail = readResourceRecord({
+    stateRoot,
+    projectId: configV1.projectId,
+    checkoutId: first.record.checkoutId,
+  });
+  assert.equal(storedAfterCmdFail.status, "found");
+  assert.equal(storedAfterCmdFail.record.configDigest, first.record.configDigest);
+  assert.deepEqual(storedAfterCmdFail.record.ports, first.record.ports);
+  assert.equal(readFileSync(cacheFile, "utf8"), cacheBeforeDefer);
+
   // Deferred when !apply even if not live.
   const deferredNoApply = await ensureProfile({
     config: configV2,
@@ -617,6 +677,35 @@ void test("security: rejects primary checkout, symlinked cache/parent, and corru
   assert.equal(primary.ok, false);
   assert.equal(primary.reason, "primary-checkout");
 
+  // Invalid canonicalPrimary fails closed with invalid-identity (never silently skips guard).
+  const invalidPrimaryInspect = inspectProfile({
+    config,
+    identity,
+    canonicalPrimary: targetDir + "/sub/..",
+    stateRoot,
+  });
+  assert.equal(invalidPrimaryInspect.ok, false);
+  assert.equal(invalidPrimaryInspect.reason, "invalid-identity");
+  const invalidPrimaryEnsure = await ensureProfile({
+    config,
+    identity,
+    canonicalPrimary: "relative/primary",
+    stateRoot,
+    lockDir,
+    isPortAvailable: () => true,
+  });
+  assert.equal(invalidPrimaryEnsure.ok, false);
+  assert.equal(invalidPrimaryEnsure.reason, "invalid-identity");
+
+  // Invalid slotCount in unvalidated config returns invalid-identity instead of throwing.
+  const badSlotCountInspect = inspectProfile({
+    config: makeConfig({ slotCount: 0 }),
+    identity,
+    stateRoot,
+  });
+  assert.equal(badSlotCountInspect.ok, false);
+  assert.equal(badSlotCountInspect.reason, "invalid-identity");
+
   // Symlinked cache file leaves outside file byte-identical.
   const outsideDir = join(scratch, "outside");
   mkdirSync(outsideDir, { mode: 0o700 });
@@ -636,7 +725,7 @@ void test("security: rejects primary checkout, symlinked cache/parent, and corru
   assert.equal(symFileResult.reason, "cache-symlink-escape");
   assert.equal(readFileSync(outsideFile, "utf8"), '{"keep":"outside"}\n');
 
-  // Symlinked cache parent directory rejected.
+  // Symlinked cache parent directory pointing outside checkout rejected.
   rmSync(join(targetDir, ".worktree"), { recursive: true, force: true });
   symlinkSync(outsideDir, join(targetDir, ".worktree"));
   const symParentResult = await ensureProfile({
@@ -648,6 +737,44 @@ void test("security: rejects primary checkout, symlinked cache/parent, and corru
   });
   assert.equal(symParentResult.ok, false);
   assert.equal(symParentResult.reason, "cache-symlink-escape");
+
+  // Intra-checkout symlinked cache parent directory rejected via O_NOFOLLOW (M11).
+  rmSync(join(targetDir, ".worktree"), { recursive: true, force: true });
+  const insideDir = join(targetDir, "real-cache-parent");
+  mkdirSync(insideDir, { mode: 0o700 });
+  symlinkSync(insideDir, join(targetDir, ".worktree"));
+  const intraSymInspect = inspectProfile({ config, identity, stateRoot });
+  assert.equal(intraSymInspect.ok, false);
+  assert.equal(intraSymInspect.reason, "cache-symlink-escape");
+  const intraSymEnsure = await ensureProfile({
+    config,
+    identity,
+    stateRoot,
+    lockDir,
+    isPortAvailable: () => true,
+  });
+  assert.equal(intraSymEnsure.ok, false);
+  assert.equal(intraSymEnsure.reason, "cache-symlink-escape");
+  rmSync(insideDir, { recursive: true, force: true });
+
+  // Symlinked stateRoot rejected by inspectProfile and ensureProfile.
+  rmSync(join(targetDir, ".worktree"), { recursive: true, force: true });
+  const realState = join(scratch, "real-state-sec");
+  mkdirSync(realState, { mode: 0o700 });
+  const linkState = join(scratch, "link-state-sec");
+  symlinkSync(realState, linkState);
+  const symStateInspect = inspectProfile({ config, identity, stateRoot: linkState });
+  assert.equal(symStateInspect.ok, false);
+  assert.equal(symStateInspect.reason, "registry-invalid");
+  const symStateEnsure = await ensureProfile({
+    config,
+    identity,
+    stateRoot: linkState,
+    lockDir,
+    isPortAvailable: () => true,
+  });
+  assert.equal(symStateEnsure.ok, false);
+  assert.equal(symStateEnsure.reason, "registry-invalid");
 
   // Corrupt registry file causes fail-closed registry-invalid.
   rmSync(join(targetDir, ".worktree"), { recursive: true, force: true });
@@ -711,7 +838,7 @@ void test("profile.command executes via superviseProcess with umask 077, env var
     explicitSlot: 2,
     isPortAvailable: () => true,
   });
-  assert.equal(okResult.ok, true);
+  assert.equal(okResult.ok, true, JSON.stringify(okResult));
 
   const markerPath = join(wtOk.targetDir, "hook-out.json");
   // File created by child with default mode under umask 077 has no group/other permissions.
@@ -759,4 +886,224 @@ void test("profile.command executes via superviseProcess with umask 077, env var
   });
   assert.equal(failRecord.status, "missing");
   assert.equal(existsSync(join(wtFail.targetDir, ".worktree", "profile.json")), false);
+});
+
+void test("F12 lock unlink race: unlinking rank-2 lock during profile.command fails closed without double slot or overwriting", async (t) => {
+  const scratch = makeScratchDir(t);
+  const stateRoot = join(scratch, "state");
+  const lockDir = join(scratch, "locks");
+  const config = makeConfig({
+    slotCount: 4,
+    sharedReservedSlots: [0],
+    command: [process.execPath, "-e", "process.exit(0)"],
+  });
+  const wtA = makeCheckout(scratch, "wt-race-a");
+  const wtB = makeCheckout(scratch, "wt-race-b");
+  const poolKey = resourcePoolAdmissionKey("worktree-resource-pool", config.projectId);
+  const poolLockFile = admissionLockPath(lockDir, poolKey);
+
+  let resB: Awaited<ReturnType<typeof ensureProfile>> | undefined;
+  const resA = await ensureProfile({
+    config,
+    identity: wtA.identity,
+    stateRoot,
+    lockDir,
+    preferredSlotFn: () => 1,
+    isPortAvailable: () => true,
+    runCommand: async () => {
+      // Simulate external unlink of the rank-2 lock file mid-hook while B races in.
+      rmSync(poolLockFile, { force: true });
+      resB = await ensureProfile({
+        config,
+        identity: wtB.identity,
+        stateRoot,
+        lockDir,
+        preferredSlotFn: () => 1,
+        isPortAvailable: () => true,
+        runCommand: () => Promise.resolve({ ok: true }),
+      });
+      return { ok: true };
+    },
+  });
+
+  assert.ok(resB !== undefined);
+  assert.equal(resB.ok, true);
+  assert.equal(resB.record.slot, 1);
+
+  assert.equal(resA.ok, false);
+  assert.equal(resA.reason, "admission-timeout");
+  assert.equal(resA.retryCommand, config.commands.allocateRetry);
+  assert.ok(resA.diagnostic.includes(config.commands.allocateRetry));
+
+  // Caller A must NOT have persisted a record or written its local cache.
+  const idA = computeCheckoutId(wtA.identity.canonicalTarget, wtA.identity.repoCommon);
+  assert.equal(
+    readResourceRecord({ stateRoot, projectId: config.projectId, checkoutId: idA }).status,
+    "missing",
+  );
+  assert.equal(existsSync(join(wtA.targetDir, ".worktree", "profile.json")), false);
+
+  // Caller B's persisted record must remain intact at slot 1.
+  const storedB = readResourceRecord({
+    stateRoot,
+    projectId: config.projectId,
+    checkoutId: resB.record.checkoutId,
+  });
+  assert.equal(storedB.status, "found");
+  assert.equal(storedB.record.slot, 1);
+
+  // Also verify Case 1 cache repair fails closed when verifyHeld returns false.
+  const cacheB = join(wtB.targetDir, ".worktree", "profile.json");
+  unlinkSync(cacheB);
+  const realProvider = createLinuxAdmissionProvider({ lockDir });
+  const lostProvider = {
+    ...realProvider,
+    verifyHeld: () => Promise.resolve(false),
+  };
+  const repairLost = await ensureProfile({
+    config,
+    identity: wtB.identity,
+    stateRoot,
+    lockDir,
+    provider: lostProvider,
+    isPortAvailable: () => true,
+  });
+  assert.equal(repairLost.ok, false);
+  assert.equal(repairLost.reason, "admission-timeout");
+  assert.equal(existsSync(cacheB), false);
+});
+
+void test("Case 2 replacement preserves preserved-by-policy status instead of silently resetting to active", async (t) => {
+  const scratch = makeScratchDir(t);
+  const stateRoot = join(scratch, "state");
+  const lockDir = join(scratch, "locks");
+  const configV1 = makeConfig();
+  const configV2 = makeConfig({
+    ports: [
+      { name: "api", base: 4000 },
+      { name: "web", base: 5000 },
+      { name: "metrics", base: 6000 },
+    ],
+  });
+  const wt = makeCheckout(scratch, "wt-preserved");
+
+  const init = await ensureProfile({
+    config: configV1,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    isPortAvailable: () => true,
+  });
+  assert.equal(init.ok, true);
+
+  const marked = writeResourceRecord({
+    stateRoot,
+    record: { ...init.record, status: "preserved-by-policy" },
+  });
+  assert.equal(marked.ok, true);
+
+  const replaced = await ensureProfile({
+    config: configV2,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    apply: true,
+    hasLiveResource: () => false,
+    isPortAvailable: () => true,
+  });
+  assert.equal(replaced.ok, true);
+  assert.equal(replaced.action, "replaced");
+  assert.equal(replaced.record.status, "preserved-by-policy");
+});
+
+void test("defaultRunProfileCommand kills spawned child and grandchild process group on timeout", async (t) => {
+  const scratch = makeScratchDir(t);
+  const wt = makeCheckout(scratch, "wt-tmo");
+  const pidFile = join(wt.targetDir, "grandchild.pid");
+  let gcPid: number | undefined;
+  t.after(() => {
+    if (gcPid !== undefined) {
+      try {
+        process.kill(gcPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+  });
+
+  const result = await defaultRunProfileCommand({
+    command: [
+      process.execPath,
+      "-e",
+      `const cp = require("node:child_process"); const fs = require("node:fs"); const c = cp.spawn(process.execPath, ["-e", "setTimeout(()=>{}, 30000)"], { stdio: "ignore" }); fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setTimeout(()=>{}, 30000);`,
+    ],
+    cwd: wt.targetDir,
+    timeoutMs: 600,
+    slot: 1,
+    ports: { api: 4001 },
+    env: {
+      LC_ALL: "C",
+      PATH: "/usr/bin:/bin",
+      SWARMREADY_SLOT: "1",
+      AGENT_EVIDENCE_ROOT_WITHIN: scratch,
+    },
+    monotonic: () => performance.now(),
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(existsSync(pidFile), true);
+  gcPid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(Number.isSafeInteger(gcPid) && gcPid > 0);
+
+  // Brief settle window for kernel reaping after SIGKILL to process group.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.throws(() => process.kill(gcPid as number, 0), /ESRCH/u);
+});
+
+void test("defaultRunProfileCommand handles inherited FDs >= 10 under dash and closes inherited FDs 3..9", (t) => {
+  const scratch = makeScratchDir(t);
+  const wt = makeCheckout(scratch, "wt-fd10");
+  const sentinelFile = join(scratch, "inherited-sentinel.txt");
+  writeFileSync(sentinelFile, "sentinel\n", { mode: 0o600 });
+  const outFile = join(wt.targetDir, "fd-out.json");
+  const inspectChildScript = `
+    const fs = require("node:fs");
+    const targets = [];
+    for (const entry of fs.readdirSync("/proc/self/fd")) {
+      try { targets.push(fs.readlinkSync("/proc/self/fd/" + entry)); } catch {}
+    }
+    fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(targets));
+  `;
+  const driver = [
+    `import { defaultRunProfileCommand } from ${JSON.stringify(new URL("./resource-profile.ts", import.meta.url).href)};`,
+    "const r = await defaultRunProfileCommand({",
+    `  command: [process.execPath, "-e", ${JSON.stringify(inspectChildScript)}],`,
+    `  cwd: ${JSON.stringify(wt.targetDir)},`,
+    "  timeoutMs: 5000,",
+    "  slot: 1,",
+    "  ports: { api: 4001 },",
+    '  env: { LC_ALL: "C", PATH: "/usr/bin:/bin", SWARMREADY_SLOT: "1" },',
+    "  monotonic: () => performance.now(),",
+    "});",
+    "if (!r.ok) { console.error(JSON.stringify(r)); process.exit(2); }",
+  ].join("\n");
+  // Inherit fd 4 (sentinel file) and fd 142 (/dev/null) without CLOEXEC via bash exec.
+  const child = childProcess.spawnSync(
+    "/bin/bash",
+    [
+      "-c",
+      'exec 4<"$3" 142>/dev/null; exec "$1" -e "$2"',
+      "fd-test",
+      process.execPath,
+      driver,
+      sentinelFile,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  assert.equal(existsSync(outFile), true);
+  // Sentinel file on fd 4 must have been closed before executing the profile command
+  // (and dash must not crash on inherited fd 142).
+  const observedTargets = JSON.parse(readFileSync(outFile, "utf8")) as string[];
+  assert.equal(observedTargets.includes(sentinelFile), false);
 });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -173,9 +174,27 @@ void test("isRecordOwnedByCheckout enforces all four identity fields (WL-resourc
     }),
     false,
   );
+  // Explicit matching checkoutId ensures canonicalTarget is checked independently of checkoutId.
   assert.equal(
     isRecordOwnedByCheckout(record, {
       ...identity,
+      checkoutId: record.checkoutId,
+      canonicalTarget: join(scratch, "worktrees", "wt-b"),
+    }),
+    false,
+  );
+  assert.equal(
+    isRecordOwnedByCheckout(record, {
+      ...identity,
+      repoCommon: join(scratch, "other-repo", ".git"),
+    }),
+    false,
+  );
+  // Explicit matching checkoutId ensures repoCommon is checked independently of checkoutId.
+  assert.equal(
+    isRecordOwnedByCheckout(record, {
+      ...identity,
+      checkoutId: record.checkoutId,
       repoCommon: join(scratch, "other-repo", ".git"),
     }),
     false,
@@ -263,9 +282,10 @@ void test("registry rejects /tmp, tmpfs, symlinks, oversize files, unsafe modes,
   const tmpWrite = writeResourceRecord({ stateRoot: "/tmp/w7-3a-forbidden", record });
   assert.equal(tmpWrite.ok, false);
 
-  // tmpfs rejection via mountinfo seam
+  // tmpfs rejection via mountinfo seam must reject WITHOUT creating stateRoot or projectDir.
+  const tmpfsStateRoot = join(scratch, "tmpfs-state");
   const tmpfsWrite = writeResourceRecord({
-    stateRoot,
+    stateRoot: tmpfsStateRoot,
     record,
     dirCheck: {
       readFdinfo: () => "mnt_id:\t99\n",
@@ -274,6 +294,8 @@ void test("registry rejects /tmp, tmpfs, symlinks, oversize files, unsafe modes,
   });
   assert.equal(tmpfsWrite.ok, false);
   assert.match(tmpfsWrite.detail, /tmpfs/u);
+  assert.equal(existsSync(join(tmpfsStateRoot, record.projectId)), false);
+  assert.equal(existsSync(tmpfsStateRoot), false);
 
   // Normal write succeeds first so we have a valid project dir.
   const okWrite = writeResourceRecord({ stateRoot, record });
@@ -338,11 +360,67 @@ void test("registry rejects /tmp, tmpfs, symlinks, oversize files, unsafe modes,
   assert.equal(listed.records[0]?.checkoutId, record.checkoutId);
   assert.equal(listed.invalidEntries.length, 4);
 
-  // Symlinked state root rejected on write.
+  // Symlinked state root rejected on write, read, and list.
   const realTarget = join(scratch, "real-state");
-  mkdirSync(realTarget, { mode: 0o700 });
+  const realWrite = writeResourceRecord({ stateRoot: realTarget, record });
+  assert.equal(realWrite.ok, true);
   const linkRoot = join(scratch, "link-state");
   symlinkSync(realTarget, linkRoot);
   const linkWrite = writeResourceRecord({ stateRoot: linkRoot, record });
   assert.equal(linkWrite.ok, false);
+  const linkRead = readResourceRecord({
+    stateRoot: linkRoot,
+    projectId: record.projectId,
+    checkoutId: record.checkoutId,
+  });
+  assert.equal(linkRead.status, "invalid");
+  assert.match(linkRead.detail, /symlink/u);
+  const linkList = listProjectResources({ stateRoot: linkRoot, projectId: record.projectId });
+  assert.equal(linkList.ok, false);
+  assert.match(linkList.detail, /symlink/u);
+
+  // Mode 0755 state root rejected on write, read, and list.
+  const looseRoot = join(scratch, "loose-state");
+  mkdirSync(looseRoot, { mode: 0o700 });
+  const seededLoose = writeResourceRecord({ stateRoot: looseRoot, record });
+  assert.equal(seededLoose.ok, true);
+  chmodSync(looseRoot, 0o755);
+  const looseWrite = writeResourceRecord({ stateRoot: looseRoot, record });
+  assert.equal(looseWrite.ok, false);
+  assert.match(looseWrite.detail, /0700/u);
+  const looseRead = readResourceRecord({
+    stateRoot: looseRoot,
+    projectId: record.projectId,
+    checkoutId: record.checkoutId,
+  });
+  assert.equal(looseRead.status, "invalid");
+  assert.match(looseRead.detail, /0700/u);
+  const looseList = listProjectResources({ stateRoot: looseRoot, projectId: record.projectId });
+  assert.equal(looseList.ok, false);
+  assert.match(looseList.detail, /0700/u);
+  chmodSync(looseRoot, 0o700);
+
+  // Foreign-owned state root rejected on write, read, and list.
+  const wrongUid = (process.geteuid?.() ?? process.getuid?.() ?? 0) + 1;
+  assert.equal(
+    writeResourceRecord({ stateRoot: realTarget, record, expectedUid: wrongUid }).ok,
+    false,
+  );
+  assert.equal(
+    readResourceRecord({
+      stateRoot: realTarget,
+      projectId: record.projectId,
+      checkoutId: record.checkoutId,
+      expectedUid: wrongUid,
+    }).status,
+    "invalid",
+  );
+  assert.equal(
+    listProjectResources({
+      stateRoot: realTarget,
+      projectId: record.projectId,
+      expectedUid: wrongUid,
+    }).ok,
+    false,
+  );
 });

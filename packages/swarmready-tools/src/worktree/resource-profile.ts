@@ -18,9 +18,11 @@ import {
 } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 
+import { createLinuxAdmissionProvider } from "./admission.ts";
 import { inspectionPath, programPath, resolveProgram, shellProgram } from "./git-program.ts";
 import { closeOnExec, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { parseMounts, resolveMountForPath } from "./mounts.ts";
+import type { AdmissionHold } from "./platform.ts";
 import {
   computeProfileConfigDigest,
   isRecordOwnedByCheckout,
@@ -89,20 +91,23 @@ const allowedCacheKeys = new Set([
 const ignorableDirFsyncCodes = new Set(["EINVAL", "EBADF", "EROFS"]);
 const readChunkBytes = 16384;
 
-// Constant POSIX sh trampoline that enforces umask 077, closes inherited FDs > 2
-// (preserving SWARMREADY_WITNESS_LOCK if active), chdirs into the target checkout,
-// exports validated env assignments without shell expansion, and execs argv directly.
+// Constant POSIX sh trampoline that enforces umask 077, closes inherited FDs 3..9
+// (POSIX sh/dash only supports single-digit FD redirections; higher FDs would be
+// parsed as a command name by exec), preserves SWARMREADY_WITNESS_LOCK if active,
+// chdirs into the target checkout, exports validated env assignments without shell
+// expansion, and execs argv directly.
 const profileCommandTrampoline = [
   "umask 077",
   "for fd in /proc/self/fd/*; do",
   '  num="${fd##*/}"',
-  '  case "$num" in ""|*[!0-9]*) continue ;; esac',
-  '  if [ "$num" -gt 2 ]; then',
-  '    if [ -n "${SWARMREADY_WITNESS_LOCK:-}" ] && [ "$(readlink "$fd" 2>/dev/null || true)" = "$SWARMREADY_WITNESS_LOCK" ]; then',
-  "      continue",
-  "    fi",
-  '    eval "exec ${num}>&-" 2>/dev/null || true',
-  "  fi",
+  '  case "$num" in',
+  "    [3-9])",
+  '      if [ -n "${SWARMREADY_WITNESS_LOCK:-}" ] && [ "$(readlink "$fd" 2>/dev/null || true)" = "$SWARMREADY_WITNESS_LOCK" ]; then',
+  "        continue",
+  "      fi",
+  '      eval "exec ${num}>&-" 2>/dev/null || true',
+  "      ;;",
+  "  esac",
   "done",
   "CDPATH=",
   'cd -P -- "$1" || exit 1',
@@ -115,7 +120,7 @@ const profileCommandTrampoline = [
   '  k="${kv%%=*}"',
   '  v="${kv#*=}"',
   '  case "$k" in ""|[0-9]*|*[!A-Za-z0-9_]*) exit 2 ;; esac',
-  '  eval "export $k=\\$v"',
+  '  eval "export $k=\\"\\$v\\""',
   "  count=$((count - 1))",
   "done",
   'exec "$@"',
@@ -1020,22 +1025,44 @@ function validateInputs(
       ),
     };
   }
-  if (
-    canonicalPrimary !== undefined &&
-    isValidAbsolutePath(canonicalPrimary) &&
-    normalizeAbsolutePath(canonicalPrimary) === resolved.identity.canonicalTarget
-  ) {
+  if (canonicalPrimary !== undefined) {
+    if (!isValidAbsolutePath(canonicalPrimary)) {
+      return {
+        ok: false,
+        reason: "invalid-identity",
+        inspectCommand,
+        diagnostic: sanitizeDiagnostic(
+          "canonicalPrimary must be a valid absolute path; inspect with: " + inspectCommand,
+        ),
+      };
+    }
+    if (normalizeAbsolutePath(canonicalPrimary) === resolved.identity.canonicalTarget) {
+      return {
+        ok: false,
+        reason: "primary-checkout",
+        inspectCommand,
+        diagnostic: sanitizeDiagnostic(
+          "Refusing to allocate worktree resource profile on primary checkout; inspect with: " +
+            inspectCommand,
+        ),
+      };
+    }
+  }
+  let configDigest: string;
+  try {
+    configDigest = computeProfileConfigDigest(config.profile);
+  } catch (error) {
     return {
       ok: false,
-      reason: "primary-checkout",
+      reason: "invalid-identity",
       inspectCommand,
       diagnostic: sanitizeDiagnostic(
-        "Refusing to allocate worktree resource profile on primary checkout; inspect with: " +
+        (error instanceof Error ? error.message : "invalid resource profile configuration") +
+          "; inspect with: " +
           inspectCommand,
       ),
     };
   }
-  const configDigest = computeProfileConfigDigest(config.profile);
   return {
     ok: true,
     profile: config.profile,
@@ -1204,17 +1231,58 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
       : {}),
   };
 
+  const provider: ResourcePoolLockProvider =
+    options.provider ??
+    createLinuxAdmissionProvider({
+      ...(options.lockDir !== undefined ? { lockDir: options.lockDir } : {}),
+      monotonic,
+      ...(options.dirCheck !== undefined ? { dirCheck: options.dirCheck } : {}),
+    });
+
   const lockResult = await withResourcePoolLock(
     {
       poolId: profile.projectId,
-      ...(options.lockDir !== undefined ? { lockDir: options.lockDir } : {}),
-      ...(options.provider !== undefined ? { provider: options.provider } : {}),
+      provider,
       ...(options.admitBudgetMs !== undefined ? { admitBudgetMs: options.admitBudgetMs } : {}),
       monotonic,
       ...(options.dirCheck !== undefined ? { dirCheck: options.dirCheck } : {}),
       commands,
     },
-    async (): Promise<EnsureProfileResult> => {
+    async (hold: AdmissionHold): Promise<EnsureProfileResult> => {
+      // F12: re-verify the rank-2 admission lock is still held on disk before every mutation.
+      const verifyLockStillHeld = async (
+        phase: string,
+      ): Promise<
+        | { readonly ok: true }
+        | {
+            readonly ok: false;
+            readonly reason: "admission-timeout";
+            readonly retryCommand: string;
+            readonly diagnostic: string;
+          }
+      > => {
+        let held = false;
+        try {
+          held = (await provider.verifyHeld(hold)) === true;
+        } catch {
+          held = false;
+        }
+        if (held) return { ok: true };
+        return {
+          ok: false,
+          reason: "admission-timeout",
+          retryCommand: commands.allocateRetry,
+          diagnostic: sanitizeDiagnostic(
+            "Resource pool lock lost before " +
+              phase +
+              " for " +
+              profile.projectId +
+              "; retry with: " +
+              commands.allocateRetry,
+          ),
+        };
+      };
+
       const listed = listProjectResources({
         projectId: profile.projectId,
         ...registryOpts,
@@ -1296,6 +1364,8 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
             foreignCacheIgnored: false,
           };
         }
+        const preRepairLock = await verifyLockStillHeld("repairing local profile cache");
+        if (!preRepairLock.ok) return preRepairLock;
         const repair = writeLocalCacheAnchored(
           resolvedIdentity.canonicalTarget,
           profile.cachePath,
@@ -1375,6 +1445,8 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
         if (!selection.ok) return selection;
 
         if (profile.command !== undefined) {
+          const preCmdLock = await verifyLockStillHeld("running profile command");
+          if (!preCmdLock.ok) return preCmdLock;
           const cmdResult = await executeProfileHook(
             profile.command,
             resolvedIdentity.canonicalTarget,
@@ -1389,6 +1461,8 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
           if (!cmdResult.ok) return cmdResult;
         }
 
+        // Preserve existing status (e.g. "preserved-by-policy") rather than silently
+        // resetting policy-preserved records back to "active" during config replacement.
         const updatedRecord: ResourceOwnerRecord = Object.freeze({
           version: 1,
           projectId: resolvedIdentity.projectId,
@@ -1399,12 +1473,14 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
           slot: selection.slot,
           ports: selection.ports,
           configDigest,
-          status: "active",
+          status: existing.status,
           createdAt: existing.createdAt,
           updatedAt: now().toISOString(),
           allocatedBy,
         });
 
+        const preWriteLock = await verifyLockStillHeld("persisting resource record");
+        if (!preWriteLock.ok) return preWriteLock;
         const persisted = writeResourceRecord({ ...registryOpts, record: updatedRecord });
         if (!persisted.ok) {
           return {
@@ -1417,6 +1493,8 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
           };
         }
 
+        const preCacheLock = await verifyLockStillHeld("writing local profile cache");
+        if (!preCacheLock.ok) return preCacheLock;
         const cached = writeLocalCacheAnchored(
           resolvedIdentity.canonicalTarget,
           profile.cachePath,
@@ -1477,6 +1555,8 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
       // Run optional profile command BEFORE persisting active record so a failed
       // command never leaves behind a stale active record claiming success.
       if (profile.command !== undefined) {
+        const preCmdLock = await verifyLockStillHeld("running profile command");
+        if (!preCmdLock.ok) return preCmdLock;
         const cmdResult = await executeProfileHook(
           profile.command,
           resolvedIdentity.canonicalTarget,
@@ -1508,6 +1588,8 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
         allocatedBy,
       });
 
+      const preWriteLock = await verifyLockStillHeld("persisting resource record");
+      if (!preWriteLock.ok) return preWriteLock;
       const persisted = writeResourceRecord({ ...registryOpts, record: newRecord });
       if (!persisted.ok) {
         return {
@@ -1520,6 +1602,8 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
         };
       }
 
+      const preCacheLock = await verifyLockStillHeld("writing local profile cache");
+      if (!preCacheLock.ok) return preCacheLock;
       const cached = writeLocalCacheAnchored(
         resolvedIdentity.canonicalTarget,
         profile.cachePath,

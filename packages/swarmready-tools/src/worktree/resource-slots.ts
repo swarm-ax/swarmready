@@ -8,7 +8,11 @@ import {
 } from "./admission.ts";
 import type { DirectoryCheckOptions } from "./lock-dir.ts";
 import type { AdmissionHold, AdmissionLockProvider } from "./platform.ts";
-import { normalizeAbsolutePath, type ResourceOwnerRecord } from "./resource-registry.ts";
+import {
+  isValidAbsolutePath,
+  normalizeAbsolutePath,
+  type ResourceOwnerRecord,
+} from "./resource-registry.ts";
 import {
   sanitizeDiagnostic,
   type ProfileConfig,
@@ -20,6 +24,7 @@ export const defaultPortProbeTimeoutMs = 500;
 const defaultPoolScope = "worktree-resource-pool";
 const forbiddenPortKeys = new Set(["__proto__", "constructor", "prototype"]);
 const safePortNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u;
+const maxPortNameLength = 128;
 
 export type PortAvailabilityProbe = (port: number) => boolean | Promise<boolean>;
 
@@ -114,8 +119,8 @@ export function preferredSlot(projectId: string, canonicalPath: string, slotCoun
   if (projectId === "" || projectId.includes("\0")) {
     throw new Error("projectId must be a non-empty string without NUL bytes.");
   }
-  if (canonicalPath === "" || canonicalPath.includes("\0")) {
-    throw new Error("canonicalPath must be a non-empty string without NUL bytes.");
+  if (!isValidAbsolutePath(canonicalPath)) {
+    throw new Error("canonicalPath must be a valid absolute path.");
   }
   if (!Number.isSafeInteger(slotCount) || slotCount < 1) {
     throw new Error("slotCount must be a positive safe integer.");
@@ -133,7 +138,8 @@ export function portsForSlot(
   ports: readonly ProfilePortSpec[],
   slot: number,
 ): Readonly<Record<string, number>> {
-  if (!Number.isSafeInteger(slot) || slot < 0) {
+  const normalizedSlot = Object.is(slot, -0) ? 0 : slot;
+  if (!Number.isSafeInteger(normalizedSlot) || normalizedSlot < 0) {
     throw new Error("slot must be a non-negative safe integer.");
   }
   if (ports.length === 0) {
@@ -144,16 +150,20 @@ export function portsForSlot(
   const seenPorts = new Set<number>();
   for (const spec of ports) {
     if (
+      spec.name.length === 0 ||
+      spec.name.length > maxPortNameLength ||
       forbiddenPortKeys.has(spec.name) ||
       !safePortNamePattern.test(spec.name) ||
       seenNames.has(spec.name)
     ) {
       throw new Error("Invalid or duplicate port name: " + sanitizeDiagnostic(spec.name));
     }
-    if (!Number.isSafeInteger(spec.base)) {
-      throw new Error("Port base must be a safe integer for " + sanitizeDiagnostic(spec.name));
+    if (!Number.isSafeInteger(spec.base) || spec.base < 1 || spec.base > 65535) {
+      throw new Error(
+        "Port base must be an integer in 1..65535 for " + sanitizeDiagnostic(spec.name),
+      );
     }
-    const computed = spec.base + slot;
+    const computed = spec.base + normalizedSlot;
     if (!Number.isSafeInteger(computed) || computed < 1 || computed > 65535) {
       throw new Error(
         "Computed port " +
@@ -185,7 +195,9 @@ function probeBindHost(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      server.removeAllListeners();
+      server.removeAllListeners("listening");
+      server.removeAllListeners("error");
+      server.on("error", () => {});
       try {
         server.close(() => resolve(outcome));
       } catch {
@@ -342,7 +354,8 @@ export async function selectFreeSlot(
 export async function selectExplicitSlot(
   options: SelectExplicitSlotOptions,
 ): Promise<SelectExplicitSlotResult> {
-  const { profile, requestedSlot, existingRecords, commands } = options;
+  const { profile, existingRecords, commands } = options;
+  const requestedSlot = Object.is(options.requestedSlot, -0) ? 0 : options.requestedSlot;
   const fail = (
     conflictKind: ExplicitSlotConflictKind,
     reasonText: string,
