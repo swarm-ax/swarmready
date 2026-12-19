@@ -208,7 +208,18 @@ function verifyProcFs(
       detail: "cannot read /proc/self/mountinfo (" + errCode(error) + ")",
     };
   }
-  const table = parseMounts(mountinfo);
+  let table: ReturnType<typeof parseMounts>;
+  try {
+    table = parseMounts(mountinfo);
+  } catch (error) {
+    return {
+      ok: false,
+      detail:
+        "malformed /proc/self/mountinfo (" +
+        (error instanceof Error ? error.message : errCode(error)) +
+        ")",
+    };
+  }
   const procMount = resolveMountForPath(table, "/proc/self/fd");
   if (procMount === undefined || procMount.type !== "proc") {
     return { ok: false, detail: "/proc/self/fd is not backed by procfs" };
@@ -638,12 +649,13 @@ export function copyFileAnchored(options: CopyFileAnchoredOptions): CopyFileAnch
         if (!step.ok) {
           return fail(step.reason, step.detail);
         }
-        if (step.created) {
-          bestEffortFsyncDir(curFd);
-        }
+        const prevFd = curFd;
         curFd = step.fd;
         ownsCurFd = true;
         openedDirs.push({ fd: step.fd, created: step.created });
+        if (step.created) {
+          bestEffortFsyncDir(prevFd);
+        }
       }
       if (ownsCurFd) {
         leafDirFd = curFd;

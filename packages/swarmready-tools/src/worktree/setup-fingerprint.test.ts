@@ -731,3 +731,92 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
   });
   assert.deepEqual(recovered, { fresh: true, digest: before.digest });
 });
+
+void test("#669 installedPaths supports pnpm-style intermediate symlinks, rejects dangling/cyclic/escaping links, and walks .. non-lexically", async (t) => {
+  const { root, target, spec } = makeWorkspace(t);
+
+  // pnpm-style: node_modules/pkg -> .pnpm/pkg@1.0.0/node_modules/pkg
+  const realPkgDir = join(target, "node_modules", ".pnpm", "pkg@1.0.0", "node_modules", "pkg");
+  mkdirSync(realPkgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(realPkgDir, "index.js"), "export default 1;\n");
+  symlinkSync(".pnpm/pkg@1.0.0/node_modules/pkg", join(target, "node_modules", "pkg"));
+
+  const pnpmOk = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec: { ...spec, installedPaths: ["node_modules/pkg/index.js"] },
+    runToolchain: okToolchain,
+  });
+  assert.equal(pnpmOk.ok, true);
+  assert.equal(pnpmOk.allInstalledExist, true);
+
+  // Intermediate dangling symlink -> missing.
+  symlinkSync(".pnpm/missing@1.0.0/node_modules/missing", join(target, "node_modules", "dangling"));
+  const dangling = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec: { ...spec, installedPaths: ["node_modules/dangling/index.js"] },
+    runToolchain: okToolchain,
+  });
+  assert.equal(dangling.ok, true);
+  assert.equal(dangling.allInstalledExist, false);
+  assert.deepEqual(dangling.missingInstalledPaths, ["node_modules/dangling/index.js"]);
+
+  // Cyclic intermediate symlink -> missing.
+  symlinkSync("cyc-b", join(target, "node_modules", "cyc-a"));
+  symlinkSync("cyc-a", join(target, "node_modules", "cyc-b"));
+  const cyclic = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec: { ...spec, installedPaths: ["node_modules/cyc-a/index.js"] },
+    runToolchain: okToolchain,
+  });
+  assert.equal(cyclic.ok, true);
+  assert.equal(cyclic.allInstalledExist, false);
+
+  // Escaping intermediate symlink (relative and absolute) -> missing.
+  const outsideDir = join(root, "outside-pkg");
+  mkdirSync(outsideDir, { mode: 0o700 });
+  writeFileSync(join(outsideDir, "index.js"), "OUTSIDE\n");
+  symlinkSync(outsideDir, join(target, "node_modules", "esc-abs"));
+  symlinkSync("../../outside-pkg", join(target, "node_modules", "esc-rel"));
+  for (const rel of ["node_modules/esc-abs/index.js", "node_modules/esc-rel/index.js"]) {
+    const escaped = await computeSetupFingerprint({
+      projectId: "demo",
+      canonicalTarget: target,
+      spec: { ...spec, installedPaths: [rel] },
+      runToolchain: okToolchain,
+    });
+    assert.equal(escaped.ok, true);
+    assert.equal(escaped.allInstalledExist, false, rel + " must fail containment");
+  }
+
+  // Non-lexical .. after a symlink: link -> real/sub, file exists at real/only-real.txt
+  // and NOT at root/only-real.txt.
+  // Also create root/only-root.txt (NOT in real/) so lexical resolution would falsely return true.
+  mkdirSync(join(target, "real", "sub"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(target, "real", "only-real.txt"), "REAL\n");
+  writeFileSync(join(target, "only-root.txt"), "ROOT\n");
+  symlinkSync("real/sub", join(target, "link"));
+  // Wait: validateSafeRelativePath forbids literal ".." in relPath, so put ".." inside a symlink target:
+  symlinkSync("link/../only-real.txt", join(target, "via-real"));
+  symlinkSync("link/../only-root.txt", join(target, "via-root-lexical"));
+
+  const realRes = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec: { ...spec, installedPaths: ["via-real"] },
+    runToolchain: okToolchain,
+  });
+  assert.equal(realRes.ok, true);
+  assert.equal(realRes.allInstalledExist, true);
+
+  const lexRes = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec: { ...spec, installedPaths: ["via-root-lexical"] },
+    runToolchain: okToolchain,
+  });
+  assert.equal(lexRes.ok, true);
+  assert.equal(lexRes.allInstalledExist, false);
+});

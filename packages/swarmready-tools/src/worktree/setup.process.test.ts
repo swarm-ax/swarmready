@@ -1,0 +1,985 @@
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+
+import { childProcess, execFileSync } from "../test/worktree-process.ts";
+import { contract, reasonExit } from "./contract.ts";
+import type { ProjectWorktreeConfig } from "./setup-config.ts";
+import { fingerprintFilePath } from "./setup-fingerprint.ts";
+import { runWorktreeSetup, type RunWorktreeSetupOptions } from "./setup.ts";
+
+const cliPath = join(import.meta.dirname, "..", "cli.ts");
+
+function makeWorkDir(t: { after: (fn: () => void) => void }, prefix: string): string {
+  const base =
+    process.env.XDG_STATE_HOME !== undefined &&
+    process.env.XDG_STATE_HOME !== "" &&
+    !process.env.XDG_STATE_HOME.startsWith("/tmp")
+      ? process.env.XDG_STATE_HOME
+      : join(homedir(), ".local", "state");
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  const dir = mkdtempSync(join(base, prefix));
+  t.after(() => {
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      // Ignore cleanup chmod error.
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return dir;
+}
+
+function gitEnv(home: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    HOME: home,
+    AGENT_EVIDENCE_ROOT_WITHIN: home,
+    XDG_STATE_HOME: join(home, "state"),
+    XDG_CONFIG_HOME: join(home, "config"),
+    TMPDIR: "/tmp",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "fixture@localhost",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "fixture@localhost",
+  };
+}
+
+function initRepo(t: { after: (fn: () => void) => void }, prefix: string) {
+  const root = makeWorkDir(t, prefix);
+  const home = join(root, "home");
+  const stateHome = join(home, "state");
+  mkdirSync(stateHome, { recursive: true, mode: 0o700 });
+  mkdirSync(join(home, "config"), { recursive: true, mode: 0o700 });
+  const primary = join(root, "primary");
+  mkdirSync(primary, { mode: 0o700 });
+  const env = gitEnv(home);
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, {
+      cwd,
+      env: { ...process.env, ...env, AGENT_EVIDENCE_ROOT_WITHIN: home },
+    });
+
+  git(primary, "init", "-b", "main");
+  writeFileSync(join(primary, "README.md"), "# demo\n");
+  writeFileSync(join(primary, "package.json"), '{"name":"demo"}\n');
+  writeFileSync(join(primary, "pnpm-lock.yaml"), "lockfileVersion: 9\n");
+  git(primary, "add", ".");
+  git(primary, "commit", "-m", "init");
+
+  const wtCreate = join(root, "wt-create");
+  git(primary, "worktree", "add", "-b", "feat/create", wtCreate);
+
+  const wtAttach = join(root, "wt-attach");
+  git(primary, "worktree", "add", "-b", "feat/attach", wtAttach);
+
+  const configDir = join(root, "cfg");
+  mkdirSync(configDir, { mode: 0o700 });
+
+  const writeConfig = (name: string, cfg: ProjectWorktreeConfig): string => {
+    const file = join(configDir, name);
+    writeFileSync(file, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    return file;
+  };
+
+  const runSetup = (opts: Omit<RunWorktreeSetupOptions, "env">) =>
+    runWorktreeSetup({
+      ...opts,
+      env: { ...process.env, ...env, AGENT_EVIDENCE_ROOT_WITHIN: home },
+    });
+
+  return { root, home, stateHome, env, primary, wtCreate, wtAttach, git, writeConfig, runSetup };
+}
+
+function baseCommands(setup = "swarmready worktree setup --config /path/to/cfg.json") {
+  return {
+    setup,
+    allocateRetry: "swarmready worktree setup --retry-allocate",
+    inspectResource: "swarmready worktree inventory --json",
+    applyProfileAfterStop: "swarmready worktree setup --apply-profile",
+    releaseRetry: "swarmready worktree retire --apply",
+  };
+}
+
+function runCli(args: string[], cwd: string, env: NodeJS.ProcessEnv) {
+  return childProcess.spawnSync(process.execPath, [cliPath, ...args], {
+    cwd,
+    env: { ...process.env, ...env, AGENT_EVIDENCE_ROOT_WITHIN: env.HOME },
+    encoding: "utf8",
+  });
+}
+
+void test("contract exposes setup exit-1 reasons and config error exit 2", () => {
+  const c = contract();
+  for (const reason of [
+    "setup-incomplete",
+    "setup-source-missing",
+    "setup-symlink-escape",
+    "setup-copy-failed",
+    "setup-install-failed",
+  ]) {
+    assert.ok(c.setup.reasons.includes(reason), reason);
+    assert.equal(reasonExit(reason), 1, reason);
+  }
+  assert.deepEqual(c.setup.configError, {
+    reason: "setup-config-invalid",
+    code: "WORKTREE_CONFIG",
+    exit: 2,
+  });
+  assert.equal(c.exit.errors.WORKTREE_CONFIG, 2);
+});
+
+void test("WL-setup-dispatch, WL-setup-preserve, WL-setup-overwrite, WL-setup-merge, WL-setup-exclusions via CLI", (t) => {
+  const { env, primary, wtCreate, wtAttach, writeConfig } = initRepo(t, "w7-2b-dispatch-");
+
+  writeFileSync(join(primary, ".env.local"), "TOKEN=primary-value\n", { mode: 0o600 });
+  writeFileSync(join(primary, "generated.cfg"), "GEN=from-primary\n", { mode: 0o600 });
+  mkdirSync(join(primary, ".worktree", "records"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(primary, ".worktree", "notes"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(primary, ".worktree", "notes", "shared.txt"), "SHARED\n", { mode: 0o600 });
+  writeFileSync(join(primary, ".worktree", "records", "owner.json"), '{"owner":"primary"}\n', {
+    mode: 0o600,
+  });
+  writeFileSync(join(primary, ".worktree", "temp.secret"), "TOP_SECRET\n", { mode: 0o600 });
+  symlinkSync("notes/shared.txt", join(primary, ".worktree", "shared-link"));
+
+  // Pre-seed local edits on wtCreate to verify preserve vs overwrite.
+  writeFileSync(join(wtCreate, ".env.local"), "TOKEN=local-edit\n", { mode: 0o600 });
+  writeFileSync(join(wtCreate, "generated.cfg"), "GEN=stale\n", { mode: 0o600 });
+  mkdirSync(join(wtCreate, ".worktree", "notes"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(wtCreate, ".worktree", "notes", "local.txt"), "LOCAL\n", { mode: 0o600 });
+
+  const cfgPath = writeConfig("dispatch.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [".worktree/records", "*.secret"],
+    steps: [
+      {
+        kind: "copy",
+        id: "preserve-env",
+        from: "primary",
+        paths: [".env.local"],
+        existing: "preserve",
+        missing: "fail",
+      },
+      {
+        kind: "copy",
+        id: "overwrite-cfg",
+        from: "primary",
+        paths: ["generated.cfg"],
+        existing: "overwrite",
+        missing: "fail",
+      },
+      {
+        kind: "merge",
+        id: "merge-wt",
+        from: "primary",
+        sourceDir: ".worktree",
+        targetDir: ".worktree",
+        missing: "skip",
+        fileMode: 0o600,
+        dirMode: 0o700,
+        symlinks: "preserve",
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  // Create & attach both dispatch cleanly.
+  const r1 = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
+    wtCreate,
+    env,
+  );
+  assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+  const env1 = JSON.parse(r1.stdout) as { ok: boolean; data: { ok: boolean; sourceMode: string } };
+  assert.equal(env1.ok, true);
+  assert.equal(env1.data.sourceMode, "common-dir");
+
+  const r2 = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtAttach, "--json"],
+    wtAttach,
+    env,
+  );
+  assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+
+  // Preserve kept local edit on wtCreate, copied on wtAttach.
+  assert.equal(readFileSync(join(wtCreate, ".env.local"), "utf8"), "TOKEN=local-edit\n");
+  assert.equal(readFileSync(join(wtAttach, ".env.local"), "utf8"), "TOKEN=primary-value\n");
+  // Overwrite produced byte-identical files on both.
+  assert.equal(readFileSync(join(wtCreate, "generated.cfg"), "utf8"), "GEN=from-primary\n");
+  assert.equal(readFileSync(join(wtAttach, "generated.cfg"), "utf8"), "GEN=from-primary\n");
+  // Merge copied shared entry + symlink, kept local entry, excluded owner records & secrets.
+  assert.equal(
+    readFileSync(join(wtCreate, ".worktree", "notes", "shared.txt"), "utf8"),
+    "SHARED\n",
+  );
+  assert.equal(
+    readFileSync(join(wtAttach, ".worktree", "notes", "shared.txt"), "utf8"),
+    "SHARED\n",
+  );
+  assert.equal(readFileSync(join(wtCreate, ".worktree", "notes", "local.txt"), "utf8"), "LOCAL\n");
+  assert.equal(readlinkSync(join(wtAttach, ".worktree", "shared-link")), "notes/shared.txt");
+  assert.throws(() => lstatSync(join(wtCreate, ".worktree", "records")));
+  assert.throws(() => lstatSync(join(wtAttach, ".worktree", "records")));
+  assert.throws(() => lstatSync(join(wtCreate, ".worktree", "temp.secret")));
+  assert.throws(() => lstatSync(join(wtAttach, ".worktree", "temp.secret")));
+  assert.equal(Number(lstatSync(join(wtAttach, ".env.local")).mode & 0o777), 0o600);
+});
+
+void test("WL-setup-legacy-revision dispatches external config when repo has no setup script", async (t) => {
+  const { root, stateHome, primary, git, writeConfig, runSetup } = initRepo(t, "w7-2b-legacy-");
+  const legacyWt = join(root, "wt-legacy");
+  git(primary, "worktree", "add", "--detach", legacyWt, "HEAD");
+  writeFileSync(join(primary, ".env.legacy"), "LEGACY=ok\n", { mode: 0o600 });
+
+  const cfgPath = writeConfig("legacy.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "copy-legacy",
+        from: "primary",
+        paths: [".env.legacy"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  const res = await runSetup({
+    configPath: cfgPath,
+    target: legacyWt,
+    stateHome,
+    allowTmpTarget: false,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(readFileSync(join(legacyWt, ".env.legacy"), "utf8"), "LEGACY=ok\n");
+});
+
+void test("WL-setup-source handles explicit --source, common-dir fallback, bare, and --separate-git-dir", async (t) => {
+  const { root, stateHome, primary, wtCreate, git, writeConfig, runSetup } = initRepo(
+    t,
+    "w7-2b-source-",
+  );
+  writeFileSync(join(primary, ".env.src"), "SRC=1\n", { mode: 0o600 });
+
+  const cfgPath = writeConfig("source.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "copy-src",
+        from: "primary",
+        paths: [".env.src"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  // Explicit --source works.
+  const explicitRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    source: primary,
+    stateHome,
+  });
+  assert.equal(explicitRes.ok, true);
+  assert.equal(explicitRes.sourceMode, "explicit");
+  assert.equal(readFileSync(join(wtCreate, ".env.src"), "utf8"), "SRC=1\n");
+
+  // Bare repo without --source fails before any copy.
+  const bareDir = join(root, "bare.git");
+  const bareWt = join(root, "bare-wt");
+  git(root, "clone", "--bare", primary, bareDir);
+  git(bareDir, "worktree", "add", "-b", "bare-branch", bareWt);
+  const bareRes = await runSetup({
+    configPath: cfgPath,
+    target: bareWt,
+    stateHome,
+  });
+  assert.equal(bareRes.ok, false);
+  assert.equal(bareRes.reason, "setup-source-invalid");
+  assert.throws(() => lstatSync(join(bareWt, ".env.src")));
+
+  // --separate-git-dir without --source fails before any copy.
+  const sepGit = join(root, "sep.git");
+  const sepPrimary = join(root, "sep-primary");
+  const sepWt = join(root, "sep-wt");
+  mkdirSync(sepPrimary, { mode: 0o700 });
+  git(sepPrimary, "init", "--separate-git-dir", sepGit, "-b", "main");
+  writeFileSync(join(sepPrimary, "README.md"), "sep\n");
+  git(sepPrimary, "add", ".");
+  git(sepPrimary, "commit", "-m", "init");
+  git(sepPrimary, "worktree", "add", "-b", "sep-branch", sepWt);
+  const sepRes = await runSetup({
+    configPath: cfgPath,
+    target: sepWt,
+    stateHome,
+  });
+  assert.equal(sepRes.ok, false);
+  assert.equal(sepRes.reason, "setup-source-invalid");
+  assert.throws(() => lstatSync(join(sepWt, ".env.src")));
+});
+
+void test("WL-setup-primary runs install-only commands on exact primary and refuses primary subdir", async (t) => {
+  const { stateHome, env, primary, writeConfig, runSetup } = initRepo(t, "w7-2b-primary-");
+  const subDir = join(primary, "sub");
+  mkdirSync(subDir, { mode: 0o700 });
+  writeFileSync(join(primary, ".env.secret"), "SECRET=1\n", { mode: 0o600 });
+  const calls: string[] = [];
+
+  const cfgPath = writeConfig("primary.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "copy-env",
+        from: "primary",
+        paths: [".env.secret"],
+        existing: "overwrite",
+        missing: "fail",
+      },
+      {
+        kind: "command",
+        id: "install-deps",
+        command: ["node", "-e", "process.exit(0)"],
+        timeoutMs: 5000,
+        phase: "install",
+      },
+      {
+        kind: "command",
+        id: "post-step",
+        command: ["node", "-e", "process.exit(0)"],
+        timeoutMs: 5000,
+        phase: "post-install",
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  // Exact primary succeeds quietly in CLI human mode and runs install-only.
+  const cliPrimary = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", primary],
+    primary,
+    env,
+  );
+  assert.equal(cliPrimary.status, 0, cliPrimary.stderr);
+  assert.equal(cliPrimary.stdout, "");
+  assert.equal(cliPrimary.stderr, "");
+
+  const exactRes = await runSetup({
+    configPath: cfgPath,
+    target: primary,
+    stateHome,
+    runCommand: async (cmd) => {
+      calls.push(cmd.join(" "));
+      return {
+        ok: true,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        groupSurvived: false,
+        stdout: "",
+        stderr: "",
+        truncated: false,
+      };
+    },
+  });
+  assert.equal(exactRes.ok, true);
+  assert.equal(exactRes.mode, "primary");
+  assert.deepEqual(
+    exactRes.completed.map((s) => s.id),
+    ["install-deps"],
+  );
+  assert.equal(calls.length, 1);
+
+  // Subdirectory of primary MUST still fail closed with setup-target-is-primary exit 1.
+  const subCli = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", subDir, "--json"],
+    primary,
+    env,
+  );
+  assert.equal(subCli.status, 1);
+  const subJson = JSON.parse(subCli.stdout) as { ok: boolean; data: { reason: string } };
+  assert.equal(subJson.ok, false);
+  assert.equal(subJson.data.reason, "setup-target-is-primary");
+});
+
+void test("WL-setup-readiness checks missing/stale state read-only and succeeds quietly after setup", (t) => {
+  const { env, primary, wtCreate, writeConfig } = initRepo(t, "w7-2b-ready-");
+  writeFileSync(join(primary, ".env.app"), "APP=1\n", { mode: 0o600 });
+
+  const cfgPath = writeConfig("ready.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "copy-app",
+        from: "primary",
+        paths: [".env.app"],
+        existing: "preserve",
+        missing: "fail",
+      },
+      {
+        kind: "command",
+        id: "install",
+        command: [
+          process.execPath,
+          "-e",
+          'const fs=require("node:fs"); fs.mkdirSync("node_modules",{recursive:true}); fs.writeFileSync("node_modules/.ok","ok");',
+        ],
+        timeoutMs: 10000,
+        phase: "install",
+        fingerprint: {
+          inputs: ["package.json", "pnpm-lock.yaml"],
+          toolchainCommands: [[process.execPath, "-v"]],
+          installedPaths: ["node_modules/.ok"],
+        },
+      },
+    ],
+    commands: baseCommands("swarmready worktree setup --config ready.json"),
+  });
+
+  // --check before setup exits 1 and names the setup command, without writing anything.
+  const before = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--check"],
+    wtCreate,
+    env,
+  );
+  assert.equal(before.status, 1);
+  assert.equal(before.stdout, "");
+  assert.match(before.stderr, /swarmready worktree setup --config ready\.json/u);
+  assert.throws(() => lstatSync(join(wtCreate, ".env.app")));
+
+  // Run setup -> exits 0 silently (stdout and stderr both empty).
+  const run1 = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate],
+    wtCreate,
+    env,
+  );
+  assert.equal(run1.status, 0, run1.stderr);
+  assert.equal(run1.stdout, "");
+  assert.equal(run1.stderr, "");
+
+  // --check after setup exits 0 silently.
+  const after = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--check"],
+    wtCreate,
+    env,
+  );
+  assert.equal(after.status, 0, after.stderr);
+  assert.equal(after.stdout, "");
+  assert.equal(after.stderr, "");
+
+  // Re-run setup twice -> succeeds quietly both times.
+  for (let i = 0; i < 2; i++) {
+    const again = runCli(
+      ["worktree", "setup", "--config", cfgPath, "--target", wtCreate],
+      wtCreate,
+      env,
+    );
+    assert.equal(again.status, 0, again.stderr);
+    assert.equal(again.stdout, "");
+    assert.equal(again.stderr, "");
+  }
+});
+
+void test("WL-setup-install-retry retries once on token match / onAnyNonZero, never >1 retry, and stops before copy on failure", async (t) => {
+  const { stateHome, primary, wtCreate, writeConfig, runSetup } = initRepo(t, "w7-2b-retry-");
+  writeFileSync(join(primary, ".env.after"), "AFTER=1\n", { mode: 0o600 });
+
+  // 1. onTokens match retries once with withoutArgs and succeeds.
+  const tokenCfg = writeConfig("retry-token.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "install",
+        command: ["pnpm", "install", "--prefer-offline"],
+        timeoutMs: 5000,
+        phase: "install",
+        retry: {
+          onTokens: ["ERR_TRANSIENT"],
+          withoutArgs: ["--prefer-offline"],
+          maxRetries: 1,
+        },
+      },
+      {
+        kind: "copy",
+        id: "after-copy",
+        from: "primary",
+        paths: [".env.after"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const tokenCalls: string[][] = [];
+  const tokenRes = await runSetup({
+    configPath: tokenCfg,
+    target: wtCreate,
+    stateHome,
+    runCommand: async (cmd) => {
+      tokenCalls.push([...cmd]);
+      if (tokenCalls.length === 1) {
+        return {
+          ok: false,
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          groupSurvived: false,
+          stdout: "",
+          stderr: "hit ERR_TRANSIENT during fetch",
+          truncated: false,
+        };
+      }
+      return {
+        ok: true,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        groupSurvived: false,
+        stdout: "",
+        stderr: "",
+        truncated: false,
+      };
+    },
+  });
+  assert.equal(tokenRes.ok, true);
+  assert.deepEqual(tokenCalls, [
+    ["pnpm", "install", "--prefer-offline"],
+    ["pnpm", "install"],
+  ]);
+  assert.equal(tokenRes.completed[0]?.retried, true);
+  assert.equal(readFileSync(join(wtCreate, ".env.after"), "utf8"), "AFTER=1\n");
+
+  // 2. Non-matching token aborts without retry and skips copy.
+  rmSync(join(wtCreate, ".env.after"));
+  const noMatchCalls: string[][] = [];
+  const noMatchRes = await runSetup({
+    configPath: tokenCfg,
+    target: wtCreate,
+    stateHome,
+    runCommand: async (cmd) => {
+      noMatchCalls.push([...cmd]);
+      return {
+        ok: false,
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        groupSurvived: false,
+        stdout: "unrelated failure",
+        stderr: "",
+        truncated: false,
+      };
+    },
+  });
+  assert.equal(noMatchRes.ok, false);
+  assert.equal(noMatchRes.reason, "setup-install-failed");
+  assert.equal(noMatchCalls.length, 1);
+  assert.deepEqual(noMatchRes.pending, ["after-copy"]);
+  assert.throws(() => lstatSync(join(wtCreate, ".env.after")));
+
+  // 3. onAnyNonZero + replaceArgs retries exactly once; failed fallback stops before copy.
+  const anyCfg = writeConfig("retry-any.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "install",
+        command: ["pnpm", "install", "--frozen-lockfile"],
+        timeoutMs: 5000,
+        phase: "install",
+        retry: {
+          onAnyNonZero: true,
+          replaceArgs: ["--offline"],
+          maxRetries: 1,
+        },
+      },
+      {
+        kind: "copy",
+        id: "after-copy",
+        from: "primary",
+        paths: [".env.after"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const anyCalls: string[][] = [];
+  const anyRes = await runSetup({
+    configPath: anyCfg,
+    target: wtCreate,
+    stateHome,
+    runCommand: async (cmd) => {
+      anyCalls.push([...cmd]);
+      return {
+        ok: false,
+        exitCode: 2,
+        signal: null,
+        timedOut: false,
+        groupSurvived: false,
+        stdout: "",
+        stderr: "still failing",
+        truncated: false,
+      };
+    },
+  });
+  assert.equal(anyRes.ok, false);
+  assert.equal(anyRes.reason, "setup-install-failed");
+  assert.deepEqual(anyCalls, [
+    ["pnpm", "install", "--frozen-lockfile"],
+    ["pnpm", "--offline"],
+  ]);
+  assert.equal(anyRes.failed?.retried, true);
+  assert.deepEqual(anyRes.pending, ["after-copy"]);
+  assert.throws(() => lstatSync(join(wtCreate, ".env.after")));
+});
+
+void test("WL-setup-fingerprint invalidates on lockfile/manifest/toolchain drift, skips mid-install mutation, handles missing installedPaths, and isolates checkouts", async (t) => {
+  const { stateHome, wtCreate, wtAttach, writeConfig, runSetup } = initRepo(t, "w7-2b-fp-");
+  const cfgPath = writeConfig("fp.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "install",
+        command: ["mock-install"],
+        timeoutMs: 5000,
+        phase: "install",
+        fingerprint: {
+          inputs: ["package.json", "pnpm-lock.yaml"],
+          toolchainCommands: [["node", "-v"]],
+          installedPaths: ["node_modules/.ok"],
+        },
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  let toolVersion = "v24.0.0\n";
+  let installRuns = 0;
+  let mutateDuringInstall = false;
+  const runToolchain = async () => ({ ok: true, stdout: toolVersion });
+  const runCmd = async (_cmd: readonly [string, ...string[]], cwd: string) => {
+    installRuns++;
+    mkdirSync(join(cwd, "node_modules"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(cwd, "node_modules", ".ok"), "installed\n");
+    if (mutateDuringInstall) {
+      writeFileSync(join(cwd, "pnpm-lock.yaml"), "lockfileVersion: 10\n");
+    }
+    return {
+      ok: true,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      groupSurvived: false,
+      stdout: "",
+      stderr: "",
+      truncated: false,
+    };
+  };
+
+  // First run installs and writes fingerprint.
+  const r1 = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(installRuns, 1);
+  assert.equal(r1.completed[0]?.status, "completed");
+
+  // Second run skips install (fresh).
+  const r2 = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(installRuns, 1);
+  assert.equal(r2.completed[0]?.status, "fresh");
+
+  // Other checkout is independent (must install).
+  const rOther = await runSetup({
+    configPath: cfgPath,
+    target: wtAttach,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(rOther.ok, true);
+  assert.equal(installRuns, 2);
+
+  // Toolchain drift invalidates.
+  toolVersion = "v24.1.0\n";
+  const rTool = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(rTool.ok, true);
+  assert.equal(installRuns, 3);
+
+  // Missing installedPaths forces reinstall.
+  rmSync(join(wtCreate, "node_modules", ".ok"));
+  const rMiss = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(rMiss.ok, true);
+  assert.equal(installRuns, 4);
+
+  // Mid-install mutation skips fingerprint update so next run re-installs.
+  rmSync(fingerprintFilePath(wtCreate, stateHome));
+  mutateDuringInstall = true;
+  const rDrift = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(rDrift.ok, true);
+  assert.equal(installRuns, 5);
+  assert.throws(() => lstatSync(fingerprintFilePath(wtCreate, stateHome)));
+
+  // Next run re-runs and writes cleanly.
+  mutateDuringInstall = false;
+  const rRecover = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(rRecover.ok, true);
+  assert.equal(installRuns, 6);
+  assert.ok(lstatSync(fingerprintFilePath(wtCreate, stateHome)).isFile());
+});
+
+void test("WL-setup-required-files stops with zero copies on missing source and reports completed/failed/pending without file contents", async (t) => {
+  const { stateHome, primary, wtCreate, writeConfig, runSetup } = initRepo(t, "w7-2b-req-");
+  const secretBody = "SUPER_SECRET_CANARY_VALUE_987654\n";
+  writeFileSync(join(primary, "first.env"), secretBody, { mode: 0o600 });
+  writeFileSync(join(primary, "second.env"), secretBody, { mode: 0o600 });
+  writeFileSync(join(primary, "third.env"), secretBody, { mode: 0o600 });
+
+  // Missing last required source -> zero copies.
+  const missingCfg = writeConfig("missing.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "req-copy",
+        from: "primary",
+        paths: ["first.env", "does-not-exist.env"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const missingRes = await runSetup({
+    configPath: missingCfg,
+    target: wtCreate,
+    stateHome,
+  });
+  assert.equal(missingRes.ok, false);
+  assert.equal(missingRes.reason, "setup-source-missing");
+  assert.throws(() => lstatSync(join(wtCreate, "first.env")));
+
+  // Failing 2nd write (destination is a directory) -> reports completed/failed/pending with zero file contents.
+  mkdirSync(join(wtCreate, "second.env"), { mode: 0o700 });
+  const failWriteCfg = writeConfig("fail-write.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "req-copy",
+        from: "primary",
+        paths: ["first.env", "second.env", "third.env"],
+        existing: "overwrite",
+        missing: "fail",
+      },
+      {
+        kind: "command",
+        id: "post-cmd",
+        command: ["node", "-e", "process.exit(0)"],
+        timeoutMs: 5000,
+        phase: "post-install",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const failRes = await runSetup({
+    configPath: failWriteCfg,
+    target: wtCreate,
+    stateHome,
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.reason, "setup-copy-failed");
+  assert.deepEqual(
+    failRes.completed.map((s) => s.path),
+    ["first.env"],
+  );
+  assert.equal(failRes.failed?.path, "second.env");
+  assert.deepEqual(failRes.pending, ["third.env", "post-cmd"]);
+  assert.ok(!JSON.stringify(failRes).includes("SUPER_SECRET_CANARY_VALUE_987654"));
+});
+
+void test("invalid --config returns exit 2 with WORKTREE_CONFIG / setup-config-invalid", (t) => {
+  const { root, env, wtCreate } = initRepo(t, "w7-2b-badcfg-");
+  const badCfg = join(root, "bad.json");
+  writeFileSync(badCfg, '{"version":999}\n', { mode: 0o600 });
+
+  const res = runCli(
+    ["worktree", "setup", "--config", badCfg, "--target", wtCreate, "--json"],
+    wtCreate,
+    env,
+  );
+  assert.equal(res.status, 2);
+  const parsed = JSON.parse(res.stdout) as {
+    ok: boolean;
+    data: { reason: string };
+    error: { code: string };
+  };
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.data.reason, "setup-config-invalid");
+  assert.equal(parsed.error.code, "WORKTREE_CONFIG");
+});
+
+void test("real command timeout terminates command without retrying and fails with setup-install-failed", (t) => {
+  const { env, wtCreate, writeConfig } = initRepo(t, "w7-2b-timeout-");
+  const cfgPath = writeConfig("timeout.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "slow-install",
+        command: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+        timeoutMs: 150,
+        phase: "install",
+        retry: {
+          onAnyNonZero: true,
+          maxRetries: 1,
+        },
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const res = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
+    wtCreate,
+    env,
+  );
+  assert.equal(res.status, 1);
+  const parsed = JSON.parse(res.stdout) as {
+    ok: boolean;
+    data: { reason: string; failed: { retried?: boolean; detail?: string } };
+  };
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.data.reason, "setup-install-failed");
+  assert.equal(parsed.data.failed.retried, false);
+  assert.match(parsed.data.failed.detail ?? "", /timed out/u);
+});
+
+void test("command cwd symlink escape fails closed without spawning", async (t) => {
+  const { root, stateHome, wtCreate, writeConfig, runSetup } = initRepo(t, "w7-2b-cwd-");
+  const outside = join(root, "outside");
+  mkdirSync(outside, { mode: 0o700 });
+  symlinkSync(outside, join(wtCreate, "escape-dir"));
+
+  const cfgPath = writeConfig("cwd-escape.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "escaped-cmd",
+        command: ["node", "-e", "process.exit(0)"],
+        cwd: "escape-dir",
+        timeoutMs: 5000,
+        phase: "install",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  let spawned = false;
+  const res = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: async () => {
+      spawned = true;
+      return {
+        ok: true,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        groupSurvived: false,
+        stdout: "",
+        stderr: "",
+        truncated: false,
+      };
+    },
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "setup-symlink-escape");
+  assert.equal(spawned, false);
+});
+
+void test("makeWorkDir stays outside /tmp", (t) => {
+  const dir = makeWorkDir(t, "w7-2b-loc-");
+  assert.equal(dirname(dir).startsWith("/tmp"), false);
+});

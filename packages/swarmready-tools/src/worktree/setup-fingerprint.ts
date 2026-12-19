@@ -615,52 +615,71 @@ function hashInputFileAnchored(
   }
 }
 
-// Follow a final installedPath symlink using lstatSync/readlinkSync (allowed by
-// worktree-program lint) so dangling links and cycles count as missing without
-// opening the target.
-function symlinkTargetExists(linkPath: string): boolean {
-  let cur = linkPath;
-  for (let hops = 0; hops < 40; hops++) {
-    let target: string;
-    try {
-      target = readlinkSync(cur);
-    } catch {
-      return false;
-    }
-    if (target === "" || target.includes("\0")) return false;
-    cur = isAbsolute(target) ? resolve(target) : resolve(dirname(cur), target);
-    let st: BigIntStats;
-    try {
-      st = lstatSync(cur, { bigint: true });
-    } catch {
-      return false;
-    }
-    if (!st.isSymbolicLink()) return true;
+const maxSymlinkHops = 40;
+const maxCanonicalPathBytes = 4096;
+
+function pushSegmentsReversed(stack: string[], pathText: string): void {
+  const parts = pathText.split("/");
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const seg = parts[i] as string;
+    if (seg !== "" && seg !== ".") stack.push(seg);
   }
-  return false;
 }
 
+// Walk relPath inside canonicalTarget segment-by-segment using lstatSync and
+// readlinkSync (allowed by worktree-program lint). Supports intermediate
+// symlinks (such as pnpm's node_modules/<pkg>/index.js) while rejecting
+// dangling, cyclic, or escaping targets, and resolves ".." against the walked
+// parent rather than lexically.
 function installedPathExists(canonicalTarget: string, relPath: string): boolean {
   if (!validateSafeRelativePath(relPath)) return false;
-  let cur = canonicalTarget;
-  const segments = relPath.split("/");
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i] as string;
-    cur = join(cur, seg);
-    if (!insideRoot(cur, canonicalTarget)) return false;
+  const normRoot = normalizeDirPath(canonicalTarget);
+  let cur = normRoot;
+  const stack: string[] = [];
+  pushSegmentsReversed(stack, relPath);
+  let hops = 0;
+  while (stack.length > 0) {
+    const seg = stack.pop() as string;
+    if (seg === "..") {
+      const parent = dirname(cur);
+      if (parent !== normRoot && !insideRoot(parent, normRoot)) return false;
+      cur = parent;
+      continue;
+    }
+    const next = cur === "/" ? "/" + seg : cur + "/" + seg;
+    if (Buffer.byteLength(next, "utf8") > maxCanonicalPathBytes) return false;
+    if (next !== normRoot && !insideRoot(next, normRoot) && !insideRoot(normRoot, next)) {
+      return false;
+    }
     let st: BigIntStats;
     try {
-      st = lstatSync(cur, { bigint: true });
+      st = lstatSync(next, { bigint: true });
     } catch {
       return false;
     }
-    if (i < segments.length - 1) {
-      if (st.isSymbolicLink() || !st.isDirectory()) return false;
-    } else if (st.isSymbolicLink()) {
-      return symlinkTargetExists(cur);
+    if (st.isSymbolicLink()) {
+      hops++;
+      if (hops > maxSymlinkHops) return false;
+      let target: string;
+      try {
+        target = readlinkSync(next);
+      } catch {
+        return false;
+      }
+      if (target === "" || target.includes("\0")) return false;
+      if (Buffer.byteLength(target, "utf8") > maxCanonicalPathBytes) return false;
+      if (isAbsolute(target)) {
+        cur = "/";
+        if (target !== "/") pushSegmentsReversed(stack, target.slice(1));
+      } else {
+        pushSegmentsReversed(stack, target);
+      }
+      continue;
     }
+    if (stack.length > 0 && !st.isDirectory()) return false;
+    cur = next;
   }
-  return true;
+  return insideRoot(cur, normRoot);
 }
 
 export async function computeSetupFingerprint(

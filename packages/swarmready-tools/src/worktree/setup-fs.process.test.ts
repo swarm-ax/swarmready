@@ -1106,3 +1106,54 @@ void test("rev668-r2: rejects merge symlink with .. after segment and leaf-dir e
   assert.equal(resOv.reason, "setup-symlink-escape");
   assert.equal(readFileSync(dstReg, "utf8"), "KEEP_ORIGINAL\n");
 });
+
+void test("#669 malformed or empty mountinfo returns structured error without throwing or leaking fd", (t) => {
+  const { primary, target } = makeFixture(t);
+  writeFileSync(join(primary, "a.env"), "VAL=1\n", { mode: 0o600 });
+
+  for (const badMountinfo of ["", "not-a-valid-mountinfo-line\n", "1 0 0:1 / /proc rw\n"]) {
+    const fdsBefore = readdirSync("/proc/self/fd").length;
+    const res = copyFileAnchored({
+      canonicalPrimary: primary,
+      canonicalTarget: target,
+      source: makeCopySource(primary, "a.env"),
+      existing: "preserve",
+      excludes: [],
+      platform: "linux",
+      readMountinfo: () => badMountinfo,
+    });
+    const fdsAfter = readdirSync("/proc/self/fd").length;
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "setup-copy-failed");
+    assert.equal(fdsAfter, fdsBefore, "expected no leaked fd for malformed mountinfo");
+  }
+});
+
+void test("#669 copyFileAnchored tracks newly created parent dir fd before fsyncing parent", (t) => {
+  const { primary, target } = makeFixture(t);
+  writeFileSync(join(primary, "secret.env"), "SECRET=1\n", { mode: 0o600 });
+  const srcPath = join(primary, "secret.env");
+  const fdsBefore = readdirSync("/proc/self/fd").length;
+  const res = copyFileAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: {
+      stepId: "nested-copy",
+      kind: "copy",
+      relPath: "deep/nested/secret.env",
+      canonicalPath: srcPath,
+      isSymlink: false,
+    },
+    existing: "preserve",
+    excludes: [],
+  });
+  const fdsAfter = readdirSync("/proc/self/fd").length;
+  assert.deepEqual(res, { ok: true, status: "copied", path: "deep/nested/secret.env" });
+  assert.equal(fdsAfter, fdsBefore);
+
+  // Confirm source ordering guarantees openedDirs.push happens before bestEffortFsyncDir(prevFd).
+  const sourceText = readFileSync(join(import.meta.dirname, "setup-fs.ts"), "utf8");
+  const pushIdx = sourceText.indexOf("openedDirs.push({ fd: step.fd, created: step.created });");
+  const fsyncIdx = sourceText.indexOf("bestEffortFsyncDir(prevFd);");
+  assert.ok(pushIdx > 0 && fsyncIdx > pushIdx, "openedDirs.push must precede bestEffortFsyncDir");
+});

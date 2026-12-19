@@ -70,6 +70,7 @@ export interface SetupPreflightFailure {
   readonly next: string;
   readonly stepId?: string;
   readonly path?: string;
+  readonly exactPrimary?: true;
 }
 
 export type SetupPreflightResult = SetupPreflightSuccess | SetupPreflightFailure;
@@ -113,7 +114,7 @@ function fail(
   reason: SetupPreflightReason,
   detail: string,
   next: string,
-  extra?: { readonly stepId?: string; readonly path?: string },
+  extra?: { readonly stepId?: string; readonly path?: string; readonly exactPrimary?: true },
 ): SetupPreflightFailure {
   return {
     ok: false,
@@ -122,6 +123,7 @@ function fail(
     next: sanitizeDiagnostic(next),
     ...(extra?.stepId !== undefined ? { stepId: extra.stepId } : {}),
     ...(extra?.path !== undefined ? { path: sanitizeDiagnostic(extra.path) } : {}),
+    ...(extra?.exactPrimary === true ? { exactPrimary: true as const } : {}),
   };
 }
 
@@ -735,7 +737,10 @@ function indexEntryExistsInPrimary(
   const fileType = mode >>> 12;
   if (fileType !== 0o10 && fileType !== 0o12 && fileType !== 0o16) return false;
   try {
-    const st = lstatSync(Buffer.concat([primaryBuf, slashBuf, name]), { bigint: true });
+    const rawPath = Buffer.concat([primaryBuf, slashBuf, name]);
+    const pathText = utf8.decode(rawPath);
+    if (!Buffer.from(pathText, "utf8").equals(rawPath)) return false;
+    const st = lstatSync(pathText, { bigint: true });
     if (fileType === 0o10) return st.isFile();
     if (fileType === 0o12) return st.isSymbolicLink();
     return st.isDirectory();
@@ -1309,7 +1314,7 @@ export async function preflightSetup(
           canonicalTarget +
           " is the primary checkout; refusing copy, merge, and resource setup.",
         repair,
-        { path: canonicalTarget },
+        { path: canonicalTarget, exactPrimary: true },
       );
     }
     if (insideRoot(canonicalPrimary, canonicalTarget)) {
@@ -1379,7 +1384,7 @@ export async function preflightSetup(
         canonicalTarget +
         " is the primary checkout; refusing copy, merge, and resource setup.",
       repair,
-      { path: canonicalTarget },
+      { path: canonicalTarget, exactPrimary: true },
     );
   }
   if (sourceMode === "explicit") {
