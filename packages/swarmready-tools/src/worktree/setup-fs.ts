@@ -208,7 +208,18 @@ function verifyProcFs(
       detail: "cannot read /proc/self/mountinfo (" + errCode(error) + ")",
     };
   }
-  const table = parseMounts(mountinfo);
+  let table: ReturnType<typeof parseMounts>;
+  try {
+    table = parseMounts(mountinfo);
+  } catch (error) {
+    return {
+      ok: false,
+      detail:
+        "malformed /proc/self/mountinfo (" +
+        (error instanceof Error ? error.message : errCode(error)) +
+        ")",
+    };
+  }
   const procMount = resolveMountForPath(table, "/proc/self/fd");
   if (procMount === undefined || procMount.type !== "proc") {
     return { ok: false, detail: "/proc/self/fd is not backed by procfs" };
@@ -638,12 +649,13 @@ export function copyFileAnchored(options: CopyFileAnchoredOptions): CopyFileAnch
         if (!step.ok) {
           return fail(step.reason, step.detail);
         }
-        if (step.created) {
-          bestEffortFsyncDir(curFd);
-        }
+        const prevFd = curFd;
         curFd = step.fd;
         ownsCurFd = true;
         openedDirs.push({ fd: step.fd, created: step.created });
+        if (step.created) {
+          bestEffortFsyncDir(prevFd);
+        }
       }
       if (ownsCurFd) {
         leafDirFd = curFd;
@@ -805,13 +817,13 @@ function pushSegmentsReversed(stack: string[], pathText: string): void {
   }
 }
 
-interface MergeSrcAlias {
+export interface MergeSrcAlias {
   readonly canonicalSrcRel: string;
   readonly configuredSrcDir: string;
   readonly sourceRelPath: string;
 }
 
-function isExcludedMergePath(
+export function isExcludedMergePath(
   relPath: string,
   srcAlias: MergeSrcAlias,
   excludes: readonly string[],
@@ -839,7 +851,7 @@ function isExcludedMergePath(
 
 // Verify a symlink target encountered during merge stays inside canonicalPrimary
 // (up to maxSymlinkHops) and does not reference an excluded path inside primary.
-function inspectMergeSymlinkTarget(
+export function inspectMergeSymlinkTarget(
   canonicalPrimary: string,
   linkParentRel: string,
   linkTarget: string,
@@ -924,7 +936,7 @@ function inspectMergeSymlinkTarget(
 
 // Verify a preserved merge symlink will stay inside canonicalTarget when materialized
 // under targetDir and will never copy an absolute symlink pointing into primary.
-function validateMergeSymlinkForTarget(
+export function validateMergeSymlinkForTarget(
   canonicalTarget: string,
   linkParentDstRel: string,
   linkTarget: string,

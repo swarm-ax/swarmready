@@ -46,6 +46,22 @@ const sharedExits: Readonly<Record<string, 0 | 1>> = {
   "retirement-in-progress": 0,
 };
 
+// Setup failure reasons that exit 1. setup-config-invalid is a configuration
+// error (exit 2, WORKTREE_CONFIG) rather than a 0/1 row reason.
+export const setupExits: Readonly<Record<string, 1>> = {
+  "setup-incomplete": 1,
+  "setup-source-missing": 1,
+  "setup-symlink-escape": 1,
+  "setup-copy-failed": 1,
+  "setup-install-failed": 1,
+  "setup-target-invalid": 1,
+  "setup-target-is-primary": 1,
+  "setup-source-invalid": 1,
+  "setup-exclusion-violation": 1,
+};
+
+export const setupConfigReason = "setup-config-invalid" as const;
+
 // A row that needs operator action makes the whole result exit 1 with this
 // error code. exitStatus() maps it to 1 because it ends in neither USAGE nor CONFIG.
 export const actionRequired = "WORKTREE_ACTION_REQUIRED";
@@ -73,6 +89,10 @@ export interface Contract {
   invalidUtf8: string;
   warnings: string[];
   retire: { enabled: boolean; reasons: string[] };
+  setup: {
+    reasons: string[];
+    configError: { reason: "setup-config-invalid"; code: "WORKTREE_CONFIG"; exit: 2 };
+  };
   exit: {
     byReason: Record<string, 0 | 1>;
     afterMutation: 1;
@@ -96,6 +116,10 @@ export function contract(): Contract {
     // Warnings never change a verdict or the exit code.
     warnings: ["advisory-unavailable"],
     retire: { enabled: true, reasons: retire },
+    setup: {
+      reasons: Object.keys(setupExits).sort(),
+      configError: { reason: setupConfigReason, code: "WORKTREE_CONFIG", exit: 2 },
+    },
     exit: {
       byReason,
       afterMutation: 1,
@@ -115,6 +139,7 @@ export function reasonExit(reason: string, mutated = false): 0 | 1 {
   if (mutated && !successReasons.includes(reason)) return 1;
   if (Object.hasOwn(sharedExits, reason)) return sharedExits[reason] ?? 1;
   if (Object.hasOwn(retireExits, reason)) return retireExits[reason] ?? 1;
+  if (Object.hasOwn(setupExits, reason)) return 1;
   return gateReasons().includes(reason) ? 0 : 1;
 }
 

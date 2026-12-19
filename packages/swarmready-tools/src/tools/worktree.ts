@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 
 import { ToolError, ToolResult } from "../shared/output.ts";
-import { contract, rowsError, type ExitRow } from "../worktree/contract.ts";
+import { actionRequired, contract, rowsError, type ExitRow } from "../worktree/contract.ts";
 import { github } from "../worktree/forge.ts";
 import { emptyOptions, type Options } from "../worktree/gate.ts";
 import { protectTransports } from "../worktree/git.ts";
@@ -9,13 +9,14 @@ import { emptyIgnoredPolicy, ignoredFlags, ignoredOption } from "../worktree/ign
 import { inventory, checkIndex } from "../worktree/inventory.ts";
 import { hasUserinfo } from "../worktree/remote-url.ts";
 import { retire } from "../worktree/retire.ts";
+import { parseSetupArgs, runWorktreeSetup } from "../worktree/setup.ts";
 import { closeInherited } from "../worktree/supervise-process.ts";
 
 export const schema = {
   name: "worktree",
   description:
-    "Worktree inventory and guarded retire. Missing policy keeps checkouts. Repeat protected refs and ignored paths (* spans /). Evidence wins. Use --github-repo for PRs, --trusted-remote for detached HEAD, --ownership none|CONFIG, --apply with --path to retire.",
-  commands: ["inventory", "contract", "retire"],
+    "Worktree inventory, guarded retire, and setup. Missing policy keeps; --config FILE for setup.",
+  commands: ["inventory", "contract", "retire", "setup"],
   flags: [
     "--help",
     "--json",
@@ -39,6 +40,11 @@ export const schema = {
     "--forge-max-age-ms N",
     "--trusted-remote NAME=URL",
     "--lookup-timeout-ms N",
+    "--config FILE",
+    "--target DIR",
+    "--source DIR",
+    "--check",
+    "--allow-tmp-target",
   ],
 };
 export const codes: ReadonlyMap<string, string> = new Map<string, string>();
@@ -155,6 +161,27 @@ export async function run([command, ...args]: string[], json = true): Promise<un
         )
         .join("\n");
       return new ToolResult(result.rows, human, error, [...result.warnings]);
+    } finally {
+      cleanup();
+    }
+  }
+  if (command === "setup") {
+    if (process.argv[0] === "scriptc") closeInherited();
+    const parsed = parseSetupArgs(args, process.cwd());
+    const cleanup = protectTransports();
+    try {
+      const result = await runWorktreeSetup({
+        configPath: parsed.configPath,
+        target: parsed.target,
+        ...(parsed.source !== undefined ? { source: parsed.source } : {}),
+        check: parsed.check,
+        allowTmpTarget: parsed.allowTmpTarget,
+      });
+      if (result.ok) return json ? result : [];
+      const code = result.configError === true ? "WORKTREE_CONFIG" : actionRequired;
+      const detail = result.detail ?? "Worktree setup failed.";
+      const next = result.next ?? "Run swarmready help worktree.";
+      return new ToolResult(result, "", new ToolError(code, detail, next));
     } finally {
       cleanup();
     }

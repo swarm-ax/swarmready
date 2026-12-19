@@ -215,7 +215,13 @@ const commandLabels = [
   "applyProfileAfterStop",
   "releaseRetry",
 ] as const;
-const commandsKeys = new Set<string>(commandLabels);
+const commandsKeys = new Set<string>([
+  "setup",
+  "allocateRetry",
+  "inspectResource",
+  "applyProfileAfterStop",
+  "releaseRetry",
+]);
 
 export function sanitizeDiagnostic(value: string): string {
   const withoutVt = stripVTControlCharacters(value).replace(/[\r\n\p{Cc}]+/gu, " ");

@@ -1665,3 +1665,291 @@ export async function superviseMutator(
     });
   });
 }
+
+export interface SetupCommandOptions {
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly timeoutMs: number;
+  readonly graceMs?: number;
+  readonly maxOutputBytes?: number;
+  readonly captureMode?: "head" | "tail";
+}
+
+export interface SetupCommandResult {
+  readonly ok: boolean;
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly timedOut: boolean;
+  readonly groupSurvived: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly truncated: boolean;
+  readonly error?: string;
+}
+
+// Node-only supervised argv launcher for worktree setup commands and toolchain
+// probes. Never invokes a shell; enforces monotonic timeout and process-group
+// kill with bounded grace via the same kernel probe as superviseMutator.
+export async function superviseSetupCommand(
+  executable: ResolvedProgram,
+  args: string[],
+  options: SetupCommandOptions,
+): Promise<SetupCommandResult> {
+  const path = programPath(executable);
+  const graceMs =
+    options.graceMs !== undefined && Number.isFinite(options.graceMs) && options.graceMs >= 0
+      ? options.graceMs
+      : 200;
+  const maxBytes =
+    options.maxOutputBytes !== undefined &&
+    Number.isSafeInteger(options.maxOutputBytes) &&
+    options.maxOutputBytes > 0
+      ? options.maxOutputBytes
+      : 1024 * 1024;
+  const captureMode = options.captureMode ?? "tail";
+  const fail = (error: string): SetupCommandResult => ({
+    ok: false,
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    groupSurvived: false,
+    stdout: "",
+    stderr: "",
+    truncated: false,
+    error,
+  });
+  if (
+    process.argv[0] === "scriptc" ||
+    process.versions.bun !== undefined ||
+    !(options.timeoutMs > 0) ||
+    options.timeoutMs > 2147483647
+  ) {
+    return fail("Setup command supervisor requires Node.js and a valid timeout.");
+  }
+
+  const cleanup = protectTransports();
+  return new Promise<SetupCommandResult>((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawn(path, args, {
+        cwd: options.cwd,
+        env: options.env,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      cleanup();
+      resolve(fail(error instanceof Error ? error.message : String(error)));
+      return;
+    }
+    const pid = child.pid;
+    if (pid !== undefined && pid > 1) groups.add(pid);
+
+    let settled = false;
+    let killing = false;
+    let exited = false;
+    let timedOut = false;
+    let truncated = false;
+    let spawnError: string | undefined;
+    let pollTimer: NodeJS.Timeout | undefined;
+    let checkGrace: (() => void) | undefined;
+    let outChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errChunks: Buffer[] = [];
+    let errBytes = 0;
+    let outEnded = child.stdout === null;
+    let errEnded = child.stderr === null;
+    let drainTimer: NodeJS.Timeout | undefined;
+    let pendingDrain: (() => void) | undefined;
+
+    const append = (which: "out" | "err", chunk: Buffer) => {
+      if (chunk.length === 0) return;
+      if (captureMode === "head") {
+        const cur = which === "out" ? outBytes : errBytes;
+        const remaining = maxBytes - cur;
+        if (remaining <= 0) {
+          truncated = true;
+          return;
+        }
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        if (chunk.length > remaining) truncated = true;
+        if (which === "out") {
+          outChunks.push(slice);
+          outBytes += slice.length;
+        } else {
+          errChunks.push(slice);
+          errBytes += slice.length;
+        }
+        return;
+      }
+      const chunks = which === "out" ? outChunks : errChunks;
+      chunks.push(chunk);
+      let total = (which === "out" ? outBytes : errBytes) + chunk.length;
+      if (total > maxBytes) {
+        truncated = true;
+        const merged = Buffer.concat(chunks);
+        const tail = merged.subarray(merged.length - maxBytes);
+        if (which === "out") {
+          outChunks = [tail];
+          outBytes = tail.length;
+        } else {
+          errChunks = [tail];
+          errBytes = tail.length;
+        }
+      } else if (which === "out") {
+        outBytes = total;
+      } else {
+        errBytes = total;
+      }
+    };
+
+    const onStreamEnd = (which: "out" | "err") => {
+      if (which === "out") outEnded = true;
+      else errEnded = true;
+      if (outEnded && errEnded && pendingDrain !== undefined) {
+        const done = pendingDrain;
+        pendingDrain = undefined;
+        if (drainTimer !== undefined) {
+          clearTimeout(drainTimer);
+          drainTimer = undefined;
+        }
+        done();
+      }
+    };
+
+    child.stdout?.on("error", () => onStreamEnd("out"));
+    child.stdout?.on("data", (chunk: Buffer) => append("out", chunk));
+    child.stdout?.once("end", () => onStreamEnd("out"));
+    child.stderr?.on("error", () => onStreamEnd("err"));
+    child.stderr?.on("data", (chunk: Buffer) => append("err", chunk));
+    child.stderr?.once("end", () => onStreamEnd("err"));
+
+    const finalize = (
+      ok: boolean,
+      exitCode: number | null,
+      signal: NodeJS.Signals | null,
+      groupSurvived: boolean,
+    ) => {
+      if (settled) return;
+      settled = true;
+      checkGrace = undefined;
+      pendingDrain = undefined;
+      clearTimeout(timer);
+      if (drainTimer !== undefined) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+      if (pollTimer !== undefined) {
+        clearTimeout(pollTimer);
+        pollTimer = undefined;
+      }
+      if (pid !== undefined && pid > 1) groups.delete(pid);
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (!exited) child.unref();
+      cleanup();
+      resolve({
+        ok,
+        exitCode,
+        signal,
+        timedOut,
+        groupSurvived,
+        stdout: Buffer.concat(outChunks).toString("utf8"),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+        truncated,
+        ...(spawnError !== undefined ? { error: spawnError } : {}),
+      });
+    };
+
+    const drainAndFinalize = (
+      ok: boolean,
+      exitCode: number | null,
+      signal: NodeJS.Signals | null,
+      groupSurvived: boolean,
+    ) => {
+      if (outEnded && errEnded) {
+        finalize(ok, exitCode, signal, groupSurvived);
+        return;
+      }
+      pendingDrain = () => finalize(ok, exitCode, signal, groupSurvived);
+      drainTimer = setTimeout(() => {
+        if (pendingDrain !== undefined) {
+          const done = pendingDrain;
+          pendingDrain = undefined;
+          done();
+        }
+      }, graceMs);
+    };
+
+    const killAndVerify = (
+      wasTimeout: boolean,
+      exitCode: number | null,
+      signal: NodeJS.Signals | null,
+    ) => {
+      if (settled || killing) return;
+      killing = true;
+      if (pid === undefined || pid <= 1) {
+        const ok = !wasTimeout && exitCode === 0 && signal === null;
+        if (wasTimeout) finalize(ok, exitCode, signal, false);
+        else drainAndFinalize(ok, exitCode, signal, false);
+        return;
+      }
+      const aliveBefore = groupHasLiveMembers(pid);
+      if (aliveBefore || wasTimeout) {
+        if (!signalGroupSigkill(pid)) {
+          finalize(false, exitCode, signal, true);
+          return;
+        }
+      }
+      if (!wasTimeout && !aliveBefore) {
+        drainAndFinalize(exitCode === 0 && signal === null, exitCode, signal, false);
+        return;
+      }
+      const waitStart = performance.now();
+      const poll = () => {
+        if (settled) return;
+        if (pollTimer !== undefined) {
+          clearTimeout(pollTimer);
+          pollTimer = undefined;
+        }
+        const alive = groupHasLiveMembers(pid);
+        if (!alive && exited) {
+          if (wasTimeout) finalize(false, exitCode, signal, false);
+          else drainAndFinalize(false, exitCode, signal, false);
+          return;
+        }
+        if (performance.now() - waitStart >= graceMs) {
+          finalize(false, exitCode, signal, alive);
+          return;
+        }
+        pollTimer = setTimeout(poll, 10);
+      };
+      checkGrace = poll;
+      poll();
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      killAndVerify(true, null, "SIGKILL");
+    }, options.timeoutMs);
+
+    child.once("error", (error) => {
+      spawnError = error.message;
+      killAndVerify(timedOut, null, null);
+    });
+
+    child.once("exit", (code, signal) => {
+      exited = true;
+      if (killing) {
+        checkGrace?.();
+        return;
+      }
+      killAndVerify(false, code, signal);
+    });
+  });
+}
