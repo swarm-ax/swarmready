@@ -131,7 +131,7 @@ export type ReconcileProjectResourcesResult =
     };
 
 interface JoinedGroup {
-  readonly key: string;
+  key: string;
   checkoutId?: string;
   canonicalTarget?: string;
   repoCommon?: string;
@@ -269,6 +269,23 @@ function uniqueSorted(values: readonly string[]): readonly string[] {
 
 function isNonEmptySafe(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !controlChars.test(value);
+}
+
+function extractCheckoutIdFromRecordFilename(filename: unknown): string | undefined {
+  if (typeof filename !== "string" || !filename.endsWith(".json")) return undefined;
+  const candidate = filename.slice(0, -5);
+  return isValidCheckoutId(candidate) ? candidate : undefined;
+}
+
+function safeOwnDataProperty(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  try {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc === undefined || !("value" in desc)) return undefined;
+    return desc.value;
+  } catch {
+    return undefined;
+  }
 }
 
 // Pure, strictly report-only join and reconciliation across Git registrations,
@@ -467,9 +484,14 @@ export function reconcileProjectResources(
       detail: sanitizeDiagnostic(invalid.detail),
     });
     surfacedInvalidRecords.push(cleanEntry);
+    const filenameCheckoutId = extractCheckoutIdFromRecordFilename(invalid.filename);
+    const unknownDetail =
+      "Corrupt resource registry entry " + cleanEntry.filename + ": " + cleanEntry.detail;
     createUnknownGroup(
-      "Corrupt resource registry entry " + cleanEntry.filename + ": " + cleanEntry.detail,
+      unknownDetail,
+      filenameCheckoutId === undefined ? undefined : { checkoutId: filenameCheckoutId },
     );
+    recordRejectedOwnershipRef(filenameCheckoutId, undefined, unknownDetail);
   }
 
   // Pass 1: Validate and normalize all inputs without mutating any group state.
@@ -526,12 +548,35 @@ export function reconcileProjectResources(
     const validated = validateResourceOwnerRecord(rawRec);
     if (!validated.ok) {
       const cleanDetail = sanitizeDiagnostic(validated.detail);
+      const rawCheckoutId = safeOwnDataProperty(rawRec, "checkoutId");
+      const rawCanonicalTarget = safeOwnDataProperty(rawRec, "canonicalTarget");
+      const rawRepoCommon = safeOwnDataProperty(rawRec, "repoCommon");
+      const validCheckoutId = isValidCheckoutId(rawCheckoutId) ? rawCheckoutId : undefined;
+      const validCanonicalTarget = isValidAbsolutePath(rawCanonicalTarget)
+        ? normalizeAbsolutePath(rawCanonicalTarget)
+        : undefined;
+      const validRepoCommon = isValidAbsolutePath(rawRepoCommon)
+        ? normalizeAbsolutePath(rawRepoCommon)
+        : undefined;
+      const derivedCheckoutId =
+        validCanonicalTarget !== undefined && validRepoCommon !== undefined
+          ? computeCheckoutId(validCanonicalTarget, validRepoCommon)
+          : undefined;
       const entry: InvalidRegistryEntry = Object.freeze({
         filename: "invalid-record-" + stableDigest(safeJsonFragment(rawRec) + "\0" + cleanDetail),
         detail: cleanDetail,
       });
       surfacedInvalidRecords.push(entry);
-      createUnknownGroup("Invalid resource owner record: " + entry.detail);
+      const unknownDetail = "Invalid resource owner record: " + entry.detail;
+      createUnknownGroup(unknownDetail, {
+        ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+        ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+        ...(validRepoCommon === undefined ? {} : { repoCommon: validRepoCommon }),
+      });
+      recordRejectedOwnershipRef(validCheckoutId, validCanonicalTarget, unknownDetail);
+      if (derivedCheckoutId !== undefined && derivedCheckoutId !== validCheckoutId) {
+        recordRejectedOwnershipRef(derivedCheckoutId, undefined, unknownDetail);
+      }
       continue;
     }
     const rec = validated.record;
@@ -546,16 +591,17 @@ export function reconcileProjectResources(
         ),
       });
       surfacedInvalidRecords.push(entry);
-      createUnknownGroup(
-        "Resource owner record checkoutId does not match canonicalTarget/repoCommon digest",
-        {
-          checkoutId: rec.checkoutId,
-          canonicalTarget: rec.canonicalTarget,
-          repoCommon: rec.repoCommon,
-          adminDir: rec.adminDir,
-          record: rec,
-        },
-      );
+      const unknownDetail =
+        "Resource owner record checkoutId does not match canonicalTarget/repoCommon digest";
+      createUnknownGroup(unknownDetail, {
+        checkoutId: rec.checkoutId,
+        canonicalTarget: rec.canonicalTarget,
+        repoCommon: rec.repoCommon,
+        adminDir: rec.adminDir,
+        record: rec,
+      });
+      recordRejectedOwnershipRef(rec.checkoutId, rec.canonicalTarget, unknownDetail);
+      recordRejectedOwnershipRef(expectedCheckoutId, undefined, unknownDetail);
       continue;
     }
     if (rec.projectId !== projectId) {
@@ -566,13 +612,15 @@ export function reconcileProjectResources(
         ),
       });
       surfacedInvalidRecords.push(entry);
-      createUnknownGroup("Resource owner record belongs to a different project", {
+      const unknownDetail = "Resource owner record belongs to a different project";
+      createUnknownGroup(unknownDetail, {
         checkoutId: rec.checkoutId,
         canonicalTarget: rec.canonicalTarget,
         repoCommon: rec.repoCommon,
         adminDir: rec.adminDir,
         record: rec,
       });
+      recordRejectedOwnershipRef(rec.checkoutId, rec.canonicalTarget, unknownDetail);
       continue;
     }
     validRecords.push(rec);
@@ -858,6 +906,9 @@ export function reconcileProjectResources(
   for (const [id, matchedGroups] of groupsByCheckoutId.entries()) {
     if (matchedGroups.length > 1) {
       for (const g of matchedGroups) {
+        if (g.canonicalTarget !== undefined) {
+          g.key = "target:" + g.canonicalTarget;
+        }
         g.ambiguous = true;
         g.ambiguityDetails.push("Multiple checkout identities share checkoutId " + id);
       }

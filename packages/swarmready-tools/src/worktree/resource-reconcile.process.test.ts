@@ -756,8 +756,9 @@ void test("B4: reconcileProjectResources rejects forged ResourceOwnerRecord chec
   });
   assert.equal(res.ok, true);
   assert.equal(res.counts.invalidRecords, 1);
-  assert.equal(res.counts.ownershipUnknown, 1);
-  // ctr-victim must NOT be joined onto wt-other!
+  assert.equal(res.counts.ownershipUnknown, 2);
+  assert.equal(res.counts.orphanLiveResources, 0);
+  // ctr-victim must NOT be joined onto wt-other, and forgedRec must NOT be attributed to ctr-victim's group!
   const joinedOther = res.entries.find(
     (e) => e.canonicalTarget === otherTarget && e.containerIds.includes("ctr-victim"),
   );
@@ -766,6 +767,13 @@ void test("B4: reconcileProjectResources rejects forged ResourceOwnerRecord chec
     (e) => e.canonicalTarget === otherTarget && e.classification === "ownership-unknown",
   );
   assert.ok(unknownOther !== undefined);
+  assert.equal(unknownOther.containerCount, 0);
+  assert.equal(unknownOther.recordCount, 1);
+  const victimEntry = res.entries.find((e) => e.containerIds.includes("ctr-victim"));
+  assert.ok(victimEntry !== undefined);
+  assert.equal(victimEntry.classification, "ownership-unknown");
+  assert.equal(victimEntry.canonicalTarget, undefined);
+  assert.equal(victimEntry.recordCount, 0);
 });
 
 void test("F5 + F6: foreign-project collision blocks prunable-eligible-review, stopped containers are named in diagnostic, and unknown missingAtMs stays within grace at graceSeconds=0", (t) => {
@@ -1417,4 +1425,432 @@ void test("rev675-final F1 edge cases: stopped, foreign-project, and missing id/
   assert.equal(fwd.counts.healthy, 0);
   assert.equal(fwd.counts.ownershipUnknown, 7);
   assert.equal(JSON.stringify(fwd), JSON.stringify(rev));
+});
+
+void test("rev680-r1 F1: corrupt invalidRecords filename and rejected records mark matching registrations ownership-unknown without attributing records", (t) => {
+  const scratch = makeScratchDir(t);
+  const repoCommon = "/repo/.git";
+  const targetW = "/w";
+  const targetB = "/b";
+  const targetControl = "/control";
+  const checkoutIdW = computeCheckoutId(targetW, repoCommon);
+  const checkoutIdB = computeCheckoutId(targetB, repoCommon);
+  const inspectCommands = { inspectResource: "inspect" };
+
+  // Control: valid active record on prunable registration yields orphan-live-resources.
+  const validRecW: ResourceOwnerRecord = {
+    version: 1,
+    projectId: "demo-app",
+    checkoutId: checkoutIdW,
+    repoCommon,
+    canonicalTarget: targetW,
+    adminDir: "/repo/.git/worktrees/w",
+    slot: 1,
+    ports: { api: 4001 },
+    configDigest: "d".repeat(64),
+    status: "active",
+    createdAt: "2026-12-19T10:00:00.000Z",
+    updatedAt: "2026-12-19T10:00:00.000Z",
+    allocatedBy: "worktree-resource",
+  };
+  const controlValid = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: targetW, repoCommon, prunable: true, missingAtMs: 0 }],
+    records: [validRecW],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands: inspectCommands,
+  });
+  assert.equal(controlValid.ok, true);
+  assert.equal(controlValid.counts.orphanLiveResources, 1);
+  assert.equal(controlValid.counts.prunableEligibleReview, 0);
+
+  // 1. Corrupt invalidRecords filename matching checkoutId + ".json", tested against prunable & healthy + unrelated control checkout.
+  for (const mode of ["prunable", "healthy"] as const) {
+    const res = reconcileProjectResources({
+      projectId: "demo-app",
+      registrations: [
+        mode === "prunable"
+          ? { path: targetW, repoCommon, prunable: true, missingAtMs: 0 }
+          : { path: targetW, repoCommon, prunable: false },
+        mode === "prunable"
+          ? { path: targetControl, repoCommon, prunable: true, missingAtMs: 0 }
+          : { path: targetControl, repoCommon, prunable: false },
+      ],
+      records: [],
+      invalidRecords: [{ filename: checkoutIdW + ".json", detail: "invalid JSON" }],
+      containers: [],
+      evidenceRefs: [],
+      nowMs: 100_000,
+      graceSeconds: 1,
+      pathExists: () => mode === "healthy",
+      commands: inspectCommands,
+    });
+    assert.equal(res.ok, true, `corrupt invalidRecords (${mode})`);
+    assert.equal(res.mutated, false, `corrupt invalidRecords (${mode})`);
+    assert.equal(res.counts.invalidRecords, 1, `corrupt invalidRecords (${mode})`);
+    assert.equal(res.counts.ownershipUnknown, 2, `corrupt invalidRecords (${mode})`);
+    assert.equal(
+      res.counts.prunableEligibleReview,
+      mode === "prunable" ? 1 : 0,
+      `corrupt invalidRecords (${mode})`,
+    );
+    assert.equal(
+      res.counts.healthy,
+      mode === "healthy" ? 1 : 0,
+      `corrupt invalidRecords (${mode})`,
+    );
+
+    const entryW = res.entries.find((e) => e.canonicalTarget === targetW && e.registrationPresent);
+    assert.ok(entryW !== undefined, `corrupt invalidRecords (${mode})`);
+    assert.equal(entryW.classification, "ownership-unknown", `corrupt invalidRecords (${mode})`);
+    assert.equal(entryW.reason, "resource-ownership-unknown", `corrupt invalidRecords (${mode})`);
+    assert.equal(entryW.recordCount, 0, `corrupt invalidRecords (${mode})`);
+    assert.equal(entryW.diagnostic.includes("no live owned resources"), false);
+
+    const entryControl = res.entries.find(
+      (e) => e.canonicalTarget === targetControl && e.registrationPresent,
+    );
+    assert.ok(entryControl !== undefined, `corrupt invalidRecords (${mode})`);
+    assert.equal(
+      entryControl.classification,
+      mode === "prunable" ? "prunable-eligible-review" : "healthy",
+      `corrupt invalidRecords (${mode})`,
+    );
+  }
+
+  // Non-exact filenames must NOT extract a checkoutId or taint /w.
+  for (const badFilename of [
+    checkoutIdW + ".json.bak",
+    "/nested/" + checkoutIdW + ".json",
+    checkoutIdW.toUpperCase() + ".json",
+    ".tmp-res-" + checkoutIdW + ".json",
+    checkoutIdW,
+    "unexpected.txt",
+  ]) {
+    const res = reconcileProjectResources({
+      projectId: "demo-app",
+      registrations: [{ path: targetW, repoCommon, prunable: true, missingAtMs: 0 }],
+      records: [],
+      invalidRecords: [{ filename: badFilename, detail: "unexpected file" }],
+      containers: [],
+      evidenceRefs: [],
+      nowMs: 100_000,
+      graceSeconds: 1,
+      pathExists: () => false,
+      commands: inspectCommands,
+    });
+    assert.equal(res.ok, true, badFilename);
+    assert.equal(res.counts.ownershipUnknown, 1, badFilename);
+    assert.equal(res.counts.prunableEligibleReview, 1, badFilename);
+  }
+
+  // 2. Rejected records across all three rejection branches (mismatched digest, foreign project, invalid schema/status).
+  const rejectedVariants: readonly {
+    readonly name: string;
+    readonly record: ResourceOwnerRecord;
+    readonly alsoTaintsB?: boolean;
+  }[] = [
+    {
+      name: "mismatched checkoutId (record for /w with /b digest)",
+      record: { ...validRecW, checkoutId: checkoutIdB },
+      alsoTaintsB: true,
+    },
+    {
+      name: "different projectId with valid checkoutId",
+      record: { ...validRecW, projectId: "other-proj" },
+    },
+    {
+      name: "invalid status with valid checkoutId and canonicalTarget",
+      record: { ...validRecW, status: "corrupted" as unknown as ResourceRecordStatus },
+    },
+    {
+      name: "invalid canonicalTarget with valid checkoutId only",
+      record: { ...validRecW, canonicalTarget: "relative/path" },
+    },
+    {
+      name: "invalid checkoutId with valid canonicalTarget only",
+      record: { ...validRecW, checkoutId: "not-a-sha256" },
+    },
+  ];
+
+  for (const variant of rejectedVariants) {
+    for (const mode of ["prunable", "healthy"] as const) {
+      const registrations: GitRegistrationEntry[] = [
+        mode === "prunable"
+          ? { path: targetW, repoCommon, prunable: true, missingAtMs: 0 }
+          : { path: targetW, repoCommon, prunable: false },
+        mode === "prunable"
+          ? { path: targetControl, repoCommon, prunable: true, missingAtMs: 0 }
+          : { path: targetControl, repoCommon, prunable: false },
+        ...(variant.alsoTaintsB === true
+          ? [
+              mode === "prunable"
+                ? { path: targetB, repoCommon, prunable: true, missingAtMs: 0 }
+                : { path: targetB, repoCommon, prunable: false },
+            ]
+          : []),
+      ];
+
+      const res = reconcileProjectResources({
+        projectId: "demo-app",
+        registrations,
+        records: [variant.record],
+        containers: [],
+        evidenceRefs: [],
+        nowMs: 100_000,
+        graceSeconds: 1,
+        pathExists: () => mode === "healthy",
+        commands: inspectCommands,
+      });
+
+      assert.equal(res.ok, true, `${variant.name} (${mode})`);
+      assert.equal(res.mutated, false, `${variant.name} (${mode})`);
+      assert.equal(res.counts.invalidRecords, 1, `${variant.name} (${mode})`);
+      assert.equal(
+        res.counts.prunableEligibleReview,
+        mode === "prunable" ? 1 : 0,
+        `${variant.name} (${mode})`,
+      );
+      assert.equal(res.counts.healthy, mode === "healthy" ? 1 : 0, `${variant.name} (${mode})`);
+
+      const entryW = res.entries.find(
+        (e) => e.canonicalTarget === targetW && e.registrationPresent,
+      );
+      assert.ok(entryW !== undefined, `${variant.name} (${mode})`);
+      assert.equal(entryW.classification, "ownership-unknown", `${variant.name} (${mode})`);
+      assert.equal(entryW.recordCount, 0, `${variant.name} (${mode})`);
+      assert.equal(entryW.diagnostic.includes("no live owned resources"), false);
+
+      if (variant.alsoTaintsB === true) {
+        const entryB = res.entries.find(
+          (e) => e.canonicalTarget === targetB && e.registrationPresent,
+        );
+        assert.ok(entryB !== undefined, `${variant.name} (${mode})`);
+        assert.equal(entryB.classification, "ownership-unknown", `${variant.name} (${mode})`);
+        assert.equal(entryB.recordCount, 0, `${variant.name} (${mode})`);
+      }
+
+      const entryControl = res.entries.find(
+        (e) => e.canonicalTarget === targetControl && e.registrationPresent,
+      );
+      assert.ok(entryControl !== undefined, `${variant.name} (${mode})`);
+      assert.equal(
+        entryControl.classification,
+        mode === "prunable" ? "prunable-eligible-review" : "healthy",
+        `${variant.name} (${mode})`,
+      );
+    }
+  }
+
+  // 3. Safe own-property extraction: inherited properties and throwing getters never throw or taint /w.
+  const protoWithKeys = { checkoutId: checkoutIdW, canonicalTarget: targetW };
+  const inheritedRecord = Object.create(protoWithKeys) as unknown as ResourceOwnerRecord;
+  const getterRecord = Object.defineProperties(
+    {},
+    {
+      checkoutId: {
+        enumerable: true,
+        get() {
+          throw new Error("getter must not run");
+        },
+      },
+      canonicalTarget: {
+        enumerable: true,
+        get() {
+          throw new Error("getter must not run");
+        },
+      },
+    },
+  ) as unknown as ResourceOwnerRecord;
+  const safeRes = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: targetW, repoCommon, prunable: true, missingAtMs: 0 }],
+    records: [inheritedRecord, getterRecord],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands: inspectCommands,
+  });
+  assert.equal(safeRes.ok, true);
+  assert.equal(safeRes.counts.invalidRecords, 2);
+  assert.equal(safeRes.counts.prunableEligibleReview, 1);
+
+  // 4. Order-independence across corrupt invalidRecords and rejected records.
+  const localRec = makeRecord(scratch, "wt-perm-rec", {
+    status: "bad" as unknown as ResourceRecordStatus,
+  });
+  const localInvalid = { filename: localRec.checkoutId + ".json", detail: "truncated" };
+  const permFwd = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [
+      {
+        path: localRec.canonicalTarget,
+        repoCommon: localRec.repoCommon,
+        prunable: true,
+        missingAtMs: 0,
+      },
+      { path: targetW, repoCommon, prunable: true, missingAtMs: 0 },
+    ],
+    records: [localRec, { ...validRecW, projectId: "other-proj" }],
+    invalidRecords: [localInvalid, { filename: checkoutIdW + ".json", detail: "invalid JSON" }],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands: inspectCommands,
+  });
+  const permRev = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [
+      { path: targetW, repoCommon, prunable: true, missingAtMs: 0 },
+      {
+        path: localRec.canonicalTarget,
+        repoCommon: localRec.repoCommon,
+        prunable: true,
+        missingAtMs: 0,
+      },
+    ],
+    records: [{ ...validRecW, projectId: "other-proj" }, localRec],
+    invalidRecords: [{ filename: checkoutIdW + ".json", detail: "invalid JSON" }, localInvalid],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands: inspectCommands,
+  });
+  assert.equal(permFwd.ok, true);
+  assert.equal(permRev.ok, true);
+  assert.equal(permFwd.counts.prunableEligibleReview, 0);
+  assert.equal(JSON.stringify(permFwd), JSON.stringify(permRev));
+});
+
+void test("rev680-r1 N1: groups sharing a checkoutId emit unique, deterministic per-target keys in both input orders", () => {
+  const checkoutId = computeCheckoutId("/w", "/repo/.git");
+  const inspectCommands = { inspectResource: "inspect" };
+
+  // 1. Exact rev680-r1 repro: two orphan evidence refs with same checkoutId and distinct canonicalTargets.
+  const evA: EvidenceRefEntry = { checkoutId, canonicalTarget: "/a", path: "/e1" };
+  const evB: EvidenceRefEntry = { checkoutId, canonicalTarget: "/b", path: "/e2" };
+  const evFwd = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [],
+    records: [],
+    invalidRecords: [],
+    containers: [],
+    evidenceRefs: [evA, evB],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands: inspectCommands,
+  });
+  const evRev = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [],
+    records: [],
+    invalidRecords: [],
+    containers: [],
+    evidenceRefs: [evB, evA],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands: inspectCommands,
+  });
+
+  assert.equal(evFwd.ok, true);
+  assert.equal(evRev.ok, true);
+  assert.equal(evFwd.counts.total, 4);
+  assert.equal(evFwd.counts.ownershipUnknown, 4);
+  const evKeys = evFwd.entries.map((e) => e.key);
+  assert.equal(new Set(evKeys).size, evKeys.length);
+  assert.equal(evKeys.includes("target:/a"), true);
+  assert.equal(evKeys.includes("target:/b"), true);
+  assert.equal(JSON.stringify(evFwd), JSON.stringify(evRev));
+
+  // 2. Two orphan project-owned containers sharing checkoutId across distinct canonicalTargets.
+  const ctrA: ContainerEntry = {
+    id: "ctr-a",
+    projectId: "demo-app",
+    checkoutId,
+    canonicalTarget: "/a",
+    running: true,
+  };
+  const ctrB: ContainerEntry = {
+    id: "ctr-b",
+    projectId: "demo-app",
+    checkoutId,
+    canonicalTarget: "/b",
+    running: true,
+  };
+  const ctrFwd = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [],
+    records: [],
+    containers: [ctrA, ctrB],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands: inspectCommands,
+  });
+  const ctrRev = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [],
+    records: [],
+    containers: [ctrB, ctrA],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands: inspectCommands,
+  });
+  assert.equal(ctrFwd.ok, true);
+  assert.equal(ctrRev.ok, true);
+  assert.equal(ctrFwd.counts.total, 4);
+  assert.equal(ctrFwd.counts.ownershipUnknown, 4);
+  assert.equal(new Set(ctrFwd.entries.map((e) => e.key)).size, ctrFwd.entries.length);
+  assert.equal(JSON.stringify(ctrFwd), JSON.stringify(ctrRev));
+
+  // 3. Two base registrations omitting repoCommon that resolve to the same shared checkoutId via evidenceRefs.
+  const regFwd = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [
+      { path: "/a", prunable: false },
+      { path: "/b", prunable: false },
+    ],
+    records: [],
+    containers: [],
+    evidenceRefs: [evA, evB],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => true,
+    commands: inspectCommands,
+  });
+  const regRev = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [
+      { path: "/b", prunable: false },
+      { path: "/a", prunable: false },
+    ],
+    records: [],
+    containers: [],
+    evidenceRefs: [evB, evA],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => true,
+    commands: inspectCommands,
+  });
+  assert.equal(regFwd.ok, true);
+  assert.equal(regRev.ok, true);
+  assert.equal(regFwd.counts.healthy, 0);
+  assert.equal(regFwd.counts.ownershipUnknown, 4);
+  assert.equal(new Set(regFwd.entries.map((e) => e.key)).size, regFwd.entries.length);
+  assert.equal(JSON.stringify(regFwd), JSON.stringify(regRev));
 });
