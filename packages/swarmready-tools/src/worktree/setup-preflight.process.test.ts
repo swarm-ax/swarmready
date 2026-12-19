@@ -17,7 +17,7 @@ import { test } from "node:test";
 
 import { execFileSync } from "../test/worktree-process.ts";
 import { loadSetupConfig, parseSetupConfig, type ProjectWorktreeConfig } from "./setup-config.ts";
-import { preflightSetup } from "./setup-preflight.ts";
+import { canonicalizePath, preflightSetup } from "./setup-preflight.ts";
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
   const base =
@@ -980,4 +980,65 @@ void test("w7-1b follow-up: prunedExcludes includes nested glob excludes under m
   const res = await preflightSetup({ config, source: primary, target });
   assert.equal(res.ok, true);
   assert.deepEqual(res.prunedExcludes, [".state/*.lease", ".state/records", ".state/sub/*.lock"]);
+});
+
+void test("rev667-r1: rejects oversized forged worktree path, sibling back-pointer mismatch, and fd escape", async (t) => {
+  const dir = makeTempDir(t, "preflight-rev667-r1-");
+  const { primary, target } = createRepoWithWorktree(dir);
+  const config = makeConfig({ steps: [] });
+
+  // B1: forged 200 KB registration path in gitdir must fail fast (ENAMETOOLONG), not stall O(n^2).
+  const rCap = canonicalizePath("/" + "a/".repeat(100_000) + "x");
+  assert.equal(rCap.ok, false);
+  assert.equal(rCap.code, "ENAMETOOLONG");
+  const longAdmin = join(primary, ".git", "worktrees", "long-reg");
+  mkdirSync(longAdmin, { recursive: true });
+  writeFileSync(join(longAdmin, "gitdir"), "/" + "a/".repeat(100_000) + ".git\n");
+  const rLong = await preflightSetup({ config, target });
+  assert.equal(rLong.ok, true);
+  assert.equal(rLong.canonicalTarget, target);
+  rmSync(longAdmin, { recursive: true, force: true });
+
+  // F1: primary subdir pointing at a REAL sibling worktree's admin dir (back-pointer mismatch).
+  const siblingAdmin = join(primary, ".git", "worktrees", "wt-1");
+  const forgedSibling = join(primary, ".worktrees", "fake-sibling");
+  mkdirSync(forgedSibling, { recursive: true });
+  writeFileSync(join(forgedSibling, ".git"), "gitdir: " + siblingAdmin + "\n");
+  const rF1 = await preflightSetup({ config, source: primary, target: forgedSibling });
+  assert.equal(rF1.ok, false);
+  assert.equal(rF1.reason, "setup-target-is-primary");
+
+  // F2: opened merge sourceDir fd canonical path escaping primary checkout must fail closed.
+  mkdirSync(join(primary, ".state"), { recursive: true });
+  const mergeConfig = makeConfig({
+    steps: [
+      {
+        kind: "merge",
+        id: "m-esc",
+        from: "primary",
+        sourceDir: ".state",
+        targetDir: ".state",
+        missing: "fail",
+        fileMode: 0o600,
+        dirMode: 0o700,
+        symlinks: "preserve",
+      },
+    ],
+  });
+  let fdCalls = 0;
+  const rF2 = await preflightSetup({
+    config: mergeConfig,
+    source: primary,
+    target,
+    platform: "linux",
+    readFdinfo: () => "mnt_id:\t99\n",
+    readMountinfo: () => "99 1 8:1 / /home rw - ext4 /dev/sda1 rw\n",
+    readFdPath: (fd) => {
+      fdCalls++;
+      return fdCalls === 3 ? "/etc" : readlinkSync("/proc/self/fd/" + String(fd));
+    },
+  });
+  assert.equal(rF2.ok, false);
+  assert.equal(rF2.reason, "setup-symlink-escape");
+  assert.match(rF2.detail, /escaped primary checkout/iu);
 });

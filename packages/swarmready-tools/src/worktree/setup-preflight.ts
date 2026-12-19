@@ -25,6 +25,7 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const linuxCloseOnExec = process.platform === "linux" ? closeOnExec : 0;
 const controlChars = /[\p{Cc}]/u;
 const maxSymlinkHops = 40;
+const maxCanonicalPathBytes = 4096;
 const maxIndexBufferBytes = 16 * 1024 * 1024;
 const maxIndexPathBytes = 65536;
 const tmpFilesystems = new Set(["tmpfs", "ramfs"]);
@@ -124,8 +125,17 @@ function fail(
   };
 }
 
+function pushSegmentsReversed(stack: string[], pathText: string): void {
+  const parts = pathText.split("/");
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const seg = parts[i] as string;
+    if (seg !== "" && seg !== ".") stack.push(seg);
+  }
+}
+
 // Canonicalize an existing path without calling realpathSync (disallowed by
-// worktree-program lint guard). Walks segments via lstatSync/readlinkSync.
+// worktree-program lint guard). Walks segments via lstatSync/readlinkSync using
+// a reversed stack to avoid O(n^2) shift/unshift on long paths.
 export function canonicalizePath(
   input: string,
 ):
@@ -134,17 +144,23 @@ export function canonicalizePath(
   if (!isValidAbsPath(input)) {
     return { ok: false, code: "EINVAL", detail: "path must be absolute without control chars" };
   }
+  if (Buffer.byteLength(input, "utf8") > maxCanonicalPathBytes) {
+    return { ok: false, code: "ENAMETOOLONG", detail: "path exceeds maximum length" };
+  }
   let cur = "/";
-  const queue = input === "/" ? [] : input.slice(1).split("/");
+  const stack: string[] = [];
+  if (input !== "/") pushSegmentsReversed(stack, input.slice(1));
   let hops = 0;
-  while (queue.length > 0) {
-    const seg = queue.shift() as string;
-    if (seg === "" || seg === ".") continue;
+  while (stack.length > 0) {
+    const seg = stack.pop() as string;
     if (seg === "..") {
       cur = dirname(cur);
       continue;
     }
     const next = cur === "/" ? "/" + seg : cur + "/" + seg;
+    if (Buffer.byteLength(next, "utf8") > maxCanonicalPathBytes) {
+      return { ok: false, code: "ENAMETOOLONG", detail: "path exceeds maximum length" };
+    }
     let st: BigIntStats;
     try {
       st = lstatSync(next, { bigint: true });
@@ -167,11 +183,14 @@ export function canonicalizePath(
       if (target === "" || target.includes("\0")) {
         return { ok: false, code: "EINVAL", detail: "invalid symlink target" };
       }
+      if (Buffer.byteLength(target, "utf8") > maxCanonicalPathBytes) {
+        return { ok: false, code: "ENAMETOOLONG", detail: "symlink target exceeds maximum length" };
+      }
       if (isAbsolute(target)) {
         cur = "/";
-        queue.unshift(...(target === "/" ? [] : target.slice(1).split("/")));
+        if (target !== "/") pushSegmentsReversed(stack, target.slice(1));
       } else {
-        queue.unshift(...target.split("/"));
+        pushSegmentsReversed(stack, target);
       }
     } else {
       cur = next;
@@ -468,6 +487,12 @@ function resolveInsidePrimary(
     closeSync(dirCheck.fd);
   } catch {
     // Ignore close errors.
+  }
+  if (!insideRoot(dirCheck.canonical, canonicalPrimary)) {
+    return {
+      status: "escape",
+      detail: "opened source directory escaped primary checkout",
+    };
   }
   return { status: "ok", canonical: dirCheck.canonical, isSymlink: sawSymlink };
 }
