@@ -1915,7 +1915,8 @@ export async function superviseSetupCommand(
         }
         const alive = groupHasLiveMembers(pid);
         if (!alive && exited) {
-          finalize(false, exitCode, signal, false);
+          if (wasTimeout) finalize(false, exitCode, signal, false);
+          else drainAndFinalize(false, exitCode, signal, false);
           return;
         }
         if (performance.now() - waitStart >= graceMs) {

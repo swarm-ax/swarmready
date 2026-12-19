@@ -817,13 +817,13 @@ function pushSegmentsReversed(stack: string[], pathText: string): void {
   }
 }
 
-interface MergeSrcAlias {
+export interface MergeSrcAlias {
   readonly canonicalSrcRel: string;
   readonly configuredSrcDir: string;
   readonly sourceRelPath: string;
 }
 
-function isExcludedMergePath(
+export function isExcludedMergePath(
   relPath: string,
   srcAlias: MergeSrcAlias,
   excludes: readonly string[],
@@ -851,7 +851,7 @@ function isExcludedMergePath(
 
 // Verify a symlink target encountered during merge stays inside canonicalPrimary
 // (up to maxSymlinkHops) and does not reference an excluded path inside primary.
-function inspectMergeSymlinkTarget(
+export function inspectMergeSymlinkTarget(
   canonicalPrimary: string,
   linkParentRel: string,
   linkTarget: string,
@@ -936,7 +936,7 @@ function inspectMergeSymlinkTarget(
 
 // Verify a preserved merge symlink will stay inside canonicalTarget when materialized
 // under targetDir and will never copy an absolute symlink pointing into primary.
-function validateMergeSymlinkForTarget(
+export function validateMergeSymlinkForTarget(
   canonicalTarget: string,
   linkParentDstRel: string,
   linkTarget: string,

@@ -54,6 +54,10 @@ export const setupExits: Readonly<Record<string, 1>> = {
   "setup-symlink-escape": 1,
   "setup-copy-failed": 1,
   "setup-install-failed": 1,
+  "setup-target-invalid": 1,
+  "setup-target-is-primary": 1,
+  "setup-source-invalid": 1,
+  "setup-exclusion-violation": 1,
 };
 
 export const setupConfigReason = "setup-config-invalid" as const;

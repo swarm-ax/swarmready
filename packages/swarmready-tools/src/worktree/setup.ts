@@ -23,7 +23,15 @@ import {
   writeStableSetupFingerprint,
   type ToolchainRunner,
 } from "./setup-fingerprint.ts";
-import { copyFileAnchored, mergeDirectoryAnchored, maxSymlinkHops } from "./setup-fs.ts";
+import {
+  copyFileAnchored,
+  inspectMergeSymlinkTarget,
+  isExcludedMergePath,
+  maxSymlinkHops,
+  mergeDirectoryAnchored,
+  validateMergeSymlinkForTarget,
+  type MergeSrcAlias,
+} from "./setup-fs.ts";
 import { preflightSetup, type VerifiedSource } from "./setup-preflight.ts";
 import { closeInherited } from "./supervise-process.ts";
 
@@ -298,6 +306,18 @@ function buildChildEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+interface InternalCommandResult {
+  readonly result: SetupCommandResult;
+  readonly failureReason: "setup-symlink-escape" | "setup-install-failed" | undefined;
+}
+
+type InternalCommandRunner = (
+  command: readonly [string, ...string[]],
+  cwd: string,
+  timeoutMs: number,
+  env: NodeJS.ProcessEnv,
+) => Promise<InternalCommandResult>;
+
 async function resolveExecutable(
   bin: string,
   cwd: string,
@@ -313,8 +333,13 @@ async function resolveExecutable(
 > {
   let candidate = bin;
   if (bin.includes("/") && !isAbsolute(bin)) {
+    // Allow a single leading "./" for repo-local executables without collapsing
+    // any internal ".." or symlink segments.
+    const normalizedBin = bin.startsWith("./") ? bin.slice(2) : bin;
     const baseRel =
-      cwd === canonicalTarget ? bin : join(cwd.slice(canonicalTarget.length + 1), bin);
+      cwd === canonicalTarget
+        ? normalizedBin
+        : cwd.slice(canonicalTarget.length + 1) + "/" + normalizedBin;
     const resolved = resolveInsideTarget(canonicalTarget, baseRel, "any", false);
     if (!resolved.ok) {
       return {
@@ -343,31 +368,42 @@ async function resolveExecutable(
   return { ok: true, program };
 }
 
-function makeDefaultCommandRunner(canonicalTarget: string): SetupCommandRunner {
+function makeDefaultCommandRunner(canonicalTarget: string): InternalCommandRunner {
   return async (command, cwd, timeoutMs, env) => {
     const [bin, ...args] = command;
     const resolved = await resolveExecutable(bin, cwd, canonicalTarget, env);
     if (!resolved.ok) {
       return {
-        ok: false,
-        exitCode: null,
-        signal: null,
-        timedOut: false,
-        groupSurvived: false,
-        stdout: "",
-        stderr: "",
-        truncated: false,
-        error: resolved.detail,
+        result: {
+          ok: false,
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          groupSurvived: false,
+          stdout: "",
+          stderr: "",
+          truncated: false,
+          error: resolved.detail,
+        },
+        failureReason: resolved.reason,
       };
     }
-    return superviseSetupCommand(resolved.program, args, {
+    const result = await superviseSetupCommand(resolved.program, args, {
       cwd,
       env,
       timeoutMs,
       maxOutputBytes: 1024 * 1024,
       captureMode: "tail",
     });
+    return { result, failureReason: undefined };
   };
+}
+
+function wrapExternalCommandRunner(runner: SetupCommandRunner): InternalCommandRunner {
+  return async (command, cwd, timeoutMs, env) => ({
+    result: await runner(command, cwd, timeoutMs, env),
+    failureReason: undefined,
+  });
 }
 
 function makeDefaultToolchainRunner(
@@ -387,9 +423,6 @@ function makeDefaultToolchainRunner(
       maxOutputBytes: fingerprintDefaultMaxToolchainBytes + 1,
       captureMode: "head",
     });
-    if (res.truncated) {
-      return { ok: true, stdout: "x".repeat(fingerprintDefaultMaxToolchainBytes + 1) };
-    }
     if (!res.ok) {
       return {
         ok: false,
@@ -402,6 +435,9 @@ function makeDefaultToolchainRunner(
             String(res.exitCode ?? res.signal ?? "unknown") +
             ")",
       };
+    }
+    if (res.truncated) {
+      return { ok: true, stdout: "x".repeat(fingerprintDefaultMaxToolchainBytes + 1) };
     }
     return { ok: true, stdout: res.stdout };
   };
@@ -446,12 +482,47 @@ function buildRetryCommand(
   return command;
 }
 
-function summarizeCommandFailure(stepId: string, result: SetupCommandResult): string {
+function summarizeCommandFailure(
+  stepId: string,
+  result: SetupCommandResult,
+  retried: boolean,
+  hasRetryPolicy: boolean,
+): string {
+  const stdoutBytes = Buffer.byteLength(result.stdout, "utf8");
+  const stderrBytes = Buffer.byteLength(result.stderr, "utf8");
+  const counts =
+    "stdout " +
+    String(stdoutBytes) +
+    " B, stderr " +
+    String(stderrBytes) +
+    " B" +
+    (result.truncated ? ", truncated" : "");
+  const retryNote = retried
+    ? ", retried"
+    : hasRetryPolicy
+      ? result.timedOut || result.groupSurvived
+        ? ", no retry"
+        : ", retry trigger not matched"
+      : "";
   if (result.timedOut) {
-    return "Step " + stepId + " timed out and its process group was terminated.";
+    return (
+      "Step " +
+      stepId +
+      " timed out and its process group was terminated (" +
+      counts +
+      retryNote +
+      ")."
+    );
   }
   if (result.groupSurvived) {
-    return "Step " + stepId + " failed and a descendant process group survived termination.";
+    return (
+      "Step " +
+      stepId +
+      " failed and a descendant process group survived termination (" +
+      counts +
+      retryNote +
+      ")."
+    );
   }
   if (result.error !== undefined && result.error !== "") {
     return "Step " + stepId + " failed: " + sanitizeDiagnostic(result.error);
@@ -460,10 +531,51 @@ function summarizeCommandFailure(stepId: string, result: SetupCommandResult): st
     result.exitCode !== null
       ? "exit " + String(result.exitCode)
       : "signal " + String(result.signal ?? "unknown");
-  const tail = sanitizeDiagnostic(combinedOutput(result)).slice(-200);
-  return tail === ""
-    ? "Step " + stepId + " failed (" + status + ")."
-    : "Step " + stepId + " failed (" + status + "): " + tail;
+  return "Step " + stepId + " failed (" + status + ", " + counts + retryNote + ").";
+}
+
+function checkCopyTargetReady(
+  canonicalTarget: string,
+  relPath: string,
+  existing: CopyStep["existing"],
+):
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: "escape" | "missing" | "invalid" } {
+  if (!validateSafeRelativePath(relPath, false)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const normRoot = normalizeDirPath(canonicalTarget);
+  const segments = relPath.split("/");
+  let cur = normRoot;
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i] as string;
+    cur = cur === "/" ? "/" + seg : cur + "/" + seg;
+    let st: BigIntStats;
+    try {
+      st = lstatSync(cur, { bigint: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+      return { ok: false, reason: code === "ENOENT" ? "missing" : "invalid" };
+    }
+    if (st.isSymbolicLink()) return { ok: false, reason: "escape" };
+    if (!st.isDirectory()) return { ok: false, reason: "invalid" };
+  }
+  const leafName = segments[segments.length - 1] as string;
+  const leafPath = cur === "/" ? "/" + leafName : cur + "/" + leafName;
+  let leafStat: BigIntStats;
+  try {
+    leafStat = lstatSync(leafPath, { bigint: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+    return { ok: false, reason: code === "ENOENT" ? "missing" : "invalid" };
+  }
+  if (existing === "preserve") {
+    return { ok: true };
+  }
+  if (leafStat.isSymbolicLink() || !leafStat.isFile()) {
+    return { ok: false, reason: "invalid" };
+  }
+  return { ok: true };
 }
 
 function checkMergeDirReady(
@@ -475,14 +587,42 @@ function checkMergeDirReady(
 ):
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: "missing" | "escape"; readonly detail: string } {
-  const dstCheck = resolveInsideTarget(canonicalTarget, step.targetDir, "dir", false);
-  if (!dstCheck.ok) {
+  if (!validateSafeRelativePath(step.targetDir, false)) {
     return {
       ok: false,
-      reason: dstCheck.reason === "escape" ? "escape" : "missing",
-      detail: "Merge destination " + step.targetDir + " is " + dstCheck.reason + ".",
+      reason: "missing",
+      detail: "Merge destination " + step.targetDir + " is invalid.",
     };
   }
+  // Inspect targetDir segments with lstatSync only so --check matches
+  // mergeDirectoryAnchored: symlink or non-directory targets are skipped
+  // without traversal.
+  const normTarget = normalizeDirPath(canonicalTarget);
+  const targetSegments = step.targetDir.split("/");
+  let dstRoot = normTarget;
+  for (const seg of targetSegments) {
+    dstRoot = dstRoot === "/" ? "/" + seg : dstRoot + "/" + seg;
+    let st: BigIntStats;
+    try {
+      st = lstatSync(dstRoot, { bigint: true });
+    } catch {
+      return {
+        ok: false,
+        reason: "missing",
+        detail: "Merge destination " + step.targetDir + " is missing.",
+      };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return { ok: true };
+    }
+  }
+  const normPrimary = normalizeDirPath(canonicalPrimary);
+  const canonicalSrcRel = source.canonicalPath.slice(normPrimary.length + 1);
+  const srcAlias: MergeSrcAlias = {
+    canonicalSrcRel,
+    configuredSrcDir: step.sourceDir,
+    sourceRelPath: source.relPath,
+  };
   const walk = (
     srcDir: string,
     dstDir: string,
@@ -509,7 +649,12 @@ function checkMergeDirReady(
       if (name === "." || name === ".." || name === ".git") continue;
       const nextSrcRel = srcRel === "" ? name : srcRel + "/" + name;
       const nextDstRel = dstRel === "" ? name : dstRel + "/" + name;
-      if (matchesExclude(nextSrcRel, excludes) || matchesExclude(nextDstRel, excludes)) continue;
+      if (
+        isExcludedMergePath(nextSrcRel, srcAlias, excludes) ||
+        matchesExclude(nextDstRel, excludes)
+      ) {
+        continue;
+      }
       const srcPath = join(srcDir, name);
       const dstPath = join(dstDir, name);
       let srcStat: BigIntStats;
@@ -519,14 +664,6 @@ function checkMergeDirReady(
         continue;
       }
       if (srcStat.isDirectory()) {
-        const subDst = resolveInsideTarget(canonicalTarget, nextDstRel, "any", false);
-        if (!subDst.ok) {
-          return {
-            ok: false,
-            reason: subDst.reason === "escape" ? "escape" : "missing",
-            detail: "Missing merged directory " + nextDstRel + ".",
-          };
-        }
         let dstStat: BigIntStats;
         try {
           dstStat = lstatSync(dstPath, { bigint: true });
@@ -537,10 +674,59 @@ function checkMergeDirReady(
             detail: "Missing merged directory " + nextDstRel + ".",
           };
         }
-        // Existing non-directory target entries are preserved by merge (skippedTarget).
+        // Existing non-directory or symlink target entries are preserved by merge (skippedTarget).
         if (!dstStat.isDirectory() || dstStat.isSymbolicLink()) continue;
         const sub = walk(srcPath, dstPath, nextSrcRel, nextDstRel, depth + 1);
         if (!sub.ok) return sub;
+      } else if (srcStat.isSymbolicLink()) {
+        let linkTarget: string;
+        try {
+          linkTarget = readlinkSync(srcPath);
+        } catch {
+          return {
+            ok: false,
+            reason: "missing",
+            detail: "Cannot read merge source symlink " + nextSrcRel + ".",
+          };
+        }
+        const targetCheck = inspectMergeSymlinkTarget(
+          canonicalPrimary,
+          srcRel,
+          linkTarget,
+          excludes,
+          srcAlias,
+        );
+        if (targetCheck.status === "excluded") continue;
+        if (targetCheck.status === "escape") {
+          return {
+            ok: false,
+            reason: "escape",
+            detail: "Merge source symlink " + nextSrcRel + " escapes primary checkout.",
+          };
+        }
+        const dstLinkCheck = validateMergeSymlinkForTarget(
+          canonicalTarget,
+          dstRel,
+          linkTarget,
+          excludes,
+        );
+        if (dstLinkCheck.status === "excluded") continue;
+        if (dstLinkCheck.status === "escape") {
+          return {
+            ok: false,
+            reason: "escape",
+            detail: "Merge source symlink " + nextSrcRel + " is invalid for target checkout.",
+          };
+        }
+        try {
+          lstatSync(dstPath, { bigint: true });
+        } catch {
+          return {
+            ok: false,
+            reason: "missing",
+            detail: "Missing merged entry " + nextDstRel + ".",
+          };
+        }
       } else {
         try {
           lstatSync(dstPath, { bigint: true });
@@ -555,9 +741,7 @@ function checkMergeDirReady(
     }
     return { ok: true };
   };
-  const normPrimary = normalizeDirPath(canonicalPrimary);
-  const srcRel = source.canonicalPath.slice(normPrimary.length + 1);
-  return walk(source.canonicalPath, dstCheck.canonical, srcRel, step.targetDir, 0);
+  return walk(source.canonicalPath, dstRoot, canonicalSrcRel, step.targetDir, 0);
 }
 
 function stepRemainingIds(steps: readonly SetupStep[], fromIndex: number): string[] {
@@ -610,7 +794,7 @@ async function runCommandStep(
   config: ProjectWorktreeConfig,
   canonicalTarget: string,
   childEnv: NodeJS.ProcessEnv,
-  runCmd: SetupCommandRunner,
+  runCmd: InternalCommandRunner,
   runToolchain: ToolchainRunner,
   options: RunWorktreeSetupOptions,
 ): Promise<
@@ -657,14 +841,20 @@ async function runCommandStep(
   }
 
   let retried = false;
-  let result = await runCmd(step.command, cwdCheck.canonical, step.timeoutMs, childEnv);
-  if (!result.ok && shouldRetryCommand(result, step.retry)) {
+  let cmdOut = await runCmd(step.command, cwdCheck.canonical, step.timeoutMs, childEnv);
+  if (!cmdOut.result.ok && shouldRetryCommand(cmdOut.result, step.retry)) {
     retried = true;
     const retryCmd = buildRetryCommand(step.command, step.retry as RetryPolicy);
-    result = await runCmd(retryCmd, cwdCheck.canonical, step.timeoutMs, childEnv);
+    cmdOut = await runCmd(retryCmd, cwdCheck.canonical, step.timeoutMs, childEnv);
   }
-  if (!result.ok) {
-    const detail = summarizeCommandFailure(step.id, result);
+  if (!cmdOut.result.ok) {
+    const reason = cmdOut.failureReason ?? "setup-install-failed";
+    const detail = summarizeCommandFailure(
+      step.id,
+      cmdOut.result,
+      retried,
+      step.retry !== undefined,
+    );
     const outcome: SetupStepOutcome = {
       id: step.id,
       kind: "command",
@@ -672,7 +862,7 @@ async function runCommandStep(
       retried,
       detail,
     };
-    return { ok: false, reason: "setup-install-failed", outcome, detail };
+    return { ok: false, reason, outcome, detail };
   }
 
   if (step.fingerprint !== undefined && beforeDigest !== undefined) {
@@ -745,7 +935,10 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
     const installSteps = config.steps.filter(
       (step): step is CommandStep => step.kind === "command" && step.phase === "install",
     );
-    const runCmd = options.runCommand ?? makeDefaultCommandRunner(canonicalTarget);
+    const runCmd =
+      options.runCommand !== undefined
+        ? wrapExternalCommandRunner(options.runCommand)
+        : makeDefaultCommandRunner(canonicalTarget);
     const runToolchain =
       options.runToolchain ?? makeDefaultToolchainRunner(canonicalTarget, childEnv);
     const completed: SetupStepOutcome[] = [];
@@ -753,6 +946,7 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
     if (mode === "check") {
       const issues: string[] = [];
       let firstFailed: SetupStepOutcome | undefined;
+      let escapeDetected = false;
       for (const step of installSteps) {
         if (step.fingerprint === undefined) {
           completed.push({ id: step.id, kind: "command", status: "skipped" });
@@ -775,6 +969,7 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
               ? step.id + " missing " + fpCheck.missingInstalledPaths.join(", ")
               : step.id + " " + fpCheck.reason;
           issues.push(detail);
+          if (fpCheck.reason === "input-escape") escapeDetected = true;
           firstFailed ??= { id: step.id, kind: "command", status: "stale", detail };
         }
       }
@@ -782,7 +977,7 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
         return {
           ok: false,
           mode: "primary",
-          reason: "setup-incomplete",
+          reason: escapeDetected ? "setup-symlink-escape" : "setup-incomplete",
           projectId: config.projectId,
           canonicalPrimary: canonicalTarget,
           canonicalTarget,
@@ -858,7 +1053,10 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
   }
 
   const { canonicalPrimary, canonicalTarget, sourceMode } = preflight;
-  const runCmd = options.runCommand ?? makeDefaultCommandRunner(canonicalTarget);
+  const runCmd =
+    options.runCommand !== undefined
+      ? wrapExternalCommandRunner(options.runCommand)
+      : makeDefaultCommandRunner(canonicalTarget);
   const runToolchain =
     options.runToolchain ?? makeDefaultToolchainRunner(canonicalTarget, childEnv);
 
@@ -884,7 +1082,7 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
         }
         let stepOk = true;
         for (const src of sources) {
-          const check = resolveInsideTarget(canonicalTarget, src.relPath, "any", false);
+          const check = checkCopyTargetReady(canonicalTarget, src.relPath, step.existing);
           if (!check.ok) {
             stepOk = false;
             const detail = step.id + " " + check.reason + " " + src.relPath;

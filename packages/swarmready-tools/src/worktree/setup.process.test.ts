@@ -16,6 +16,8 @@ import { test } from "node:test";
 
 import { childProcess, execFileSync } from "../test/worktree-process.ts";
 import { contract, reasonExit } from "./contract.ts";
+import { resolveProgram } from "./git-program.ts";
+import { superviseSetupCommand } from "./git.ts";
 import type { ProjectWorktreeConfig } from "./setup-config.ts";
 import { fingerprintFilePath } from "./setup-fingerprint.ts";
 import { runWorktreeSetup, type RunWorktreeSetupOptions } from "./setup.ts";
@@ -131,6 +133,10 @@ void test("contract exposes setup exit-1 reasons and config error exit 2", () =>
     "setup-symlink-escape",
     "setup-copy-failed",
     "setup-install-failed",
+    "setup-target-invalid",
+    "setup-target-is-primary",
+    "setup-source-invalid",
+    "setup-exclusion-violation",
   ]) {
     assert.ok(c.setup.reasons.includes(reason), reason);
     assert.equal(reasonExit(reason), 1, reason);
@@ -982,4 +988,516 @@ void test("command cwd symlink escape fails closed without spawning", async (t) 
 void test("makeWorkDir stays outside /tmp", (t) => {
   const dir = makeWorkDir(t, "w7-2b-loc-");
   assert.equal(dirname(dir).startsWith("/tmp"), false);
+});
+
+void test("B1: failing command output never leaks secrets into human stderr or --json output", (t) => {
+  const { env, wtCreate, writeConfig } = initRepo(t, "w7-2b-b1-");
+  const cfgPath = writeConfig("leak.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "leak-cmd",
+        command: [
+          process.execPath,
+          "-e",
+          'console.error("Authorization: Bearer SECRET_TOKEN_123 API_KEY=SECRET_KEY_456 " + ["https://u:URLPASS_789", "host.test/x"].join("@")); console.log("STDOUT_SECRET_000"); process.exit(7);',
+        ],
+        timeoutMs: 5000,
+        phase: "install",
+        retry: {
+          onTokens: ["ERR_NEVER"],
+          maxRetries: 1,
+        },
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  const human = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate],
+    wtCreate,
+    env,
+  );
+  assert.equal(human.status, 1);
+  assert.equal(human.stdout, "");
+  for (const secret of ["SECRET_TOKEN_123", "SECRET_KEY_456", "URLPASS_789", "STDOUT_SECRET_000"]) {
+    assert.ok(!human.stderr.includes(secret), "human stderr leaked " + secret);
+  }
+  assert.match(human.stderr, /leak-cmd/u);
+  assert.match(human.stderr, /exit 7/u);
+  assert.match(human.stderr, /\d+\s*B/u);
+
+  const json = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
+    wtCreate,
+    env,
+  );
+  assert.equal(json.status, 1);
+  for (const secret of ["SECRET_TOKEN_123", "SECRET_KEY_456", "URLPASS_789", "STDOUT_SECRET_000"]) {
+    assert.ok(!json.stdout.includes(secret), "json stdout leaked " + secret);
+    assert.ok(!json.stderr.includes(secret), "json stderr leaked " + secret);
+  }
+  const parsed = JSON.parse(json.stdout) as {
+    ok: boolean;
+    data: { detail?: string; failed?: { detail?: string; retried?: boolean } };
+  };
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.data.failed?.retried, false);
+  assert.match(parsed.data.detail ?? "", /exit 7/u);
+  assert.match(parsed.data.detail ?? "", /stdout \d+ B/u);
+  assert.match(parsed.data.detail ?? "", /stderr \d+ B/u);
+});
+
+void test("B2a: merge --check skips symlinked and non-directory targetDir and nested symlinks without traversing", async (t) => {
+  const { root, stateHome, primary, wtCreate, writeConfig, runSetup } = initRepo(t, "w7-2b-b2a-");
+  const outside = join(root, "outside");
+  mkdirSync(outside, { mode: 0o700 });
+  mkdirSync(join(primary, "src-dir", "nested"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(primary, "src-dir", "a.txt"), "A\n", { mode: 0o600 });
+  writeFileSync(join(primary, "src-dir", "nested", "b.txt"), "B\n", { mode: 0o600 });
+
+  const cfgPath = writeConfig("merge-targets.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "merge",
+        id: "m-out",
+        from: "primary",
+        sourceDir: "src-dir",
+        targetDir: "dst-out",
+        missing: "fail",
+        fileMode: 0o600,
+        dirMode: 0o700,
+        symlinks: "preserve",
+      },
+      {
+        kind: "merge",
+        id: "m-in",
+        from: "primary",
+        sourceDir: "src-dir",
+        targetDir: "dst-in",
+        missing: "fail",
+        fileMode: 0o600,
+        dirMode: 0o700,
+        symlinks: "preserve",
+      },
+      {
+        kind: "merge",
+        id: "m-file",
+        from: "primary",
+        sourceDir: "src-dir",
+        targetDir: "dst-file",
+        missing: "fail",
+        fileMode: 0o600,
+        dirMode: 0o700,
+        symlinks: "preserve",
+      },
+      {
+        kind: "merge",
+        id: "m-nested",
+        from: "primary",
+        sourceDir: "src-dir",
+        targetDir: "dst-nested",
+        missing: "fail",
+        fileMode: 0o600,
+        dirMode: 0o700,
+        symlinks: "preserve",
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  // targetDir is an outside symlink.
+  symlinkSync(outside, join(wtCreate, "dst-out"));
+  // targetDir is an inside symlink pointing to an empty real directory.
+  mkdirSync(join(wtCreate, "real-empty"), { mode: 0o700 });
+  symlinkSync("real-empty", join(wtCreate, "dst-in"));
+  // targetDir is a regular file.
+  writeFileSync(join(wtCreate, "dst-file"), "keep-me\n", { mode: 0o600 });
+  // targetDir has a nested dangling/outside symlink where source has a dir.
+  mkdirSync(join(wtCreate, "dst-nested"), { mode: 0o700 });
+  symlinkSync(join(outside, "does-not-exist"), join(wtCreate, "dst-nested", "nested"));
+
+  const setupRes = await runSetup({ configPath: cfgPath, target: wtCreate, stateHome });
+  assert.equal(setupRes.ok, true, setupRes.detail);
+  const checkRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    check: true,
+  });
+  assert.equal(checkRes.ok, true, checkRes.detail);
+});
+
+void test("B2b: merge --check matches excludes on symlinked sourceDir alias and excluded source symlink target", async (t) => {
+  const { stateHome, primary, wtCreate, writeConfig, runSetup } = initRepo(t, "w7-2b-b2b-");
+  mkdirSync(join(primary, "real-cfg"), { mode: 0o700 });
+  writeFileSync(join(primary, "real-cfg", "keep.txt"), "KEEP\n", { mode: 0o600 });
+  writeFileSync(join(primary, "real-cfg", "secret.txt"), "SECRET\n", { mode: 0o600 });
+  symlinkSync("secret.txt", join(primary, "real-cfg", "secret-link"));
+  symlinkSync("real-cfg", join(primary, "cfg-link"));
+
+  const cfgPath = writeConfig("merge-alias.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: ["cfg-link/secret.txt"],
+    steps: [
+      {
+        kind: "merge",
+        id: "merge-alias",
+        from: "primary",
+        sourceDir: "cfg-link",
+        targetDir: "dest-cfg",
+        missing: "fail",
+        fileMode: 0o600,
+        dirMode: 0o700,
+        symlinks: "preserve",
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  const setupRes = await runSetup({ configPath: cfgPath, target: wtCreate, stateHome });
+  assert.equal(setupRes.ok, true, setupRes.detail);
+  assert.equal(readFileSync(join(wtCreate, "dest-cfg", "keep.txt"), "utf8"), "KEEP\n");
+  assert.throws(() => lstatSync(join(wtCreate, "dest-cfg", "secret.txt")));
+  assert.throws(() => lstatSync(join(wtCreate, "dest-cfg", "secret-link")));
+
+  const checkRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    check: true,
+  });
+  assert.equal(checkRes.ok, true, checkRes.detail);
+});
+
+void test("B2c: copy --check honors preserve dangling symlinks, rejects overwrite non-regular targets, and rejects symlinked parents", async (t) => {
+  const { stateHome, primary, wtCreate, writeConfig, runSetup } = initRepo(t, "w7-2b-b2c-");
+  writeFileSync(join(primary, ".env.pres"), "P=1\n", { mode: 0o600 });
+  writeFileSync(join(primary, ".env.over"), "O=1\n", { mode: 0o600 });
+  mkdirSync(join(primary, "sub"), { mode: 0o700 });
+  writeFileSync(join(primary, "sub", "item.env"), "I=1\n", { mode: 0o600 });
+
+  // 1. preserve keeps dangling symlink -> setup and --check both pass.
+  symlinkSync("nonexistent-target", join(wtCreate, ".env.pres"));
+  const presCfg = writeConfig("copy-pres.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "c-pres",
+        from: "primary",
+        paths: [".env.pres"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const presSetup = await runSetup({ configPath: presCfg, target: wtCreate, stateHome });
+  assert.equal(presSetup.ok, true, presSetup.detail);
+  const presCheck = await runSetup({
+    configPath: presCfg,
+    target: wtCreate,
+    stateHome,
+    check: true,
+  });
+  assert.equal(presCheck.ok, true, presCheck.detail);
+
+  // 2. preserve rejects symlinked parent directory.
+  mkdirSync(join(wtCreate, "real-sub"), { mode: 0o700 });
+  writeFileSync(join(wtCreate, "real-sub", "item.env"), "LOCAL\n", { mode: 0o600 });
+  symlinkSync("real-sub", join(wtCreate, "sub"));
+  const parentCfg = writeConfig("copy-parent.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "c-parent",
+        from: "primary",
+        paths: ["sub/item.env"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const parentCheck = await runSetup({
+    configPath: parentCfg,
+    target: wtCreate,
+    stateHome,
+    check: true,
+  });
+  assert.equal(parentCheck.ok, false);
+  assert.equal(parentCheck.reason, "setup-symlink-escape");
+
+  // 3. overwrite rejects directory, inside symlink, and symlinked parent destinations.
+  const overCfg = writeConfig("copy-over.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "c-over",
+        from: "primary",
+        paths: [".env.over"],
+        existing: "overwrite",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  mkdirSync(join(wtCreate, ".env.over"), { mode: 0o700 });
+  const dirCheck = await runSetup({
+    configPath: overCfg,
+    target: wtCreate,
+    stateHome,
+    check: true,
+  });
+  assert.equal(dirCheck.ok, false);
+  rmSync(join(wtCreate, ".env.over"), { recursive: true });
+  writeFileSync(join(wtCreate, "target-file"), "X\n", { mode: 0o600 });
+  symlinkSync("target-file", join(wtCreate, ".env.over"));
+  const linkCheck = await runSetup({
+    configPath: overCfg,
+    target: wtCreate,
+    stateHome,
+    check: true,
+  });
+  assert.equal(linkCheck.ok, false);
+  const overParentCfg = writeConfig("copy-over-parent.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "c-over-parent",
+        from: "primary",
+        paths: ["sub/item.env"],
+        existing: "overwrite",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const overParentCheck = await runSetup({
+    configPath: overParentCfg,
+    target: wtCreate,
+    stateHome,
+    check: true,
+  });
+  assert.equal(overParentCheck.ok, false);
+  assert.equal(overParentCheck.reason, "setup-symlink-escape");
+});
+
+void test("B3: resolveExecutable allows leading ./ at root and preserves setup-symlink-escape", (t) => {
+  const { env, wtCreate, writeConfig } = initRepo(t, "w7-2b-b3-");
+  mkdirSync(join(wtCreate, "scripts"), { mode: 0o700 });
+  const okScript = join(wtCreate, "scripts", "ok.sh");
+  writeFileSync(okScript, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  chmodSync(okScript, 0o700);
+  symlinkSync("/bin/sh", join(wtCreate, "scripts", "escape.sh"));
+
+  const okCfg = writeConfig("exec-dot-slash.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "dot-slash",
+        command: ["./scripts/ok.sh"],
+        timeoutMs: 5000,
+        phase: "install",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const okRes = runCli(
+    ["worktree", "setup", "--config", okCfg, "--target", wtCreate],
+    wtCreate,
+    env,
+  );
+  assert.equal(okRes.status, 0, okRes.stderr);
+
+  const escapeCfg = writeConfig("exec-escape.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "escape-cmd",
+        command: ["scripts/escape.sh"],
+        timeoutMs: 5000,
+        phase: "install",
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const escapeRes = runCli(
+    ["worktree", "setup", "--config", escapeCfg, "--target", wtCreate, "--json"],
+    wtCreate,
+    env,
+  );
+  assert.equal(escapeRes.status, 1);
+  const parsed = JSON.parse(escapeRes.stdout) as { ok: boolean; data: { reason: string } };
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.data.reason, "setup-symlink-escape");
+});
+
+void test("F2: superviseSetupCommand drains output after reaping lingering descendant, toolchain reports failure before truncation, and primary --check maps input-escape", async (t) => {
+  const { root, stateHome, env, primary, wtCreate, writeConfig, runSetup } = initRepo(
+    t,
+    "w7-2b-f2-",
+  );
+
+  // 1. superviseSetupCommand drains pipe output after reaping lingering grandchild on nonzero leader exit.
+  const nodeProg = await resolveProgram(process.execPath, process.env.PATH ?? "");
+  assert.ok(nodeProg !== undefined);
+  const drainRes = await superviseSetupCommand(
+    nodeProg,
+    [
+      "-e",
+      'const { spawn } = require("node:child_process"); const c = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: ["ignore","inherit","inherit"] }); console.error("ERR_DRAIN_TOKEN"); c.unref(); process.exit(1);',
+    ],
+    {
+      cwd: wtCreate,
+      env: { ...process.env, ...env },
+      timeoutMs: 5000,
+      maxOutputBytes: 65536,
+      captureMode: "tail",
+    },
+  );
+  assert.equal(drainRes.ok, false);
+  assert.equal(drainRes.exitCode, 1);
+  assert.equal(drainRes.groupSurvived, false);
+  assert.match(drainRes.stderr, /ERR_DRAIN_TOKEN/u);
+
+  // 2. makeDefaultToolchainRunner checks !res.ok before res.truncated.
+  const noiseCfg = writeConfig("fp-noise.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "install",
+        command: [process.execPath, "-e", "process.exit(0)"],
+        timeoutMs: 5000,
+        phase: "install",
+        fingerprint: {
+          inputs: ["package.json"],
+          toolchainCommands: [
+            [process.execPath, "-e", 'process.stderr.write("e".repeat(80000)); process.exit(1);'],
+          ],
+          installedPaths: ["package.json"],
+        },
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const noiseRes = await runSetup({
+    configPath: noiseCfg,
+    target: wtCreate,
+    stateHome,
+    check: true,
+  });
+  assert.equal(noiseRes.ok, false);
+  assert.equal(noiseRes.reason, "setup-incomplete");
+  assert.match(noiseRes.detail ?? "", /toolchain-failed/u);
+  assert.ok(!(noiseRes.detail ?? "").includes("toolchain-output-too-large"));
+
+  // 3. exactPrimary --check maps input-escape (symlinked input parent) to setup-symlink-escape.
+  const outsideDir = join(root, "outside-fp");
+  mkdirSync(outsideDir, { mode: 0o700 });
+  writeFileSync(join(outsideDir, "lock.yaml"), "outside\n", { mode: 0o600 });
+  symlinkSync(outsideDir, join(primary, "escape-fp-dir"));
+  const primaryEscCfg = writeConfig("primary-escape.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "install",
+        command: [process.execPath, "-e", "process.exit(0)"],
+        timeoutMs: 5000,
+        phase: "install",
+        fingerprint: {
+          inputs: ["escape-fp-dir/lock.yaml"],
+          toolchainCommands: [],
+          installedPaths: ["package.json"],
+        },
+      },
+    ],
+    commands: baseCommands(),
+  });
+  const primaryEscRes = await runSetup({
+    configPath: primaryEscCfg,
+    target: primary,
+    stateHome,
+    check: true,
+  });
+  assert.equal(primaryEscRes.ok, false);
+  assert.equal(primaryEscRes.mode, "primary");
+  assert.equal(primaryEscRes.reason, "setup-symlink-escape");
+});
+
+void test("F3: timedOut with non-null exitCode 124 never retries", async (t) => {
+  const { stateHome, wtCreate, writeConfig, runSetup } = initRepo(t, "w7-2b-f3-");
+  const cfgPath = writeConfig("timeout-124.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "install",
+        command: ["mock-install"],
+        timeoutMs: 5000,
+        phase: "install",
+        retry: {
+          onAnyNonZero: true,
+          maxRetries: 1,
+        },
+      },
+    ],
+    commands: baseCommands(),
+  });
+  let calls = 0;
+  const res = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: async () => {
+      calls++;
+      return {
+        ok: false,
+        exitCode: 124,
+        signal: null,
+        timedOut: true,
+        groupSurvived: false,
+        stdout: "",
+        stderr: "ERR_TRANSIENT",
+        truncated: false,
+      };
+    },
+  });
+  assert.equal(res.ok, false);
+  assert.equal(calls, 1);
+  assert.equal(res.failed?.retried, false);
+  assert.match(res.failed.detail ?? "", /timed out/u);
 });
