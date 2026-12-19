@@ -564,7 +564,7 @@ export interface MergeStepReceiptsOptions {
 }
 
 // Idempotent per-step receipt merge where "completed" can never silently regress,
-// and protected "preserved by policy" receipts cannot be overwritten.
+// and protected "preserved by policy" step IDs only accept "preserved by policy" receipts.
 export function mergeStepReceipts(
   prior: readonly StepReceipt[],
   next: readonly StepReceipt[],
@@ -579,6 +579,9 @@ export function mergeStepReceipts(
 
   const apply = (incoming: StepReceipt): void => {
     const clean = normalizeReceipt(incoming);
+    if (protectedPreserved.has(clean.id) && clean.status !== "preserved by policy") {
+      return;
+    }
     const existing = byId.get(clean.id);
     if (existing === undefined) {
       order.push(clean.id);
@@ -590,13 +593,12 @@ export function mergeStepReceipts(
     if (existing.status === "completed") {
       return;
     }
-    if (existing.status === "preserved by policy") {
-      if (protectedPreserved.has(clean.id) && clean.status !== "preserved by policy") {
-        return;
-      }
-      if (clean.status === "preserved by policy" && existing.detail === clean.detail) {
-        return;
-      }
+    if (
+      existing.status === "preserved by policy" &&
+      clean.status === "preserved by policy" &&
+      existing.detail === clean.detail
+    ) {
+      return;
     }
     byId.set(clean.id, clean);
   };
@@ -1354,7 +1356,28 @@ export async function executeReleaseHook(
   const runCommand = options.runCommand ?? defaultRunReleaseHookCommand;
   const retryCommand = sanitizeDiagnostic(options.commands.releaseRetry);
   const inspectCommand = sanitizeDiagnostic(options.commands.inspectResource);
-  const priorReceipts = mergeStepReceipts(options.priorReceipts ?? [], []);
+  const rawPriorReceipts = options.priorReceipts ?? [];
+  const rawProtectedPreservedStepIds = new Set<string>();
+  for (const step of options.plan.steps) {
+    if (
+      typeof step.id === "string" &&
+      step.id !== "" &&
+      !controlChars.test(step.id) &&
+      step.preserveByPolicy === true
+    ) {
+      rawProtectedPreservedStepIds.add(step.id);
+    }
+  }
+  if (options.preserveVolumes === true) {
+    for (const receipt of rawPriorReceipts) {
+      if (receipt.status === "preserved by policy") {
+        rawProtectedPreservedStepIds.add(receipt.id);
+      }
+    }
+  }
+  const priorReceipts = mergeStepReceipts(rawPriorReceipts, [], {
+    protectedPreservedStepIds: rawProtectedPreservedStepIds,
+  });
 
   const failError = (
     reason: "resource-ownership-unknown" | "release-plan-invalid" | "release-failed",
@@ -1456,6 +1479,14 @@ export async function executeReleaseHook(
   }
 
   // 3. Validate hook configuration and ClosePlan digest / ownership scope.
+  if (typeof options.preserveVolumes !== "boolean") {
+    return failError(
+      "release-plan-invalid",
+      "preserveVolumes flag must be a boolean",
+      undefined,
+      [],
+    );
+  }
   if (
     (options.hook.outputFormat as unknown) !== "json" ||
     options.hook.command.length === 0 ||
@@ -1597,9 +1628,12 @@ export async function executeReleaseHook(
   }
 
   const protectedPreservedStepIds = new Set<string>(policyPreservedStepIds);
-  if (options.preserveVolumes) {
+  if (options.preserveVolumes === true) {
     for (const id of knownStepIds) {
-      if (priorById.get(id)?.status === "preserved by policy") {
+      if (
+        rawProtectedPreservedStepIds.has(id) ||
+        priorById.get(id)?.status === "preserved by policy"
+      ) {
         protectedPreservedStepIds.add(id);
       }
     }
@@ -1610,6 +1644,18 @@ export async function executeReleaseHook(
     if (protectedPreservedStepIds.has(id)) continue;
     if (priorById.get(id)?.status === "completed") continue;
     requiredOutstanding.push(id);
+  }
+
+  for (const receipt of rawPriorReceipts) {
+    if (!protectedPreservedStepIds.has(receipt.id)) continue;
+    if (receipt.status !== "preserved by policy" && receipt.status !== "blocked") {
+      return failError(
+        "release-plan-invalid",
+        "Prior step receipts contradict policy-preserved step " + receipt.id,
+        actualPlanSha256,
+        requiredOutstanding,
+      );
+    }
   }
 
   const outstanding: string[] = [];
@@ -1805,7 +1851,10 @@ export async function executeReleaseHook(
     const fromHook = incomingById.get(id);
     if (fromHook !== undefined) {
       incomingReceipts.push(fromHook);
-    } else if (policyPreservedStepIds.has(id)) {
+    } else if (
+      policyPreservedStepIds.has(id) &&
+      priorById.get(id)?.status !== "preserved by policy"
+    ) {
       incomingReceipts.push({
         id,
         status: "preserved by policy",

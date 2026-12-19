@@ -1656,6 +1656,292 @@ void test("R3-2: prior preserved-by-policy receipt cannot be overwritten or re-r
   );
 });
 
+void test("R4-1: raw preserved prior receipts and first-insertion merge protection hold across contradictory histories, orderings, and selections", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-r4-1");
+  const ts = "2026-12-19T11:00:00.000Z";
+  const preservedReceipt: StepReceipt = {
+    id: "remove-volume",
+    status: "preserved by policy",
+    updatedAt: ts,
+    detail: "volume retained",
+  };
+  const blockedReceipt: StepReceipt = {
+    id: "remove-volume",
+    status: "blocked",
+    updatedAt: ts,
+    detail: "transient block",
+  };
+  const completedReceipt: StepReceipt = {
+    id: "remove-volume",
+    status: "completed",
+    updatedAt: ts,
+    detail: "claimed deleted",
+  };
+
+  // 1. mergeStepReceipts rejects blocked and completed as first receipt for protected IDs
+  // and keeps preserved-by-policy regardless of input ordering.
+  const protectedOpts = { protectedPreservedStepIds: ["remove-volume"] };
+  assert.deepEqual(mergeStepReceipts([], [completedReceipt], protectedOpts), []);
+  assert.deepEqual(mergeStepReceipts([], [blockedReceipt], protectedOpts), []);
+  assert.deepEqual(mergeStepReceipts([completedReceipt], [], protectedOpts), []);
+  assert.deepEqual(mergeStepReceipts([blockedReceipt], [], protectedOpts), []);
+  assert.deepEqual(
+    mergeStepReceipts([], [preservedReceipt], protectedOpts).map((r) => [r.id, r.status]),
+    [["remove-volume", "preserved by policy"]],
+  );
+  for (const ordering of [
+    [preservedReceipt, blockedReceipt],
+    [blockedReceipt, preservedReceipt],
+    [preservedReceipt, completedReceipt],
+    [completedReceipt, preservedReceipt],
+  ]) {
+    assert.deepEqual(
+      mergeStepReceipts(ordering, [], protectedOpts).map((r) => [r.id, r.status, r.detail]),
+      [["remove-volume", "preserved by policy", "volume retained"]],
+    );
+  }
+
+  // 2. executeReleaseHook with [preserved, blocked] and [blocked, preserved] under preserveVolumes=true
+  // preserves remove-volume across both automatic and explicit outstandingStepIds selections.
+  const selections: readonly (readonly string[] | undefined)[] = [
+    undefined,
+    ["stop-container", "remove-volume", "release-ports"],
+  ];
+  for (const priorReceipts of [
+    [preservedReceipt, blockedReceipt],
+    [blockedReceipt, preservedReceipt],
+  ]) {
+    for (const outstandingStepIds of selections) {
+      const requested: string[][] = [];
+      const res = await executeReleaseHook({
+        hook: makeNodeHook("process.exit(0)"),
+        plan: fixture.plan,
+        expectedPlanSha256: fixture.planSha256,
+        identity: fixture.identity,
+        preserveVolumes: true,
+        priorReceipts,
+        ...(outstandingStepIds === undefined ? {} : { outstandingStepIds }),
+        ownerRecord: fixture.ownerRecord,
+        commands: sampleCommands,
+        now: () => new Date("2026-12-19T12:00:00.000Z"),
+        runCommand: (ctx) => {
+          requested.push([...ctx.request.outstandingStepIds]);
+          return Promise.resolve({
+            ok: true as const,
+            stdout: JSON.stringify({
+              schema: 1,
+              planSha256: ctx.request.planSha256,
+              status: "released",
+              steps: ctx.request.outstandingStepIds.map((id) => ({ id, status: "completed" })),
+              remainingStepIds: [],
+            }),
+          });
+        },
+      });
+      assert.deepEqual(requested, [["stop-container", "release-ports"]]);
+      assert.equal(res.ok, true);
+      assert.equal(res.status, "preserved-by-policy");
+      assert.equal(res.retainOwnerRecord, true);
+      assert.equal(res.nextOwnerStatus, "preserved-by-policy");
+      assert.deepEqual(res.remainingStepIds, []);
+      assert.deepEqual(
+        res.stepReceipts.map((r) => [r.id, r.status]),
+        [
+          ["remove-volume", "preserved by policy"],
+          ["stop-container", "completed"],
+          ["release-ports", "completed"],
+        ],
+      );
+
+      // A rogue hook reporting completed or blocked for remove-volume is still rejected.
+      for (const rogueStatus of ["completed", "blocked"] as const) {
+        const rogue = await executeReleaseHook({
+          hook: makeNodeHook("process.exit(0)"),
+          plan: fixture.plan,
+          expectedPlanSha256: fixture.planSha256,
+          identity: fixture.identity,
+          preserveVolumes: true,
+          priorReceipts,
+          ...(outstandingStepIds === undefined ? {} : { outstandingStepIds }),
+          ownerRecord: fixture.ownerRecord,
+          commands: sampleCommands,
+          runCommand: () =>
+            Promise.resolve({
+              ok: true as const,
+              stdout: JSON.stringify({
+                schema: 1,
+                planSha256: fixture.planSha256,
+                status: rogueStatus === "completed" ? "released" : "retryable-failure",
+                steps: [
+                  { id: "stop-container", status: "completed" },
+                  { id: "remove-volume", status: rogueStatus },
+                  { id: "release-ports", status: "completed" },
+                ],
+                remainingStepIds: [],
+              }),
+            }),
+        });
+        assert.equal(rogue.ok, false);
+        assert.equal(rogue.reason, "release-plan-invalid");
+        assert.equal(rogue.retainOwnerRecord, true);
+        assert.deepEqual(
+          rogue.stepReceipts.map((r) => [r.id, r.status]),
+          [["remove-volume", "preserved by policy"]],
+        );
+      }
+    }
+  }
+
+  // 3. executeReleaseHook rejects irreconcilable completed + preserved-by-policy prior history
+  // before invoking the hook across both orderings and both selection modes.
+  for (const priorReceipts of [
+    [completedReceipt, preservedReceipt],
+    [preservedReceipt, completedReceipt],
+  ]) {
+    for (const outstandingStepIds of selections) {
+      let hookCalled = false;
+      const res = await executeReleaseHook({
+        hook: makeNodeHook("process.exit(0)"),
+        plan: fixture.plan,
+        expectedPlanSha256: fixture.planSha256,
+        identity: fixture.identity,
+        preserveVolumes: true,
+        priorReceipts,
+        ...(outstandingStepIds === undefined ? {} : { outstandingStepIds }),
+        ownerRecord: fixture.ownerRecord,
+        commands: sampleCommands,
+        runCommand: () => {
+          hookCalled = true;
+          return Promise.resolve({ ok: true as const, stdout: "{}" });
+        },
+      });
+      assert.equal(hookCalled, false);
+      assert.equal(res.ok, false);
+      assert.equal(res.status, "error");
+      assert.equal(res.reason, "release-plan-invalid");
+      assert.equal(res.retainOwnerRecord, true);
+      assert.equal(res.mutated, false);
+      assert.deepEqual(
+        res.stepReceipts.map((r) => [r.id, r.status]),
+        [["remove-volume", "preserved by policy"]],
+      );
+      assert.ok(res.diagnostic.includes(sampleCommands.inspectResource));
+    }
+  }
+
+  // 4. Plan preserveByPolicy: true also rejects prior completed receipts before the hook
+  // and resolves prior blocked receipts in favor of preservation across both selection modes.
+  const policyPlan: ClosePlan = {
+    ownerTarget: fixture.targetDir,
+    steps: [
+      { id: "stop-container", ownerTarget: fixture.targetDir },
+      { id: "remove-volume", ownerTarget: fixture.targetDir, preserveByPolicy: true },
+      { id: "release-ports", ownerTarget: fixture.targetDir },
+    ],
+  };
+  const policySha = computeClosePlanSha256(policyPlan);
+  for (const outstandingStepIds of selections) {
+    let hookCalled = false;
+    const rejected = await executeReleaseHook({
+      hook: makeNodeHook("process.exit(0)"),
+      plan: policyPlan,
+      expectedPlanSha256: policySha,
+      identity: fixture.identity,
+      preserveVolumes: false,
+      priorReceipts: [completedReceipt],
+      ...(outstandingStepIds === undefined ? {} : { outstandingStepIds }),
+      ownerRecord: fixture.ownerRecord,
+      commands: sampleCommands,
+      runCommand: () => {
+        hookCalled = true;
+        return Promise.resolve({ ok: true as const, stdout: "{}" });
+      },
+    });
+    assert.equal(hookCalled, false);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.status, "error");
+    assert.equal(rejected.reason, "release-plan-invalid");
+    assert.equal(rejected.retainOwnerRecord, true);
+    assert.equal(rejected.mutated, false);
+
+    const requested: string[][] = [];
+    const preserved = await executeReleaseHook({
+      hook: makeNodeHook("process.exit(0)"),
+      plan: policyPlan,
+      expectedPlanSha256: policySha,
+      identity: fixture.identity,
+      preserveVolumes: false,
+      priorReceipts: [blockedReceipt],
+      ...(outstandingStepIds === undefined ? {} : { outstandingStepIds }),
+      ownerRecord: fixture.ownerRecord,
+      commands: sampleCommands,
+      now: () => new Date("2026-12-19T12:00:00.000Z"),
+      runCommand: (ctx) => {
+        requested.push([...ctx.request.outstandingStepIds]);
+        return Promise.resolve({
+          ok: true as const,
+          stdout: JSON.stringify({
+            schema: 1,
+            planSha256: policySha,
+            status: "released",
+            steps: ctx.request.outstandingStepIds.map((id) => ({ id, status: "completed" })),
+            remainingStepIds: [],
+          }),
+        });
+      },
+    });
+    assert.deepEqual(requested, [["stop-container", "release-ports"]]);
+    assert.equal(preserved.ok, true);
+    assert.equal(preserved.status, "preserved-by-policy");
+    assert.equal(preserved.retainOwnerRecord, true);
+    assert.equal(preserved.nextOwnerStatus, "preserved-by-policy");
+    assert.deepEqual(
+      preserved.stepReceipts.map((r) => [r.id, r.status]),
+      [
+        ["stop-container", "completed"],
+        ["remove-volume", "preserved by policy"],
+        ["release-ports", "completed"],
+      ],
+    );
+  }
+
+  // Zero-outstanding path on preserveByPolicy plan with prior blocked receipt still synthesizes
+  // preserved-by-policy without invoking hook.
+  let zeroHookCalled = false;
+  const zeroOut = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: policyPlan,
+    expectedPlanSha256: policySha,
+    identity: fixture.identity,
+    preserveVolumes: false,
+    priorReceipts: [
+      { id: "stop-container", status: "completed", updatedAt: ts },
+      blockedReceipt,
+      { id: "release-ports", status: "completed", updatedAt: ts },
+    ],
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    now: () => new Date("2026-12-19T12:00:00.000Z"),
+    runCommand: () => {
+      zeroHookCalled = true;
+      return Promise.resolve({ ok: true as const, stdout: "{}" });
+    },
+  });
+  assert.equal(zeroHookCalled, false);
+  assert.equal(zeroOut.ok, true);
+  assert.equal(zeroOut.status, "preserved-by-policy");
+  assert.equal(zeroOut.retainOwnerRecord, true);
+  assert.deepEqual(
+    zeroOut.stepReceipts.map((r) => [r.id, r.status]),
+    [
+      ["stop-container", "completed"],
+      ["release-ports", "completed"],
+      ["remove-volume", "preserved by policy"],
+    ],
+  );
+});
+
 void test("R3-4: validation diagnostics never echo untrusted stdout keys or unknown step/remaining IDs", async (t) => {
   const scratch = makeScratchDir(t);
   const fixture = makeFixture(scratch, "wt-r3-4");
