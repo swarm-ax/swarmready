@@ -1,0 +1,348 @@
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import {
+  computeCheckoutId,
+  computeProfileConfigDigest,
+  defaultResourceStateRoot,
+  isRecordOwnedByCheckout,
+  listProjectResources,
+  projectResourceDir,
+  readResourceRecord,
+  resourceRecordMaxBytes,
+  resourceRecordVersion,
+  resolveCheckoutIdentity,
+  validateResourceOwnerRecord,
+  writeResourceRecord,
+  type CheckoutIdentity,
+  type ResourceOwnerRecord,
+} from "./resource-registry.ts";
+
+function makeScratchDir(t: TestContext, prefix = "w7-3a-reg-"): string {
+  const base =
+    process.env.XDG_STATE_HOME !== undefined &&
+    process.env.XDG_STATE_HOME !== "" &&
+    !process.env.XDG_STATE_HOME.startsWith("/tmp")
+      ? process.env.XDG_STATE_HOME
+      : join(homedir(), ".local", "state");
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  const dir = mkdtempSync(join(base, prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function makeSampleRecord(
+  root: string,
+  overrides: Partial<ResourceOwnerRecord> = {},
+): ResourceOwnerRecord {
+  const repoCommon = join(root, "repo", ".git");
+  const canonicalTarget = join(root, "worktrees", "wt-a");
+  const adminDir = join(repoCommon, "worktrees", "wt-a");
+  const checkoutId = computeCheckoutId(canonicalTarget, repoCommon);
+  const digest = computeProfileConfigDigest({
+    projectId: "demo-app",
+    slotCount: 16,
+    ports: [
+      { name: "api", base: 4000 },
+      { name: "web", base: 5000 },
+    ],
+    sharedReservedSlots: [0],
+  });
+  return {
+    version: resourceRecordVersion,
+    projectId: "demo-app",
+    checkoutId,
+    repoCommon,
+    canonicalTarget,
+    adminDir,
+    slot: 3,
+    ports: { api: 4003, web: 5003 },
+    configDigest: digest,
+    status: "active",
+    createdAt: "2026-12-19T12:00:00.000Z",
+    updatedAt: "2026-12-19T12:00:00.000Z",
+    allocatedBy: "worktree-resource",
+    ...overrides,
+  };
+}
+
+void test("defaultResourceStateRoot and projectResourceDir resolve XDG_STATE_HOME and reject traversal", () => {
+  assert.equal(
+    defaultResourceStateRoot({ XDG_STATE_HOME: "/var/lib/fixture/.state" }),
+    "/var/lib/fixture/.state/swarmready/worktree-resources",
+  );
+  assert.equal(
+    defaultResourceStateRoot({ HOME: "/var/lib/fixture" }),
+    "/var/lib/fixture/.local/state/swarmready/worktree-resources",
+  );
+  assert.equal(defaultResourceStateRoot({}), undefined);
+  assert.equal(
+    projectResourceDir("demo-app", { stateRoot: "/var/lib/fixture/.state/res" }),
+    "/var/lib/fixture/.state/res/demo-app",
+  );
+  assert.throws(() =>
+    projectResourceDir("../escape", { stateRoot: "/var/lib/fixture/.state/res" }),
+  );
+  assert.throws(() => projectResourceDir("a/b", { stateRoot: "/var/lib/fixture/.state/res" }));
+  assert.throws(() => projectResourceDir("bad\0id", { stateRoot: "/var/lib/fixture/.state/res" }));
+});
+
+void test("computeProfileConfigDigest is deterministic across port and reserved slot ordering", () => {
+  const a = computeProfileConfigDigest({
+    projectId: "demo-app",
+    slotCount: 16,
+    ports: [
+      { name: "web", base: 5000 },
+      { name: "api", base: 4000 },
+    ],
+    sharedReservedSlots: [5, 0, 5],
+  });
+  const b = computeProfileConfigDigest({
+    projectId: "demo-app",
+    slotCount: 16,
+    ports: [
+      { name: "api", base: 4000 },
+      { name: "web", base: 5000 },
+    ],
+    sharedReservedSlots: [0, 5],
+  });
+  const c = computeProfileConfigDigest({
+    projectId: "demo-app",
+    slotCount: 32,
+    ports: [
+      { name: "api", base: 4000 },
+      { name: "web", base: 5000 },
+    ],
+    sharedReservedSlots: [0, 5],
+  });
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+  assert.match(a, /^[0-9a-f]{64}$/u);
+});
+
+void test("writeResourceRecord persists atomically with 0700 dir and 0600 file and round-trips", (t) => {
+  const scratch = makeScratchDir(t);
+  const stateRoot = join(scratch, "state");
+  const record = makeSampleRecord(scratch);
+
+  const written = writeResourceRecord({ stateRoot, record });
+  assert.equal(written.ok, true);
+
+  const projectDir = join(stateRoot, record.projectId);
+  assert.equal(Number(lstatSync(projectDir, { bigint: true }).mode & 0o777n), 0o700);
+  assert.equal(Number(lstatSync(written.path, { bigint: true }).mode & 0o777n), 0o600);
+  assert.deepEqual(readdirSync(projectDir), [record.checkoutId + ".json"]);
+
+  const read = readResourceRecord({
+    stateRoot,
+    projectId: record.projectId,
+    checkoutId: record.checkoutId,
+  });
+  assert.equal(read.status, "found");
+  assert.deepEqual(read.record, record);
+});
+
+void test("isRecordOwnedByCheckout enforces all four identity fields (WL-resource-copied-config)", (t) => {
+  const scratch = makeScratchDir(t);
+  const record = makeSampleRecord(scratch);
+  const identity: CheckoutIdentity = {
+    projectId: record.projectId,
+    repoCommon: record.repoCommon,
+    canonicalTarget: record.canonicalTarget,
+    adminDir: record.adminDir,
+  };
+  assert.equal(isRecordOwnedByCheckout(record, identity), true);
+  assert.equal(isRecordOwnedByCheckout(record, { ...identity, projectId: "other-project" }), false);
+  assert.equal(
+    isRecordOwnedByCheckout(record, {
+      ...identity,
+      canonicalTarget: join(scratch, "worktrees", "wt-b"),
+    }),
+    false,
+  );
+  assert.equal(
+    isRecordOwnedByCheckout(record, {
+      ...identity,
+      repoCommon: join(scratch, "other-repo", ".git"),
+    }),
+    false,
+  );
+  assert.equal(
+    isRecordOwnedByCheckout(record, {
+      ...identity,
+      checkoutId: "0".repeat(64),
+    }),
+    false,
+  );
+
+  const resolved = resolveCheckoutIdentity(identity);
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.identity.checkoutId, record.checkoutId);
+});
+
+void test("listProjectResources preserves orphan records for missing directories without pruning (WL-resource-orphan)", (t) => {
+  const scratch = makeScratchDir(t);
+  const stateRoot = join(scratch, "state");
+  const missingTarget = join(scratch, "deleted-worktree");
+  const orphanRecord = makeSampleRecord(scratch, {
+    canonicalTarget: missingTarget,
+    checkoutId: computeCheckoutId(missingTarget, join(scratch, "repo", ".git")),
+    slot: 9,
+    ports: { api: 4009, web: 5009 },
+    status: "orphan",
+  });
+
+  const written = writeResourceRecord({ stateRoot, record: orphanRecord });
+  assert.equal(written.ok, true);
+
+  const listed = listProjectResources({ stateRoot, projectId: orphanRecord.projectId });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.records.length, 1);
+  assert.deepEqual(listed.records[0], orphanRecord);
+  assert.equal(listed.invalidEntries.length, 0);
+  // File must remain untouched on disk after listing.
+  assert.equal((JSON.parse(readFileSync(written.path, "utf8")) as { slot: number }).slot, 9);
+});
+
+void test("validateResourceOwnerRecord rejects unknown keys, prototype pollution, invalid paths, and bad fields", (t) => {
+  const scratch = makeScratchDir(t);
+  const valid = makeSampleRecord(scratch);
+
+  assert.equal(validateResourceOwnerRecord(valid).ok, true);
+  assert.equal(validateResourceOwnerRecord({ ...valid, extra: true }).ok, false);
+
+  const protoPayload: unknown = JSON.parse(
+    JSON.stringify(valid).replace(/"version":1/u, '"version":1,"__proto__":{"polluted":true}'),
+  );
+  const protoResult = validateResourceOwnerRecord(protoPayload);
+  assert.equal(protoResult.ok, false);
+  assert.match(protoResult.detail, /forbidden key __proto__/u);
+
+  const constructorPayload: unknown = JSON.parse(
+    JSON.stringify(valid).replace(/"api":4003/u, '"api":4003,"constructor":5000'),
+  );
+  const ctorResult = validateResourceOwnerRecord(constructorPayload);
+  assert.equal(ctorResult.ok, false);
+  assert.match(ctorResult.detail, /forbidden key constructor/u);
+
+  assert.equal(
+    validateResourceOwnerRecord({ ...valid, canonicalTarget: "relative/path" }).ok,
+    false,
+  );
+  assert.equal(
+    validateResourceOwnerRecord({ ...valid, canonicalTarget: "/var/lib/a/../b" }).ok,
+    false,
+  );
+  assert.equal(validateResourceOwnerRecord({ ...valid, repoCommon: "/var/lib/a\0b" }).ok, false);
+  assert.equal(validateResourceOwnerRecord({ ...valid, ports: { api: 70000 } }).ok, false);
+  assert.equal(validateResourceOwnerRecord({ ...valid, ports: { api: 0 } }).ok, false);
+  assert.equal(validateResourceOwnerRecord({ ...valid, ports: {} }).ok, false);
+  assert.equal(validateResourceOwnerRecord({ ...valid, slot: -1 }).ok, false);
+  assert.equal(validateResourceOwnerRecord({ ...valid, configDigest: "not-hex" }).ok, false);
+});
+
+void test("registry rejects /tmp, tmpfs, symlinks, oversize files, unsafe modes, and corrupt JSON", (t) => {
+  const scratch = makeScratchDir(t);
+  const stateRoot = join(scratch, "state");
+  const record = makeSampleRecord(scratch);
+
+  // /tmp rejection
+  const tmpWrite = writeResourceRecord({ stateRoot: "/tmp/w7-3a-forbidden", record });
+  assert.equal(tmpWrite.ok, false);
+
+  // tmpfs rejection via mountinfo seam
+  const tmpfsWrite = writeResourceRecord({
+    stateRoot,
+    record,
+    dirCheck: {
+      readFdinfo: () => "mnt_id:\t99\n",
+      readMountinfo: () => "99 1 0:42 / /state rw,nosuid - tmpfs tmpfs rw\n",
+    },
+  });
+  assert.equal(tmpfsWrite.ok, false);
+  assert.match(tmpfsWrite.detail, /tmpfs/u);
+
+  // Normal write succeeds first so we have a valid project dir.
+  const okWrite = writeResourceRecord({ stateRoot, record });
+  assert.equal(okWrite.ok, true);
+
+  const projectDir = join(stateRoot, record.projectId);
+
+  // Symlink record file rejected on read and refused on overwrite.
+  const outsideFile = join(scratch, "outside.json");
+  writeFileSync(outsideFile, JSON.stringify(record), { mode: 0o600 });
+  const symlinkCheckoutId = "a".repeat(64);
+  const symlinkPath = join(projectDir, symlinkCheckoutId + ".json");
+  symlinkSync(outsideFile, symlinkPath);
+
+  const readSym = readResourceRecord({
+    stateRoot,
+    projectId: record.projectId,
+    checkoutId: symlinkCheckoutId,
+  });
+  assert.equal(readSym.status, "invalid");
+  assert.match(readSym.detail, /symlink/u);
+
+  const overwriteSym = writeResourceRecord({
+    stateRoot,
+    record: { ...record, checkoutId: symlinkCheckoutId },
+  });
+  assert.equal(overwriteSym.ok, false);
+
+  // Oversize file (> 64 KiB) rejected on read.
+  const bigId = "b".repeat(64);
+  const bigPath = join(projectDir, bigId + ".json");
+  writeFileSync(bigPath, " ".repeat(resourceRecordMaxBytes + 10), { mode: 0o600 });
+  const readBig = readResourceRecord({
+    stateRoot,
+    projectId: record.projectId,
+    checkoutId: bigId,
+  });
+  assert.equal(readBig.status, "invalid");
+  assert.match(readBig.detail, /maximum size/u);
+
+  // Unsafe mode (0o644) rejected on read.
+  const looseId = "c".repeat(64);
+  const loosePath = join(projectDir, looseId + ".json");
+  writeFileSync(loosePath, JSON.stringify({ ...record, checkoutId: looseId }), { mode: 0o600 });
+  chmodSync(loosePath, 0o644);
+  const readLoose = readResourceRecord({
+    stateRoot,
+    projectId: record.projectId,
+    checkoutId: looseId,
+  });
+  assert.equal(readLoose.status, "invalid");
+
+  // Corrupt JSON reported in listProjectResources without deleting valid or invalid files.
+  const corruptId = "d".repeat(64);
+  writeFileSync(join(projectDir, corruptId + ".json"), "{not-valid-json", { mode: 0o600 });
+  // Leftover temp file should be ignored by listProjectResources.
+  writeFileSync(join(projectDir, ".tmp-res-1234-leftover"), "partial", { mode: 0o600 });
+
+  const listed = listProjectResources({ stateRoot, projectId: record.projectId });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.records.length, 1);
+  assert.equal(listed.records[0]?.checkoutId, record.checkoutId);
+  assert.equal(listed.invalidEntries.length, 4);
+
+  // Symlinked state root rejected on write.
+  const realTarget = join(scratch, "real-state");
+  mkdirSync(realTarget, { mode: 0o700 });
+  const linkRoot = join(scratch, "link-state");
+  symlinkSync(realTarget, linkRoot);
+  const linkWrite = writeResourceRecord({ stateRoot: linkRoot, record });
+  assert.equal(linkWrite.ok, false);
+});
