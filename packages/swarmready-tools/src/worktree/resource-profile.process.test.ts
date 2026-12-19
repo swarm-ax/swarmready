@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -1248,4 +1249,72 @@ void test("defaultRunProfileCommand closes all inherited non-CLOEXEC FDs >= 3 (i
     assert.equal(childProcess.spawnSync(flockBin, ["-n", witnessLockFile, "/bin/true"]).status, 0);
   }
   assert.equal(observed.witnessEnv, null);
+});
+
+void test("#673: readLocalCacheAnchored rejects hardlinked cache files (nlink !== 1)", async (t) => {
+  const scratch = makeScratchDir(t);
+  const stateRoot = join(scratch, "state");
+  const lockDir = join(scratch, "locks");
+  const config = makeConfig();
+  const wt = makeCheckout(scratch, "wt-hardlink");
+
+  const first = await ensureProfile({
+    config,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    isPortAvailable: () => true,
+  });
+  assert.equal(first.ok, true);
+
+  const cacheFile = join(wt.targetDir, ".worktree", "profile.json");
+  const extraLink = join(scratch, "hardlink-alias.json");
+  linkSync(cacheFile, extraLink);
+
+  const inspected = inspectProfile({ config, identity: wt.identity, stateRoot });
+  assert.equal(inspected.ok, false);
+  assert.equal(inspected.reason, "cache-symlink-escape");
+  assert.match(inspected.diagnostic, /extra links/u);
+
+  const ensured = await ensureProfile({
+    config,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    isPortAvailable: () => true,
+  });
+  assert.equal(ensured.ok, false);
+  assert.equal(ensured.reason, "cache-symlink-escape");
+});
+
+void test("#673: defaultRunProfileCommand strips SWARMREADY_WITNESS_LOCK from direct caller ctx.env", async (t) => {
+  const scratch = makeScratchDir(t);
+  const wt = makeCheckout(scratch, "wt-strip-witness");
+  const outFile = join(scratch, "witness-env-out.json");
+  const res = await defaultRunProfileCommand({
+    command: [
+      process.execPath,
+      "-e",
+      `require("node:fs").writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ witness: process.env.SWARMREADY_WITNESS_LOCK ?? null, slot: process.env.SWARMREADY_SLOT ?? null }));`,
+    ],
+    cwd: wt.targetDir,
+    timeoutMs: 5000,
+    slot: 2,
+    ports: { api: 4002 },
+    env: {
+      AGENT_EVIDENCE_ROOT_WITHIN: scratch,
+      LC_ALL: "C",
+      PATH: "/usr/bin:/bin",
+      SWARMREADY_SLOT: "2",
+      SWARMREADY_WITNESS_LOCK: "/var/lib/secret-witness.lock",
+    },
+    monotonic: () => performance.now(),
+  });
+  assert.equal(res.ok, true, res.detail);
+  const observed = JSON.parse(readFileSync(outFile, "utf8")) as {
+    witness: string | null;
+    slot: string | null;
+  };
+  assert.equal(observed.witness, null);
+  assert.equal(observed.slot, "2");
 });

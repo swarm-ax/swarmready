@@ -586,7 +586,11 @@ function checkMergeDirReady(
   excludes: readonly string[],
 ):
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: "missing" | "escape"; readonly detail: string } {
+  | {
+      readonly ok: false;
+      readonly reason: "missing" | "escape" | "exclusion";
+      readonly detail: string;
+    } {
   if (!validateSafeRelativePath(step.targetDir, false)) {
     return {
       ok: false,
@@ -631,7 +635,11 @@ function checkMergeDirReady(
     depth: number,
   ):
     | { readonly ok: true }
-    | { readonly ok: false; readonly reason: "missing" | "escape"; readonly detail: string } => {
+    | {
+        readonly ok: false;
+        readonly reason: "missing" | "escape" | "exclusion";
+        readonly detail: string;
+      } => {
     if (depth >= 64) {
       return { ok: false, reason: "missing", detail: "Merge source depth exceeded limit." };
     }
@@ -646,7 +654,15 @@ function checkMergeDirReady(
       };
     }
     for (const name of names) {
-      if (name === "." || name === ".." || name === ".git") continue;
+      if (name === "." || name === "..") continue;
+      if (name === ".git") {
+        return {
+          ok: false,
+          reason: "exclusion",
+          detail:
+            "Refusing to merge .git entry " + (srcRel === "" ? name : srcRel + "/" + name) + ".",
+        };
+      }
       const nextSrcRel = srcRel === "" ? name : srcRel + "/" + name;
       const nextDstRel = dstRel === "" ? name : dstRel + "/" + name;
       if (
@@ -1072,6 +1088,7 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
     const issues: string[] = [];
     let firstFailed: SetupStepOutcome | undefined;
     let escapeDetected = false;
+    let exclusionDetected = false;
 
     for (const step of config.steps) {
       if (step.kind === "copy") {
@@ -1119,10 +1136,11 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
         if (!mergeCheck.ok) {
           issues.push(step.id + " " + mergeCheck.detail);
           if (mergeCheck.reason === "escape") escapeDetected = true;
+          if (mergeCheck.reason === "exclusion") exclusionDetected = true;
           firstFailed ??= {
             id: step.id,
             kind: "merge",
-            status: "missing",
+            status: mergeCheck.reason === "exclusion" ? "failed" : "missing",
             path: step.targetDir,
             detail: mergeCheck.detail,
           };
@@ -1163,7 +1181,11 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
       return {
         ok: false,
         mode: "check",
-        reason: escapeDetected ? "setup-symlink-escape" : "setup-incomplete",
+        reason: escapeDetected
+          ? "setup-symlink-escape"
+          : exclusionDetected
+            ? "setup-exclusion-violation"
+            : "setup-incomplete",
         projectId: config.projectId,
         canonicalPrimary,
         canonicalTarget,

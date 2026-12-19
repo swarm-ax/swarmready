@@ -102,6 +102,22 @@ const profileCommandLauncher = [
   "process.umask(0o077);",
   'const keep = process.env.SWARMREADY_WITNESS_LOCK || "";',
   'if (process.platform === "linux") {',
+  "  let procBestLen = -1;",
+  '  let procBestType = "";',
+  '  for (const line of fs.readFileSync("/proc/self/mountinfo", "latin1").split("\\n")) {',
+  "    if (!line) continue;",
+  '    const parts = line.split(" ");',
+  '    const dash = parts.indexOf("-", 6);',
+  "    if (dash < 6 || parts.length !== dash + 4) process.exit(1);",
+  "    const mp = parts[4];",
+  '    if (mp === "/" || mp === "/proc" || mp === "/proc/self" || mp === "/proc/self/fd") {',
+  "      if (mp.length >= procBestLen) {",
+  "        procBestLen = mp.length;",
+  "        procBestType = parts[dash + 1];",
+  "      }",
+  "    }",
+  "  }",
+  '  if (procBestType !== "proc") process.exit(1);',
   '  for (const name of fs.readdirSync("/proc/self/fd")) {',
   "    const fd = Number(name);",
   "    if (!Number.isInteger(fd) || fd < 3) continue;",
@@ -615,8 +631,11 @@ function readLocalCacheAnchored(
       if (code === "ENOENT") return { status: "missing" };
       return { status: "escape", detail: "cannot inspect profile cache (" + code + ")" };
     }
-    if (listed.isSymbolicLink() || !listed.isFile()) {
-      return { status: "escape", detail: "profile cache must be a regular file (not a symlink)" };
+    if (listed.isSymbolicLink() || !listed.isFile() || listed.nlink !== 1n) {
+      return {
+        status: "escape",
+        detail: "profile cache must be a regular file without extra links (not a symlink)",
+      };
     }
     if (listed.size > BigInt(profileCacheMaxBytes)) {
       return { status: "corrupt" };
@@ -633,8 +652,16 @@ function readLocalCacheAnchored(
       return { status: "escape", detail: "cannot open profile cache (" + code + ")" };
     }
     const opened = fstatSync(fileFd, { bigint: true });
-    if (!opened.isFile() || opened.dev !== listed.dev || opened.ino !== listed.ino) {
-      return { status: "escape", detail: "profile cache changed or is not a regular file" };
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1n ||
+      opened.dev !== listed.dev ||
+      opened.ino !== listed.ino
+    ) {
+      return {
+        status: "escape",
+        detail: "profile cache changed, is hardlinked, or is not a regular file",
+      };
     }
     if (opened.size > BigInt(profileCacheMaxBytes)) {
       return { status: "corrupt" };
@@ -971,7 +998,12 @@ export async function defaultRunProfileCommand(
     return { ok: false, detail: "profile command executable not found" };
   }
 
-  const launcherProg = nodeProgram() ?? (await resolveProgram("node", inspectionPath));
+  let launcherProg;
+  try {
+    launcherProg = nodeProgram() ?? (await resolveProgram("node", inspectionPath));
+  } catch {
+    return { ok: false, detail: "profile command launcher runtime resolution failed" };
+  }
   if (launcherProg === undefined) {
     return { ok: false, detail: "profile command launcher runtime not found" };
   }
@@ -983,6 +1015,7 @@ export async function defaultRunProfileCommand(
 
   const envPairs: string[] = [];
   for (const [key, value] of Object.entries(ctx.env)) {
+    if (key === "SWARMREADY_WITNESS_LOCK") continue;
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) continue;
     if (value.includes("\0")) {
       return { ok: false, detail: "profile command environment contains NUL byte" };
@@ -1462,20 +1495,22 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
           };
         }
 
-        const otherRecords = listed.records.filter((rec) => rec.checkoutId !== existing.checkoutId);
+        const otherSlotRecords = listed.records
+          .filter((rec) => rec.checkoutId !== existing.checkoutId)
+          .map(({ slot, status }) => ({ slot, status }));
         const selection =
           options.explicitSlot !== undefined
             ? await selectExplicitSlot({
                 profile,
                 requestedSlot: options.explicitSlot,
-                existingRecords: otherRecords,
+                existingRecords: otherSlotRecords,
                 isPortAvailable: portProbe,
                 commands,
               })
             : await selectFreeSlot({
                 profile,
                 canonicalTarget: resolvedIdentity.canonicalTarget,
-                existingRecords: otherRecords,
+                existingRecords: otherSlotRecords,
                 isPortAvailable: portProbe,
                 ...(options.preferredSlotFn !== undefined
                   ? { preferredSlotFn: options.preferredSlotFn }
@@ -1571,19 +1606,20 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
       }
 
       // Case 3: First-time lazy allocation (WL-resource-lazy).
+      const existingSlotRecords = listed.records.map(({ slot, status }) => ({ slot, status }));
       const selection =
         options.explicitSlot !== undefined
           ? await selectExplicitSlot({
               profile,
               requestedSlot: options.explicitSlot,
-              existingRecords: listed.records,
+              existingRecords: existingSlotRecords,
               isPortAvailable: portProbe,
               commands,
             })
           : await selectFreeSlot({
               profile,
               canonicalTarget: resolvedIdentity.canonicalTarget,
-              existingRecords: listed.records,
+              existingRecords: existingSlotRecords,
               isPortAvailable: portProbe,
               ...(options.preferredSlotFn !== undefined
                 ? { preferredSlotFn: options.preferredSlotFn }
@@ -1682,6 +1718,16 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
   return lockResult.value;
 }
 
+/**
+ * Executes an optional project profile hook inside the target checkout with a
+ * minimal, deterministic child environment (`LC_ALL=C`, `PATH`, and the
+ * allocated `SWARMREADY_SLOT` / `SWARMREADY_PORT_*` variables).
+ *
+ * Ambient caller session variables — including `HOME`, `XDG_*`, `DOCKER_HOST`,
+ * `GIT_*`, and `SWARMREADY_WITNESS_LOCK` — are intentionally stripped so hooks
+ * do not depend on or leak caller state. Config authors whose hooks need host
+ * paths or endpoints must derive them from `cwd` or explicit command arguments.
+ */
 async function executeProfileHook(
   command: readonly [string, ...string[]],
   cwd: string,

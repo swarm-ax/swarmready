@@ -131,3 +131,35 @@ void test("environment and post-mutation reasons exit 1", () => {
   for (const reason of ["retired", "already-retired", "registration-missing", "batch-halted"])
     assert.equal(reasonExit(reason), 0, reason);
 });
+
+void test("setup and resource contract reasons and exits are listed explicitly", () => {
+  assert.ok(data.setup.reasons.includes("setup-target-tmp"));
+  assert.equal(reasonExit("setup-target-tmp"), 1);
+  assert.deepEqual(data.setup.reasons, [...data.setup.reasons].sort());
+
+  const expectedResourceReasons = [
+    "admission-timeout",
+    "cache-path-invalid",
+    "invalid-identity",
+    "profile-change-deferred",
+    "profile-command-failed",
+    "profile-incomplete",
+    "profile-not-configured",
+    "registry-invalid",
+    "resource-orphan",
+    "slot-exhausted",
+    "slot-unavailable",
+    "target-is-primary",
+  ];
+  assert.deepEqual(data.resource.reasons, expectedResourceReasons);
+  for (const reason of expectedResourceReasons) {
+    assert.equal(data.resource.exit[reason], 1, reason);
+    // retire pre-mutation admission-timeout keeps exit 0 in reasonExit().
+    assert.equal(reasonExit(reason), reason === "admission-timeout" ? 0 : 1, reason);
+  }
+  assert.deepEqual(data.resource.configError, {
+    reason: "setup-config-invalid",
+    code: "WORKTREE_CONFIG",
+    exit: 2,
+  });
+});

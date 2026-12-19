@@ -195,9 +195,6 @@ function probeBindHost(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      server.removeAllListeners("listening");
-      server.removeAllListeners("error");
-      server.on("error", () => {});
       try {
         server.close(() => resolve(outcome));
       } catch {
@@ -209,7 +206,8 @@ function probeBindHost(
     }, timeoutMs);
     timer.unref();
 
-    server.once("error", (error: NodeJS.ErrnoException) => {
+    server.on("error", (error: NodeJS.ErrnoException) => {
+      if (settled) return;
       const code = error.code;
       if (host === "::1" && (code === "EAFNOSUPPORT" || code === "EADDRNOTAVAIL")) {
         finish("unsupported");
@@ -223,7 +221,7 @@ function probeBindHost(
     });
 
     try {
-      server.listen({ host, port, exclusive: true });
+      server.listen({ host, port });
     } catch {
       finish("busy");
     }
