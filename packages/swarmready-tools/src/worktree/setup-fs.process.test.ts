@@ -1051,3 +1051,58 @@ void test("mergeDirectoryAnchored enforces exact recursion depth cap of 64 level
   assert.equal(badRes.reason, "setup-copy-failed");
   assert.match(badRes.detail, /depth/iu);
 });
+
+void test("rev668-r2: rejects merge symlink with .. after segment and leaf-dir escape on 3rd overwrite check", (t) => {
+  const { root, primary, target } = makeFixture(t);
+  const outside = join(root, "outside");
+  mkdirSync(outside, { mode: 0o700 });
+  writeFileSync(join(outside, "y"), "OUTSIDE_TARGET\n");
+
+  // B1: primary a/x/sub -> .. and a/x/l -> sub/../y with sourceDir "a/x" and targetDir "x".
+  mkdirSync(join(primary, "a", "x"), { recursive: true, mode: 0o700 });
+  symlinkSync("..", join(primary, "a", "x", "sub"));
+  symlinkSync("sub/../y", join(primary, "a", "x", "l"));
+  const resSym = mergeDirectoryAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeMergeSource(primary, "a/x"),
+    step: makeMergeStep({ sourceDir: "a/x", targetDir: "x", exclude: [] }),
+    excludes: [],
+  });
+  assert.equal(resSym.ok, false);
+  assert.equal(resSym.reason, "setup-symlink-escape");
+
+  // Follow-up: overwrite leaf-dir fd escaping ONLY on the 3rd readFdPath check before lstatSync.
+  mkdirSync(join(primary, "real"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(primary, "real", "data.txt"), "NEW_DATA\n");
+  mkdirSync(join(target, "ovsub"), { mode: 0o700 });
+  const dstReg = join(target, "ovsub", "reg.env");
+  writeFileSync(dstReg, "KEEP_ORIGINAL\n", { mode: 0o600 });
+  let ovCalls = 0;
+  const resOv = copyFileAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: {
+      stepId: "ov-3rd-check",
+      kind: "copy",
+      relPath: "ovsub/reg.env",
+      canonicalPath: join(primary, "real", "data.txt"),
+      isSymlink: false,
+    },
+    existing: "overwrite",
+    excludes: [],
+    platform: "linux",
+    readFdPath: (fd) => {
+      const real = readlinkSync("/proc/self/fd/" + String(fd));
+      if (real === join(target, "ovsub")) {
+        ovCalls++;
+        if (ovCalls === 3) return outside;
+      }
+      return real;
+    },
+  });
+  assert.equal(ovCalls, 3);
+  assert.equal(resOv.ok, false);
+  assert.equal(resOv.reason, "setup-symlink-escape");
+  assert.equal(readFileSync(dstReg, "utf8"), "KEEP_ORIGINAL\n");
+});

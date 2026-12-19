@@ -943,15 +943,23 @@ function validateMergeSymlinkForTarget(
   let cur = linkParentDstRel === "" ? normTarget : normTarget + "/" + linkParentDstRel;
   const stack: string[] = [];
   pushSegmentsReversed(stack, linkTarget);
+  let seenNonParent = false;
   while (stack.length > 0) {
     const seg = stack.pop() as string;
     if (seg === "..") {
+      if (seenNonParent) {
+        return {
+          status: "escape",
+          detail: "symlink target must not traverse .. after a path segment",
+        };
+      }
       cur = dirname(cur);
       if (cur !== normTarget && !insideRoot(cur, normTarget)) {
         return { status: "escape", detail: "symlink target escapes target checkout" };
       }
       continue;
     }
+    seenNonParent = true;
     const next = cur === "/" ? "/" + seg : cur + "/" + seg;
     if (next !== normTarget && !insideRoot(next, normTarget)) {
       return { status: "escape", detail: "symlink target escapes target checkout" };
