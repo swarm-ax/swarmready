@@ -1371,3 +1371,383 @@ void test("F4: relative command symlink escape and symlink-to-git targets are re
   assert.equal(absGitRes.ok, false);
   assert.match(absGitRes.detail ?? "", /git/iu);
 });
+
+void test("R3-1: empty or partial outstandingStepIds never returns released while plan steps remain pending", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-r3-1");
+
+  // Case 1a: empty outstandingStepIds with no prior receipts must NOT invoke hook or return released.
+  let invokedEmpty = false;
+  const emptyRes = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: false,
+    outstandingStepIds: [],
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    runCommand: () => {
+      invokedEmpty = true;
+      return Promise.resolve({ ok: true as const, stdout: "{}" });
+    },
+  });
+  assert.equal(invokedEmpty, false);
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.status, "retryable-failure");
+  assert.equal(emptyRes.retainOwnerRecord, true);
+  assert.equal(emptyRes.mutated, false);
+  assert.deepEqual(emptyRes.stepReceipts, []);
+  assert.deepEqual(emptyRes.remainingStepIds, ["stop-container", "remove-volume", "release-ports"]);
+  assert.ok(emptyRes.diagnostic.includes(sampleCommands.releaseRetry));
+
+  // Case 1b: partial outstandingStepIds=["stop-container"] with hook confirming only stop-container
+  // must retain owner record as retryable-failure with omitted steps remaining.
+  const partialHook = makeNodeHook(`
+    const fs = require("node:fs");
+    const req = JSON.parse(fs.readFileSync(0, "utf8"));
+    process.stdout.write(JSON.stringify({
+      schema: 1,
+      planSha256: req.planSha256,
+      status: "released",
+      steps: req.outstandingStepIds.map((id) => ({ id, status: "completed" })),
+      remainingStepIds: [],
+    }) + "\\n");
+  `);
+  const partialRes = await executeReleaseHook({
+    hook: partialHook,
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: false,
+    outstandingStepIds: ["stop-container"],
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    now: () => new Date("2026-12-19T12:00:00.000Z"),
+  });
+  assert.equal(partialRes.ok, false);
+  assert.equal(partialRes.status, "retryable-failure");
+  assert.equal(partialRes.retainOwnerRecord, true);
+  assert.equal(partialRes.mutated, true);
+  assert.deepEqual(
+    partialRes.stepReceipts.map((r) => [r.id, r.status]),
+    [["stop-container", "completed"]],
+  );
+  assert.deepEqual(partialRes.remainingStepIds, ["remove-volume", "release-ports"]);
+  assert.ok(partialRes.diagnostic.includes(sampleCommands.releaseRetry));
+
+  // Case 1c: plan with preserveByPolicy + partial selection omitting release-ports must NOT return ok/preserved-by-policy.
+  const policyPlan: ClosePlan = {
+    ownerTarget: fixture.targetDir,
+    steps: [
+      { id: "stop-container", ownerTarget: fixture.targetDir },
+      { id: "remove-volume", ownerTarget: fixture.targetDir, preserveByPolicy: true },
+      { id: "release-ports", ownerTarget: fixture.targetDir },
+    ],
+  };
+  const policySha = computeClosePlanSha256(policyPlan);
+  const partialPolicyRes = await executeReleaseHook({
+    hook: partialHook,
+    plan: policyPlan,
+    expectedPlanSha256: policySha,
+    identity: fixture.identity,
+    preserveVolumes: false,
+    outstandingStepIds: ["stop-container"],
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    now: () => new Date("2026-12-19T12:01:00.000Z"),
+  });
+  assert.equal(partialPolicyRes.ok, false);
+  assert.equal(partialPolicyRes.status, "retryable-failure");
+  assert.equal(partialPolicyRes.retainOwnerRecord, true);
+  assert.deepEqual(partialPolicyRes.remainingStepIds, ["release-ports"]);
+
+  // Case 1d: resuming with priorReceipts from partialRes finishes the full plan and returns released.
+  const completedRes = await executeReleaseHook({
+    hook: partialHook,
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: false,
+    priorReceipts: partialRes.stepReceipts,
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    now: () => new Date("2026-12-19T12:02:00.000Z"),
+  });
+  assert.equal(completedRes.ok, true);
+  assert.equal(completedRes.status, "released");
+  assert.equal(completedRes.retainOwnerRecord, false);
+  assert.deepEqual(completedRes.remainingStepIds, []);
+  assert.deepEqual(
+    completedRes.stepReceipts.map((r) => [r.id, r.status]),
+    [
+      ["stop-container", "completed"],
+      ["remove-volume", "completed"],
+      ["release-ports", "completed"],
+    ],
+  );
+});
+
+void test("R3-2: prior preserved-by-policy receipt cannot be overwritten or re-requested while preserveVolumes is active", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-r3-2");
+  const priorPreserved: StepReceipt[] = [
+    {
+      id: "remove-volume",
+      status: "preserved by policy",
+      updatedAt: "2026-12-19T11:00:00.000Z",
+      detail: "volume retained",
+    },
+  ];
+
+  // Case 2a: automatic selection omits remove-volume, but rogue hook returns completed for all three.
+  const observedAuto: string[][] = [];
+  const rogueCompleted = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: true,
+    priorReceipts: priorPreserved,
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    runCommand: (ctx) => {
+      observedAuto.push([...ctx.request.outstandingStepIds]);
+      return Promise.resolve({
+        ok: true as const,
+        stdout: JSON.stringify({
+          schema: 1,
+          planSha256: fixture.planSha256,
+          status: "released",
+          steps: [
+            { id: "stop-container", status: "completed" },
+            { id: "remove-volume", status: "completed" },
+            { id: "release-ports", status: "completed" },
+          ],
+          remainingStepIds: [],
+        }),
+      });
+    },
+  });
+  assert.deepEqual(observedAuto, [["stop-container", "release-ports"]]);
+  assert.equal(rogueCompleted.ok, false);
+  assert.equal(rogueCompleted.reason, "release-plan-invalid");
+  assert.equal(rogueCompleted.retainOwnerRecord, true);
+  assert.equal(rogueCompleted.mutated, false);
+  assert.deepEqual(
+    rogueCompleted.stepReceipts.map((r) => [r.id, r.status]),
+    [["remove-volume", "preserved by policy"]],
+  );
+
+  // Case 2b: rogue hook attempts to overwrite preserved receipt with blocked.
+  const rogueBlocked = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: true,
+    priorReceipts: priorPreserved,
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    runCommand: () =>
+      Promise.resolve({
+        ok: true as const,
+        stdout: JSON.stringify({
+          schema: 1,
+          planSha256: fixture.planSha256,
+          status: "retryable-failure",
+          steps: [
+            { id: "stop-container", status: "completed" },
+            { id: "remove-volume", status: "blocked" },
+          ],
+          remainingStepIds: ["release-ports"],
+        }),
+      }),
+  });
+  assert.equal(rogueBlocked.ok, false);
+  assert.equal(rogueBlocked.reason, "release-plan-invalid");
+  assert.equal(rogueBlocked.retainOwnerRecord, true);
+  assert.deepEqual(
+    rogueBlocked.stepReceipts.map((r) => [r.id, r.status]),
+    [["remove-volume", "preserved by policy"]],
+  );
+
+  // Case 2c: explicit outstandingStepIds naming remove-volume must still exclude it when preserveVolumes=true.
+  const observedExplicit: string[][] = [];
+  const explicitRes = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: true,
+    priorReceipts: priorPreserved,
+    outstandingStepIds: ["stop-container", "remove-volume", "release-ports"],
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    now: () => new Date("2026-12-19T12:00:00.000Z"),
+    runCommand: (ctx) => {
+      observedExplicit.push([...ctx.request.outstandingStepIds]);
+      return Promise.resolve({
+        ok: true as const,
+        stdout: JSON.stringify({
+          schema: 1,
+          planSha256: fixture.planSha256,
+          status: "released",
+          steps: ctx.request.outstandingStepIds.map((id) => ({ id, status: "completed" })),
+          remainingStepIds: [],
+        }),
+      });
+    },
+  });
+  assert.deepEqual(observedExplicit, [["stop-container", "release-ports"]]);
+  assert.equal(explicitRes.ok, true);
+  assert.equal(explicitRes.status, "preserved-by-policy");
+  assert.equal(explicitRes.retainOwnerRecord, true);
+  assert.equal(explicitRes.nextOwnerStatus, "preserved-by-policy");
+  assert.deepEqual(
+    explicitRes.stepReceipts.map((r) => [r.id, r.status]),
+    [
+      ["remove-volume", "preserved by policy"],
+      ["stop-container", "completed"],
+      ["release-ports", "completed"],
+    ],
+  );
+
+  // Case 2d: explicit outstandingStepIds=["remove-volume"] while other steps are still pending
+  // must neither invoke hook nor return preserved-by-policy/released.
+  let invokedPreservedOnly = false;
+  const preservedOnlyPending = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: true,
+    priorReceipts: priorPreserved,
+    outstandingStepIds: ["remove-volume"],
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    runCommand: () => {
+      invokedPreservedOnly = true;
+      return Promise.resolve({ ok: true as const, stdout: "{}" });
+    },
+  });
+  assert.equal(invokedPreservedOnly, false);
+  assert.equal(preservedOnlyPending.ok, false);
+  assert.equal(preservedOnlyPending.status, "retryable-failure");
+  assert.equal(preservedOnlyPending.retainOwnerRecord, true);
+  assert.deepEqual(preservedOnlyPending.remainingStepIds, ["stop-container", "release-ports"]);
+
+  // Case 2e: mergeStepReceipts refuses to overwrite protected preserved-by-policy receipts.
+  const protectedMerged = mergeStepReceipts(
+    priorPreserved,
+    [
+      {
+        id: "remove-volume",
+        status: "completed",
+        updatedAt: "2026-12-19T12:00:00.000Z",
+        detail: "attempted overwrite",
+      },
+    ],
+    { protectedPreservedStepIds: ["remove-volume"] },
+  );
+  assert.deepEqual(
+    protectedMerged.map((r) => [r.id, r.status, r.detail]),
+    [["remove-volume", "preserved by policy", "volume retained"]],
+  );
+});
+
+void test("R3-4: validation diagnostics never echo untrusted stdout keys or unknown step/remaining IDs", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-r3-4");
+
+  const cases: readonly {
+    readonly name: string;
+    readonly marker: string;
+    readonly buildPayload: (planSha256: string) => Record<string, unknown>;
+    readonly expectedLocation: RegExp;
+  }[] = [
+    {
+      name: "root unknown key",
+      marker: "SYNTHETIC_PRIVATE_MARKER_ROOT",
+      buildPayload: () => ({ SYNTHETIC_PRIVATE_MARKER_ROOT: 1 }),
+      expectedLocation: /unknown/iu,
+    },
+    {
+      name: "nested step unknown key",
+      marker: "SYNTHETIC_PRIVATE_MARKER_NESTED",
+      buildPayload: (planSha256) => ({
+        schema: 1,
+        planSha256,
+        status: "released",
+        steps: [
+          {
+            id: "stop-container",
+            status: "completed",
+            SYNTHETIC_PRIVATE_MARKER_NESTED: 1,
+          },
+        ],
+        remainingStepIds: [],
+      }),
+      expectedLocation: /steps\[0\]/u,
+    },
+    {
+      name: "unknown steps[].id",
+      marker: "SYNTHETIC_PRIVATE_MARKER_STEP_ID",
+      buildPayload: (planSha256) => ({
+        schema: 1,
+        planSha256,
+        status: "released",
+        steps: [{ id: "SYNTHETIC_PRIVATE_MARKER_STEP_ID", status: "completed" }],
+        remainingStepIds: [],
+      }),
+      expectedLocation: /steps\[0\]\.id/u,
+    },
+    {
+      name: "unknown remainingStepIds[]",
+      marker: "SYNTHETIC_PRIVATE_MARKER_REM_ID",
+      buildPayload: (planSha256) => ({
+        schema: 1,
+        planSha256,
+        status: "retryable-failure",
+        steps: [],
+        remainingStepIds: ["SYNTHETIC_PRIVATE_MARKER_REM_ID"],
+      }),
+      expectedLocation: /remainingStepIds\[0\]/u,
+    },
+  ];
+
+  for (const tc of cases) {
+    const payload = JSON.stringify(tc.buildPayload(fixture.planSha256));
+
+    // Direct parser check
+    const parsed = parseAndValidateReleaseHookOutput(payload, {
+      expectedPlanSha256: fixture.planSha256,
+      knownStepIds: ["stop-container", "remove-volume", "release-ports"],
+      outstandingStepIds: ["stop-container", "remove-volume", "release-ports"],
+      preserveVolumes: false,
+    });
+    assert.equal(parsed.ok, false, tc.name);
+    assert.equal(parsed.reason, "release-plan-invalid", tc.name);
+    assert.equal(parsed.detail.includes(tc.marker), false, `${tc.name}: leaked in parser detail`);
+    assert.match(parsed.detail, tc.expectedLocation, tc.name);
+
+    // Real-runner check (consumes stdin, prints payload, exits 0)
+    const realHook = makeNodeHook(
+      `const fs = require("node:fs"); fs.readFileSync(0, "utf8"); process.stdout.write(${JSON.stringify(payload)} + "\\n");`,
+    );
+    const res = await executeReleaseHook({
+      hook: realHook,
+      plan: fixture.plan,
+      expectedPlanSha256: fixture.planSha256,
+      identity: fixture.identity,
+      preserveVolumes: false,
+      ownerRecord: fixture.ownerRecord,
+      commands: sampleCommands,
+    });
+    assert.equal(res.ok, false, tc.name);
+    assert.equal(res.reason, "release-plan-invalid", tc.name);
+    assert.equal(res.retainOwnerRecord, true, tc.name);
+    assert.equal(res.diagnostic.includes(tc.marker), false, `${tc.name}: leaked in diagnostic`);
+    assert.match(res.diagnostic, tc.expectedLocation, tc.name);
+  }
+});

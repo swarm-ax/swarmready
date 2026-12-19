@@ -804,16 +804,22 @@ export function reconcileProjectResources(
   ):
     | { readonly status: "matched"; readonly group: JoinedGroup }
     | { readonly status: "none" }
-    | { readonly status: "ambiguous"; readonly detail: string } => {
+    | {
+        readonly status: "ambiguous";
+        readonly detail: string;
+        readonly affectedGroups: readonly JoinedGroup[];
+      } => {
     const idMatches = checkoutId === undefined ? [] : (groupsByCheckoutId.get(checkoutId) ?? []);
     const targetMatches =
       canonicalTarget === undefined ? [] : (groupsByTarget.get(canonicalTarget) ?? []);
+    const affectedGroups = [...new Set([...idMatches, ...targetMatches])];
 
     if (checkoutId !== undefined && canonicalTarget !== undefined) {
       if (idMatches.length > 1 || targetMatches.length > 1) {
         return {
           status: "ambiguous",
           detail: "Multiple checkout identities match provided checkoutId/canonicalTarget",
+          affectedGroups,
         };
       }
       const gId = idMatches[0];
@@ -823,6 +829,7 @@ export function reconcileProjectResources(
           return {
             status: "ambiguous",
             detail: "checkoutId and canonicalTarget point to different checkout identities",
+            affectedGroups,
           };
         }
         return { status: "matched", group: gId };
@@ -832,6 +839,7 @@ export function reconcileProjectResources(
           return {
             status: "ambiguous",
             detail: "canonicalTarget disagrees with checkoutId group target",
+            affectedGroups,
           };
         }
         return { status: "matched", group: gId };
@@ -841,6 +849,7 @@ export function reconcileProjectResources(
           return {
             status: "ambiguous",
             detail: "checkoutId disagrees with canonicalTarget group checkoutId",
+            affectedGroups,
           };
         }
         return { status: "matched", group: gTarget };
@@ -854,6 +863,7 @@ export function reconcileProjectResources(
         return {
           status: "ambiguous",
           detail: "Multiple checkout identities share checkoutId " + checkoutId,
+          affectedGroups,
         };
       }
       return { status: "none" };
@@ -867,6 +877,7 @@ export function reconcileProjectResources(
         return {
           status: "ambiguous",
           detail: "Multiple checkout identities share canonicalTarget " + canonicalTarget,
+          affectedGroups,
         };
       }
       return { status: "none" };
@@ -875,6 +886,7 @@ export function reconcileProjectResources(
     return {
       status: "ambiguous",
       detail: "Resource has neither checkoutId nor canonicalTarget",
+      affectedGroups,
     };
   };
 
@@ -882,7 +894,12 @@ export function reconcileProjectResources(
   for (const item of validContainers) {
     const match = matchExistingGroup(item.checkoutId, item.canonicalTarget);
     if (match.status === "ambiguous") {
-      createUnknownGroup("Container " + item.container.id + ": " + match.detail, {
+      const detail = "Container " + item.container.id + ": " + match.detail;
+      for (const affected of match.affectedGroups) {
+        affected.ambiguous = true;
+        affected.ambiguityDetails.push(detail);
+      }
+      createUnknownGroup(detail, {
         ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
         ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
         container: item.container,
@@ -907,14 +924,16 @@ export function reconcileProjectResources(
   for (const item of validEvidence) {
     const match = matchExistingGroup(item.checkoutId, item.canonicalTarget);
     if (match.status === "ambiguous") {
-      createUnknownGroup(
-        "Evidence reference " + sanitizeDiagnostic(item.ev.path) + ": " + match.detail,
-        {
-          ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
-          ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
-          evidenceRef: item.ev,
-        },
-      );
+      const detail = "Evidence reference " + sanitizeDiagnostic(item.ev.path) + ": " + match.detail;
+      for (const affected of match.affectedGroups) {
+        affected.ambiguous = true;
+        affected.ambiguityDetails.push(detail);
+      }
+      createUnknownGroup(detail, {
+        ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
+        ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
+        evidenceRef: item.ev,
+      });
       continue;
     }
     if (match.status === "matched") {
@@ -1026,15 +1045,16 @@ export function reconcileProjectResources(
 
     // Safely compute missingAtMs and age from injectable nowMs (never wall clock).
     let missingAtMs: number | undefined;
-    let missingAtInvalid = false;
+    let missingAtUnknownOrInvalid = false;
     for (const reg of group.registrations) {
-      if (reg.missingAtMs === undefined) continue;
       if (
+        reg.missingAtMs === undefined ||
         typeof reg.missingAtMs !== "number" ||
         !Number.isFinite(reg.missingAtMs) ||
         reg.missingAtMs < 0
       ) {
-        missingAtInvalid = true;
+        missingAtUnknownOrInvalid = true;
+        missingAtMs = undefined;
         break;
       }
       if (missingAtMs === undefined || reg.missingAtMs > missingAtMs) {
@@ -1046,7 +1066,7 @@ export function reconcileProjectResources(
     let graceRemainingMs: number | undefined;
     let pastGrace = false;
     if (prunable || (registrationPresent && !checkoutDirExists)) {
-      if (missingAtInvalid || missingAtMs === undefined) {
+      if (missingAtUnknownOrInvalid || missingAtMs === undefined) {
         // Unknown or invalid missingAtMs fails closed inside grace window even when graceSeconds === 0.
         missingAgeMs = undefined;
         graceRemainingMs = graceMs;

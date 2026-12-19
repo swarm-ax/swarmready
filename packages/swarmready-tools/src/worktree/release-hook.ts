@@ -559,13 +559,23 @@ function normalizeReceipt(receipt: StepReceipt): StepReceipt {
   });
 }
 
-// Idempotent per-step receipt merge where "completed" can never silently regress.
+export interface MergeStepReceiptsOptions {
+  readonly protectedPreservedStepIds?: readonly string[] | ReadonlySet<string>;
+}
+
+// Idempotent per-step receipt merge where "completed" can never silently regress,
+// and protected "preserved by policy" receipts cannot be overwritten.
 export function mergeStepReceipts(
   prior: readonly StepReceipt[],
   next: readonly StepReceipt[],
+  options?: MergeStepReceiptsOptions,
 ): readonly StepReceipt[] {
   const order: string[] = [];
   const byId = new Map<string, StepReceipt>();
+  const protectedPreserved =
+    options?.protectedPreservedStepIds === undefined
+      ? new Set<string>()
+      : toStringSet(options.protectedPreservedStepIds);
 
   const apply = (incoming: StepReceipt): void => {
     const clean = normalizeReceipt(incoming);
@@ -580,12 +590,13 @@ export function mergeStepReceipts(
     if (existing.status === "completed") {
       return;
     }
-    if (
-      existing.status === "preserved by policy" &&
-      clean.status === "preserved by policy" &&
-      existing.detail === clean.detail
-    ) {
-      return;
+    if (existing.status === "preserved by policy") {
+      if (protectedPreserved.has(clean.id) && clean.status !== "preserved by policy") {
+        return;
+      }
+      if (clean.status === "preserved by policy" && existing.detail === clean.detail) {
+        return;
+      }
     }
     byId.set(clean.id, clean);
   };
@@ -675,7 +686,7 @@ export function parseAndValidateReleaseHookOutput(
       return {
         ok: false,
         reason: "release-plan-invalid",
-        detail: sanitizeDiagnostic("Release hook output contains unknown key " + key),
+        detail: "Release hook output contains an unknown root property",
       };
     }
   }
@@ -771,7 +782,7 @@ export function parseAndValidateReleaseHookOutput(
         return {
           ok: false,
           reason: "release-plan-invalid",
-          detail: sanitizeDiagnostic(where + " contains unknown key " + key),
+          detail: where + " contains an unknown property",
         };
       }
     }
@@ -787,7 +798,7 @@ export function parseAndValidateReleaseHookOutput(
       return {
         ok: false,
         reason: "release-plan-invalid",
-        detail: sanitizeDiagnostic("Release hook output references unknown step id " + id),
+        detail: where + ".id references an unknown step",
       };
     }
     if (seenStepIds.has(id)) {
@@ -845,12 +856,19 @@ export function parseAndValidateReleaseHookOutput(
         detail: "remainingStepIds[" + String(i) + "] must be a non-empty safe string",
       };
     }
+    if (!knownSet.has(id)) {
+      return {
+        ok: false,
+        reason: "release-plan-invalid",
+        detail: "remainingStepIds[" + String(i) + "] references an unknown step",
+      };
+    }
     if (!outstandingSet.has(id)) {
       return {
         ok: false,
         reason: "release-plan-invalid",
         detail: sanitizeDiagnostic(
-          "Release hook output remainingStepIds references non-outstanding step id " + id,
+          "remainingStepIds[" + String(i) + "] references non-outstanding step " + id,
         ),
       };
     }
@@ -1533,23 +1551,78 @@ export async function executeReleaseHook(
     }
   }
 
-  // 4. Determine outstanding steps (never re-run steps already "completed" or
-  // explicitly marked preserveByPolicy on the close-plan).
+  const buildRetryableFailure = (
+    planSha256: string,
+    remaining: readonly string[],
+    stepReceipts: readonly StepReceipt[],
+    mutated: boolean,
+  ): ExecuteReleaseHookResult => {
+    let remainingSummary =
+      remaining.length > maxDisplayedRemainingSteps
+        ? remaining.slice(0, maxDisplayedRemainingSteps).join(", ") +
+          " (+" +
+          String(remaining.length - maxDisplayedRemainingSteps) +
+          " more)"
+        : remaining.join(", ");
+    if (remainingSummary.length > releaseHookMaxDetailLength) {
+      remainingSummary = remainingSummary.slice(0, releaseHookMaxDetailLength - 3) + "...";
+    }
+    return {
+      ok: false,
+      status: "retryable-failure",
+      reason: "release-failed",
+      planSha256,
+      retainOwnerRecord: true,
+      stepReceipts,
+      remainingStepIds: Object.freeze([...remaining]),
+      mutated,
+      retryCommand,
+      diagnostic: sanitizeDiagnostic(
+        "Release hook did not complete " +
+          String(remaining.length) +
+          " step(s) (" +
+          remainingSummary +
+          "); retry with: " +
+          retryCommand,
+      ),
+    };
+  };
+
+  // 4. Determine protected preserved steps and the full required outstanding set
+  // from the close-plan, prior receipts, and preservation policy before applying
+  // any caller selection.
   const priorById = new Map<string, StepReceipt>();
   for (const receipt of priorReceipts) {
     priorById.set(receipt.id, receipt);
   }
 
+  const protectedPreservedStepIds = new Set<string>(policyPreservedStepIds);
+  if (options.preserveVolumes) {
+    for (const id of knownStepIds) {
+      if (priorById.get(id)?.status === "preserved by policy") {
+        protectedPreservedStepIds.add(id);
+      }
+    }
+  }
+
+  const requiredOutstanding: string[] = [];
+  for (const id of knownStepIds) {
+    if (protectedPreservedStepIds.has(id)) continue;
+    if (priorById.get(id)?.status === "completed") continue;
+    requiredOutstanding.push(id);
+  }
+
   const outstanding: string[] = [];
   if (options.outstandingStepIds !== undefined) {
     const seenRequested = new Set<string>();
-    for (const id of options.outstandingStepIds) {
-      if (!knownSet.has(id)) {
+    for (let i = 0; i < options.outstandingStepIds.length; i++) {
+      const id = options.outstandingStepIds[i];
+      if (typeof id !== "string" || !knownSet.has(id)) {
         return failError(
           "release-plan-invalid",
-          "Requested outstanding step id " + id + " is not in close-plan",
+          "Requested outstandingStepIds[" + String(i) + "] is not in close-plan",
           actualPlanSha256,
-          [],
+          requiredOutstanding,
         );
       }
       if (seenRequested.has(id)) {
@@ -1557,30 +1630,28 @@ export async function executeReleaseHook(
           "release-plan-invalid",
           "Requested outstandingStepIds duplicates step id " + id,
           actualPlanSha256,
-          [],
+          requiredOutstanding,
         );
       }
       seenRequested.add(id);
-      if (policyPreservedStepIds.has(id)) continue;
+      if (protectedPreservedStepIds.has(id)) continue;
       if (priorById.get(id)?.status === "completed") continue;
       outstanding.push(id);
     }
   } else {
-    for (const id of knownStepIds) {
-      if (policyPreservedStepIds.has(id)) continue;
-      const priorStatus = priorById.get(id)?.status;
-      if (priorStatus === "completed") continue;
-      if (options.preserveVolumes && priorStatus === "preserved by policy") continue;
-      outstanding.push(id);
-    }
+    outstanding.push(...requiredOutstanding);
   }
 
-  // All steps already satisfied by prior receipts or policy preservation: do not re-invoke hook.
+  // No selected steps to execute: never return "released" or "preserved-by-policy"
+  // while any required close-plan step remains pending.
   if (outstanding.length === 0) {
+    if (requiredOutstanding.length > 0) {
+      return buildRetryableFailure(actualPlanSha256, requiredOutstanding, priorReceipts, false);
+    }
     const anyPriorPreserved = knownStepIds.some(
       (id) => priorById.get(id)?.status === "preserved by policy",
     );
-    if (policyPreservedStepIds.size > 0 || anyPriorPreserved) {
+    if (protectedPreservedStepIds.size > 0 || anyPriorPreserved) {
       const timestamp = now().toISOString();
       const policyReceipts: StepReceipt[] = [];
       for (const id of knownStepIds) {
@@ -1593,7 +1664,9 @@ export async function executeReleaseHook(
           });
         }
       }
-      const finalReceipts = mergeStepReceipts(priorReceipts, policyReceipts);
+      const finalReceipts = mergeStepReceipts(priorReceipts, policyReceipts, {
+        protectedPreservedStepIds,
+      });
       return {
         ok: true,
         status: "preserved-by-policy",
@@ -1604,6 +1677,10 @@ export async function executeReleaseHook(
         remainingStepIds: [],
         mutated: false,
       };
+    }
+    const uncompleted = knownStepIds.filter((id) => priorById.get(id)?.status !== "completed");
+    if (uncompleted.length > 0) {
+      return buildRetryableFailure(actualPlanSha256, uncompleted, priorReceipts, false);
     }
     return {
       ok: true,
@@ -1622,7 +1699,7 @@ export async function executeReleaseHook(
       "release-plan-invalid",
       "Release hook cwd must be a valid absolute path",
       actualPlanSha256,
-      outstanding,
+      requiredOutstanding,
     );
   }
 
@@ -1661,7 +1738,7 @@ export async function executeReleaseHook(
       "release-failed",
       "Release hook runner threw an unexpected error",
       actualPlanSha256,
-      outstanding,
+      requiredOutstanding,
     );
   }
 
@@ -1672,7 +1749,7 @@ export async function executeReleaseHook(
         : cmdResult.detail !== undefined && cmdResult.detail !== ""
           ? cmdResult.detail
           : "Release hook failed";
-    return failError("release-failed", safeMsg, actualPlanSha256, outstanding);
+    return failError("release-failed", safeMsg, actualPlanSha256, requiredOutstanding);
   }
 
   // 6. Strictly validate hook JSON output bound to planSha256 and step IDs.
@@ -1681,20 +1758,34 @@ export async function executeReleaseHook(
     knownStepIds,
     outstandingStepIds: outstanding,
     preserveVolumes: options.preserveVolumes,
-    preservedStepIds: policyPreservedStepIds,
+    preservedStepIds: protectedPreservedStepIds,
   });
   if (!validated.ok) {
-    return failError("release-plan-invalid", validated.detail, actualPlanSha256, outstanding);
+    return failError(
+      "release-plan-invalid",
+      validated.detail,
+      actualPlanSha256,
+      requiredOutstanding,
+    );
   }
 
-  // Reject any attempt by hook output to regress an already-completed step.
+  // Reject any attempt by hook output to regress an already-completed step
+  // or overwrite a protected preserved-by-policy step.
   for (const step of validated.output.steps) {
     if (priorById.get(step.id)?.status === "completed" && step.status !== "completed") {
       return failError(
         "release-plan-invalid",
         "Release hook output attempted to regress completed step " + step.id,
         actualPlanSha256,
-        outstanding,
+        requiredOutstanding,
+      );
+    }
+    if (protectedPreservedStepIds.has(step.id) && step.status !== "preserved by policy") {
+      return failError(
+        "release-plan-invalid",
+        "Release hook output cannot mark policy-preserved step " + step.id + " as " + step.status,
+        actualPlanSha256,
+        requiredOutstanding,
       );
     }
   }
@@ -1723,7 +1814,9 @@ export async function executeReleaseHook(
       });
     }
   }
-  const mergedReceipts = mergeStepReceipts(priorReceipts, incomingReceipts);
+  const mergedReceipts = mergeStepReceipts(priorReceipts, incomingReceipts, {
+    protectedPreservedStepIds,
+  });
   const mergedById = new Map<string, StepReceipt>();
   for (const receipt of mergedReceipts) {
     mergedById.set(receipt.id, receipt);
@@ -1736,48 +1829,35 @@ export async function executeReleaseHook(
     }
   }
 
-  if (validated.output.status === "retryable-failure") {
+  const unfinishedStepIds: string[] = [];
+  for (const id of knownStepIds) {
+    const st = mergedById.get(id)?.status;
+    if (st === "completed") continue;
+    if (
+      st === "preserved by policy" &&
+      (protectedPreservedStepIds.has(id) || incomingById.get(id)?.status === "preserved by policy")
+    ) {
+      continue;
+    }
+    unfinishedStepIds.push(id);
+  }
+
+  if (validated.output.status === "retryable-failure" || unfinishedStepIds.length > 0) {
     const remainingSet = new Set<string>(validated.output.remainingStepIds);
-    for (const id of outstanding) {
-      const st = mergedById.get(id)?.status;
-      if (st !== "completed" && st !== "preserved by policy") {
-        remainingSet.add(id);
-      }
+    for (const id of unfinishedStepIds) {
+      remainingSet.add(id);
     }
-    const orderedRemaining = outstanding.filter((id) => remainingSet.has(id));
-    let remainingSummary =
-      orderedRemaining.length > maxDisplayedRemainingSteps
-        ? orderedRemaining.slice(0, maxDisplayedRemainingSteps).join(", ") +
-          " (+" +
-          String(orderedRemaining.length - maxDisplayedRemainingSteps) +
-          " more)"
-        : orderedRemaining.join(", ");
-    if (remainingSummary.length > releaseHookMaxDetailLength) {
-      remainingSummary = remainingSummary.slice(0, releaseHookMaxDetailLength - 3) + "...";
-    }
-    return {
-      ok: false,
-      status: "retryable-failure",
-      reason: "release-failed",
-      planSha256: actualPlanSha256,
-      retainOwnerRecord: true,
-      stepReceipts: mergedReceipts,
-      remainingStepIds: Object.freeze(orderedRemaining),
-      mutated: newlyCompletedCount > 0,
-      retryCommand,
-      diagnostic: sanitizeDiagnostic(
-        "Release hook did not complete " +
-          String(orderedRemaining.length) +
-          " step(s) (" +
-          remainingSummary +
-          "); retry with: " +
-          retryCommand,
-      ),
-    };
+    const orderedRemaining = knownStepIds.filter((id) => remainingSet.has(id));
+    return buildRetryableFailure(
+      actualPlanSha256,
+      orderedRemaining,
+      mergedReceipts,
+      newlyCompletedCount > 0,
+    );
   }
 
   const anyPreserved =
-    policyPreservedStepIds.size > 0 ||
+    protectedPreservedStepIds.size > 0 ||
     validated.output.status === "preserved-by-policy" ||
     knownStepIds.some((id) => mergedById.get(id)?.status === "preserved by policy");
   if (anyPreserved) {
@@ -1791,6 +1871,16 @@ export async function executeReleaseHook(
       remainingStepIds: [],
       mutated: newlyCompletedCount > 0,
     };
+  }
+
+  const uncompleted = knownStepIds.filter((id) => mergedById.get(id)?.status !== "completed");
+  if (uncompleted.length > 0) {
+    return buildRetryableFailure(
+      actualPlanSha256,
+      uncompleted,
+      mergedReceipts,
+      newlyCompletedCount > 0,
+    );
   }
 
   return {

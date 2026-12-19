@@ -351,9 +351,17 @@ void test("identity join handles unambiguous matches, ambiguous conflicts, dupli
     canonicalTarget: joinTarget,
     checkoutId: computeCheckoutId(joinTarget, repoA),
   });
+  const evConflictTarget = join(scratch, "worktrees", "wt-ev-conflict");
+  const evConflictRec = makeRecord(scratch, "wt-ev-conflict", {
+    repoCommon: repoA,
+    canonicalTarget: evConflictTarget,
+    checkoutId: computeCheckoutId(evConflictTarget, repoA),
+    slot: 2,
+  });
 
-  // Persist one valid record AND one corrupt file in real stateRoot to test listProjectResources join.
+  // Persist valid records AND one corrupt file in real stateRoot to test listProjectResources join.
   assert.equal(writeResourceRecord({ stateRoot, record: joinRec }).ok, true);
+  assert.equal(writeResourceRecord({ stateRoot, record: evConflictRec }).ok, true);
   const projDir = projectResourceDir("demo-app", { stateRoot });
   const corruptFilename = "e".repeat(64) + ".json";
   writeFileSync(join(projDir, corruptFilename), "{corrupt-json", { mode: 0o600 });
@@ -366,6 +374,7 @@ void test("identity join handles unambiguous matches, ambiguous conflicts, dupli
 
   const registrations: GitRegistrationEntry[] = [
     { path: joinTarget, prunable: false },
+    { path: evConflictTarget, prunable: false },
     { path: dupTarget, repoCommon: repoA, prunable: false },
     { path: dupTarget, repoCommon: repoB, prunable: false },
     { path: errTarget, repoCommon: repoA, prunable: false },
@@ -397,9 +406,10 @@ void test("identity join handles unambiguous matches, ambiguous conflicts, dupli
   ];
 
   const evidenceRefs: EvidenceRefEntry[] = [
-    // Ambiguous: checkoutId belongs to joinRec, but canonicalTarget points elsewhere
+    // Ambiguous: checkoutId belongs to evConflictRec, but canonicalTarget points elsewhere;
+    // both the evidence row and evConflictTarget must become ownership-unknown.
     {
-      checkoutId: joinRec.checkoutId,
+      checkoutId: evConflictRec.checkoutId,
       canonicalTarget: join(scratch, "worktrees", "wt-different"),
       path: join(scratch, "evidence", "conflict.json"),
     },
@@ -419,7 +429,7 @@ void test("identity join handles unambiguous matches, ambiguous conflicts, dupli
     graceSeconds: 3600,
     pathExists: (p) => {
       if (p === errTarget) throw new Error("EACCES");
-      return p === joinTarget || p === dupTarget;
+      return p === joinTarget || p === evConflictTarget || p === dupTarget;
     },
     commands,
   });
@@ -436,6 +446,12 @@ void test("identity join handles unambiguous matches, ambiguous conflicts, dupli
   assert.ok(joined !== undefined);
   assert.equal(joined.checkoutId, joinRec.checkoutId);
   assert.equal(joined.recordCount, 1);
+
+  // evConflictTarget was hit by conflicting evidence and must NOT stay healthy.
+  assert.equal(
+    result.entries.find((e) => e.canonicalTarget === evConflictTarget)?.classification,
+    "ownership-unknown",
+  );
 
   // Unrelated other-proj container must NOT appear anywhere.
   assert.equal(
@@ -825,4 +841,217 @@ void test("F5 + F6: foreign-project collision blocks prunable-eligible-review, s
   });
   assert.equal(zeroRes.ok, true);
   assert.equal(zeroRes.entries[0]?.classification, "prunable-within-grace");
+});
+
+void test("R3-3: conflicting container or evidence checkoutId/canonicalTarget marks all affected groups ownership-unknown", (t) => {
+  const scratch = makeScratchDir(t);
+  const repoCommon = join(scratch, "repo", ".git");
+  const prunableTarget = join(scratch, "worktrees", "wt-r3-prunable");
+  const prunableId = computeCheckoutId(prunableTarget, repoCommon);
+
+  // Exact rev675-r3 repro: prunable registration past grace + same-project running container
+  // declaring matching checkoutId and conflicting canonicalTarget="/different".
+  const containerPrunable = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [
+      {
+        path: prunableTarget,
+        repoCommon,
+        prunable: true,
+        missingAtMs: 0,
+      },
+    ],
+    records: [],
+    containers: [
+      {
+        id: "ctr-conflict-running",
+        projectId: "demo-app",
+        checkoutId: prunableId,
+        canonicalTarget: "/different",
+        running: true,
+      },
+    ],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(containerPrunable.ok, true);
+  assert.equal(containerPrunable.mutated, false);
+  assert.equal(containerPrunable.counts.prunableEligibleReview, 0);
+  assert.equal(containerPrunable.counts.healthy, 0);
+  assert.equal(containerPrunable.counts.ownershipUnknown, 2);
+  const regEntry = containerPrunable.entries.find((e) => e.canonicalTarget === prunableTarget);
+  const ctrEntry = containerPrunable.entries.find((e) =>
+    e.containerIds.includes("ctr-conflict-running"),
+  );
+  assert.ok(regEntry !== undefined);
+  assert.ok(ctrEntry !== undefined);
+  assert.equal(regEntry.classification, "ownership-unknown");
+  assert.equal(regEntry.reason, "resource-ownership-unknown");
+  assert.equal(ctrEntry.classification, "ownership-unknown");
+  assert.equal(ctrEntry.reason, "resource-ownership-unknown");
+
+  // Same conflict against a healthy registration must NOT leave registration healthy.
+  const containerHealthy = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: prunableTarget, repoCommon, prunable: false }],
+    records: [],
+    containers: [
+      {
+        id: "ctr-conflict-healthy",
+        projectId: "demo-app",
+        checkoutId: prunableId,
+        canonicalTarget: "/different",
+        running: true,
+      },
+    ],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => true,
+    commands,
+  });
+  assert.equal(containerHealthy.ok, true);
+  assert.equal(containerHealthy.counts.healthy, 0);
+  assert.equal(containerHealthy.counts.ownershipUnknown, 2);
+
+  // Conflicting evidence reference against prunable registration past grace must NOT leave it prunable-eligible-review.
+  const evidencePrunable = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: prunableTarget, repoCommon, prunable: true, missingAtMs: 0 }],
+    records: [],
+    containers: [],
+    evidenceRefs: [
+      {
+        checkoutId: prunableId,
+        canonicalTarget: "/different",
+        path: join(scratch, "evidence", "conflict-ev.json"),
+      },
+    ],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(evidencePrunable.ok, true);
+  assert.equal(evidencePrunable.counts.prunableEligibleReview, 0);
+  assert.equal(evidencePrunable.counts.ownershipUnknown, 2);
+
+  // Conflict spanning TWO distinct registrations (checkoutId of A + canonicalTarget of B) marks BOTH ambiguous.
+  const targetA = join(scratch, "worktrees", "wt-group-a");
+  const targetB = join(scratch, "worktrees", "wt-group-b");
+  const idA = computeCheckoutId(targetA, repoCommon);
+  const twoGroup = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [
+      { path: targetA, repoCommon, prunable: true, missingAtMs: 0 },
+      { path: targetB, repoCommon, prunable: false },
+    ],
+    records: [],
+    containers: [
+      {
+        id: "ctr-cross-group",
+        projectId: "demo-app",
+        checkoutId: idA,
+        canonicalTarget: targetB,
+        running: true,
+      },
+    ],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: (p) => p === targetB,
+    commands,
+  });
+  assert.equal(twoGroup.ok, true);
+  assert.equal(twoGroup.counts.healthy, 0);
+  assert.equal(twoGroup.counts.prunableEligibleReview, 0);
+  assert.equal(
+    twoGroup.entries.find((e) => e.canonicalTarget === targetA && e.registrationPresent)
+      ?.classification,
+    "ownership-unknown",
+  );
+  assert.equal(
+    twoGroup.entries.find((e) => e.canonicalTarget === targetB && e.registrationPresent)
+      ?.classification,
+    "ownership-unknown",
+  );
+  assert.equal(
+    twoGroup.entries.some(
+      (e) => e.containerIds.includes("ctr-cross-group") && e.classification === "ownership-unknown",
+    ),
+    true,
+  );
+});
+
+void test("R3-5: duplicate registrations preserve unknown missingAtMs conservatively in both orders", (t) => {
+  const scratch = makeScratchDir(t);
+  const repoCommon = join(scratch, "repo", ".git");
+  const target = join(scratch, "worktrees", "wt-r3-dup-missing");
+  const withTimestamp: GitRegistrationEntry = {
+    path: target,
+    repoCommon,
+    prunable: true,
+    missingAtMs: 0,
+  };
+  const withoutTimestamp: GitRegistrationEntry = {
+    path: target,
+    repoCommon,
+    prunable: true,
+  };
+
+  const fwd = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [withTimestamp, withoutTimestamp],
+    records: [],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands,
+  });
+  const rev = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [withoutTimestamp, withTimestamp],
+    records: [],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands,
+  });
+
+  assert.equal(fwd.ok, true);
+  assert.equal(rev.ok, true);
+  assert.equal(fwd.mutated, false);
+  assert.equal(fwd.counts.prunableEligibleReview, 0);
+  assert.equal(fwd.counts.prunableWithinGrace, 1);
+  const entry = fwd.entries[0];
+  assert.ok(entry !== undefined);
+  assert.equal(entry.classification, "prunable-within-grace");
+  assert.equal(entry.duplicateRegistrations, true);
+  assert.equal(entry.missingAtMs, undefined);
+  assert.equal(entry.missingAgeMs, undefined);
+  assert.equal(entry.graceRemainingMs, 1000);
+  assert.equal(JSON.stringify(fwd), JSON.stringify(rev));
+
+  // Also stays in prunable-within-grace when graceSeconds === 0.
+  const zeroGrace = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [withTimestamp, withoutTimestamp],
+    records: [],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 0,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(zeroGrace.ok, true);
+  assert.equal(zeroGrace.counts.prunableEligibleReview, 0);
+  assert.equal(zeroGrace.counts.prunableWithinGrace, 1);
 });
