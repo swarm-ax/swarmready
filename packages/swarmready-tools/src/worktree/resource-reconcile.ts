@@ -1,0 +1,1357 @@
+import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
+
+import {
+  computeCheckoutId,
+  isValidAbsolutePath,
+  isValidCheckoutId,
+  isValidProjectId,
+  normalizeAbsolutePath,
+  validateResourceOwnerRecord,
+  type InvalidRegistryEntry,
+  type ResourceOwnerRecord,
+  type ResourceRecordStatus,
+} from "./resource-registry.ts";
+import { sanitizeDiagnostic, type SetupCommands } from "./setup-config.ts";
+
+export const defaultReconciliationGraceSeconds = 86_400;
+
+const controlChars = /[\p{Cc}]/u;
+
+export interface GitRegistrationEntry {
+  readonly path: string;
+  readonly adminDir?: string;
+  readonly repoCommon?: string;
+  readonly prunable: boolean;
+  readonly prunableReason?: string;
+  readonly missingAtMs?: number;
+}
+
+export interface ContainerEntry {
+  readonly id: string;
+  readonly name?: string;
+  readonly projectId?: string;
+  readonly canonicalTarget?: string;
+  readonly checkoutId?: string;
+  readonly running: boolean;
+  readonly labels?: Readonly<Record<string, string>>;
+}
+
+export interface EvidenceRefEntry {
+  readonly checkoutId?: string;
+  readonly canonicalTarget?: string;
+  readonly path: string;
+  readonly digestVerified?: boolean;
+}
+
+export type ReconcileClassification =
+  | "healthy"
+  | "prunable-within-grace"
+  | "prunable-eligible-review"
+  | "orphan-live-resources"
+  | "ownership-unknown";
+
+export type ReconcileReason =
+  | "prunable-registration"
+  | "resource-orphan"
+  | "resource-ownership-unknown";
+
+export interface ReconciledResourceEntry {
+  readonly key: string;
+  readonly classification: ReconcileClassification;
+  readonly reason?: ReconcileReason;
+  readonly projectId: string;
+  readonly checkoutId?: string;
+  readonly canonicalTarget?: string;
+  readonly repoCommon?: string;
+  readonly adminDir?: string;
+  readonly checkoutDirExists: boolean;
+  readonly registrationPresent: boolean;
+  readonly prunable: boolean;
+  readonly prunableReason?: string;
+  readonly duplicateRegistrations: boolean;
+  readonly missingAtMs?: number;
+  readonly missingAgeMs?: number;
+  readonly graceRemainingMs?: number;
+  readonly recordCount: number;
+  readonly recordCheckoutIds: readonly string[];
+  readonly recordStatuses: readonly ResourceRecordStatus[];
+  readonly containerCount: number;
+  readonly runningContainerCount: number;
+  readonly stoppedContainerCount: number;
+  readonly containerIds: readonly string[];
+  readonly runningContainerIds: readonly string[];
+  readonly stoppedContainerIds: readonly string[];
+  readonly evidenceCount: number;
+  readonly evidencePaths: readonly string[];
+  readonly inspectCommand: string;
+  readonly diagnostic: string;
+}
+
+export interface ReconcileCounts {
+  readonly total: number;
+  readonly healthy: number;
+  readonly prunableWithinGrace: number;
+  readonly prunableEligibleReview: number;
+  readonly orphanLiveResources: number;
+  readonly ownershipUnknown: number;
+  readonly invalidRecords: number;
+}
+
+export interface ReconcileProjectResourcesOptions {
+  readonly projectId: string;
+  readonly registrations: readonly GitRegistrationEntry[];
+  readonly records: readonly ResourceOwnerRecord[];
+  readonly invalidRecords?: readonly InvalidRegistryEntry[];
+  readonly containers: readonly ContainerEntry[];
+  readonly evidenceRefs: readonly EvidenceRefEntry[];
+  readonly nowMs: number;
+  readonly graceSeconds?: number;
+  readonly pathExists?: (path: string) => boolean;
+  readonly commands: Pick<SetupCommands, "inspectResource">;
+}
+
+export type ReconcileProjectResourcesResult =
+  | {
+      readonly ok: true;
+      readonly projectId: string;
+      readonly nowMs: number;
+      readonly graceSeconds: number;
+      readonly mutated: false;
+      readonly entries: readonly ReconciledResourceEntry[];
+      readonly invalidRecords: readonly InvalidRegistryEntry[];
+      readonly counts: ReconcileCounts;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "reconcile-config-invalid";
+      readonly mutated: false;
+      readonly inspectCommand: string;
+      readonly diagnostic: string;
+    };
+
+interface JoinedGroup {
+  readonly key: string;
+  checkoutId?: string;
+  canonicalTarget?: string;
+  repoCommon?: string;
+  adminDir?: string;
+  registrations: GitRegistrationEntry[];
+  records: ResourceOwnerRecord[];
+  containers: ContainerEntry[];
+  evidenceRefs: EvidenceRefEntry[];
+  ambiguous: boolean;
+  ambiguityDetails: string[];
+  foreignCollisionDetails: string[];
+  duplicateRegistrations: boolean;
+}
+
+interface NormalizedRegistration {
+  readonly raw: GitRegistrationEntry;
+  readonly canonicalTarget: string;
+  readonly repoCommon?: string;
+  readonly adminDir?: string;
+  readonly checkoutId?: string;
+}
+
+interface NormalizedContainer {
+  readonly container: ContainerEntry;
+  readonly checkoutId?: string;
+  readonly canonicalTarget?: string;
+}
+
+interface NormalizedEvidenceRef {
+  readonly ev: EvidenceRefEntry;
+  readonly checkoutId?: string;
+  readonly canonicalTarget?: string;
+}
+
+interface RejectedOwnershipRef {
+  readonly checkoutId?: string;
+  readonly canonicalTarget?: string;
+  readonly detail: string;
+}
+
+function stableDigest(payload: string): string {
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}
+
+function safeJsonFragment(value: unknown): string {
+  try {
+    const raw: unknown = JSON.stringify(value);
+    return typeof raw === "string" ? raw : "undefined";
+  } catch {
+    return String(value);
+  }
+}
+
+function buildUnknownContentHash(
+  detail: string,
+  init?: {
+    readonly checkoutId?: string;
+    readonly canonicalTarget?: string;
+    readonly repoCommon?: string;
+    readonly adminDir?: string;
+    readonly registration?: GitRegistrationEntry;
+    readonly record?: ResourceOwnerRecord;
+    readonly container?: ContainerEntry;
+    readonly evidenceRef?: EvidenceRefEntry;
+  },
+): string {
+  const reg = init?.registration;
+  const rec = init?.record;
+  const ctr = init?.container;
+  const ev = init?.evidenceRef;
+  const payload = safeJsonFragment({
+    detail,
+    checkoutId: init?.checkoutId ?? null,
+    canonicalTarget: init?.canonicalTarget ?? null,
+    repoCommon: init?.repoCommon ?? null,
+    adminDir: init?.adminDir ?? null,
+    registration:
+      reg === undefined
+        ? null
+        : {
+            path: reg.path,
+            adminDir: reg.adminDir ?? null,
+            repoCommon: reg.repoCommon ?? null,
+            prunable: reg.prunable,
+            prunableReason: reg.prunableReason ?? null,
+            missingAtMs: reg.missingAtMs ?? null,
+          },
+    record:
+      rec === undefined
+        ? null
+        : {
+            projectId: rec.projectId,
+            checkoutId: rec.checkoutId,
+            repoCommon: rec.repoCommon,
+            canonicalTarget: rec.canonicalTarget,
+            adminDir: rec.adminDir,
+            slot: rec.slot,
+            status: rec.status,
+          },
+    container:
+      ctr === undefined
+        ? null
+        : {
+            id: ctr.id,
+            name: ctr.name ?? null,
+            projectId: ctr.projectId ?? null,
+            canonicalTarget: ctr.canonicalTarget ?? null,
+            checkoutId: ctr.checkoutId ?? null,
+            running: ctr.running,
+          },
+    evidenceRef:
+      ev === undefined
+        ? null
+        : {
+            checkoutId: ev.checkoutId ?? null,
+            canonicalTarget: ev.canonicalTarget ?? null,
+            path: ev.path,
+            digestVerified: ev.digestVerified ?? null,
+          },
+  });
+  return stableDigest(payload);
+}
+
+function defaultPathExists(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+function cmpAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function uniqueSorted(values: readonly string[]): readonly string[] {
+  return Object.freeze([...new Set(values)].sort(cmpAscii));
+}
+
+function isNonEmptySafe(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !controlChars.test(value);
+}
+
+// Pure, strictly report-only join and reconciliation across Git registrations,
+// durable resource owner records, container ownership, and evidence references.
+// NEVER writes, releases, deletes, or prunes any resource or registration.
+export function reconcileProjectResources(
+  options: ReconcileProjectResourcesOptions,
+): ReconcileProjectResourcesResult {
+  const rawInspect = options.commands.inspectResource;
+  const inspectCommand = isNonEmptySafe(rawInspect)
+    ? sanitizeDiagnostic(rawInspect)
+    : "swarmready help worktree";
+
+  if (!isValidProjectId(options.projectId)) {
+    return {
+      ok: false,
+      reason: "reconcile-config-invalid",
+      mutated: false,
+      inspectCommand,
+      diagnostic: sanitizeDiagnostic(
+        "Invalid projectId for resource reconciliation; inspect with: " + inspectCommand,
+      ),
+    };
+  }
+
+  if (!isNonEmptySafe(rawInspect)) {
+    return {
+      ok: false,
+      reason: "reconcile-config-invalid",
+      mutated: false,
+      inspectCommand,
+      diagnostic: sanitizeDiagnostic(
+        "commands.inspectResource must be a non-empty safe string; inspect with: " + inspectCommand,
+      ),
+    };
+  }
+
+  if (
+    typeof options.nowMs !== "number" ||
+    !Number.isSafeInteger(options.nowMs) ||
+    options.nowMs < 0
+  ) {
+    return {
+      ok: false,
+      reason: "reconcile-config-invalid",
+      mutated: false,
+      inspectCommand,
+      diagnostic: sanitizeDiagnostic(
+        "nowMs must be a finite non-negative safe integer; inspect with: " + inspectCommand,
+      ),
+    };
+  }
+
+  const graceSeconds = options.graceSeconds ?? defaultReconciliationGraceSeconds;
+  if (typeof graceSeconds !== "number" || !Number.isSafeInteger(graceSeconds) || graceSeconds < 0) {
+    return {
+      ok: false,
+      reason: "reconcile-config-invalid",
+      mutated: false,
+      inspectCommand,
+      diagnostic: sanitizeDiagnostic(
+        "graceSeconds must be a non-negative integer; inspect with: " + inspectCommand,
+      ),
+    };
+  }
+
+  const graceMs = graceSeconds * 1000;
+  if (!Number.isSafeInteger(graceMs)) {
+    return {
+      ok: false,
+      reason: "reconcile-config-invalid",
+      mutated: false,
+      inspectCommand,
+      diagnostic: sanitizeDiagnostic(
+        "graceSeconds exceeds safe millisecond range; inspect with: " + inspectCommand,
+      ),
+    };
+  }
+
+  const pathExists = options.pathExists ?? defaultPathExists;
+  const projectId = options.projectId;
+  const nowMs = options.nowMs;
+
+  const groups: JoinedGroup[] = [];
+  const groupsByCheckoutId = new Map<string, JoinedGroup[]>();
+  const groupsByTarget = new Map<string, JoinedGroup[]>();
+  const unknownEntries: JoinedGroup[] = [];
+  const unknownKeyCounts = new Map<string, number>();
+  const surfacedInvalidRecords: InvalidRegistryEntry[] = [];
+  const rejectedOwnershipRefs: RejectedOwnershipRef[] = [];
+
+  const recordRejectedOwnershipRef = (
+    checkoutId: string | undefined,
+    canonicalTarget: string | undefined,
+    detail: string,
+  ): void => {
+    if (checkoutId === undefined && canonicalTarget === undefined) return;
+    rejectedOwnershipRefs.push({
+      ...(checkoutId === undefined ? {} : { checkoutId }),
+      ...(canonicalTarget === undefined ? {} : { canonicalTarget }),
+      detail: sanitizeDiagnostic(detail),
+    });
+  };
+
+  const indexGroup = (group: JoinedGroup, extraCheckoutIds?: ReadonlySet<string>): void => {
+    if (group.checkoutId !== undefined) {
+      const list = groupsByCheckoutId.get(group.checkoutId);
+      if (list === undefined) groupsByCheckoutId.set(group.checkoutId, [group]);
+      else if (!list.includes(group)) list.push(group);
+    }
+    if (extraCheckoutIds !== undefined) {
+      for (const id of extraCheckoutIds) {
+        const list = groupsByCheckoutId.get(id);
+        if (list === undefined) groupsByCheckoutId.set(id, [group]);
+        else if (!list.includes(group)) list.push(group);
+      }
+    }
+    if (group.canonicalTarget !== undefined) {
+      const list = groupsByTarget.get(group.canonicalTarget);
+      if (list === undefined) groupsByTarget.set(group.canonicalTarget, [group]);
+      else if (!list.includes(group)) list.push(group);
+    }
+  };
+
+  const createGroup = (
+    init: {
+      readonly key: string;
+      readonly checkoutId?: string;
+      readonly canonicalTarget?: string;
+      readonly repoCommon?: string;
+      readonly adminDir?: string;
+    },
+    extraCheckoutIds?: ReadonlySet<string>,
+  ): JoinedGroup => {
+    const group: JoinedGroup = {
+      key: init.key,
+      ...(init.checkoutId === undefined ? {} : { checkoutId: init.checkoutId }),
+      ...(init.canonicalTarget === undefined ? {} : { canonicalTarget: init.canonicalTarget }),
+      ...(init.repoCommon === undefined ? {} : { repoCommon: init.repoCommon }),
+      ...(init.adminDir === undefined ? {} : { adminDir: init.adminDir }),
+      registrations: [],
+      records: [],
+      containers: [],
+      evidenceRefs: [],
+      ambiguous: false,
+      ambiguityDetails: [],
+      foreignCollisionDetails: [],
+      duplicateRegistrations: false,
+    };
+    groups.push(group);
+    indexGroup(group, extraCheckoutIds);
+    return group;
+  };
+
+  const createUnknownGroup = (
+    detail: string,
+    init?: {
+      readonly checkoutId?: string;
+      readonly canonicalTarget?: string;
+      readonly repoCommon?: string;
+      readonly adminDir?: string;
+      readonly registration?: GitRegistrationEntry;
+      readonly record?: ResourceOwnerRecord;
+      readonly container?: ContainerEntry;
+      readonly evidenceRef?: EvidenceRefEntry;
+    },
+  ): JoinedGroup => {
+    const cleanDetail = sanitizeDiagnostic(detail);
+    const baseKey = "unknown:" + buildUnknownContentHash(cleanDetail, init);
+    const count = (unknownKeyCounts.get(baseKey) ?? 0) + 1;
+    unknownKeyCounts.set(baseKey, count);
+    const key = count === 1 ? baseKey : baseKey + "#" + String(count);
+    const group: JoinedGroup = {
+      key,
+      ...(init?.checkoutId === undefined ? {} : { checkoutId: init.checkoutId }),
+      ...(init?.canonicalTarget === undefined ? {} : { canonicalTarget: init.canonicalTarget }),
+      ...(init?.repoCommon === undefined ? {} : { repoCommon: init.repoCommon }),
+      ...(init?.adminDir === undefined ? {} : { adminDir: init.adminDir }),
+      registrations: init?.registration === undefined ? [] : [init.registration],
+      records: init?.record === undefined ? [] : [init.record],
+      containers: init?.container === undefined ? [] : [init.container],
+      evidenceRefs: init?.evidenceRef === undefined ? [] : [init.evidenceRef],
+      ambiguous: true,
+      ambiguityDetails: [cleanDetail],
+      foreignCollisionDetails: [],
+      duplicateRegistrations: false,
+    };
+    unknownEntries.push(group);
+    return group;
+  };
+
+  // Surface caller-provided invalid registry entries without silently dropping any.
+  for (const invalid of options.invalidRecords ?? []) {
+    const cleanEntry: InvalidRegistryEntry = Object.freeze({
+      filename: sanitizeDiagnostic(invalid.filename),
+      detail: sanitizeDiagnostic(invalid.detail),
+    });
+    surfacedInvalidRecords.push(cleanEntry);
+    createUnknownGroup(
+      "Corrupt resource registry entry " + cleanEntry.filename + ": " + cleanEntry.detail,
+    );
+  }
+
+  // Pass 1: Validate and normalize all inputs without mutating any group state.
+  const validRegistrations: NormalizedRegistration[] = [];
+  for (const reg of options.registrations) {
+    if (!isValidAbsolutePath(reg.path)) {
+      createUnknownGroup("Git registration has invalid path", { registration: reg });
+      continue;
+    }
+    const canonicalTarget = normalizeAbsolutePath(reg.path);
+    let repoCommon: string | undefined;
+    if (reg.repoCommon !== undefined) {
+      if (!isValidAbsolutePath(reg.repoCommon)) {
+        const detail = "Git registration has invalid repoCommon path";
+        createUnknownGroup(detail, {
+          canonicalTarget,
+          registration: reg,
+        });
+        recordRejectedOwnershipRef(undefined, canonicalTarget, detail);
+        continue;
+      }
+      repoCommon = normalizeAbsolutePath(reg.repoCommon);
+    }
+    let adminDir: string | undefined;
+    if (reg.adminDir !== undefined) {
+      if (!isValidAbsolutePath(reg.adminDir)) {
+        const detail = "Git registration has invalid adminDir path";
+        const partialCheckoutId =
+          repoCommon === undefined ? undefined : computeCheckoutId(canonicalTarget, repoCommon);
+        createUnknownGroup(detail, {
+          ...(partialCheckoutId === undefined ? {} : { checkoutId: partialCheckoutId }),
+          canonicalTarget,
+          ...(repoCommon === undefined ? {} : { repoCommon }),
+          registration: reg,
+        });
+        recordRejectedOwnershipRef(partialCheckoutId, canonicalTarget, detail);
+        continue;
+      }
+      adminDir = normalizeAbsolutePath(reg.adminDir);
+    }
+    const checkoutId =
+      repoCommon === undefined ? undefined : computeCheckoutId(canonicalTarget, repoCommon);
+    validRegistrations.push({
+      raw: reg,
+      canonicalTarget,
+      ...(repoCommon === undefined ? {} : { repoCommon }),
+      ...(adminDir === undefined ? {} : { adminDir }),
+      ...(checkoutId === undefined ? {} : { checkoutId }),
+    });
+  }
+
+  const validRecords: ResourceOwnerRecord[] = [];
+  for (const rawRec of options.records) {
+    const validated = validateResourceOwnerRecord(rawRec);
+    if (!validated.ok) {
+      const cleanDetail = sanitizeDiagnostic(validated.detail);
+      const entry: InvalidRegistryEntry = Object.freeze({
+        filename: "invalid-record-" + stableDigest(safeJsonFragment(rawRec) + "\0" + cleanDetail),
+        detail: cleanDetail,
+      });
+      surfacedInvalidRecords.push(entry);
+      createUnknownGroup("Invalid resource owner record: " + entry.detail);
+      continue;
+    }
+    const rec = validated.record;
+    const expectedCheckoutId = computeCheckoutId(rec.canonicalTarget, rec.repoCommon);
+    if (rec.checkoutId !== expectedCheckoutId) {
+      const entry: InvalidRegistryEntry = Object.freeze({
+        filename: rec.checkoutId + ".json",
+        detail: sanitizeDiagnostic(
+          "Record checkoutId " +
+            rec.checkoutId +
+            " does not match canonicalTarget/repoCommon digest",
+        ),
+      });
+      surfacedInvalidRecords.push(entry);
+      createUnknownGroup(
+        "Resource owner record checkoutId does not match canonicalTarget/repoCommon digest",
+        {
+          checkoutId: rec.checkoutId,
+          canonicalTarget: rec.canonicalTarget,
+          repoCommon: rec.repoCommon,
+          adminDir: rec.adminDir,
+          record: rec,
+        },
+      );
+      continue;
+    }
+    if (rec.projectId !== projectId) {
+      const entry: InvalidRegistryEntry = Object.freeze({
+        filename: rec.checkoutId + ".json",
+        detail: sanitizeDiagnostic(
+          "Record projectId " + rec.projectId + " does not match " + projectId,
+        ),
+      });
+      surfacedInvalidRecords.push(entry);
+      createUnknownGroup("Resource owner record belongs to a different project", {
+        checkoutId: rec.checkoutId,
+        canonicalTarget: rec.canonicalTarget,
+        repoCommon: rec.repoCommon,
+        adminDir: rec.adminDir,
+        record: rec,
+      });
+      continue;
+    }
+    validRecords.push(rec);
+  }
+
+  const validContainers: NormalizedContainer[] = [];
+  const foreignContainers: ContainerEntry[] = [];
+  for (const container of options.containers) {
+    const rawCheckoutId = container.checkoutId;
+    const rawTarget = container.canonicalTarget;
+    const validCheckoutId =
+      rawCheckoutId !== undefined && isValidCheckoutId(rawCheckoutId) ? rawCheckoutId : undefined;
+    const validCanonicalTarget =
+      rawTarget !== undefined && isValidAbsolutePath(rawTarget)
+        ? normalizeAbsolutePath(rawTarget)
+        : undefined;
+
+    if (!isNonEmptySafe(container.id)) {
+      const detail = "Container entry has invalid id";
+      createUnknownGroup(detail, {
+        ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+        ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+        container,
+      });
+      recordRejectedOwnershipRef(validCheckoutId, validCanonicalTarget, detail);
+      continue;
+    }
+    if (container.projectId !== undefined && container.projectId !== projectId) {
+      foreignContainers.push(container);
+      continue;
+    }
+    if (rawCheckoutId !== undefined && validCheckoutId === undefined) {
+      const detail = "Container " + container.id + " has invalid checkoutId";
+      createUnknownGroup(detail, {
+        ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+        container,
+      });
+      recordRejectedOwnershipRef(undefined, validCanonicalTarget, detail);
+      continue;
+    }
+    if (rawTarget !== undefined && validCanonicalTarget === undefined) {
+      const detail = "Container " + container.id + " has invalid canonicalTarget";
+      createUnknownGroup(detail, {
+        ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+        container,
+      });
+      recordRejectedOwnershipRef(validCheckoutId, undefined, detail);
+      continue;
+    }
+    if (validCheckoutId === undefined && validCanonicalTarget === undefined) {
+      createUnknownGroup(
+        "Container " + container.id + " lacks checkoutId and canonicalTarget ownership metadata",
+        { container },
+      );
+      continue;
+    }
+    validContainers.push({
+      container,
+      ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+      ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+    });
+  }
+
+  const validEvidence: NormalizedEvidenceRef[] = [];
+  for (const ev of options.evidenceRefs) {
+    const rawCheckoutId = ev.checkoutId;
+    const rawTarget = ev.canonicalTarget;
+    const validCheckoutId =
+      rawCheckoutId !== undefined && isValidCheckoutId(rawCheckoutId) ? rawCheckoutId : undefined;
+    const validCanonicalTarget =
+      rawTarget !== undefined && isValidAbsolutePath(rawTarget)
+        ? normalizeAbsolutePath(rawTarget)
+        : undefined;
+
+    if (!isNonEmptySafe(ev.path)) {
+      const detail = "Evidence reference has invalid path";
+      createUnknownGroup(detail, {
+        ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+        ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+        evidenceRef: ev,
+      });
+      recordRejectedOwnershipRef(validCheckoutId, validCanonicalTarget, detail);
+      continue;
+    }
+    if (rawCheckoutId !== undefined && validCheckoutId === undefined) {
+      const detail =
+        "Evidence reference " + sanitizeDiagnostic(ev.path) + " has invalid checkoutId";
+      createUnknownGroup(detail, {
+        ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+        evidenceRef: ev,
+      });
+      recordRejectedOwnershipRef(undefined, validCanonicalTarget, detail);
+      continue;
+    }
+    if (rawTarget !== undefined && validCanonicalTarget === undefined) {
+      const detail =
+        "Evidence reference " + sanitizeDiagnostic(ev.path) + " has invalid canonicalTarget";
+      createUnknownGroup(detail, {
+        ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+        evidenceRef: ev,
+      });
+      recordRejectedOwnershipRef(validCheckoutId, undefined, detail);
+      continue;
+    }
+    if (validCheckoutId === undefined && validCanonicalTarget === undefined) {
+      createUnknownGroup(
+        "Evidence reference " +
+          sanitizeDiagnostic(ev.path) +
+          " lacks checkoutId and canonicalTarget ownership metadata",
+        { evidenceRef: ev },
+      );
+      continue;
+    }
+    validEvidence.push({
+      ev,
+      ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+      ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+    });
+  }
+
+  // Pass 2: Collect all distinct identity claims per canonicalTarget across all
+  // valid inputs before building any group, guaranteeing order independence.
+  const regsByTarget = new Map<string, NormalizedRegistration[]>();
+  const recsByTarget = new Map<string, ResourceOwnerRecord[]>();
+  const targetCheckoutClaims = new Map<string, Set<string>>();
+  const targetRepoClaims = new Map<string, Set<string>>();
+  const targetAdminClaims = new Map<string, Set<string>>();
+
+  const addSetEntry = (map: Map<string, Set<string>>, key: string, value: string): void => {
+    let set = map.get(key);
+    if (set === undefined) {
+      set = new Set<string>();
+      map.set(key, set);
+    }
+    set.add(value);
+  };
+
+  for (const reg of validRegistrations) {
+    const list = regsByTarget.get(reg.canonicalTarget);
+    if (list === undefined) regsByTarget.set(reg.canonicalTarget, [reg]);
+    else list.push(reg);
+    if (reg.checkoutId !== undefined) {
+      addSetEntry(targetCheckoutClaims, reg.canonicalTarget, reg.checkoutId);
+    }
+    if (reg.repoCommon !== undefined) {
+      addSetEntry(targetRepoClaims, reg.canonicalTarget, reg.repoCommon);
+    }
+    if (reg.adminDir !== undefined) {
+      addSetEntry(targetAdminClaims, reg.canonicalTarget, reg.adminDir);
+    }
+  }
+
+  for (const rec of validRecords) {
+    const list = recsByTarget.get(rec.canonicalTarget);
+    if (list === undefined) recsByTarget.set(rec.canonicalTarget, [rec]);
+    else list.push(rec);
+    addSetEntry(targetCheckoutClaims, rec.canonicalTarget, rec.checkoutId);
+    addSetEntry(targetRepoClaims, rec.canonicalTarget, rec.repoCommon);
+    addSetEntry(targetAdminClaims, rec.canonicalTarget, rec.adminDir);
+  }
+
+  for (const item of validContainers) {
+    if (item.canonicalTarget !== undefined && item.checkoutId !== undefined) {
+      addSetEntry(targetCheckoutClaims, item.canonicalTarget, item.checkoutId);
+    }
+  }
+
+  for (const item of validEvidence) {
+    if (item.canonicalTarget !== undefined && item.checkoutId !== undefined) {
+      addSetEntry(targetCheckoutClaims, item.canonicalTarget, item.checkoutId);
+    }
+  }
+
+  // Pass 3: Build base groups for every canonicalTarget present in Git
+  // registrations or durable owner records in deterministic sorted order.
+  const baseTargets = uniqueSorted([...regsByTarget.keys(), ...recsByTarget.keys()]);
+  for (const target of baseTargets) {
+    const regs = regsByTarget.get(target) ?? [];
+    const recs = recsByTarget.get(target) ?? [];
+    const claimedIds = targetCheckoutClaims.get(target) ?? new Set<string>();
+    const claimedRepos = targetRepoClaims.get(target) ?? new Set<string>();
+    const claimedAdmins = targetAdminClaims.get(target) ?? new Set<string>();
+    const prunableStates = new Set(regs.map((r) => r.raw.prunable));
+
+    const idConflict = claimedIds.size > 1;
+    const repoConflict = claimedRepos.size > 1;
+    const adminConflict = claimedAdmins.size > 1;
+    const prunableConflict = prunableStates.size > 1;
+
+    const resolvedCheckoutId = claimedIds.size === 1 ? [...claimedIds][0] : undefined;
+    const resolvedRepoCommon = claimedRepos.size === 1 ? [...claimedRepos][0] : undefined;
+    const resolvedAdminDir = claimedAdmins.size === 1 ? [...claimedAdmins][0] : undefined;
+
+    const group = createGroup(
+      {
+        key:
+          resolvedCheckoutId !== undefined ? "checkout:" + resolvedCheckoutId : "target:" + target,
+        ...(resolvedCheckoutId === undefined ? {} : { checkoutId: resolvedCheckoutId }),
+        canonicalTarget: target,
+        ...(resolvedRepoCommon === undefined ? {} : { repoCommon: resolvedRepoCommon }),
+        ...(resolvedAdminDir === undefined ? {} : { adminDir: resolvedAdminDir }),
+      },
+      idConflict ? claimedIds : undefined,
+    );
+    group.duplicateRegistrations = regs.length > 1;
+    for (const reg of regs) group.registrations.push(reg.raw);
+    for (const rec of recs) group.records.push(rec);
+
+    if (idConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Multiple distinct checkoutId identities claim canonicalTarget " + target,
+      );
+    }
+    if (repoConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Multiple distinct repoCommon identities claim canonicalTarget " + target,
+      );
+    }
+    if (adminConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Duplicate Git registrations or records for " + target + " disagree on adminDir",
+      );
+    }
+    if (prunableConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Duplicate Git registrations for " + target + " disagree on prunable state",
+      );
+    }
+  }
+
+  // Pass 3.5: Pre-create orphan groups for unmatched project-owned containers
+  // and evidence refs in deterministic sorted order before attaching items.
+  const orphanTargets = new Set<string>();
+  const orphanCheckoutIds = new Set<string>();
+  for (const item of validContainers) {
+    if (item.container.projectId !== projectId) continue;
+    const matchesTarget =
+      item.canonicalTarget !== undefined && groupsByTarget.has(item.canonicalTarget);
+    const matchesId = item.checkoutId !== undefined && groupsByCheckoutId.has(item.checkoutId);
+    if (matchesTarget || matchesId) continue;
+    if (item.canonicalTarget !== undefined) orphanTargets.add(item.canonicalTarget);
+    else if (item.checkoutId !== undefined) orphanCheckoutIds.add(item.checkoutId);
+  }
+  for (const item of validEvidence) {
+    const matchesTarget =
+      item.canonicalTarget !== undefined && groupsByTarget.has(item.canonicalTarget);
+    const matchesId = item.checkoutId !== undefined && groupsByCheckoutId.has(item.checkoutId);
+    if (matchesTarget || matchesId) continue;
+    if (item.canonicalTarget !== undefined) orphanTargets.add(item.canonicalTarget);
+    else if (item.checkoutId !== undefined) orphanCheckoutIds.add(item.checkoutId);
+  }
+
+  for (const target of uniqueSorted([...orphanTargets])) {
+    const claimedIds = targetCheckoutClaims.get(target) ?? new Set<string>();
+    const idConflict = claimedIds.size > 1;
+    const resolvedCheckoutId = claimedIds.size === 1 ? [...claimedIds][0] : undefined;
+    const group = createGroup(
+      {
+        key:
+          resolvedCheckoutId !== undefined ? "checkout:" + resolvedCheckoutId : "target:" + target,
+        ...(resolvedCheckoutId === undefined ? {} : { checkoutId: resolvedCheckoutId }),
+        canonicalTarget: target,
+      },
+      idConflict ? claimedIds : undefined,
+    );
+    if (idConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Multiple distinct checkoutId identities claim canonicalTarget " + target,
+      );
+    }
+  }
+
+  for (const id of uniqueSorted([...orphanCheckoutIds])) {
+    if (groupsByCheckoutId.has(id)) continue;
+    createGroup({ key: "checkout:" + id, checkoutId: id });
+  }
+
+  for (const [id, matchedGroups] of groupsByCheckoutId.entries()) {
+    if (matchedGroups.length > 1) {
+      for (const g of matchedGroups) {
+        g.ambiguous = true;
+        g.ambiguityDetails.push("Multiple checkout identities share checkoutId " + id);
+      }
+    }
+  }
+
+  // Strictly read-only lookup for attaching containers and evidence refs.
+  const matchExistingGroup = (
+    checkoutId: string | undefined,
+    canonicalTarget: string | undefined,
+  ):
+    | { readonly status: "matched"; readonly group: JoinedGroup }
+    | { readonly status: "none" }
+    | {
+        readonly status: "ambiguous";
+        readonly detail: string;
+        readonly affectedGroups: readonly JoinedGroup[];
+      } => {
+    const idMatches = checkoutId === undefined ? [] : (groupsByCheckoutId.get(checkoutId) ?? []);
+    const targetMatches =
+      canonicalTarget === undefined ? [] : (groupsByTarget.get(canonicalTarget) ?? []);
+    const affectedGroups = [...new Set([...idMatches, ...targetMatches])];
+
+    if (checkoutId !== undefined && canonicalTarget !== undefined) {
+      if (idMatches.length > 1 || targetMatches.length > 1) {
+        return {
+          status: "ambiguous",
+          detail: "Multiple checkout identities match provided checkoutId/canonicalTarget",
+          affectedGroups,
+        };
+      }
+      const gId = idMatches[0];
+      const gTarget = targetMatches[0];
+      if (gId !== undefined && gTarget !== undefined) {
+        if (gId !== gTarget) {
+          return {
+            status: "ambiguous",
+            detail: "checkoutId and canonicalTarget point to different checkout identities",
+            affectedGroups,
+          };
+        }
+        return { status: "matched", group: gId };
+      }
+      if (gId !== undefined) {
+        if (gId.canonicalTarget !== undefined && gId.canonicalTarget !== canonicalTarget) {
+          return {
+            status: "ambiguous",
+            detail: "canonicalTarget disagrees with checkoutId group target",
+            affectedGroups,
+          };
+        }
+        return { status: "matched", group: gId };
+      }
+      if (gTarget !== undefined) {
+        if (gTarget.checkoutId !== undefined && gTarget.checkoutId !== checkoutId) {
+          return {
+            status: "ambiguous",
+            detail: "checkoutId disagrees with canonicalTarget group checkoutId",
+            affectedGroups,
+          };
+        }
+        return { status: "matched", group: gTarget };
+      }
+      return { status: "none" };
+    }
+
+    if (checkoutId !== undefined) {
+      if (idMatches.length === 1) return { status: "matched", group: idMatches[0] as JoinedGroup };
+      if (idMatches.length > 1) {
+        return {
+          status: "ambiguous",
+          detail: "Multiple checkout identities share checkoutId " + checkoutId,
+          affectedGroups,
+        };
+      }
+      return { status: "none" };
+    }
+
+    if (canonicalTarget !== undefined) {
+      if (targetMatches.length === 1) {
+        return { status: "matched", group: targetMatches[0] as JoinedGroup };
+      }
+      if (targetMatches.length > 1) {
+        return {
+          status: "ambiguous",
+          detail: "Multiple checkout identities share canonicalTarget " + canonicalTarget,
+          affectedGroups,
+        };
+      }
+      return { status: "none" };
+    }
+
+    return {
+      status: "ambiguous",
+      detail: "Resource has neither checkoutId nor canonicalTarget",
+      affectedGroups,
+    };
+  };
+
+  // Pass 4: Attach ContainerEntry items without mutating group identity fields.
+  for (const item of validContainers) {
+    const match = matchExistingGroup(item.checkoutId, item.canonicalTarget);
+    if (match.status === "ambiguous") {
+      const detail = "Container " + item.container.id + ": " + match.detail;
+      for (const affected of match.affectedGroups) {
+        affected.ambiguous = true;
+        affected.ambiguityDetails.push(detail);
+      }
+      createUnknownGroup(detail, {
+        ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
+        ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
+        container: item.container,
+      });
+      continue;
+    }
+    if (match.status === "matched") {
+      match.group.containers.push(item.container);
+      continue;
+    }
+    createUnknownGroup(
+      "Unmatched container " + item.container.id + " lacks matching projectId and checkout record",
+      {
+        ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
+        ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
+        container: item.container,
+      },
+    );
+  }
+
+  // Pass 4b: Attach EvidenceRefEntry items without mutating group identity fields.
+  for (const item of validEvidence) {
+    const match = matchExistingGroup(item.checkoutId, item.canonicalTarget);
+    if (match.status === "ambiguous") {
+      const detail = "Evidence reference " + sanitizeDiagnostic(item.ev.path) + ": " + match.detail;
+      for (const affected of match.affectedGroups) {
+        affected.ambiguous = true;
+        affected.ambiguityDetails.push(detail);
+      }
+      createUnknownGroup(detail, {
+        ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
+        ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
+        evidenceRef: item.ev,
+      });
+      continue;
+    }
+    if (match.status === "matched") {
+      match.group.evidenceRefs.push(item.ev);
+      continue;
+    }
+    createUnknownGroup(
+      "Evidence reference " + sanitizeDiagnostic(item.ev.path) + " could not be matched",
+      {
+        ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
+        ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
+        evidenceRef: item.ev,
+      },
+    );
+  }
+
+  // Pass 4c: Detect foreign-project container collisions against built groups (F5).
+  for (const container of foreignContainers) {
+    const rawCheckoutId = container.checkoutId;
+    const rawTarget = container.canonicalTarget;
+    const validId = rawCheckoutId !== undefined && isValidCheckoutId(rawCheckoutId);
+    const validTarget = rawTarget !== undefined && isValidAbsolutePath(rawTarget);
+    const hasInvalidProjectId =
+      container.projectId !== undefined && !isValidProjectId(container.projectId);
+    const hasInvalidId = rawCheckoutId !== undefined && !validId;
+    const hasInvalidTarget = rawTarget !== undefined && !validTarget;
+    const normTarget = validTarget ? normalizeAbsolutePath(rawTarget) : undefined;
+    const collidingGroups = new Set<JoinedGroup>();
+    if (validId) {
+      for (const g of groupsByCheckoutId.get(rawCheckoutId) ?? []) collidingGroups.add(g);
+    }
+    if (normTarget !== undefined) {
+      for (const g of groupsByTarget.get(normTarget) ?? []) collidingGroups.add(g);
+    }
+    if (collidingGroups.size > 0) {
+      const foreignProjectLabel = sanitizeDiagnostic(container.projectId ?? "");
+      const invalidField = hasInvalidProjectId
+        ? "projectId"
+        : hasInvalidId
+          ? "checkoutId"
+          : hasInvalidTarget
+            ? "canonicalTarget"
+            : undefined;
+      const unknownDetail =
+        invalidField === undefined
+          ? "Container " +
+            container.id +
+            " belongs to project " +
+            foreignProjectLabel +
+            " but collides with checkout identity in " +
+            projectId
+          : "Container " +
+            container.id +
+            " belongs to project " +
+            foreignProjectLabel +
+            " with invalid " +
+            invalidField +
+            " while colliding with checkout identity in " +
+            projectId;
+      createUnknownGroup(unknownDetail, {
+        ...(validId ? { checkoutId: rawCheckoutId } : {}),
+        ...(normTarget === undefined ? {} : { canonicalTarget: normTarget }),
+        container,
+      });
+      for (const g of collidingGroups) {
+        if (invalidField !== undefined) {
+          g.ambiguous = true;
+          g.ambiguityDetails.push(
+            sanitizeDiagnostic(
+              "Foreign-project container " +
+                container.id +
+                " (" +
+                foreignProjectLabel +
+                ") has invalid " +
+                invalidField +
+                " while referencing checkout identity",
+            ),
+          );
+        } else {
+          g.foreignCollisionDetails.push(
+            "Foreign-project container " +
+              container.id +
+              " (" +
+              foreignProjectLabel +
+              ") collides with checkout identity",
+          );
+        }
+      }
+    }
+  }
+
+  // Pass 4d: Mark groups reached by valid identity keys on rejected entries as ambiguous
+  // without attributing the rejected resource to those groups or losing its diagnostic.
+  for (const ref of rejectedOwnershipRefs) {
+    const affectedGroups = new Set<JoinedGroup>();
+    if (ref.checkoutId !== undefined) {
+      for (const g of groupsByCheckoutId.get(ref.checkoutId) ?? []) affectedGroups.add(g);
+    }
+    if (ref.canonicalTarget !== undefined) {
+      for (const g of groupsByTarget.get(ref.canonicalTarget) ?? []) affectedGroups.add(g);
+    }
+    for (const g of affectedGroups) {
+      g.ambiguous = true;
+      g.ambiguityDetails.push(ref.detail);
+    }
+  }
+
+  // Phase 5: Classify every joined group deterministically (strictly report-only).
+  const allGroups = [...groups, ...unknownEntries];
+  const entries: ReconciledResourceEntry[] = [];
+  let healthyCount = 0;
+  let prunableWithinGraceCount = 0;
+  let prunableEligibleReviewCount = 0;
+  let orphanLiveResourcesCount = 0;
+  let ownershipUnknownCount = 0;
+
+  for (const group of allGroups) {
+    let checkoutDirExists = false;
+    let pathCheckFailed = false;
+    if (group.canonicalTarget !== undefined) {
+      try {
+        checkoutDirExists = pathExists(group.canonicalTarget) === true;
+      } catch {
+        pathCheckFailed = true;
+      }
+    }
+
+    const registrationPresent = group.registrations.length > 0;
+    const prunable = group.registrations.some((r) => r.prunable);
+    const prunableReasons = uniqueSorted(
+      group.registrations
+        .map((r) =>
+          typeof r.prunableReason === "string" && r.prunableReason !== ""
+            ? sanitizeDiagnostic(r.prunableReason)
+            : "",
+        )
+        .filter((s) => s !== ""),
+    );
+    const prunableReason = prunableReasons[0];
+
+    const sortedAmbiguityDetails = uniqueSorted(group.ambiguityDetails);
+    const sortedForeignCollisions = uniqueSorted(group.foreignCollisionDetails);
+
+    const recordCheckoutIds = uniqueSorted(group.records.map((r) => r.checkoutId));
+    const recordStatuses = Object.freeze(
+      [...new Set(group.records.map((r) => r.status))].sort(cmpAscii),
+    );
+    const runningContainers = group.containers.filter((c) => c.running);
+    const stoppedContainers = group.containers.filter((c) => !c.running);
+    const containerIds = uniqueSorted(group.containers.map((c) => c.id));
+    const runningContainerIds = uniqueSorted(runningContainers.map((c) => c.id));
+    const stoppedContainerIds = uniqueSorted(stoppedContainers.map((c) => c.id));
+    const evidencePaths = uniqueSorted(group.evidenceRefs.map((e) => e.path));
+
+    const hasDurableRecord = group.records.length > 0;
+    const hasRunningContainer = runningContainers.length > 0;
+    const hasAnyContainer = group.containers.length > 0;
+    const hasEvidenceRef = group.evidenceRefs.length > 0;
+
+    // Safely compute missingAtMs and age from injectable nowMs (never wall clock).
+    let missingAtMs: number | undefined;
+    let missingAtUnknownOrInvalid = false;
+    for (const reg of group.registrations) {
+      if (
+        reg.missingAtMs === undefined ||
+        typeof reg.missingAtMs !== "number" ||
+        !Number.isFinite(reg.missingAtMs) ||
+        reg.missingAtMs < 0
+      ) {
+        missingAtUnknownOrInvalid = true;
+        missingAtMs = undefined;
+        break;
+      }
+      if (missingAtMs === undefined || reg.missingAtMs > missingAtMs) {
+        missingAtMs = reg.missingAtMs;
+      }
+    }
+
+    let missingAgeMs: number | undefined;
+    let graceRemainingMs: number | undefined;
+    let pastGrace = false;
+    if (prunable || (registrationPresent && !checkoutDirExists)) {
+      if (missingAtUnknownOrInvalid || missingAtMs === undefined) {
+        // Unknown or invalid missingAtMs fails closed inside grace window even when graceSeconds === 0.
+        missingAgeMs = undefined;
+        graceRemainingMs = graceMs;
+        pastGrace = false;
+      } else if (missingAtMs > nowMs) {
+        // Future timestamp fails closed inside grace window.
+        missingAgeMs = 0;
+        graceRemainingMs = graceMs;
+        pastGrace = false;
+      } else {
+        missingAgeMs = nowMs - missingAtMs;
+        graceRemainingMs = Math.max(0, graceMs - missingAgeMs);
+        pastGrace = missingAgeMs >= graceMs;
+      }
+    }
+
+    let classification: ReconcileClassification;
+    let reason: ReconcileReason | undefined;
+    let diagnostic: string;
+    const label = group.canonicalTarget ?? group.checkoutId ?? group.key;
+
+    if (group.ambiguous || pathCheckFailed) {
+      classification = "ownership-unknown";
+      reason = "resource-ownership-unknown";
+      ownershipUnknownCount += 1;
+      const detail = pathCheckFailed
+        ? "Cannot verify checkout directory existence for " + label
+        : (sortedAmbiguityDetails[0] ??
+          "Cannot unambiguously match resource ownership for " + label);
+      diagnostic = sanitizeDiagnostic(detail + "; inspect with: " + inspectCommand);
+    } else if (registrationPresent && !prunable && checkoutDirExists) {
+      classification = "healthy";
+      reason = undefined;
+      healthyCount += 1;
+      const collisionNote =
+        sortedForeignCollisions.length > 0
+          ? " (warning: " + sortedForeignCollisions[0] + "; inspect with: " + inspectCommand + ")"
+          : "";
+      diagnostic = sanitizeDiagnostic("Checkout " + label + " is healthy." + collisionNote);
+    } else if (sortedForeignCollisions.length > 0) {
+      classification = "ownership-unknown";
+      reason = "resource-ownership-unknown";
+      ownershipUnknownCount += 1;
+      diagnostic = sanitizeDiagnostic(
+        sortedForeignCollisions[0] + "; inspect with: " + inspectCommand,
+      );
+    } else if (
+      hasDurableRecord ||
+      hasRunningContainer ||
+      hasEvidenceRef ||
+      (!registrationPresent && hasAnyContainer)
+    ) {
+      classification = "orphan-live-resources";
+      reason = "resource-orphan";
+      orphanLiveResourcesCount += 1;
+      const parts: string[] = [];
+      if (group.records.length > 0) parts.push(String(group.records.length) + " record(s)");
+      if (runningContainers.length > 0) {
+        parts.push(String(runningContainers.length) + " running container(s)");
+      }
+      if (stoppedContainers.length > 0) {
+        parts.push(String(stoppedContainers.length) + " stopped container(s)");
+      }
+      if (group.evidenceRefs.length > 0) {
+        parts.push(String(group.evidenceRefs.length) + " evidence ref(s)");
+      }
+      diagnostic = sanitizeDiagnostic(
+        "Orphan checkout " +
+          label +
+          " has " +
+          parts.join(", ") +
+          " (report-only; nothing released); inspect with: " +
+          inspectCommand,
+      );
+    } else if (pastGrace) {
+      classification = "prunable-eligible-review";
+      reason = "prunable-registration";
+      prunableEligibleReviewCount += 1;
+      const stoppedNote =
+        stoppedContainers.length > 0
+          ? " (" + String(stoppedContainers.length) + " stopped container(s) still present)"
+          : "";
+      diagnostic = sanitizeDiagnostic(
+        "Prunable registration " +
+          label +
+          " is past grace window with no live owned resources" +
+          stoppedNote +
+          " (report-only; not pruned); inspect with: " +
+          inspectCommand,
+      );
+    } else {
+      classification = "prunable-within-grace";
+      reason = "prunable-registration";
+      prunableWithinGraceCount += 1;
+      diagnostic = sanitizeDiagnostic(
+        "Prunable registration " +
+          label +
+          " is within grace window (report-only; kept); inspect with: " +
+          inspectCommand,
+      );
+    }
+
+    entries.push(
+      Object.freeze({
+        key: group.key,
+        classification,
+        ...(reason === undefined ? {} : { reason }),
+        projectId,
+        ...(group.checkoutId === undefined ? {} : { checkoutId: group.checkoutId }),
+        ...(group.canonicalTarget === undefined ? {} : { canonicalTarget: group.canonicalTarget }),
+        ...(group.repoCommon === undefined ? {} : { repoCommon: group.repoCommon }),
+        ...(group.adminDir === undefined ? {} : { adminDir: group.adminDir }),
+        checkoutDirExists,
+        registrationPresent,
+        prunable,
+        ...(prunableReason === undefined ? {} : { prunableReason }),
+        duplicateRegistrations: group.duplicateRegistrations,
+        ...(missingAtMs === undefined ? {} : { missingAtMs }),
+        ...(missingAgeMs === undefined ? {} : { missingAgeMs }),
+        ...(graceRemainingMs === undefined ? {} : { graceRemainingMs }),
+        recordCount: group.records.length,
+        recordCheckoutIds,
+        recordStatuses,
+        containerCount: group.containers.length,
+        runningContainerCount: runningContainers.length,
+        stoppedContainerCount: stoppedContainers.length,
+        containerIds,
+        runningContainerIds,
+        stoppedContainerIds,
+        evidenceCount: group.evidenceRefs.length,
+        evidencePaths,
+        inspectCommand,
+        diagnostic,
+      }),
+    );
+  }
+
+  entries.sort(
+    (a, b) =>
+      cmpAscii(a.canonicalTarget ?? "", b.canonicalTarget ?? "") ||
+      cmpAscii(a.checkoutId ?? "", b.checkoutId ?? "") ||
+      cmpAscii(a.classification, b.classification) ||
+      cmpAscii(a.diagnostic, b.diagnostic) ||
+      cmpAscii(a.key, b.key),
+  );
+
+  surfacedInvalidRecords.sort(
+    (a, b) => cmpAscii(a.filename, b.filename) || cmpAscii(a.detail, b.detail),
+  );
+
+  const counts: ReconcileCounts = Object.freeze({
+    total: entries.length,
+    healthy: healthyCount,
+    prunableWithinGrace: prunableWithinGraceCount,
+    prunableEligibleReview: prunableEligibleReviewCount,
+    orphanLiveResources: orphanLiveResourcesCount,
+    ownershipUnknown: ownershipUnknownCount,
+    invalidRecords: surfacedInvalidRecords.length,
+  });
+
+  return Object.freeze({
+    ok: true,
+    projectId,
+    nowMs,
+    graceSeconds,
+    mutated: false,
+    entries: Object.freeze(entries),
+    invalidRecords: Object.freeze(surfacedInvalidRecords),
+    counts,
+  });
+}
