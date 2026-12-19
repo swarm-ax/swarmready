@@ -10,6 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   readSync,
   renameSync,
   unlinkSync,
@@ -70,6 +71,21 @@ const allowedRecordKeys = new Set([
 ]);
 const validStatuses = new Set<ResourceRecordStatus>(["active", "preserved-by-policy", "orphan"]);
 const ignorableDirFsyncCodes = new Set(["EINVAL", "EBADF", "EROFS"]);
+const localFlockFilesystems = new Set([
+  "ext2",
+  "ext3",
+  "ext4",
+  "xfs",
+  "btrfs",
+  "zfs",
+  "f2fs",
+  "jfs",
+  "reiserfs",
+  "bcachefs",
+  "tmpfs",
+  "overlay",
+  "overlayfs",
+]);
 const maxIdentifierLength = 128;
 const readChunkBytes = 16384;
 
@@ -557,6 +573,10 @@ function verifyRegistryProcFs(
   if (procMount === undefined || procMount.type !== "proc") {
     return { ok: false, detail: "/proc/self/fd is not backed by procfs" };
   }
+  const procFdinfoMount = resolveMountForPath(table, "/proc/self/fdinfo");
+  if (procFdinfoMount === undefined || procFdinfoMount.type !== "proc") {
+    return { ok: false, detail: "/proc/self/fdinfo is not backed by procfs" };
+  }
   return { ok: true };
 }
 
@@ -577,7 +597,6 @@ function checkAncestorFsTypeBeforeCreate(
   projectDir: string,
   options: RegistryOptions,
 ): { readonly ok: true } | { readonly ok: false; readonly detail: string } {
-  if (options.allowTmpfsForTest === true) return { ok: true };
   const ancestorFlags = constants.O_RDONLY | constants.O_DIRECTORY | linuxCloseOnExec;
   let cur = projectDir;
   let ancestorFd: number | undefined;
@@ -612,6 +631,11 @@ function checkAncestorFsTypeBeforeCreate(
     }
 
     if (process.platform !== "linux") return { ok: true };
+
+    const procCheck = verifyRegistryProcFs(options);
+    if (!procCheck.ok) {
+      return { ok: false, detail: sanitizeDiagnostic(procCheck.detail) };
+    }
 
     let mntId: string | undefined;
     try {
@@ -654,11 +678,23 @@ function checkAncestorFsTypeBeforeCreate(
         ),
       };
     }
-    if (fsType === "tmpfs") {
+    if (fsType === "tmpfs" && options.allowTmpfsForTest !== true) {
       return {
         ok: false,
         detail: sanitizeDiagnostic(
           "Resource state directory " + projectDir + " must not be on tmpfs.",
+        ),
+      };
+    }
+    if (!localFlockFilesystems.has(fsType)) {
+      return {
+        ok: false,
+        detail: sanitizeDiagnostic(
+          "Resource state directory " +
+            projectDir +
+            " is on unsupported filesystem " +
+            fsType +
+            ".",
         ),
       };
     }
@@ -753,6 +789,22 @@ function openVerifiedStateRoot(
   }
 }
 
+function buildInodeCapturingDirCheck(
+  options: RegistryOptions,
+  uid: number,
+  onStat: (stat: BigIntStats) => void,
+): DirectoryCheckOptions {
+  const base = buildDirCheckOptions(options, uid);
+  const origReadFdPath = base.readFdPath ?? ((id: number) => readlinkSync("/proc/self/fd/" + id));
+  return {
+    ...base,
+    readFdPath: (verifiedFd: number) => {
+      onStat(fstatSync(verifiedFd, { bigint: true }));
+      return origReadFdPath(verifiedFd);
+    },
+  };
+}
+
 function openVerifiedProjectDirReadOnly(
   stateRoot: string,
   projectId: string,
@@ -770,7 +822,13 @@ function openVerifiedProjectDirReadOnly(
   let dirFd: number | undefined;
   let keepDirFd = false;
   try {
-    const check = verifyLockDirectory(dir, buildDirCheckOptions(options, uid));
+    let verifiedStat: BigIntStats | undefined;
+    const check = verifyLockDirectory(
+      dir,
+      buildInodeCapturingDirCheck(options, uid, (st) => {
+        verifiedStat = st;
+      }),
+    );
     if (!check.ok) {
       if (check.code === "missing") return { status: "missing" };
       return { status: "invalid", detail: sanitizeDiagnostic(check.detail) };
@@ -779,6 +837,12 @@ function openVerifiedProjectDirReadOnly(
       return {
         status: "invalid",
         detail: sanitizeDiagnostic("Resource state directory " + dir + " must not be on tmpfs."),
+      };
+    }
+    if (verifiedStat === undefined) {
+      return {
+        status: "invalid",
+        detail: "Resource state directory inode could not be captured during verification.",
       };
     }
     const procCheck = verifyRegistryProcFs(options);
@@ -803,6 +867,12 @@ function openVerifiedProjectDirReadOnly(
       };
     }
     const dirStat = fstatSync(dirFd, { bigint: true });
+    if (dirStat.dev !== verifiedStat.dev || dirStat.ino !== verifiedStat.ino) {
+      return {
+        status: "invalid",
+        detail: "Resource state directory changed during verification.",
+      };
+    }
     if (
       !dirStat.isDirectory() ||
       dirStat.uid !== BigInt(uid) ||
@@ -829,11 +899,12 @@ function openVerifiedProjectDirReadOnly(
 
 function ensureProjectDirForWrite(
   stateRoot: string,
+  projectId: string,
   projectDir: string,
   options: RegistryOptions,
   uid: number,
 ):
-  | { readonly ok: true; readonly canonical: string }
+  | { readonly ok: true; readonly canonical: string; readonly dirFd: number }
   | { readonly ok: false; readonly detail: string } {
   if (isTmpPath(stateRoot) || isTmpPath(projectDir)) {
     return {
@@ -845,47 +916,109 @@ function ensureProjectDirForWrite(
   if (!preMount.ok) {
     return preMount;
   }
-  const existingRoot = openVerifiedStateRoot(stateRoot, uid);
-  if (existingRoot.status === "ok") {
-    safeClose(existingRoot.fd);
-  } else if (existingRoot.status === "invalid") {
-    return { ok: false, detail: existingRoot.detail };
-  } else {
-    try {
-      mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
-    } catch (mkdirError) {
-      if (errCode(mkdirError) !== "EEXIST") {
+  let rootFd: number | undefined;
+  let dirFd: number | undefined;
+  let keepDirFd = false;
+  try {
+    const existingRoot = openVerifiedStateRoot(stateRoot, uid);
+    if (existingRoot.status === "ok") {
+      rootFd = existingRoot.fd;
+    } else if (existingRoot.status === "invalid") {
+      return { ok: false, detail: existingRoot.detail };
+    } else {
+      try {
+        mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
+      } catch (mkdirError) {
+        if (errCode(mkdirError) !== "EEXIST") {
+          return {
+            ok: false,
+            detail: "Cannot create resource state root (" + errCode(mkdirError) + ").",
+          };
+        }
+      }
+      const createdRoot = openVerifiedStateRoot(stateRoot, uid);
+      if (createdRoot.status !== "ok") {
         return {
           ok: false,
-          detail: "Cannot create resource state root (" + errCode(mkdirError) + ").",
+          detail:
+            createdRoot.status === "invalid"
+              ? createdRoot.detail
+              : "Resource state root disappeared after creation.",
         };
       }
+      rootFd = createdRoot.fd;
     }
-    const createdRoot = openVerifiedStateRoot(stateRoot, uid);
-    if (createdRoot.status !== "ok") {
+
+    let verifiedStat: BigIntStats | undefined;
+    const check = ensureLockDirectory(
+      projectDir,
+      buildInodeCapturingDirCheck(options, uid, (st) => {
+        verifiedStat = st;
+      }),
+    );
+    if (!check.ok) {
+      return { ok: false, detail: sanitizeDiagnostic(check.detail) };
+    }
+    if (check.fsType === "tmpfs" && options.allowTmpfsForTest !== true) {
       return {
         ok: false,
-        detail:
-          createdRoot.status === "invalid"
-            ? createdRoot.detail
-            : "Resource state root disappeared after creation.",
+        detail: sanitizeDiagnostic(
+          "Resource state directory " + projectDir + " must not be on tmpfs.",
+        ),
       };
     }
-    safeClose(createdRoot.fd);
-  }
-  const check = ensureLockDirectory(projectDir, buildDirCheckOptions(options, uid));
-  if (!check.ok) {
-    return { ok: false, detail: sanitizeDiagnostic(check.detail) };
-  }
-  if (check.fsType === "tmpfs" && options.allowTmpfsForTest !== true) {
+    if (verifiedStat === undefined) {
+      return {
+        ok: false,
+        detail: "Resource state directory inode could not be captured during verification.",
+      };
+    }
+    const procCheck = verifyRegistryProcFs(options);
+    if (!procCheck.ok) {
+      return { ok: false, detail: sanitizeDiagnostic(procCheck.detail) };
+    }
+    const openPath =
+      process.platform === "linux"
+        ? "/proc/self/fd/" + String(rootFd) + "/" + projectId
+        : check.canonical;
+    try {
+      dirFd = openSync(openPath, dirOpenFlags);
+    } catch (error) {
+      const code = errCode(error);
+      if (code === "ELOOP") {
+        return { ok: false, detail: "Resource state directory must not be a symlink." };
+      }
+      return {
+        ok: false,
+        detail: "Cannot open resource state directory (" + code + ").",
+      };
+    }
+    const dirStat = fstatSync(dirFd, { bigint: true });
+    if (dirStat.dev !== verifiedStat.dev || dirStat.ino !== verifiedStat.ino) {
+      return {
+        ok: false,
+        detail: "Resource state directory changed during verification.",
+      };
+    }
+    if (
+      !dirStat.isDirectory() ||
+      dirStat.uid !== BigInt(uid) ||
+      (dirStat.mode & 0o077n) !== 0n ||
+      (dirStat.mode & 0o700n) !== 0o700n
+    ) {
+      return { ok: false, detail: "Resource state directory failed mode/owner verification." };
+    }
+    keepDirFd = true;
+    return { ok: true, canonical: check.canonical, dirFd };
+  } catch (error) {
     return {
       ok: false,
-      detail: sanitizeDiagnostic(
-        "Resource state directory " + projectDir + " must not be on tmpfs.",
-      ),
+      detail: "Cannot verify resource state directory (" + errCode(error) + ").",
     };
+  } finally {
+    if (!keepDirFd) safeClose(dirFd);
+    safeClose(rootFd);
   }
-  return { ok: true, canonical: check.canonical };
 }
 
 function readRecordFileAt(
@@ -1115,13 +1248,14 @@ export function writeResourceRecord(
     return { ok: false, detail: "cannot determine resource state root" };
   }
   const projectDir = join(root, record.projectId);
-  const ensured = ensureProjectDirForWrite(root, projectDir, options, uid);
+  const ensured = ensureProjectDirForWrite(root, record.projectId, projectDir, options, uid);
   if (!ensured.ok) {
     return { ok: false, detail: ensured.detail };
   }
 
   const payload = Buffer.from(JSON.stringify(record, null, 2) + "\n", "utf8");
   if (payload.length > resourceRecordMaxBytes) {
+    safeClose(ensured.dirFd);
     return {
       ok: false,
       detail:
@@ -1131,7 +1265,7 @@ export function writeResourceRecord(
     };
   }
 
-  let dirFd: number | undefined;
+  const dirFd = ensured.dirFd;
   let tempFd: number | undefined;
   const tempName = tempFilePrefix + String(process.pid) + "-" + randomUUID();
   const targetName = record.checkoutId + ".json";
@@ -1139,28 +1273,6 @@ export function writeResourceRecord(
   let tempNeedsUnlink = false;
 
   try {
-    try {
-      dirFd = openSync(ensured.canonical, dirOpenFlags);
-    } catch (error) {
-      return {
-        ok: false,
-        detail: "cannot open resource state directory (" + errCode(error) + ")",
-      };
-    }
-    const dirStat = fstatSync(dirFd, { bigint: true });
-    if (
-      !dirStat.isDirectory() ||
-      dirStat.uid !== BigInt(uid) ||
-      (dirStat.mode & 0o077n) !== 0n ||
-      (dirStat.mode & 0o700n) !== 0o700n
-    ) {
-      return { ok: false, detail: "resource state directory failed mode/owner verification" };
-    }
-
-    const procCheck = verifyRegistryProcFs(options);
-    if (!procCheck.ok) {
-      return { ok: false, detail: sanitizeDiagnostic(procCheck.detail) };
-    }
     const useProcFd = process.platform === "linux";
     tempPath = useProcFd
       ? "/proc/self/fd/" + String(dirFd) + "/" + tempName

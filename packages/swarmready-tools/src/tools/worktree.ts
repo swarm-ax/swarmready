@@ -8,7 +8,9 @@ import { protectTransports } from "../worktree/git.ts";
 import { emptyIgnoredPolicy, ignoredFlags, ignoredOption } from "../worktree/ignored-policy.ts";
 import { inventory, checkIndex } from "../worktree/inventory.ts";
 import { hasUserinfo } from "../worktree/remote-url.ts";
+import { parseResourceArgs, runWorktreeResource } from "../worktree/resource-cli.ts";
 import { retire } from "../worktree/retire.ts";
+import { sanitizeDiagnostic } from "../worktree/setup-config.ts";
 import { parseSetupArgs, runWorktreeSetup } from "../worktree/setup.ts";
 import { closeInherited } from "../worktree/supervise-process.ts";
 
@@ -16,7 +18,7 @@ export const schema = {
   name: "worktree",
   description:
     "Worktree inventory, guarded retire, and setup. Missing policy keeps; --config FILE for setup.",
-  commands: ["inventory", "contract", "retire", "setup"],
+  commands: ["inventory", "contract", "retire", "setup", "resource"],
   flags: [
     "--help",
     "--json",
@@ -44,6 +46,7 @@ export const schema = {
     "--target DIR",
     "--source DIR",
     "--check",
+    "--slot N",
     "--allow-tmp-target",
   ],
 };
@@ -181,6 +184,29 @@ export async function run([command, ...args]: string[], json = true): Promise<un
       const code = result.configError === true ? "WORKTREE_CONFIG" : actionRequired;
       const detail = result.detail ?? "Worktree setup failed.";
       const next = result.next ?? "Run swarmready help worktree.";
+      return new ToolResult(result, "", new ToolError(code, detail, next));
+    } finally {
+      cleanup();
+    }
+  }
+  if (command === "resource") {
+    if (process.argv[0] === "scriptc") closeInherited();
+    const parsed = parseResourceArgs(args, process.cwd());
+    const cleanup = protectTransports();
+    try {
+      const result = await runWorktreeResource({
+        configPath: parsed.configPath,
+        target: parsed.target,
+        ...(parsed.source !== undefined ? { source: parsed.source } : {}),
+        check: parsed.check,
+        apply: parsed.apply,
+        ...(parsed.slot !== undefined ? { explicitSlot: parsed.slot } : {}),
+        allowTmpTarget: parsed.allowTmpTarget,
+      });
+      if (result.ok) return json ? result : [];
+      const code = result.configError === true ? "WORKTREE_CONFIG" : actionRequired;
+      const detail = sanitizeDiagnostic(result.detail ?? "Worktree resource failed.");
+      const next = sanitizeDiagnostic(result.next ?? "Run swarmready help worktree.");
       return new ToolResult(result, "", new ToolError(code, detail, next));
     } finally {
       cleanup();

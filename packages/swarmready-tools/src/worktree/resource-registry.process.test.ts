@@ -7,6 +7,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -283,13 +285,14 @@ void test("registry rejects /tmp, tmpfs, symlinks, oversize files, unsafe modes,
   assert.equal(tmpWrite.ok, false);
 
   // tmpfs rejection via mountinfo seam must reject WITHOUT creating stateRoot or projectDir.
+  const procMountLine = "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n";
   const tmpfsStateRoot = join(scratch, "tmpfs-state");
   const tmpfsWrite = writeResourceRecord({
     stateRoot: tmpfsStateRoot,
     record,
     dirCheck: {
       readFdinfo: () => "mnt_id:\t99\n",
-      readMountinfo: () => "99 1 0:42 / /state rw,nosuid - tmpfs tmpfs rw\n",
+      readMountinfo: () => procMountLine + "99 1 0:42 / /state rw,nosuid - tmpfs tmpfs rw\n",
     },
   });
   assert.equal(tmpfsWrite.ok, false);
@@ -308,7 +311,7 @@ void test("registry rejects /tmp, tmpfs, symlinks, oversize files, unsafe modes,
     },
   });
   assert.equal(malformedMountWrite.ok, false);
-  assert.match(malformedMountWrite.detail, /mount table/u);
+  assert.match(malformedMountWrite.detail, /mountinfo|mount table/u);
   assert.equal(existsSync(malformedMountRoot), false);
   assert.equal(existsSync(join(malformedMountRoot, record.projectId)), false);
 
@@ -318,7 +321,7 @@ void test("registry rejects /tmp, tmpfs, symlinks, oversize files, unsafe modes,
     record,
     dirCheck: {
       readFdinfo: () => "pos:\t0\nflags:\t02000000\n",
-      readMountinfo: () => "99 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+      readMountinfo: () => procMountLine + "99 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
     },
   });
   assert.equal(missingMntIdWrite.ok, false);
@@ -481,4 +484,115 @@ void test("registry rejects /tmp, tmpfs, symlinks, oversize files, unsafe modes,
     }).ok,
     false,
   );
+});
+
+void test("#673: non-local filesystems fail closed before creating stateRoot and dirFd binds to verified dev/ino (R2-F3)", (t) => {
+  const scratch = makeScratchDir(t);
+  const record = makeSampleRecord(scratch);
+
+  for (const fsType of ["nfs", "fuse.sshfs", "ramfs"]) {
+    const nonLocalRoot = join(scratch, "nonlocal-" + fsType.replace(".", "-"));
+    const res = writeResourceRecord({
+      stateRoot: nonLocalRoot,
+      record,
+      allowTmpfsForTest: true,
+      dirCheck: {
+        readFdinfo: () => "mnt_id:\t77\n",
+        readMountinfo: () =>
+          "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" +
+          `77 1 0:77 / /mnt rw,nosuid - ${fsType} src rw\n`,
+      },
+    });
+    assert.equal(res.ok, false, fsType);
+    assert.match(res.detail, /unsupported filesystem/u);
+    assert.equal(existsSync(nonLocalRoot), false, fsType + " must not create stateRoot");
+    assert.equal(
+      existsSync(join(nonLocalRoot, record.projectId)),
+      false,
+      fsType + " must not create projectDir",
+    );
+  }
+
+  // R2-F3: swapping projectDir after verifyLockDirectory/ensureLockDirectory verifies it
+  // must fail closed because the kept-open dirFd inode differs from the verified inode.
+  const swapStateRoot = join(scratch, "swap-state");
+  assert.equal(writeResourceRecord({ stateRoot: swapStateRoot, record }).ok, true);
+  const projectDir = join(swapStateRoot, record.projectId);
+
+  const makeSwappingDirCheck = (tag: string) => {
+    let swapped = false;
+    return {
+      readFdPath: (fd: number) => {
+        const p = readlinkSync("/proc/self/fd/" + String(fd));
+        if (!swapped && p === projectDir) {
+          swapped = true;
+          const displaced = join(scratch, "displaced-" + tag);
+          renameSync(projectDir, displaced);
+          mkdirSync(projectDir, { mode: 0o700 });
+        }
+        return p;
+      },
+    };
+  };
+
+  const swappedRead = readResourceRecord({
+    stateRoot: swapStateRoot,
+    projectId: record.projectId,
+    checkoutId: record.checkoutId,
+    dirCheck: makeSwappingDirCheck("read"),
+  });
+  assert.equal(swappedRead.status, "invalid");
+  assert.match(swappedRead.detail, /changed during verification/u);
+
+  const swappedList = listProjectResources({
+    stateRoot: swapStateRoot,
+    projectId: record.projectId,
+    dirCheck: makeSwappingDirCheck("list"),
+  });
+  assert.equal(swappedList.ok, false);
+  assert.match(swappedList.detail, /changed during verification/u);
+
+  const swappedWrite = writeResourceRecord({
+    stateRoot: swapStateRoot,
+    record,
+    dirCheck: makeSwappingDirCheck("write"),
+  });
+  assert.equal(swappedWrite.ok, false);
+  assert.match(swappedWrite.detail, /changed during verification/u);
+});
+
+void test("#673: overmounted /proc/self/fd or /proc/self/fdinfo rejects before creating stateRoot", (t) => {
+  const scratch = makeScratchDir(t);
+  const record = makeSampleRecord(scratch);
+
+  for (const [label, overmountPath] of [
+    ["fd-overmount", "/proc/self/fd"],
+    ["fdinfo-overmount", "/proc/self/fdinfo"],
+  ] as const) {
+    const spoofedRoot = join(scratch, "spoofed-" + label);
+    let fdinfoRead = false;
+    const res = writeResourceRecord({
+      stateRoot: spoofedRoot,
+      record,
+      dirCheck: {
+        readFdinfo: () => {
+          fdinfoRead = true;
+          return "mnt_id:\t99\n";
+        },
+        readMountinfo: () =>
+          "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" +
+          `22 21 0:50 / ${overmountPath} rw,nosuid - tmpfs tmpfs rw\n` +
+          "99 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+      },
+    });
+    assert.equal(res.ok, false, label);
+    assert.match(res.detail, /not backed by procfs/u, label);
+    assert.equal(fdinfoRead, false, label + " must verify procfs before reading fdinfo");
+    assert.equal(existsSync(spoofedRoot), false, label + " must not create stateRoot");
+    assert.equal(
+      existsSync(join(spoofedRoot, record.projectId)),
+      false,
+      label + " must not create projectDir",
+    );
+  }
 });

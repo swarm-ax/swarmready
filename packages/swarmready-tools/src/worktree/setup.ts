@@ -586,7 +586,11 @@ function checkMergeDirReady(
   excludes: readonly string[],
 ):
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: "missing" | "escape"; readonly detail: string } {
+  | {
+      readonly ok: false;
+      readonly reason: "missing" | "escape" | "exclusion";
+      readonly detail: string;
+    } {
   if (!validateSafeRelativePath(step.targetDir, false)) {
     return {
       ok: false,
@@ -595,22 +599,23 @@ function checkMergeDirReady(
     };
   }
   // Inspect targetDir segments with lstatSync only so --check matches
-  // mergeDirectoryAnchored: symlink or non-directory targets are skipped
-  // without traversal.
+  // mergeDirectoryAnchored: existing symlink or non-directory targets are skipped
+  // without traversal, while absent targetDir still scans source for .git and
+  // symlink escapes before reporting missing.
   const normTarget = normalizeDirPath(canonicalTarget);
   const targetSegments = step.targetDir.split("/");
   let dstRoot = normTarget;
+  let targetMissing = false;
+  let firstMissing: { readonly detail: string } | undefined;
   for (const seg of targetSegments) {
     dstRoot = dstRoot === "/" ? "/" + seg : dstRoot + "/" + seg;
     let st: BigIntStats;
     try {
       st = lstatSync(dstRoot, { bigint: true });
     } catch {
-      return {
-        ok: false,
-        reason: "missing",
-        detail: "Merge destination " + step.targetDir + " is missing.",
-      };
+      targetMissing = true;
+      firstMissing = { detail: "Merge destination " + step.targetDir + " is missing." };
+      break;
     }
     if (st.isSymbolicLink() || !st.isDirectory()) {
       return { ok: true };
@@ -625,13 +630,17 @@ function checkMergeDirReady(
   };
   const walk = (
     srcDir: string,
-    dstDir: string,
+    dstDir: string | undefined,
     srcRel: string,
     dstRel: string,
     depth: number,
   ):
     | { readonly ok: true }
-    | { readonly ok: false; readonly reason: "missing" | "escape"; readonly detail: string } => {
+    | {
+        readonly ok: false;
+        readonly reason: "missing" | "escape" | "exclusion";
+        readonly detail: string;
+      } => {
     if (depth >= 64) {
       return { ok: false, reason: "missing", detail: "Merge source depth exceeded limit." };
     }
@@ -646,7 +655,15 @@ function checkMergeDirReady(
       };
     }
     for (const name of names) {
-      if (name === "." || name === ".." || name === ".git") continue;
+      if (name === "." || name === "..") continue;
+      if (name === ".git") {
+        return {
+          ok: false,
+          reason: "exclusion",
+          detail:
+            "Refusing to merge .git entry " + (srcRel === "" ? name : srcRel + "/" + name) + ".",
+        };
+      }
       const nextSrcRel = srcRel === "" ? name : srcRel + "/" + name;
       const nextDstRel = dstRel === "" ? name : dstRel + "/" + name;
       if (
@@ -656,7 +673,7 @@ function checkMergeDirReady(
         continue;
       }
       const srcPath = join(srcDir, name);
-      const dstPath = join(dstDir, name);
+      const dstPath = dstDir === undefined ? undefined : join(dstDir, name);
       let srcStat: BigIntStats;
       try {
         srcStat = lstatSync(srcPath, { bigint: true });
@@ -664,19 +681,23 @@ function checkMergeDirReady(
         continue;
       }
       if (srcStat.isDirectory()) {
-        let dstStat: BigIntStats;
-        try {
-          dstStat = lstatSync(dstPath, { bigint: true });
-        } catch {
-          return {
-            ok: false,
-            reason: "missing",
-            detail: "Missing merged directory " + nextDstRel + ".",
-          };
+        let nextDstDir: string | undefined;
+        if (dstPath !== undefined) {
+          let dstStat: BigIntStats | undefined;
+          try {
+            dstStat = lstatSync(dstPath, { bigint: true });
+          } catch {
+            firstMissing ??= { detail: "Missing merged directory " + nextDstRel + "." };
+          }
+          if (dstStat !== undefined) {
+            // Existing non-directory or symlink target entries are preserved by merge (skippedTarget).
+            if (!dstStat.isDirectory() || dstStat.isSymbolicLink()) continue;
+            nextDstDir = dstPath;
+          }
+        } else {
+          firstMissing ??= { detail: "Missing merged directory " + nextDstRel + "." };
         }
-        // Existing non-directory or symlink target entries are preserved by merge (skippedTarget).
-        if (!dstStat.isDirectory() || dstStat.isSymbolicLink()) continue;
-        const sub = walk(srcPath, dstPath, nextSrcRel, nextDstRel, depth + 1);
+        const sub = walk(srcPath, nextDstDir, nextSrcRel, nextDstRel, depth + 1);
         if (!sub.ok) return sub;
       } else if (srcStat.isSymbolicLink()) {
         let linkTarget: string;
@@ -718,30 +739,39 @@ function checkMergeDirReady(
             detail: "Merge source symlink " + nextSrcRel + " is invalid for target checkout.",
           };
         }
-        try {
-          lstatSync(dstPath, { bigint: true });
-        } catch {
-          return {
-            ok: false,
-            reason: "missing",
-            detail: "Missing merged entry " + nextDstRel + ".",
-          };
+        if (dstPath === undefined) {
+          firstMissing ??= { detail: "Missing merged entry " + nextDstRel + "." };
+        } else {
+          try {
+            lstatSync(dstPath, { bigint: true });
+          } catch {
+            firstMissing ??= { detail: "Missing merged entry " + nextDstRel + "." };
+          }
         }
+      } else if (dstPath === undefined) {
+        firstMissing ??= { detail: "Missing merged entry " + nextDstRel + "." };
       } else {
         try {
           lstatSync(dstPath, { bigint: true });
         } catch {
-          return {
-            ok: false,
-            reason: "missing",
-            detail: "Missing merged entry " + nextDstRel + ".",
-          };
+          firstMissing ??= { detail: "Missing merged entry " + nextDstRel + "." };
         }
       }
     }
     return { ok: true };
   };
-  return walk(source.canonicalPath, dstRoot, canonicalSrcRel, step.targetDir, 0);
+  const walked = walk(
+    source.canonicalPath,
+    targetMissing ? undefined : dstRoot,
+    canonicalSrcRel,
+    step.targetDir,
+    0,
+  );
+  if (!walked.ok) return walked;
+  if (firstMissing !== undefined) {
+    return { ok: false, reason: "missing", detail: firstMissing.detail };
+  }
+  return { ok: true };
 }
 
 function stepRemainingIds(steps: readonly SetupStep[], fromIndex: number): string[] {
@@ -1072,6 +1102,7 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
     const issues: string[] = [];
     let firstFailed: SetupStepOutcome | undefined;
     let escapeDetected = false;
+    let exclusionDetected = false;
 
     for (const step of config.steps) {
       if (step.kind === "copy") {
@@ -1119,10 +1150,11 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
         if (!mergeCheck.ok) {
           issues.push(step.id + " " + mergeCheck.detail);
           if (mergeCheck.reason === "escape") escapeDetected = true;
+          if (mergeCheck.reason === "exclusion") exclusionDetected = true;
           firstFailed ??= {
             id: step.id,
             kind: "merge",
-            status: "missing",
+            status: mergeCheck.reason === "exclusion" ? "failed" : "missing",
             path: step.targetDir,
             detail: mergeCheck.detail,
           };
@@ -1163,7 +1195,11 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
       return {
         ok: false,
         mode: "check",
-        reason: escapeDetected ? "setup-symlink-escape" : "setup-incomplete",
+        reason: escapeDetected
+          ? "setup-symlink-escape"
+          : exclusionDetected
+            ? "setup-exclusion-violation"
+            : "setup-incomplete",
         projectId: config.projectId,
         canonicalPrimary,
         canonicalTarget,
