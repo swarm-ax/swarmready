@@ -63,6 +63,8 @@ export const setupExits: Readonly<Record<string, 1>> = {
 
 // Resource failure reasons that exit 1. Listed explicitly on contract().resource
 // so admission-timeout keeps its retire pre-mutation exit 0 in reasonExit().
+// setup-config-invalid and profile-not-configured are configuration errors
+// (exit 2, WORKTREE_CONFIG) rather than 0/1 row reasons.
 export const resourceExits: Readonly<Record<string, 1>> = {
   "admission-timeout": 1,
   "profile-change-deferred": 1,
@@ -74,11 +76,14 @@ export const resourceExits: Readonly<Record<string, 1>> = {
   "invalid-identity": 1,
   "cache-path-invalid": 1,
   "target-is-primary": 1,
-  "profile-not-configured": 1,
   "profile-incomplete": 1,
 };
 
 export const setupConfigReason = "setup-config-invalid" as const;
+export const resourceConfigReasons: readonly string[] = [
+  "profile-not-configured",
+  "setup-config-invalid",
+];
 
 // A row that needs operator action makes the whole result exit 1 with this
 // error code. exitStatus() maps it to 1 because it ends in neither USAGE nor CONFIG.
@@ -114,6 +119,7 @@ export interface Contract {
   resource: {
     reasons: string[];
     exit: Record<string, 1>;
+    configReasons: string[];
     configError: { reason: "setup-config-invalid"; code: "WORKTREE_CONFIG"; exit: 2 };
   };
   exit: {
@@ -149,6 +155,7 @@ export function contract(): Contract {
     resource: {
       reasons: resourceReasons,
       exit: resourceExit,
+      configReasons: [...resourceConfigReasons].sort(),
       configError: { reason: setupConfigReason, code: "WORKTREE_CONFIG", exit: 2 },
     },
     exit: {

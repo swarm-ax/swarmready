@@ -95,29 +95,34 @@ const readChunkBytes = 16384;
 // non-CLOEXEC FDs >= 3 on Linux (preserving SWARMREADY_WITNESS_LOCK if active),
 // chdirs into the target checkout, validates env assignments without shell or
 // eval, spawns the resolved command directly, and forwards termination signals.
-const profileCommandLauncher = [
+export const profileCommandLauncher = [
   'const fs = require("node:fs");',
   'const cp = require("node:child_process");',
   'const os = require("node:os");',
   "process.umask(0o077);",
   'const keep = process.env.SWARMREADY_WITNESS_LOCK || "";',
   'if (process.platform === "linux") {',
-  "  let procBestLen = -1;",
-  '  let procBestType = "";',
+  "  let fdBestLen = -1;",
+  '  let fdBestType = "";',
+  "  let fdinfoBestLen = -1;",
+  '  let fdinfoBestType = "";',
+  '  const under = (t, m) => m === "/" || t === m || (m.length > 1 && t.startsWith(m + "/"));',
   '  for (const line of fs.readFileSync("/proc/self/mountinfo", "latin1").split("\\n")) {',
   "    if (!line) continue;",
   '    const parts = line.split(" ");',
   '    const dash = parts.indexOf("-", 6);',
   "    if (dash < 6 || parts.length !== dash + 4) process.exit(1);",
   "    const mp = parts[4];",
-  '    if (mp === "/" || mp === "/proc" || mp === "/proc/self" || mp === "/proc/self/fd") {',
-  "      if (mp.length >= procBestLen) {",
-  "        procBestLen = mp.length;",
-  "        procBestType = parts[dash + 1];",
-  "      }",
+  '    if (under("/proc/self/fd", mp) && mp.length >= fdBestLen) {',
+  "      fdBestLen = mp.length;",
+  "      fdBestType = parts[dash + 1];",
+  "    }",
+  '    if (under("/proc/self/fdinfo", mp) && mp.length >= fdinfoBestLen) {',
+  "      fdinfoBestLen = mp.length;",
+  "      fdinfoBestType = parts[dash + 1];",
   "    }",
   "  }",
-  '  if (procBestType !== "proc") process.exit(1);',
+  '  if (fdBestType !== "proc" || fdinfoBestType !== "proc") process.exit(1);',
   '  for (const name of fs.readdirSync("/proc/self/fd")) {',
   "    const fd = Number(name);",
   "    if (!Number.isInteger(fd) || fd < 3) continue;",
@@ -241,6 +246,13 @@ export type InspectProfileResult =
     }
   | {
       readonly ok: false;
+      readonly reason: "resource-orphan";
+      readonly record: ResourceOwnerRecord;
+      readonly inspectCommand: string;
+      readonly diagnostic: string;
+    }
+  | {
+      readonly ok: false;
       readonly reason:
         | "profile-not-configured"
         | "primary-checkout"
@@ -320,6 +332,13 @@ export type EnsureProfileResult =
       readonly ok: false;
       readonly reason: "slot-unavailable";
       readonly conflictKind: ExplicitSlotConflictKind;
+      readonly inspectCommand: string;
+      readonly diagnostic: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "resource-orphan";
+      readonly record: ResourceOwnerRecord;
       readonly inspectCommand: string;
       readonly diagnostic: string;
     }
@@ -1407,6 +1426,24 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
         cacheRead.status === "ok" && !isCacheOwnedByCheckout(cacheRead.cache, resolvedIdentity);
 
       const existing = listed.records.find((rec) => isRecordOwnedByCheckout(rec, resolvedIdentity));
+
+      // Fail closed on orphan records so ensure matches --check rather than silently reusing or replacing them.
+      if (existing !== undefined && existing.status === "orphan") {
+        return {
+          ok: false,
+          reason: "resource-orphan",
+          record: existing,
+          inspectCommand: commands.inspectResource,
+          diagnostic: sanitizeDiagnostic(
+            "Resource slot " +
+              String(existing.slot) +
+              " for checkout " +
+              resolvedIdentity.canonicalTarget +
+              " is marked orphan; inspect with: " +
+              commands.inspectResource,
+          ),
+        };
+      }
 
       // Case 1: Durable record exists for this checkout and configDigest matches.
       if (existing !== undefined && existing.configDigest === configDigest) {

@@ -573,6 +573,10 @@ function verifyRegistryProcFs(
   if (procMount === undefined || procMount.type !== "proc") {
     return { ok: false, detail: "/proc/self/fd is not backed by procfs" };
   }
+  const procFdinfoMount = resolveMountForPath(table, "/proc/self/fdinfo");
+  if (procFdinfoMount === undefined || procFdinfoMount.type !== "proc") {
+    return { ok: false, detail: "/proc/self/fdinfo is not backed by procfs" };
+  }
   return { ok: true };
 }
 
@@ -627,6 +631,11 @@ function checkAncestorFsTypeBeforeCreate(
     }
 
     if (process.platform !== "linux") return { ok: true };
+
+    const procCheck = verifyRegistryProcFs(options);
+    if (!procCheck.ok) {
+      return { ok: false, detail: sanitizeDiagnostic(procCheck.detail) };
+    }
 
     let mntId: string | undefined;
     try {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -1512,6 +1513,55 @@ void test("#671: setup --check fails closed with setup-exclusion-violation on .g
   mkdirSync(join(wtCreate, ".worktree", "nested"), { recursive: true, mode: 0o700 });
 
   const cfgPath = writeConfig("merge-dotgit.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "merge",
+        id: "merge-wt",
+        from: "primary",
+        sourceDir: ".worktree",
+        targetDir: ".worktree",
+        missing: "fail",
+        fileMode: 0o600,
+        dirMode: 0o700,
+        symlinks: "preserve",
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  const checkRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    check: true,
+  });
+  assert.equal(checkRes.ok, false);
+  assert.equal(checkRes.mode, "check");
+  assert.equal(checkRes.reason, "setup-exclusion-violation");
+  assert.match(checkRes.detail ?? "", /\.git/u);
+
+  const applyRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+  });
+  assert.equal(applyRes.ok, false);
+  assert.equal(applyRes.reason, "setup-exclusion-violation");
+});
+
+void test("#671: setup --check returns setup-exclusion-violation when merge targetDir is absent and sourceDir contains .git", async (t) => {
+  const { primary, stateHome, wtCreate, writeConfig, runSetup } = initRepo(t, "w7-3b-671-absent-");
+  mkdirSync(join(primary, ".worktree", "nested", ".git"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(primary, ".worktree", "nested", ".git", "HEAD"), "ref: refs/heads/main\n", {
+    mode: 0o600,
+  });
+  // Intentionally leave wtCreate/.worktree absent so targetDir does not exist yet.
+  assert.equal(existsSync(join(wtCreate, ".worktree")), false);
+
+  const cfgPath = writeConfig("merge-dotgit-absent.json", {
     version: 1,
     projectId: "demo",
     exclude: [],

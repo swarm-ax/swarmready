@@ -144,7 +144,6 @@ void test("setup and resource contract reasons and exits are listed explicitly",
     "profile-change-deferred",
     "profile-command-failed",
     "profile-incomplete",
-    "profile-not-configured",
     "registry-invalid",
     "resource-orphan",
     "slot-exhausted",
@@ -152,14 +151,18 @@ void test("setup and resource contract reasons and exits are listed explicitly",
     "target-is-primary",
   ];
   assert.deepEqual(data.resource.reasons, expectedResourceReasons);
+  assert.equal(data.resource.reasons.includes("profile-not-configured"), false);
+  assert.equal("profile-not-configured" in data.resource.exit, false);
   for (const reason of expectedResourceReasons) {
     assert.equal(data.resource.exit[reason], 1, reason);
     // retire pre-mutation admission-timeout keeps exit 0 in reasonExit().
     assert.equal(reasonExit(reason), reason === "admission-timeout" ? 0 : 1, reason);
   }
+  assert.deepEqual(data.resource.configReasons, ["profile-not-configured", "setup-config-invalid"]);
   assert.deepEqual(data.resource.configError, {
     reason: "setup-config-invalid",
     code: "WORKTREE_CONFIG",
     exit: 2,
   });
+  assert.equal(data.exit.errors[data.resource.configError.code], 2);
 });

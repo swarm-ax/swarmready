@@ -661,6 +661,28 @@ export async function runWorktreeResource(
     adminDir: gitDirs.adminDir,
   };
 
+  const mergedDirCheck: DirectoryCheckOptions | undefined =
+    options.dirCheck !== undefined || options.readFdinfo !== undefined
+      ? {
+          ...(options.dirCheck?.label !== undefined ? { label: options.dirCheck.label } : {}),
+          ...(options.dirCheck?.excluded !== undefined
+            ? { excluded: options.dirCheck.excluded }
+            : {}),
+          ...(options.dirCheck?.euid !== undefined ? { euid: options.dirCheck.euid } : {}),
+          ...(options.dirCheck?.readMountinfo !== undefined
+            ? { readMountinfo: options.dirCheck.readMountinfo }
+            : {}),
+          ...(options.dirCheck?.readFdinfo !== undefined
+            ? { readFdinfo: options.dirCheck.readFdinfo }
+            : options.readFdinfo !== undefined
+              ? { readFdinfo: options.readFdinfo }
+              : {}),
+          ...(options.dirCheck?.readFdPath !== undefined
+            ? { readFdPath: options.dirCheck.readFdPath }
+            : {}),
+        }
+      : undefined;
+
   const sharedProfileOpts = {
     config,
     identity,
@@ -668,7 +690,7 @@ export async function runWorktreeResource(
     ...(options.stateRoot !== undefined ? { stateRoot: options.stateRoot } : {}),
     env: baseEnv,
     ...(options.expectedUid !== undefined ? { expectedUid: options.expectedUid } : {}),
-    ...(options.dirCheck !== undefined ? { dirCheck: options.dirCheck } : {}),
+    ...(mergedDirCheck !== undefined ? { dirCheck: mergedDirCheck } : {}),
     ...(options.allowTmpfsForTest !== undefined
       ? { allowTmpfsForTest: options.allowTmpfsForTest }
       : {}),
@@ -693,31 +715,32 @@ export async function runWorktreeResource(
       };
     }
 
+    if ("record" in inspected && inspected.record.status === "orphan") {
+      return {
+        ok: false,
+        mode: "check",
+        status: inspected.status,
+        reason: "resource-orphan",
+        projectId: config.projectId,
+        checkoutId,
+        canonicalPrimary,
+        canonicalTarget,
+        slot: inspected.record.slot,
+        ports: inspected.record.ports,
+        configDigest: inspected.configDigest,
+        detail: sanitizeDiagnostic(
+          "Resource slot " +
+            String(inspected.record.slot) +
+            " for checkout " +
+            canonicalTarget +
+            " is marked orphan.",
+        ),
+        next: inspectNext,
+      };
+    }
+
     switch (inspected.status) {
       case "allocated": {
-        if (inspected.record.status === "orphan") {
-          return {
-            ok: false,
-            mode: "check",
-            status: "allocated",
-            reason: "resource-orphan",
-            projectId: config.projectId,
-            checkoutId,
-            canonicalPrimary,
-            canonicalTarget,
-            slot: inspected.record.slot,
-            ports: inspected.record.ports,
-            configDigest: inspected.configDigest,
-            detail: sanitizeDiagnostic(
-              "Resource slot " +
-                String(inspected.record.slot) +
-                " for checkout " +
-                canonicalTarget +
-                " is marked orphan.",
-            ),
-            next: inspectNext,
-          };
-        }
         return {
           ok: true,
           mode: "check",
@@ -883,6 +906,22 @@ export async function runWorktreeResource(
       live: ensured.live,
       detail: sanitizeDiagnostic(ensured.diagnostic),
       next: sanitizeDiagnostic(ensured.applyCommand),
+    };
+  }
+
+  if (ensured.reason === "resource-orphan") {
+    return {
+      ok: false,
+      mode: "ensure",
+      reason: "resource-orphan",
+      projectId: config.projectId,
+      checkoutId,
+      canonicalPrimary,
+      canonicalTarget,
+      slot: ensured.record.slot,
+      ports: ensured.record.ports,
+      detail: sanitizeDiagnostic(ensured.diagnostic),
+      next: sanitizeDiagnostic(ensured.inspectCommand),
     };
   }
 

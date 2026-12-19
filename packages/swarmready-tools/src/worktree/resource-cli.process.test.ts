@@ -23,6 +23,7 @@ import {
   defaultResourceStateRoot,
   listProjectResources,
   readResourceRecord,
+  writeResourceRecord,
 } from "./resource-registry.ts";
 import { isLoopbackPortAvailable } from "./resource-slots.ts";
 import type { ProfileConfig, ProjectWorktreeConfig } from "./setup-config.ts";
@@ -687,4 +688,105 @@ void test("usage errors, missing profile block, primary target, symlinked target
   assert.equal(hookFail.stderr.includes("do-not-show"), false);
   assert.match(hookFail.stderr, /^WORKTREE_ACTION_REQUIRED /u);
   assert.ok(hookFail.stderr.includes("swarmready worktree resource --config project.json"));
+});
+
+void test("worktree resource: orphan record fails closed in both --check and ensure, and readFdinfo forwards to dirCheck", async (t) => {
+  const { root, stateHome, env, wtA, writeConfig } = initRepo(t, "w7-3b-r1fix-");
+  const basePort = await findFreeBasePort();
+  const cfgPath = writeConfig("profile.json", makeProfileConfig(basePort));
+  const stateRoot = defaultResourceStateRoot(env);
+  assert.ok(stateRoot !== undefined);
+
+  // Allocate wtA normally, then mark its registry record orphan.
+  const alloc = runCli(
+    ["worktree", "resource", "--config", cfgPath, "--target", wtA, "--json"],
+    wtA,
+    env,
+  );
+  assert.equal(alloc.status, 0, alloc.stdout + alloc.stderr);
+  const allocBody = JSON.parse(alloc.stdout) as CliEnvelope;
+  assert.equal(allocBody.ok, true);
+  const checkoutId = allocBody.data?.checkoutId;
+  assert.ok(checkoutId !== undefined);
+
+  const rec = readResourceRecord({ stateRoot, projectId: "demo-res", checkoutId });
+  assert.equal(rec.status, "found");
+  assert.equal(
+    writeResourceRecord({
+      stateRoot,
+      record: { ...rec.record, status: "orphan" },
+    }).ok,
+    true,
+  );
+
+  // Both --check and ensure must fail closed with exit 1, WORKTREE_ACTION_REQUIRED, reason resource-orphan.
+  for (const args of [
+    ["worktree", "resource", "--config", cfgPath, "--target", wtA, "--check", "--json"],
+    ["worktree", "resource", "--config", cfgPath, "--target", wtA, "--json"],
+  ]) {
+    const res = runCli(args, wtA, env);
+    assert.equal(res.status, 1, args.join(" ") + ": " + res.stdout + res.stderr);
+    const body = JSON.parse(res.stdout) as CliEnvelope;
+    assert.equal(body.ok, false);
+    assert.equal(body.error?.code, "WORKTREE_ACTION_REQUIRED");
+    assert.equal(body.data?.reason, "resource-orphan");
+  }
+
+  // Other #7: top-level options.readFdinfo forwards into sharedProfileOpts.dirCheck when unset.
+  if (process.platform === "linux") {
+    const nfsStateRoot = join(stateHome, "forwarded-fdinfo-state");
+    let fdinfoCalls = 0;
+    const fwdRes = await runWorktreeResource({
+      configPath: cfgPath,
+      target: wtA,
+      stateRoot: nfsStateRoot,
+      env: { ...env, AGENT_EVIDENCE_ROOT_WITHIN: env.HOME },
+      readFdinfo: () => {
+        fdinfoCalls++;
+        return "mnt_id:\t99\n";
+      },
+      readMountinfo: () =>
+        "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" +
+        "99 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+      dirCheck: {
+        readMountinfo: () =>
+          "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" +
+          "99 1 0:99 / /mnt rw - nfs fileserver:/state rw\n",
+      },
+    });
+    assert.equal(fwdRes.ok, false);
+    assert.equal(fwdRes.reason, "registry-invalid");
+    assert.match(fwdRes.detail ?? "", /unsupported filesystem nfs/u);
+    assert.ok(fdinfoCalls >= 2, "readFdinfo must be called in both preflight and registry checks");
+    assert.equal(existsSync(nfsStateRoot), false);
+
+    // When dirCheck.readFdinfo is explicitly supplied, it takes precedence over options.readFdinfo.
+    const overrideStateRoot = join(stateHome, "override-fdinfo-state");
+    let dirCheckFdinfoCalls = 0;
+    const overrideRes = await runWorktreeResource({
+      configPath: cfgPath,
+      target: wtA,
+      stateRoot: overrideStateRoot,
+      env: { ...env, AGENT_EVIDENCE_ROOT_WITHIN: env.HOME },
+      readFdinfo: () => "mnt_id:\t99\n",
+      readMountinfo: () =>
+        "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" +
+        "99 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+      dirCheck: {
+        readFdinfo: () => {
+          dirCheckFdinfoCalls++;
+          return "mnt_id:\t88\n";
+        },
+        readMountinfo: () =>
+          "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" +
+          "88 1 0:88 / /mnt rw - fuse.sshfs remote:/state rw\n" +
+          "99 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+      },
+    });
+    assert.equal(overrideRes.ok, false);
+    assert.match(overrideRes.detail ?? "", /unsupported filesystem fuse\.sshfs/u);
+    assert.ok(dirCheckFdinfoCalls >= 1);
+    assert.equal(existsSync(overrideStateRoot), false);
+  }
+  assert.ok(root.length > 0);
 });

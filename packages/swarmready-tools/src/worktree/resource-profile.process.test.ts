@@ -27,6 +27,7 @@ import {
   defaultRunProfileCommand,
   ensureProfile,
   inspectProfile,
+  profileCommandLauncher,
   profileEnvVars,
 } from "./resource-profile.ts";
 import {
@@ -1317,4 +1318,134 @@ void test("#673: defaultRunProfileCommand strips SWARMREADY_WITNESS_LOCK from di
   };
   assert.equal(observed.witness, null);
   assert.equal(observed.slot, "2");
+});
+
+void test("#673: profileCommandLauncher rejects /proc/self/fdinfo and /proc/self/fd overmounts independently", (t) => {
+  if (process.platform !== "linux") return;
+  const scratch = makeScratchDir(t);
+  const wt = makeCheckout(scratch, "wt-launcher-proc");
+  const preload = join(scratch, "mock-mountinfo.cjs");
+  writeFileSync(
+    preload,
+    [
+      'const fs = require("node:fs");',
+      "const origReadFileSync = fs.readFileSync;",
+      "fs.readFileSync = function (p, ...rest) {",
+      '  if (p === "/proc/self/mountinfo" && process.env.TEST_MOCK_MOUNTINFO !== undefined) {',
+      "    return process.env.TEST_MOCK_MOUNTINFO;",
+      "  }",
+      "  return origReadFileSync.call(fs, p, ...rest);",
+      "};",
+    ].join("\n"),
+    { mode: 0o600 },
+  );
+
+  const runWithMountinfo = (mountinfo: string) =>
+    childProcess.spawnSync(
+      process.execPath,
+      [
+        "--require",
+        preload,
+        "-e",
+        profileCommandLauncher,
+        wt.targetDir,
+        "0",
+        process.execPath,
+        "-e",
+        "process.exit(0)",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, TEST_MOCK_MOUNTINFO: mountinfo },
+      },
+    );
+
+  // Valid /proc mount -> both /proc/self/fd and /proc/self/fdinfo resolve to proc.
+  const okRes = runWithMountinfo(
+    "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+      "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n",
+  );
+  assert.equal(okRes.status, 0, okRes.stderr);
+
+  // Overmount at /proc/self/fdinfo -> must fail closed with exit 1.
+  const fdinfoOvermount = runWithMountinfo(
+    "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+      "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" +
+      "22 21 0:50 / /proc/self/fdinfo rw,nosuid - tmpfs tmpfs rw\n",
+  );
+  assert.equal(fdinfoOvermount.status, 1, "fdinfo overmount must exit 1");
+
+  // Overmount at /proc/self/fd -> must fail closed with exit 1.
+  const fdOvermount = runWithMountinfo(
+    "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+      "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" +
+      "22 21 0:50 / /proc/self/fd rw,nosuid - tmpfs tmpfs rw\n",
+  );
+  assert.equal(fdOvermount.status, 1, "fd overmount must exit 1");
+
+  // Unrelated sibling /proc/self/fd2 tmpfs must NOT false-positive.
+  const siblingTmpfs = runWithMountinfo(
+    "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+      "21 1 0:4 / /proc rw,nosuid,nodev,noexec - proc proc rw\n" +
+      "22 21 0:50 / /proc/self/fd2 rw,nosuid - tmpfs tmpfs rw\n",
+  );
+  assert.equal(siblingTmpfs.status, 0, siblingTmpfs.stderr);
+});
+
+void test("ensureProfile fails closed with resource-orphan on orphan record (matching --check)", async (t) => {
+  const scratch = makeScratchDir(t);
+  const stateRoot = join(scratch, "state");
+  const lockDir = join(scratch, "locks");
+  const config = makeConfig();
+  const wt = makeCheckout(scratch, "wt-orphan-self");
+
+  // First allocate normally so both registry record and local cache exist.
+  const initial = await ensureProfile({
+    config,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    isPortAvailable: () => true,
+  });
+  assert.equal(initial.ok, true);
+
+  // Mark the checkout's own record as orphan.
+  const orphanRecord: ResourceOwnerRecord = {
+    ...initial.record,
+    status: "orphan",
+    updatedAt: "2026-12-19T12:00:00.000Z",
+  };
+  assert.equal(writeResourceRecord({ stateRoot, record: orphanRecord }).ok, true);
+
+  // Case 1 (same configDigest): ensureProfile must fail closed with resource-orphan.
+  const ensureSame = await ensureProfile({
+    config,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    isPortAvailable: () => true,
+  });
+  assert.equal(ensureSame.ok, false);
+  assert.equal(ensureSame.reason, "resource-orphan");
+  assert.equal(ensureSame.inspectCommand, config.commands.inspectResource);
+
+  // Case 2 (configDigest changed + apply): ensureProfile must still fail closed with resource-orphan.
+  const changedConfig = makeConfig({
+    ports: [
+      { name: "api", base: 4500 },
+      { name: "web", base: 5500 },
+    ],
+  });
+  const ensureChanged = await ensureProfile({
+    config: changedConfig,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    apply: true,
+    hasLiveResource: () => false,
+    isPortAvailable: () => true,
+  });
+  assert.equal(ensureChanged.ok, false);
+  assert.equal(ensureChanged.reason, "resource-orphan");
+  assert.equal(ensureChanged.inspectCommand, changedConfig.commands.inspectResource);
 });
