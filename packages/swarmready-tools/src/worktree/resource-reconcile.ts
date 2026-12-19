@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 
 import {
@@ -141,7 +142,111 @@ interface JoinedGroup {
   evidenceRefs: EvidenceRefEntry[];
   ambiguous: boolean;
   ambiguityDetails: string[];
+  foreignCollisionDetails: string[];
   duplicateRegistrations: boolean;
+}
+
+interface NormalizedRegistration {
+  readonly raw: GitRegistrationEntry;
+  readonly canonicalTarget: string;
+  readonly repoCommon?: string;
+  readonly adminDir?: string;
+  readonly checkoutId?: string;
+}
+
+interface NormalizedContainer {
+  readonly container: ContainerEntry;
+  readonly checkoutId?: string;
+  readonly canonicalTarget?: string;
+}
+
+interface NormalizedEvidenceRef {
+  readonly ev: EvidenceRefEntry;
+  readonly checkoutId?: string;
+  readonly canonicalTarget?: string;
+}
+
+function stableDigest(payload: string): string {
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}
+
+function safeJsonFragment(value: unknown): string {
+  try {
+    const raw: unknown = JSON.stringify(value);
+    return typeof raw === "string" ? raw : "undefined";
+  } catch {
+    return String(value);
+  }
+}
+
+function buildUnknownContentHash(
+  detail: string,
+  init?: {
+    readonly checkoutId?: string;
+    readonly canonicalTarget?: string;
+    readonly repoCommon?: string;
+    readonly adminDir?: string;
+    readonly registration?: GitRegistrationEntry;
+    readonly record?: ResourceOwnerRecord;
+    readonly container?: ContainerEntry;
+    readonly evidenceRef?: EvidenceRefEntry;
+  },
+): string {
+  const reg = init?.registration;
+  const rec = init?.record;
+  const ctr = init?.container;
+  const ev = init?.evidenceRef;
+  const payload = safeJsonFragment({
+    detail,
+    checkoutId: init?.checkoutId ?? null,
+    canonicalTarget: init?.canonicalTarget ?? null,
+    repoCommon: init?.repoCommon ?? null,
+    adminDir: init?.adminDir ?? null,
+    registration:
+      reg === undefined
+        ? null
+        : {
+            path: reg.path,
+            adminDir: reg.adminDir ?? null,
+            repoCommon: reg.repoCommon ?? null,
+            prunable: reg.prunable,
+            prunableReason: reg.prunableReason ?? null,
+            missingAtMs: reg.missingAtMs ?? null,
+          },
+    record:
+      rec === undefined
+        ? null
+        : {
+            projectId: rec.projectId,
+            checkoutId: rec.checkoutId,
+            repoCommon: rec.repoCommon,
+            canonicalTarget: rec.canonicalTarget,
+            adminDir: rec.adminDir,
+            slot: rec.slot,
+            status: rec.status,
+          },
+    container:
+      ctr === undefined
+        ? null
+        : {
+            id: ctr.id,
+            name: ctr.name ?? null,
+            projectId: ctr.projectId ?? null,
+            canonicalTarget: ctr.canonicalTarget ?? null,
+            checkoutId: ctr.checkoutId ?? null,
+            running: ctr.running,
+          },
+    evidenceRef:
+      ev === undefined
+        ? null
+        : {
+            checkoutId: ev.checkoutId ?? null,
+            canonicalTarget: ev.canonicalTarget ?? null,
+            path: ev.path,
+            digestVerified: ev.digestVerified ?? null,
+          },
+  });
+  return stableDigest(payload);
 }
 
 function defaultPathExists(path: string): boolean {
@@ -244,40 +349,40 @@ export function reconcileProjectResources(
   const groups: JoinedGroup[] = [];
   const groupsByCheckoutId = new Map<string, JoinedGroup[]>();
   const groupsByTarget = new Map<string, JoinedGroup[]>();
-  const groupsByPair = new Map<string, JoinedGroup>();
   const unknownEntries: JoinedGroup[] = [];
+  const unknownKeyCounts = new Map<string, number>();
   const surfacedInvalidRecords: InvalidRegistryEntry[] = [];
 
-  let seq = 0;
-  const nextKey = (prefix: string): string => {
-    seq += 1;
-    return prefix + ":" + String(seq).padStart(6, "0");
-  };
-
-  const indexGroup = (group: JoinedGroup): void => {
+  const indexGroup = (group: JoinedGroup, extraCheckoutIds?: ReadonlySet<string>): void => {
     if (group.checkoutId !== undefined) {
       const list = groupsByCheckoutId.get(group.checkoutId);
       if (list === undefined) groupsByCheckoutId.set(group.checkoutId, [group]);
       else if (!list.includes(group)) list.push(group);
+    }
+    if (extraCheckoutIds !== undefined) {
+      for (const id of extraCheckoutIds) {
+        const list = groupsByCheckoutId.get(id);
+        if (list === undefined) groupsByCheckoutId.set(id, [group]);
+        else if (!list.includes(group)) list.push(group);
+      }
     }
     if (group.canonicalTarget !== undefined) {
       const list = groupsByTarget.get(group.canonicalTarget);
       if (list === undefined) groupsByTarget.set(group.canonicalTarget, [group]);
       else if (!list.includes(group)) list.push(group);
     }
-    if (group.repoCommon !== undefined && group.canonicalTarget !== undefined) {
-      const pairKey = group.repoCommon + "\0" + group.canonicalTarget;
-      if (!groupsByPair.has(pairKey)) groupsByPair.set(pairKey, group);
-    }
   };
 
-  const createGroup = (init: {
-    readonly key: string;
-    readonly checkoutId?: string;
-    readonly canonicalTarget?: string;
-    readonly repoCommon?: string;
-    readonly adminDir?: string;
-  }): JoinedGroup => {
+  const createGroup = (
+    init: {
+      readonly key: string;
+      readonly checkoutId?: string;
+      readonly canonicalTarget?: string;
+      readonly repoCommon?: string;
+      readonly adminDir?: string;
+    },
+    extraCheckoutIds?: ReadonlySet<string>,
+  ): JoinedGroup => {
     const group: JoinedGroup = {
       key: init.key,
       ...(init.checkoutId === undefined ? {} : { checkoutId: init.checkoutId }),
@@ -290,10 +395,11 @@ export function reconcileProjectResources(
       evidenceRefs: [],
       ambiguous: false,
       ambiguityDetails: [],
+      foreignCollisionDetails: [],
       duplicateRegistrations: false,
     };
     groups.push(group);
-    indexGroup(group);
+    indexGroup(group, extraCheckoutIds);
     return group;
   };
 
@@ -310,8 +416,13 @@ export function reconcileProjectResources(
       readonly evidenceRef?: EvidenceRefEntry;
     },
   ): JoinedGroup => {
+    const cleanDetail = sanitizeDiagnostic(detail);
+    const baseKey = "unknown:" + buildUnknownContentHash(cleanDetail, init);
+    const count = (unknownKeyCounts.get(baseKey) ?? 0) + 1;
+    unknownKeyCounts.set(baseKey, count);
+    const key = count === 1 ? baseKey : baseKey + "#" + String(count);
     const group: JoinedGroup = {
-      key: nextKey("unknown"),
+      key,
       ...(init?.checkoutId === undefined ? {} : { checkoutId: init.checkoutId }),
       ...(init?.canonicalTarget === undefined ? {} : { canonicalTarget: init.canonicalTarget }),
       ...(init?.repoCommon === undefined ? {} : { repoCommon: init.repoCommon }),
@@ -321,7 +432,8 @@ export function reconcileProjectResources(
       containers: init?.container === undefined ? [] : [init.container],
       evidenceRefs: init?.evidenceRef === undefined ? [] : [init.evidenceRef],
       ambiguous: true,
-      ambiguityDetails: [sanitizeDiagnostic(detail)],
+      ambiguityDetails: [cleanDetail],
+      foreignCollisionDetails: [],
       duplicateRegistrations: false,
     };
     unknownEntries.push(group);
@@ -340,7 +452,8 @@ export function reconcileProjectResources(
     );
   }
 
-  // Phase 1: Index Git registrations.
+  // Pass 1: Validate and normalize all inputs without mutating any group state.
+  const validRegistrations: NormalizedRegistration[] = [];
   for (const reg of options.registrations) {
     if (!isValidAbsolutePath(reg.path)) {
       createUnknownGroup("Git registration has invalid path", { registration: reg });
@@ -372,103 +485,52 @@ export function reconcileProjectResources(
     }
     const checkoutId =
       repoCommon === undefined ? undefined : computeCheckoutId(canonicalTarget, repoCommon);
-
-    let matched: JoinedGroup | undefined;
-    if (repoCommon !== undefined) {
-      matched = groupsByPair.get(repoCommon + "\0" + canonicalTarget);
-    }
-    if (matched === undefined) {
-      const byTarget = groupsByTarget.get(canonicalTarget) ?? [];
-      if (byTarget.length === 1) {
-        const candidate = byTarget[0] as JoinedGroup;
-        const repoConflict =
-          repoCommon !== undefined &&
-          candidate.repoCommon !== undefined &&
-          candidate.repoCommon !== repoCommon;
-        if (!repoConflict) {
-          matched = candidate;
-        } else {
-          // Two registrations claim the same canonicalTarget from different repoCommons.
-          candidate.ambiguous = true;
-          candidate.duplicateRegistrations = true;
-          candidate.ambiguityDetails.push(
-            "Multiple Git registrations with different repoCommon claim " + canonicalTarget,
-          );
-          createUnknownGroup("Conflicting duplicate Git registration for " + canonicalTarget, {
-            ...(checkoutId === undefined ? {} : { checkoutId }),
-            canonicalTarget,
-            ...(repoCommon === undefined ? {} : { repoCommon }),
-            ...(adminDir === undefined ? {} : { adminDir }),
-            registration: reg,
-          });
-          continue;
-        }
-      } else if (byTarget.length > 1) {
-        createUnknownGroup("Ambiguous duplicate Git registration for " + canonicalTarget, {
-          ...(checkoutId === undefined ? {} : { checkoutId }),
-          canonicalTarget,
-          ...(repoCommon === undefined ? {} : { repoCommon }),
-          ...(adminDir === undefined ? {} : { adminDir }),
-          registration: reg,
-        });
-        continue;
-      }
-    }
-
-    if (matched === undefined) {
-      const group = createGroup({
-        key: checkoutId !== undefined ? "checkout:" + checkoutId : "target:" + canonicalTarget,
-        ...(checkoutId === undefined ? {} : { checkoutId }),
-        canonicalTarget,
-        ...(repoCommon === undefined ? {} : { repoCommon }),
-        ...(adminDir === undefined ? {} : { adminDir }),
-      });
-      group.registrations.push(reg);
-      continue;
-    }
-
-    // Duplicate registration joined onto existing group.
-    matched.duplicateRegistrations = true;
-    const prevReg = matched.registrations[0];
-    if (adminDir !== undefined && matched.adminDir !== undefined && matched.adminDir !== adminDir) {
-      matched.ambiguous = true;
-      matched.ambiguityDetails.push(
-        "Duplicate Git registrations for " + canonicalTarget + " disagree on adminDir",
-      );
-    }
-    if (prevReg !== undefined && prevReg.prunable !== reg.prunable) {
-      matched.ambiguous = true;
-      matched.ambiguityDetails.push(
-        "Duplicate Git registrations for " + canonicalTarget + " disagree on prunable state",
-      );
-    }
-    if (matched.repoCommon === undefined && repoCommon !== undefined) {
-      matched.repoCommon = repoCommon;
-    }
-    if (matched.checkoutId === undefined && checkoutId !== undefined) {
-      matched.checkoutId = checkoutId;
-    }
-    if (matched.adminDir === undefined && adminDir !== undefined) {
-      matched.adminDir = adminDir;
-    }
-    matched.registrations.push(reg);
-    indexGroup(matched);
+    validRegistrations.push({
+      raw: reg,
+      canonicalTarget,
+      ...(repoCommon === undefined ? {} : { repoCommon }),
+      ...(adminDir === undefined ? {} : { adminDir }),
+      ...(checkoutId === undefined ? {} : { checkoutId }),
+    });
   }
 
-  // Phase 2: Join durable ResourceOwnerRecords (never drop invalid or mismatched records).
-  for (let i = 0; i < options.records.length; i++) {
-    const rawRec = options.records[i];
+  const validRecords: ResourceOwnerRecord[] = [];
+  for (const rawRec of options.records) {
     const validated = validateResourceOwnerRecord(rawRec);
     if (!validated.ok) {
+      const cleanDetail = sanitizeDiagnostic(validated.detail);
       const entry: InvalidRegistryEntry = Object.freeze({
-        filename: "record[" + String(i) + "]",
-        detail: sanitizeDiagnostic(validated.detail),
+        filename: "invalid-record-" + stableDigest(safeJsonFragment(rawRec) + "\0" + cleanDetail),
+        detail: cleanDetail,
       });
       surfacedInvalidRecords.push(entry);
       createUnknownGroup("Invalid resource owner record: " + entry.detail);
       continue;
     }
     const rec = validated.record;
+    const expectedCheckoutId = computeCheckoutId(rec.canonicalTarget, rec.repoCommon);
+    if (rec.checkoutId !== expectedCheckoutId) {
+      const entry: InvalidRegistryEntry = Object.freeze({
+        filename: rec.checkoutId + ".json",
+        detail: sanitizeDiagnostic(
+          "Record checkoutId " +
+            rec.checkoutId +
+            " does not match canonicalTarget/repoCommon digest",
+        ),
+      });
+      surfacedInvalidRecords.push(entry);
+      createUnknownGroup(
+        "Resource owner record checkoutId does not match canonicalTarget/repoCommon digest",
+        {
+          checkoutId: rec.checkoutId,
+          canonicalTarget: rec.canonicalTarget,
+          repoCommon: rec.repoCommon,
+          adminDir: rec.adminDir,
+          record: rec,
+        },
+      );
+      continue;
+    }
     if (rec.projectId !== projectId) {
       const entry: InvalidRegistryEntry = Object.freeze({
         filename: rec.checkoutId + ".json",
@@ -486,106 +548,256 @@ export function reconcileProjectResources(
       });
       continue;
     }
-
-    const byId = groupsByCheckoutId.get(rec.checkoutId) ?? [];
-    const byPair = groupsByPair.get(rec.repoCommon + "\0" + rec.canonicalTarget);
-    const byTarget = groupsByTarget.get(rec.canonicalTarget) ?? [];
-
-    const candidates = new Set<JoinedGroup>();
-    for (const g of byId) candidates.add(g);
-    if (byPair !== undefined) candidates.add(byPair);
-    if (candidates.size === 0) {
-      for (const g of byTarget) {
-        const repoConflict = g.repoCommon !== undefined && g.repoCommon !== rec.repoCommon;
-        const idConflict = g.checkoutId !== undefined && g.checkoutId !== rec.checkoutId;
-        if (!repoConflict && !idConflict) {
-          candidates.add(g);
-        }
-      }
-    }
-
-    if (candidates.size > 1) {
-      for (const g of candidates) {
-        g.ambiguous = true;
-        g.ambiguityDetails.push(
-          "Resource owner record " + rec.checkoutId + " matches multiple checkout identities",
-        );
-      }
-      createUnknownGroup(
-        "Resource owner record " + rec.checkoutId + " matches multiple checkout identities",
-        {
-          checkoutId: rec.checkoutId,
-          canonicalTarget: rec.canonicalTarget,
-          repoCommon: rec.repoCommon,
-          adminDir: rec.adminDir,
-          record: rec,
-        },
-      );
-      continue;
-    }
-
-    if (candidates.size === 1) {
-      const targetGroup = [...candidates][0] as JoinedGroup;
-      const targetConflict =
-        targetGroup.canonicalTarget !== undefined &&
-        targetGroup.canonicalTarget !== rec.canonicalTarget;
-      const repoConflict =
-        targetGroup.repoCommon !== undefined && targetGroup.repoCommon !== rec.repoCommon;
-      const idConflict =
-        targetGroup.checkoutId !== undefined && targetGroup.checkoutId !== rec.checkoutId;
-      if (targetConflict || repoConflict || idConflict) {
-        targetGroup.ambiguous = true;
-        targetGroup.ambiguityDetails.push(
-          "Resource owner record " + rec.checkoutId + " conflicts with checkout identity",
-        );
-        targetGroup.records.push(rec);
-        continue;
-      }
-      targetGroup.checkoutId ??= rec.checkoutId;
-      targetGroup.canonicalTarget ??= rec.canonicalTarget;
-      targetGroup.repoCommon ??= rec.repoCommon;
-      targetGroup.adminDir ??= rec.adminDir;
-      targetGroup.records.push(rec);
-      indexGroup(targetGroup);
-      continue;
-    }
-
-    // Check if another group already claims the same canonicalTarget with a different identity.
-    if (byTarget.length > 0) {
-      for (const g of byTarget) {
-        g.ambiguous = true;
-        g.ambiguityDetails.push(
-          "Conflicting checkout identity claiming canonicalTarget " + rec.canonicalTarget,
-        );
-      }
-      createUnknownGroup(
-        "Resource owner record " +
-          rec.checkoutId +
-          " conflicts with another identity at " +
-          rec.canonicalTarget,
-        {
-          checkoutId: rec.checkoutId,
-          canonicalTarget: rec.canonicalTarget,
-          repoCommon: rec.repoCommon,
-          adminDir: rec.adminDir,
-          record: rec,
-        },
-      );
-      continue;
-    }
-
-    // No Git registration matches: durable orphan lease!
-    const orphanGroup = createGroup({
-      key: "checkout:" + rec.checkoutId,
-      checkoutId: rec.checkoutId,
-      canonicalTarget: rec.canonicalTarget,
-      repoCommon: rec.repoCommon,
-      adminDir: rec.adminDir,
-    });
-    orphanGroup.records.push(rec);
+    validRecords.push(rec);
   }
 
-  // Helper to resolve unambiguous group matches for containers & evidence refs.
+  const validContainers: NormalizedContainer[] = [];
+  const foreignContainers: ContainerEntry[] = [];
+  for (const container of options.containers) {
+    if (!isNonEmptySafe(container.id)) {
+      createUnknownGroup("Container entry has invalid id", { container });
+      continue;
+    }
+    if (container.projectId !== undefined && container.projectId !== projectId) {
+      foreignContainers.push(container);
+      continue;
+    }
+    const rawCheckoutId = container.checkoutId;
+    const rawTarget = container.canonicalTarget;
+    if (rawCheckoutId !== undefined && !isValidCheckoutId(rawCheckoutId)) {
+      createUnknownGroup("Container " + container.id + " has invalid checkoutId", { container });
+      continue;
+    }
+    if (rawTarget !== undefined && !isValidAbsolutePath(rawTarget)) {
+      createUnknownGroup("Container " + container.id + " has invalid canonicalTarget", {
+        ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
+        container,
+      });
+      continue;
+    }
+    const normTarget = rawTarget === undefined ? undefined : normalizeAbsolutePath(rawTarget);
+    if (rawCheckoutId === undefined && normTarget === undefined) {
+      createUnknownGroup(
+        "Container " + container.id + " lacks checkoutId and canonicalTarget ownership metadata",
+        { container },
+      );
+      continue;
+    }
+    validContainers.push({
+      container,
+      ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
+      ...(normTarget === undefined ? {} : { canonicalTarget: normTarget }),
+    });
+  }
+
+  const validEvidence: NormalizedEvidenceRef[] = [];
+  for (const ev of options.evidenceRefs) {
+    if (!isNonEmptySafe(ev.path)) {
+      createUnknownGroup("Evidence reference has invalid path", { evidenceRef: ev });
+      continue;
+    }
+    const rawCheckoutId = ev.checkoutId;
+    const rawTarget = ev.canonicalTarget;
+    if (rawCheckoutId !== undefined && !isValidCheckoutId(rawCheckoutId)) {
+      createUnknownGroup("Evidence reference has invalid checkoutId", { evidenceRef: ev });
+      continue;
+    }
+    if (rawTarget !== undefined && !isValidAbsolutePath(rawTarget)) {
+      createUnknownGroup("Evidence reference has invalid canonicalTarget", {
+        ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
+        evidenceRef: ev,
+      });
+      continue;
+    }
+    const normTarget = rawTarget === undefined ? undefined : normalizeAbsolutePath(rawTarget);
+    if (rawCheckoutId === undefined && normTarget === undefined) {
+      createUnknownGroup(
+        "Evidence reference " +
+          sanitizeDiagnostic(ev.path) +
+          " lacks checkoutId and canonicalTarget ownership metadata",
+        { evidenceRef: ev },
+      );
+      continue;
+    }
+    validEvidence.push({
+      ev,
+      ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
+      ...(normTarget === undefined ? {} : { canonicalTarget: normTarget }),
+    });
+  }
+
+  // Pass 2: Collect all distinct identity claims per canonicalTarget across all
+  // valid inputs before building any group, guaranteeing order independence.
+  const regsByTarget = new Map<string, NormalizedRegistration[]>();
+  const recsByTarget = new Map<string, ResourceOwnerRecord[]>();
+  const targetCheckoutClaims = new Map<string, Set<string>>();
+  const targetRepoClaims = new Map<string, Set<string>>();
+  const targetAdminClaims = new Map<string, Set<string>>();
+
+  const addSetEntry = (map: Map<string, Set<string>>, key: string, value: string): void => {
+    let set = map.get(key);
+    if (set === undefined) {
+      set = new Set<string>();
+      map.set(key, set);
+    }
+    set.add(value);
+  };
+
+  for (const reg of validRegistrations) {
+    const list = regsByTarget.get(reg.canonicalTarget);
+    if (list === undefined) regsByTarget.set(reg.canonicalTarget, [reg]);
+    else list.push(reg);
+    if (reg.checkoutId !== undefined) {
+      addSetEntry(targetCheckoutClaims, reg.canonicalTarget, reg.checkoutId);
+    }
+    if (reg.repoCommon !== undefined) {
+      addSetEntry(targetRepoClaims, reg.canonicalTarget, reg.repoCommon);
+    }
+    if (reg.adminDir !== undefined) {
+      addSetEntry(targetAdminClaims, reg.canonicalTarget, reg.adminDir);
+    }
+  }
+
+  for (const rec of validRecords) {
+    const list = recsByTarget.get(rec.canonicalTarget);
+    if (list === undefined) recsByTarget.set(rec.canonicalTarget, [rec]);
+    else list.push(rec);
+    addSetEntry(targetCheckoutClaims, rec.canonicalTarget, rec.checkoutId);
+    addSetEntry(targetRepoClaims, rec.canonicalTarget, rec.repoCommon);
+    addSetEntry(targetAdminClaims, rec.canonicalTarget, rec.adminDir);
+  }
+
+  for (const item of validContainers) {
+    if (item.canonicalTarget !== undefined && item.checkoutId !== undefined) {
+      addSetEntry(targetCheckoutClaims, item.canonicalTarget, item.checkoutId);
+    }
+  }
+
+  for (const item of validEvidence) {
+    if (item.canonicalTarget !== undefined && item.checkoutId !== undefined) {
+      addSetEntry(targetCheckoutClaims, item.canonicalTarget, item.checkoutId);
+    }
+  }
+
+  // Pass 3: Build base groups for every canonicalTarget present in Git
+  // registrations or durable owner records in deterministic sorted order.
+  const baseTargets = uniqueSorted([...regsByTarget.keys(), ...recsByTarget.keys()]);
+  for (const target of baseTargets) {
+    const regs = regsByTarget.get(target) ?? [];
+    const recs = recsByTarget.get(target) ?? [];
+    const claimedIds = targetCheckoutClaims.get(target) ?? new Set<string>();
+    const claimedRepos = targetRepoClaims.get(target) ?? new Set<string>();
+    const claimedAdmins = targetAdminClaims.get(target) ?? new Set<string>();
+    const prunableStates = new Set(regs.map((r) => r.raw.prunable));
+
+    const idConflict = claimedIds.size > 1;
+    const repoConflict = claimedRepos.size > 1;
+    const adminConflict = claimedAdmins.size > 1;
+    const prunableConflict = prunableStates.size > 1;
+
+    const resolvedCheckoutId = claimedIds.size === 1 ? [...claimedIds][0] : undefined;
+    const resolvedRepoCommon = claimedRepos.size === 1 ? [...claimedRepos][0] : undefined;
+    const resolvedAdminDir = claimedAdmins.size === 1 ? [...claimedAdmins][0] : undefined;
+
+    const group = createGroup(
+      {
+        key:
+          resolvedCheckoutId !== undefined ? "checkout:" + resolvedCheckoutId : "target:" + target,
+        ...(resolvedCheckoutId === undefined ? {} : { checkoutId: resolvedCheckoutId }),
+        canonicalTarget: target,
+        ...(resolvedRepoCommon === undefined ? {} : { repoCommon: resolvedRepoCommon }),
+        ...(resolvedAdminDir === undefined ? {} : { adminDir: resolvedAdminDir }),
+      },
+      idConflict ? claimedIds : undefined,
+    );
+    group.duplicateRegistrations = regs.length > 1;
+    for (const reg of regs) group.registrations.push(reg.raw);
+    for (const rec of recs) group.records.push(rec);
+
+    if (idConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Multiple distinct checkoutId identities claim canonicalTarget " + target,
+      );
+    }
+    if (repoConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Multiple distinct repoCommon identities claim canonicalTarget " + target,
+      );
+    }
+    if (adminConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Duplicate Git registrations or records for " + target + " disagree on adminDir",
+      );
+    }
+    if (prunableConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Duplicate Git registrations for " + target + " disagree on prunable state",
+      );
+    }
+  }
+
+  // Pass 3.5: Pre-create orphan groups for unmatched project-owned containers
+  // and evidence refs in deterministic sorted order before attaching items.
+  const orphanTargets = new Set<string>();
+  const orphanCheckoutIds = new Set<string>();
+  for (const item of validContainers) {
+    if (item.container.projectId !== projectId) continue;
+    const matchesTarget =
+      item.canonicalTarget !== undefined && groupsByTarget.has(item.canonicalTarget);
+    const matchesId = item.checkoutId !== undefined && groupsByCheckoutId.has(item.checkoutId);
+    if (matchesTarget || matchesId) continue;
+    if (item.canonicalTarget !== undefined) orphanTargets.add(item.canonicalTarget);
+    else if (item.checkoutId !== undefined) orphanCheckoutIds.add(item.checkoutId);
+  }
+  for (const item of validEvidence) {
+    const matchesTarget =
+      item.canonicalTarget !== undefined && groupsByTarget.has(item.canonicalTarget);
+    const matchesId = item.checkoutId !== undefined && groupsByCheckoutId.has(item.checkoutId);
+    if (matchesTarget || matchesId) continue;
+    if (item.canonicalTarget !== undefined) orphanTargets.add(item.canonicalTarget);
+    else if (item.checkoutId !== undefined) orphanCheckoutIds.add(item.checkoutId);
+  }
+
+  for (const target of uniqueSorted([...orphanTargets])) {
+    const claimedIds = targetCheckoutClaims.get(target) ?? new Set<string>();
+    const idConflict = claimedIds.size > 1;
+    const resolvedCheckoutId = claimedIds.size === 1 ? [...claimedIds][0] : undefined;
+    const group = createGroup(
+      {
+        key:
+          resolvedCheckoutId !== undefined ? "checkout:" + resolvedCheckoutId : "target:" + target,
+        ...(resolvedCheckoutId === undefined ? {} : { checkoutId: resolvedCheckoutId }),
+        canonicalTarget: target,
+      },
+      idConflict ? claimedIds : undefined,
+    );
+    if (idConflict) {
+      group.ambiguous = true;
+      group.ambiguityDetails.push(
+        "Multiple distinct checkoutId identities claim canonicalTarget " + target,
+      );
+    }
+  }
+
+  for (const id of uniqueSorted([...orphanCheckoutIds])) {
+    if (groupsByCheckoutId.has(id)) continue;
+    createGroup({ key: "checkout:" + id, checkoutId: id });
+  }
+
+  for (const [id, matchedGroups] of groupsByCheckoutId.entries()) {
+    if (matchedGroups.length > 1) {
+      for (const g of matchedGroups) {
+        g.ambiguous = true;
+        g.ambiguityDetails.push("Multiple checkout identities share checkoutId " + id);
+      }
+    }
+  }
+
+  // Strictly read-only lookup for attaching containers and evidence refs.
   const matchExistingGroup = (
     checkoutId: string | undefined,
     canonicalTarget: string | undefined,
@@ -666,174 +878,98 @@ export function reconcileProjectResources(
     };
   };
 
-  // Phase 3: Join ContainerEntry items.
-  for (const container of options.containers) {
-    if (!isNonEmptySafe(container.id)) {
-      createUnknownGroup("Container entry has invalid id", { container });
-      continue;
-    }
-
-    const foreignProject = container.projectId !== undefined && container.projectId !== projectId;
-    const rawCheckoutId = container.checkoutId;
-    const rawTarget = container.canonicalTarget;
-
-    if (foreignProject) {
-      const validId = rawCheckoutId !== undefined && isValidCheckoutId(rawCheckoutId);
-      const validTarget = rawTarget !== undefined && isValidAbsolutePath(rawTarget);
-      const normTarget = validTarget ? normalizeAbsolutePath(rawTarget) : undefined;
-      const collidesId = validId && (groupsByCheckoutId.get(rawCheckoutId)?.length ?? 0) > 0;
-      const collidesTarget =
-        normTarget !== undefined && (groupsByTarget.get(normTarget)?.length ?? 0) > 0;
-      if (collidesId || collidesTarget) {
-        createUnknownGroup(
-          "Container " +
-            container.id +
-            " belongs to project " +
-            sanitizeDiagnostic(container.projectId ?? "") +
-            " but collides with checkout identity in " +
-            projectId,
-          {
-            ...(validId ? { checkoutId: rawCheckoutId } : {}),
-            ...(normTarget === undefined ? {} : { canonicalTarget: normTarget }),
-            container,
-          },
-        );
-      }
-      continue;
-    }
-
-    if (rawCheckoutId !== undefined && !isValidCheckoutId(rawCheckoutId)) {
-      createUnknownGroup("Container " + container.id + " has invalid checkoutId", { container });
-      continue;
-    }
-    if (rawTarget !== undefined && !isValidAbsolutePath(rawTarget)) {
-      createUnknownGroup("Container " + container.id + " has invalid canonicalTarget", {
-        ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
-        container,
-      });
-      continue;
-    }
-    const normTarget = rawTarget === undefined ? undefined : normalizeAbsolutePath(rawTarget);
-
-    if (rawCheckoutId === undefined && normTarget === undefined) {
-      createUnknownGroup(
-        "Container " + container.id + " lacks checkoutId and canonicalTarget ownership metadata",
-        { container },
-      );
-      continue;
-    }
-
-    const match = matchExistingGroup(rawCheckoutId, normTarget);
+  // Pass 4: Attach ContainerEntry items without mutating group identity fields.
+  for (const item of validContainers) {
+    const match = matchExistingGroup(item.checkoutId, item.canonicalTarget);
     if (match.status === "ambiguous") {
-      createUnknownGroup("Container " + container.id + ": " + match.detail, {
-        ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
-        ...(normTarget === undefined ? {} : { canonicalTarget: normTarget }),
-        container,
+      createUnknownGroup("Container " + item.container.id + ": " + match.detail, {
+        ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
+        ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
+        container: item.container,
       });
       continue;
     }
     if (match.status === "matched") {
-      if (match.group.checkoutId === undefined && rawCheckoutId !== undefined) {
-        match.group.checkoutId = rawCheckoutId;
-      }
-      if (match.group.canonicalTarget === undefined && normTarget !== undefined) {
-        match.group.canonicalTarget = normTarget;
-      }
-      match.group.containers.push(container);
-      indexGroup(match.group);
+      match.group.containers.push(item.container);
       continue;
     }
+    createUnknownGroup(
+      "Unmatched container " + item.container.id + " lacks matching projectId and checkout record",
+      {
+        ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
+        ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
+        container: item.container,
+      },
+    );
+  }
 
-    // No existing registration/record matches this container.
-    // Only claim as project orphan when projectId explicitly matches this project.
-    if (container.projectId !== projectId) {
+  // Pass 4b: Attach EvidenceRefEntry items without mutating group identity fields.
+  for (const item of validEvidence) {
+    const match = matchExistingGroup(item.checkoutId, item.canonicalTarget);
+    if (match.status === "ambiguous") {
       createUnknownGroup(
-        "Unmatched container " + container.id + " lacks matching projectId and checkout record",
+        "Evidence reference " + sanitizeDiagnostic(item.ev.path) + ": " + match.detail,
         {
-          ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
+          ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
+          ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
+          evidenceRef: item.ev,
+        },
+      );
+      continue;
+    }
+    if (match.status === "matched") {
+      match.group.evidenceRefs.push(item.ev);
+      continue;
+    }
+    createUnknownGroup(
+      "Evidence reference " + sanitizeDiagnostic(item.ev.path) + " could not be matched",
+      {
+        ...(item.checkoutId === undefined ? {} : { checkoutId: item.checkoutId }),
+        ...(item.canonicalTarget === undefined ? {} : { canonicalTarget: item.canonicalTarget }),
+        evidenceRef: item.ev,
+      },
+    );
+  }
+
+  // Pass 4c: Detect foreign-project container collisions against built groups (F5).
+  for (const container of foreignContainers) {
+    const rawCheckoutId = container.checkoutId;
+    const rawTarget = container.canonicalTarget;
+    const validId = rawCheckoutId !== undefined && isValidCheckoutId(rawCheckoutId);
+    const validTarget = rawTarget !== undefined && isValidAbsolutePath(rawTarget);
+    const normTarget = validTarget ? normalizeAbsolutePath(rawTarget) : undefined;
+    const collidingGroups = new Set<JoinedGroup>();
+    if (validId) {
+      for (const g of groupsByCheckoutId.get(rawCheckoutId) ?? []) collidingGroups.add(g);
+    }
+    if (normTarget !== undefined) {
+      for (const g of groupsByTarget.get(normTarget) ?? []) collidingGroups.add(g);
+    }
+    if (collidingGroups.size > 0) {
+      const foreignProjectLabel = sanitizeDiagnostic(container.projectId ?? "");
+      createUnknownGroup(
+        "Container " +
+          container.id +
+          " belongs to project " +
+          foreignProjectLabel +
+          " but collides with checkout identity in " +
+          projectId,
+        {
+          ...(validId ? { checkoutId: rawCheckoutId } : {}),
           ...(normTarget === undefined ? {} : { canonicalTarget: normTarget }),
           container,
         },
       );
-      continue;
-    }
-
-    const orphanGroup = createGroup({
-      key:
-        rawCheckoutId !== undefined
-          ? "checkout:" + rawCheckoutId
-          : "target:" + (normTarget as string),
-      ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
-      ...(normTarget === undefined ? {} : { canonicalTarget: normTarget }),
-    });
-    orphanGroup.containers.push(container);
-  }
-
-  // Phase 4: Join EvidenceRefEntry items.
-  for (const ev of options.evidenceRefs) {
-    if (!isNonEmptySafe(ev.path)) {
-      createUnknownGroup("Evidence reference has invalid path", { evidenceRef: ev });
-      continue;
-    }
-    const rawCheckoutId = ev.checkoutId;
-    const rawTarget = ev.canonicalTarget;
-
-    if (rawCheckoutId !== undefined && !isValidCheckoutId(rawCheckoutId)) {
-      createUnknownGroup("Evidence reference has invalid checkoutId", { evidenceRef: ev });
-      continue;
-    }
-    if (rawTarget !== undefined && !isValidAbsolutePath(rawTarget)) {
-      createUnknownGroup("Evidence reference has invalid canonicalTarget", {
-        ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
-        evidenceRef: ev,
-      });
-      continue;
-    }
-    const normTarget = rawTarget === undefined ? undefined : normalizeAbsolutePath(rawTarget);
-
-    if (rawCheckoutId === undefined && normTarget === undefined) {
-      createUnknownGroup(
-        "Evidence reference " +
-          sanitizeDiagnostic(ev.path) +
-          " lacks checkoutId and canonicalTarget ownership metadata",
-        { evidenceRef: ev },
-      );
-      continue;
-    }
-
-    const match = matchExistingGroup(rawCheckoutId, normTarget);
-    if (match.status === "ambiguous") {
-      createUnknownGroup(
-        "Evidence reference " + sanitizeDiagnostic(ev.path) + ": " + match.detail,
-        {
-          ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
-          ...(normTarget === undefined ? {} : { canonicalTarget: normTarget }),
-          evidenceRef: ev,
-        },
-      );
-      continue;
-    }
-    if (match.status === "matched") {
-      if (match.group.checkoutId === undefined && rawCheckoutId !== undefined) {
-        match.group.checkoutId = rawCheckoutId;
+      for (const g of collidingGroups) {
+        g.foreignCollisionDetails.push(
+          "Foreign-project container " +
+            container.id +
+            " (" +
+            foreignProjectLabel +
+            ") collides with checkout identity",
+        );
       }
-      if (match.group.canonicalTarget === undefined && normTarget !== undefined) {
-        match.group.canonicalTarget = normTarget;
-      }
-      match.group.evidenceRefs.push(ev);
-      indexGroup(match.group);
-      continue;
     }
-
-    const orphanGroup = createGroup({
-      key:
-        rawCheckoutId !== undefined
-          ? "checkout:" + rawCheckoutId
-          : "target:" + (normTarget as string),
-      ...(rawCheckoutId === undefined ? {} : { checkoutId: rawCheckoutId }),
-      ...(normTarget === undefined ? {} : { canonicalTarget: normTarget }),
-    });
-    orphanGroup.evidenceRefs.push(ev);
   }
 
   // Phase 5: Classify every joined group deterministically (strictly report-only).
@@ -858,11 +994,19 @@ export function reconcileProjectResources(
 
     const registrationPresent = group.registrations.length > 0;
     const prunable = group.registrations.some((r) => r.prunable);
-    const prunableReasonRaw = group.registrations.find(
-      (r) => typeof r.prunableReason === "string" && r.prunableReason !== "",
-    )?.prunableReason;
-    const prunableReason =
-      prunableReasonRaw === undefined ? undefined : sanitizeDiagnostic(prunableReasonRaw);
+    const prunableReasons = uniqueSorted(
+      group.registrations
+        .map((r) =>
+          typeof r.prunableReason === "string" && r.prunableReason !== ""
+            ? sanitizeDiagnostic(r.prunableReason)
+            : "",
+        )
+        .filter((s) => s !== ""),
+    );
+    const prunableReason = prunableReasons[0];
+
+    const sortedAmbiguityDetails = uniqueSorted(group.ambiguityDetails);
+    const sortedForeignCollisions = uniqueSorted(group.foreignCollisionDetails);
 
     const recordCheckoutIds = uniqueSorted(group.records.map((r) => r.checkoutId));
     const recordStatuses = Object.freeze(
@@ -902,19 +1046,18 @@ export function reconcileProjectResources(
     let graceRemainingMs: number | undefined;
     let pastGrace = false;
     if (prunable || (registrationPresent && !checkoutDirExists)) {
-      if (missingAtInvalid) {
+      if (missingAtInvalid || missingAtMs === undefined) {
+        // Unknown or invalid missingAtMs fails closed inside grace window even when graceSeconds === 0.
         missingAgeMs = undefined;
         graceRemainingMs = graceMs;
         pastGrace = false;
-      } else if (missingAtMs !== undefined && missingAtMs > nowMs) {
+      } else if (missingAtMs > nowMs) {
         // Future timestamp fails closed inside grace window.
         missingAgeMs = 0;
         graceRemainingMs = graceMs;
         pastGrace = false;
       } else {
-        const effectiveMissingAt = missingAtMs ?? nowMs;
-        missingAtMs = effectiveMissingAt;
-        missingAgeMs = nowMs - effectiveMissingAt;
+        missingAgeMs = nowMs - missingAtMs;
         graceRemainingMs = Math.max(0, graceMs - missingAgeMs);
         pastGrace = missingAgeMs >= graceMs;
       }
@@ -931,14 +1074,25 @@ export function reconcileProjectResources(
       ownershipUnknownCount += 1;
       const detail = pathCheckFailed
         ? "Cannot verify checkout directory existence for " + label
-        : (group.ambiguityDetails[0] ??
+        : (sortedAmbiguityDetails[0] ??
           "Cannot unambiguously match resource ownership for " + label);
       diagnostic = sanitizeDiagnostic(detail + "; inspect with: " + inspectCommand);
     } else if (registrationPresent && !prunable && checkoutDirExists) {
       classification = "healthy";
       reason = undefined;
       healthyCount += 1;
-      diagnostic = sanitizeDiagnostic("Checkout " + label + " is healthy.");
+      const collisionNote =
+        sortedForeignCollisions.length > 0
+          ? " (warning: " + sortedForeignCollisions[0] + "; inspect with: " + inspectCommand + ")"
+          : "";
+      diagnostic = sanitizeDiagnostic("Checkout " + label + " is healthy." + collisionNote);
+    } else if (sortedForeignCollisions.length > 0) {
+      classification = "ownership-unknown";
+      reason = "resource-ownership-unknown";
+      ownershipUnknownCount += 1;
+      diagnostic = sanitizeDiagnostic(
+        sortedForeignCollisions[0] + "; inspect with: " + inspectCommand,
+      );
     } else if (
       hasDurableRecord ||
       hasRunningContainer ||
@@ -971,10 +1125,16 @@ export function reconcileProjectResources(
       classification = "prunable-eligible-review";
       reason = "prunable-registration";
       prunableEligibleReviewCount += 1;
+      const stoppedNote =
+        stoppedContainers.length > 0
+          ? " (" + String(stoppedContainers.length) + " stopped container(s) still present)"
+          : "";
       diagnostic = sanitizeDiagnostic(
         "Prunable registration " +
           label +
-          " is past grace window with no live owned resources (report-only; not pruned); inspect with: " +
+          " is past grace window with no live owned resources" +
+          stoppedNote +
+          " (report-only; not pruned); inspect with: " +
           inspectCommand,
       );
     } else {

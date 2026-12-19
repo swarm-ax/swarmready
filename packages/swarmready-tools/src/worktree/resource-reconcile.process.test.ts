@@ -548,3 +548,281 @@ void test("reconcileProjectResources output ordering is deterministic and reject
   assert.equal(badNow.reason, "reconcile-config-invalid");
   assert.equal(badNow.mutated, false);
 });
+
+void test("B2 + F7: identity join and unknown keys are byte-identical under permutations of containers, records, evidence, and corrupt entries", (t) => {
+  const scratch = makeScratchDir(t);
+  const repoA = join(scratch, "repo-a", ".git");
+  const repoB = join(scratch, "repo-b", ".git");
+  const id1 = "1".repeat(64);
+  const id2 = "2".repeat(64);
+
+  // 1. Conflicting containers on prunable registration omitting repoCommon
+  const ctrTarget = join(scratch, "worktrees", "wt-ctr-order");
+  const c1: ContainerEntry = {
+    id: "ctr-stopped",
+    projectId: "demo-app",
+    checkoutId: id1,
+    canonicalTarget: ctrTarget,
+    running: false,
+  };
+  const c2: ContainerEntry = {
+    id: "ctr-running",
+    projectId: "demo-app",
+    checkoutId: id2,
+    canonicalTarget: ctrTarget,
+    running: true,
+  };
+  const cFwd = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: ctrTarget, prunable: true, missingAtMs: fixedNowMs - 7_200_000 }],
+    records: [],
+    containers: [c1, c2],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => false,
+    commands,
+  });
+  const cRev = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: ctrTarget, prunable: true, missingAtMs: fixedNowMs - 7_200_000 }],
+    records: [],
+    containers: [c2, c1],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(cFwd.ok, true);
+  assert.equal(cRev.ok, true);
+  assert.equal(cFwd.counts.prunableEligibleReview, 0);
+  assert.equal(cFwd.counts.ownershipUnknown, 1);
+  assert.equal(JSON.stringify(cFwd), JSON.stringify(cRev));
+
+  // 2. Conflicting records on registration omitting repoCommon
+  const recTarget = join(scratch, "worktrees", "wt-rec-order");
+  const recA = makeRecord(scratch, "wt-rec-order", {
+    repoCommon: repoA,
+    canonicalTarget: recTarget,
+    adminDir: join(repoA, "worktrees", "wt-rec-order"),
+    checkoutId: computeCheckoutId(recTarget, repoA),
+    slot: 1,
+  });
+  const recB = makeRecord(scratch, "wt-rec-order", {
+    repoCommon: repoB,
+    canonicalTarget: recTarget,
+    adminDir: join(repoB, "worktrees", "wt-rec-order"),
+    checkoutId: computeCheckoutId(recTarget, repoB),
+    slot: 2,
+  });
+  const rFwd = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: recTarget, prunable: false }],
+    records: [recA, recB],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => true,
+    commands,
+  });
+  const rRev = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: recTarget, prunable: false }],
+    records: [recB, recA],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => true,
+    commands,
+  });
+  assert.equal(rFwd.ok, true);
+  assert.equal(rRev.ok, true);
+  assert.equal(rFwd.counts.ownershipUnknown, 1);
+  assert.equal(rFwd.counts.healthy, 0);
+  assert.equal(JSON.stringify(rFwd), JSON.stringify(rRev));
+
+  // 3. Conflicting evidence refs on registration omitting repoCommon
+  const evTarget = join(scratch, "worktrees", "wt-ev-order");
+  const ev1: EvidenceRefEntry = {
+    checkoutId: id1,
+    canonicalTarget: evTarget,
+    path: join(scratch, "ev", "one.json"),
+  };
+  const ev2: EvidenceRefEntry = {
+    checkoutId: id2,
+    canonicalTarget: evTarget,
+    path: join(scratch, "ev", "two.json"),
+  };
+  const eFwd = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: evTarget, prunable: true, missingAtMs: fixedNowMs - 7_200_000 }],
+    records: [],
+    containers: [],
+    evidenceRefs: [ev1, ev2],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => false,
+    commands,
+  });
+  const eRev = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: evTarget, prunable: true, missingAtMs: fixedNowMs - 7_200_000 }],
+    records: [],
+    containers: [],
+    evidenceRefs: [ev2, ev1],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(eFwd.ok, true);
+  assert.equal(eRev.ok, true);
+  assert.equal(eFwd.counts.ownershipUnknown, 1);
+  assert.equal(JSON.stringify(eFwd), JSON.stringify(eRev));
+
+  // 4. F7: Unknown entries have deterministic keys independent of input order
+  const unk1: ContainerEntry = { id: "ctr-unk-a", running: true };
+  const unk2: ContainerEntry = { id: "ctr-unk-b", running: false };
+  const uFwd = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [],
+    records: [],
+    containers: [unk1, unk2],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => false,
+    commands,
+  });
+  const uRev = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [],
+    records: [],
+    containers: [unk2, unk1],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(uFwd.ok, true);
+  assert.equal(uRev.ok, true);
+  assert.equal(JSON.stringify(uFwd), JSON.stringify(uRev));
+});
+
+void test("B4: reconcileProjectResources rejects forged ResourceOwnerRecord checkoutId digest and never joins victim containers onto attacker target", (t) => {
+  const scratch = makeScratchDir(t);
+  const repoA = join(scratch, "repo-a", ".git");
+  const victimTarget = join(scratch, "worktrees", "wt-victim");
+  const otherTarget = join(scratch, "worktrees", "wt-other");
+  const forgedId = computeCheckoutId(victimTarget, repoA);
+
+  const forgedRec = makeRecord(scratch, "wt-other", {
+    repoCommon: repoA,
+    canonicalTarget: otherTarget,
+    adminDir: join(repoA, "worktrees", "wt-other"),
+    checkoutId: forgedId,
+  });
+
+  const res = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [],
+    records: [forgedRec],
+    containers: [{ id: "ctr-victim", projectId: "demo-app", checkoutId: forgedId, running: true }],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.counts.invalidRecords, 1);
+  assert.equal(res.counts.ownershipUnknown, 1);
+  // ctr-victim must NOT be joined onto wt-other!
+  const joinedOther = res.entries.find(
+    (e) => e.canonicalTarget === otherTarget && e.containerIds.includes("ctr-victim"),
+  );
+  assert.equal(joinedOther, undefined);
+  const unknownOther = res.entries.find(
+    (e) => e.canonicalTarget === otherTarget && e.classification === "ownership-unknown",
+  );
+  assert.ok(unknownOther !== undefined);
+});
+
+void test("F5 + F6: foreign-project collision blocks prunable-eligible-review, stopped containers are named in diagnostic, and unknown missingAtMs stays within grace at graceSeconds=0", (t) => {
+  const scratch = makeScratchDir(t);
+  const repoA = join(scratch, "repo-a", ".git");
+
+  // F5: foreign-project container colliding with prunable registration past grace
+  const collideTarget = join(scratch, "worktrees", "wt-prunable-collide");
+  const collideRes = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [
+      {
+        path: collideTarget,
+        repoCommon: repoA,
+        prunable: true,
+        missingAtMs: fixedNowMs - 7_200_000,
+      },
+    ],
+    records: [],
+    containers: [
+      { id: "ctr-foreign", projectId: "other-proj", canonicalTarget: collideTarget, running: true },
+    ],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(collideRes.ok, true);
+  assert.equal(collideRes.counts.prunableEligibleReview, 0);
+  assert.equal(collideRes.counts.ownershipUnknown, 2);
+
+  // F6a: stoppedContainerCount is reported in prunable-eligible-review diagnostic
+  const stoppedTarget = join(scratch, "worktrees", "wt-stopped-diag");
+  const stoppedRes = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [
+      {
+        path: stoppedTarget,
+        repoCommon: repoA,
+        prunable: true,
+        missingAtMs: fixedNowMs - 7_200_000,
+      },
+    ],
+    records: [],
+    containers: [
+      { id: "ctr-stop-1", projectId: "demo-app", canonicalTarget: stoppedTarget, running: false },
+    ],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 3600,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(stoppedRes.ok, true);
+  const stoppedEntry = stoppedRes.entries[0];
+  assert.ok(stoppedEntry !== undefined);
+  assert.equal(stoppedEntry.classification, "prunable-eligible-review");
+  assert.match(stoppedEntry.diagnostic, /1 stopped container/u);
+
+  // F6b: missingAtMs === undefined stays safely in prunable-within-grace even when graceSeconds === 0
+  const zeroTarget = join(scratch, "worktrees", "wt-zero-unknown");
+  const zeroRes = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: zeroTarget, repoCommon: repoA, prunable: true }],
+    records: [],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: fixedNowMs,
+    graceSeconds: 0,
+    pathExists: () => false,
+    commands,
+  });
+  assert.equal(zeroRes.ok, true);
+  assert.equal(zeroRes.entries[0]?.classification, "prunable-within-grace");
+});

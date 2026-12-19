@@ -1,7 +1,28 @@
-import { lstatSync, readFileSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeSync,
+} from "node:fs";
+import { basename, isAbsolute, join, resolve } from "node:path";
 
-import { inspectionPath, nodeProgram, programPath, resolveProgram } from "./git-program.ts";
+import {
+  inspectionPath,
+  nodeProgram,
+  programPath,
+  resolveProgram,
+  type ResolvedProgram,
+} from "./git-program.ts";
+import { outside } from "./git.ts";
+import { closeOnExec, currentUid, isTmpPath } from "./lock-dir.ts";
 import { parseMounts, resolveMountForPath } from "./mounts.ts";
 import {
   computeClosePlanSha256,
@@ -10,6 +31,7 @@ import {
   type StepReceiptStatus,
 } from "./release.ts";
 import {
+  computeCheckoutId,
   isRecordOwnedByCheckout,
   isValidAbsolutePath,
   normalizeAbsolutePath,
@@ -25,6 +47,17 @@ import { superviseProcess } from "./supervise-process.ts";
 export const releaseHookSchemaVersion = 1 as const;
 export const releaseHookMaxOutputBytes = 65536;
 export const releaseHookMaxDetailLength = 512;
+
+const linuxCloseOnExec = process.platform === "linux" ? closeOnExec : 0;
+const dirOpenFlags =
+  constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | linuxCloseOnExec;
+const requestFileWriteFlags =
+  constants.O_WRONLY |
+  constants.O_CREAT |
+  constants.O_EXCL |
+  constants.O_NOFOLLOW |
+  linuxCloseOnExec;
+const maxDisplayedRemainingSteps = 10;
 
 const utf8Fatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const controlChars = /[\p{Cc}]/u;
@@ -152,10 +185,10 @@ const releaseHookCommandLauncher = [
   "  }",
   "}",
   "const args = process.argv.slice(1);",
-  "if (args.length < 3) process.exit(2);",
+  "if (args.length < 4) process.exit(2);",
   "const cwd = args[0];",
   "const count = Number(args[1]);",
-  "if (!Number.isSafeInteger(count) || count < 0 || args.length < 3 + count) process.exit(2);",
+  "if (!Number.isSafeInteger(count) || count < 0 || args.length < 4 + count) process.exit(2);",
   "const env = Object.create(null);",
   "for (let i = 0; i < count; i++) {",
   "  const kv = args[2 + i];",
@@ -166,24 +199,131 @@ const releaseHookCommandLauncher = [
   '  if (k === "SWARMREADY_WITNESS_LOCK") continue;',
   "  env[k] = kv.slice(eq + 1);",
   "}",
+  "const stdinFile = args[2 + count];",
+  "let reqBuf = null;",
+  'if (stdinFile !== "-") {',
+  "  let fd;",
+  "  try {",
+  '    const oFlags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (process.platform === "linux" ? 0o2000000 : 0);',
+  "    fd = fs.openSync(stdinFile, oFlags);",
+  "    const st = fs.fstatSync(fd);",
+  "    if (!st.isFile() || (st.mode & 0o777) !== 0o600) process.exit(2);",
+  '    if (typeof process.geteuid === "function" && st.uid !== process.geteuid()) process.exit(2);',
+  "    reqBuf = fs.readFileSync(fd);",
+  "  } catch {",
+  "    process.exit(2);",
+  "  } finally {",
+  "    if (fd !== undefined) {",
+  "      try { fs.closeSync(fd); } catch {}",
+  "    }",
+  "    try { fs.unlinkSync(stdinFile); } catch {}",
+  "  }",
+  "}",
   "process.chdir(cwd);",
-  "const cmd = args[2 + count];",
-  "const cmdArgs = args.slice(3 + count);",
-  'const child = cp.spawn(cmd, cmdArgs, { stdio: ["inherit", "pipe", "ignore"], env });',
+  "const cmd = args[3 + count];",
+  "const cmdArgs = args.slice(4 + count);",
+  'const child = cp.spawn(cmd, cmdArgs, { stdio: [reqBuf === null ? "inherit" : "pipe", "pipe", "ignore"], env });',
+  "if (reqBuf !== null && child.stdin) {",
+  '  child.stdin.on("error", () => {});',
+  "  child.stdin.end(reqBuf);",
+  "}",
   "const maxCapture = 65537;",
   "let captured = 0;",
   "let overflow = false;",
-  'process.stdout.on("error", () => {});',
+  "let sentinelFlushed = false;",
+  "let childExited = false;",
+  "let childCode = null;",
+  "let childSignal = null;",
+  "let killedByOverflow = false;",
+  "let overflowTimer = null;",
+  "const exitStatusFor = (code, signal) => {",
+  "  if (signal !== null) return 128 + (os.constants.signals[signal] || 1);",
+  "  return code ?? 1;",
+  "};",
+  "const readPgrp = (pid) => {",
+  "  try {",
+  '    const raw = fs.readFileSync("/proc/" + pid + "/stat", "latin1");',
+  '    const end = raw.lastIndexOf(")");',
+  "    if (end < 0) return null;",
+  '    const fields = raw.slice(end + 2).split(" ");',
+  "    const pgrp = Number(fields[2]);",
+  "    return Number.isInteger(pgrp) ? pgrp : null;",
+  "  } catch {",
+  "    return null;",
+  "  }",
+  "};",
+  "const killGroupPeers = () => {",
+  '  if (process.platform !== "linux") return false;',
+  '  const myPgrp = readPgrp("self");',
+  "  if (myPgrp === null) return false;",
+  "  let found = false;",
+  "  let entries;",
+  "  try {",
+  '    entries = fs.readdirSync("/proc");',
+  "  } catch {",
+  "    return false;",
+  "  }",
+  "  for (const name of entries) {",
+  "    if (!/^[0-9]+$/u.test(name)) continue;",
+  "    const pid = Number(name);",
+  "    if (pid === process.pid || pid === process.ppid) continue;",
+  "    if (readPgrp(name) !== myPgrp) continue;",
+  "    found = true;",
+  "    try {",
+  '      process.kill(pid, "SIGKILL");',
+  "    } catch {}",
+  "  }",
+  "  return found;",
+  "};",
+  "let exitingOverflow = false;",
+  "const finishOverflowExit = (statusCode) => {",
+  "  if (exitingOverflow) return;",
+  "  exitingOverflow = true;",
+  "  let tries = 0;",
+  "  const step = () => {",
+  "    const remaining = killGroupPeers();",
+  "    if (!remaining || tries >= 25) {",
+  "      process.exit(statusCode);",
+  "    }",
+  "    tries += 1;",
+  "    setTimeout(step, 5);",
+  "  };",
+  "  step();",
+  "};",
+  "const maybeExitOverflow = () => {",
+  "  if (!overflow || !sentinelFlushed || !childExited) return;",
+  "  if (overflowTimer !== null) clearTimeout(overflowTimer);",
+  "  if (!killedByOverflow && (childCode !== 0 || childSignal !== null)) {",
+  "    finishOverflowExit(exitStatusFor(childCode, childSignal));",
+  "    return;",
+  "  }",
+  "  finishOverflowExit(0);",
+  "};",
+  'process.stdout.on("error", () => {',
+  "  sentinelFlushed = true;",
+  "  maybeExitOverflow();",
+  "});",
   'child.stdout.on("data", (chunk) => {',
   "  if (overflow) return;",
   "  const rem = maxCapture - captured;",
   "  if (chunk.length >= rem) {",
   "    overflow = true;",
-  "    if (rem > 0) process.stdout.write(chunk.subarray(0, rem));",
+  "    const tail = rem > 0 ? chunk.subarray(0, rem) : Buffer.alloc(0);",
   "    captured = maxCapture;",
-  "    try {",
-  '      child.kill("SIGKILL");',
-  "    } catch {}",
+  "    process.stdout.write(tail, () => {",
+  "      sentinelFlushed = true;",
+  "      maybeExitOverflow();",
+  "    });",
+  "    overflowTimer = setTimeout(() => {",
+  "      if (!childExited) {",
+  "        killedByOverflow = true;",
+  '        try { child.kill("SIGKILL"); } catch {}',
+  "      }",
+  "      childExited = true;",
+  "      maybeExitOverflow();",
+  "    }, 100);",
+  "    overflowTimer.unref();",
+  "    maybeExitOverflow();",
   "    return;",
   "  }",
   "  captured += chunk.length;",
@@ -199,16 +339,21 @@ const releaseHookCommandLauncher = [
   'child.on("error", () => {',
   "  process.exitCode = 1;",
   "});",
+  'child.on("exit", (code, signal) => {',
+  "  childExited = true;",
+  "  childCode = code;",
+  "  childSignal = signal;",
+  "  if (overflow) maybeExitOverflow();",
+  "});",
   'child.on("close", (code, signal) => {',
   "  if (overflow) {",
-  "    process.exitCode = 0;",
+  "    childExited = true;",
+  "    childCode = code;",
+  "    childSignal = signal;",
+  "    maybeExitOverflow();",
   "    return;",
   "  }",
-  "  if (signal !== null) {",
-  "    process.exitCode = 128 + (os.constants.signals[signal] || 1);",
-  "    return;",
-  "  }",
-  "  process.exitCode = code ?? 1;",
+  "  process.exitCode = exitStatusFor(code, signal);",
   "});",
 ].join("\n");
 
@@ -244,6 +389,7 @@ export interface ValidateReleaseHookOutputOptions {
   readonly knownStepIds: readonly string[] | ReadonlySet<string>;
   readonly outstandingStepIds: readonly string[] | ReadonlySet<string>;
   readonly preserveVolumes: boolean;
+  readonly preservedStepIds?: readonly string[] | ReadonlySet<string>;
 }
 
 export type ParseReleaseHookOutputResult =
@@ -263,6 +409,9 @@ export interface ReleaseHookCommandContext {
   readonly env: Readonly<Record<string, string>>;
   readonly monotonic: () => number;
   readonly readMountinfo?: () => string;
+  readonly nativeRuntime?: boolean;
+  readonly requestTempBaseDir?: string;
+  readonly resolveLauncher?: () => Promise<ResolvedProgram | undefined>;
 }
 
 export type ReleaseHookCommandRunner = (
@@ -584,6 +733,13 @@ export function parseAndValidateReleaseHookOutput(
       detail: "Release hook output cannot set retryable: true with status " + hookStatus,
     };
   }
+  if (hookStatus === "retryable-failure" && rawRetryable === false) {
+    return {
+      ok: false,
+      reason: "release-plan-invalid",
+      detail: 'Release hook output cannot set retryable: false with status "retryable-failure"',
+    };
+  }
 
   const rawSteps = ownProp(root, "steps");
   if (!Array.isArray(rawSteps)) {
@@ -596,6 +752,10 @@ export function parseAndValidateReleaseHookOutput(
 
   const knownSet = toStringSet(options.knownStepIds);
   const outstandingSet = toStringSet(options.outstandingStepIds);
+  const preservedSet =
+    options.preservedStepIds === undefined
+      ? new Set<string>()
+      : toStringSet(options.preservedStepIds);
   const seenStepIds = new Set<string>();
   const stepsById = new Map<string, ReleaseHookStepResult>();
   const cleanSteps: ReleaseHookStepResult[] = [];
@@ -708,6 +868,15 @@ export function parseAndValidateReleaseHookOutput(
   let hasBlocked = false;
   let hasPreserved = false;
   for (const step of cleanSteps) {
+    if (preservedSet.has(step.id) && step.status !== "preserved by policy") {
+      return {
+        ok: false,
+        reason: "release-plan-invalid",
+        detail: sanitizeDiagnostic(
+          "Release hook output cannot mark policy-preserved step " + step.id + " as " + step.status,
+        ),
+      };
+    }
     if (step.status === "blocked") hasBlocked = true;
     if (step.status === "preserved by policy") hasPreserved = true;
   }
@@ -733,6 +902,17 @@ export function parseAndValidateReleaseHookOutput(
         reason: "release-plan-invalid",
         detail: 'Release hook status "released" contradicts preserved-by-policy step receipts',
       };
+    }
+    for (const id of preservedSet) {
+      if (outstandingSet.has(id)) {
+        return {
+          ok: false,
+          reason: "release-plan-invalid",
+          detail: sanitizeDiagnostic(
+            'Release hook status "released" contradicts policy-preserved step ' + id,
+          ),
+        };
+      }
     }
     for (const id of outstandingSet) {
       if (stepsById.get(id)?.status !== "completed") {
@@ -819,6 +999,112 @@ export function parseAndValidateReleaseHookOutput(
   };
 }
 
+function createPrivateRequestFile(
+  requestJson: string,
+  baseDir?: string,
+  readMountinfo?: () => string,
+):
+  | { readonly ok: true; readonly dir: string; readonly filePath: string }
+  | { readonly ok: false; readonly detail: string } {
+  let parent: string | undefined;
+  if (baseDir !== undefined) {
+    if (!isValidAbsolutePath(baseDir)) {
+      return { ok: false, detail: "release hook request temp base directory is invalid" };
+    }
+    parent = normalizeAbsolutePath(baseDir);
+  } else {
+    const stateHome = process.env.XDG_STATE_HOME;
+    const home = process.env.HOME;
+    if (stateHome !== undefined && isValidAbsolutePath(stateHome) && !isTmpPath(stateHome)) {
+      parent = join(normalizeAbsolutePath(stateHome), "swarmready");
+    } else if (home !== undefined && isValidAbsolutePath(home) && !isTmpPath(home)) {
+      parent = join(normalizeAbsolutePath(home), ".local", "state", "swarmready");
+    } else if (process.platform === "linux") {
+      try {
+        const raw = (readMountinfo ?? (() => readFileSync("/proc/self/mountinfo", "latin1")))();
+        const shm = resolveMountForPath(parseMounts(raw), "/dev/shm");
+        if (shm !== undefined && shm.type === "tmpfs") {
+          parent = "/dev/shm";
+        }
+      } catch {
+        // Fall through to fail-closed return.
+      }
+    }
+  }
+  if (parent === undefined) {
+    return {
+      ok: false,
+      detail: "cannot determine private directory for release hook request file",
+    };
+  }
+
+  let dir: string | undefined;
+  let dirFd: number | undefined;
+  let fileFd: number | undefined;
+  try {
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    dir = mkdtempSync(join(parent, "release-hook-"));
+    dirFd = openSync(dir, dirOpenFlags);
+    const openedDir = fstatSync(dirFd, { bigint: true });
+    const listedDir = lstatSync(dir, { bigint: true });
+    const euid = currentUid();
+    if (
+      !openedDir.isDirectory() ||
+      !listedDir.isDirectory() ||
+      openedDir.dev !== listedDir.dev ||
+      openedDir.ino !== listedDir.ino ||
+      (openedDir.mode & 0o777n) !== 0o700n ||
+      (euid !== undefined && openedDir.uid !== BigInt(euid))
+    ) {
+      throw new Error("private request directory verification failed");
+    }
+    closeSync(dirFd);
+    dirFd = undefined;
+
+    const filePath = join(dir, "request-" + randomUUID() + ".json");
+    fileFd = openSync(filePath, requestFileWriteFlags, 0o600);
+    fchmodSync(fileFd, 0o600);
+    const openedFile = fstatSync(fileFd, { bigint: true });
+    if (
+      !openedFile.isFile() ||
+      openedFile.nlink !== 1n ||
+      (openedFile.mode & 0o777n) !== 0o600n ||
+      (euid !== undefined && openedFile.uid !== BigInt(euid))
+    ) {
+      throw new Error("private request file verification failed");
+    }
+    const payload = Buffer.from(requestJson, "utf8");
+    let offset = 0;
+    while (offset < payload.length) {
+      const written = writeSync(fileFd, payload, offset, payload.length - offset);
+      if (written <= 0) throw new Error("short write on private request file");
+      offset += written;
+    }
+    closeSync(fileFd);
+    fileFd = undefined;
+    return { ok: true, dir, filePath };
+  } catch {
+    if (fileFd !== undefined) {
+      try {
+        closeSync(fileFd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    if (dirFd !== undefined) {
+      try {
+        closeSync(dirFd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    return { ok: false, detail: "failed to create private release hook request file" };
+  }
+}
+
 export async function defaultRunReleaseHookCommand(
   ctx: ReleaseHookCommandContext,
 ): Promise<
@@ -854,12 +1140,36 @@ export async function defaultRunReleaseHookCommand(
   }
 
   let candidate: string;
+  let realCwdForRelative: string | undefined;
   if (isAbsolute(cmd0)) {
     candidate = cmd0;
   } else if (cmd0.includes("/")) {
     const resolvedRel = resolve(ctx.cwd, cmd0);
     if (!insideRoot(resolvedRel, ctx.cwd)) {
       return { ok: false, detail: "relative release hook command escapes working directory" };
+    }
+    const realTimeout = Math.max(1, Math.ceil(deadline - ctx.monotonic()));
+    try {
+      realCwdForRelative = normalizeAbsolutePath(await outside("real", ctx.cwd, "", realTimeout));
+    } catch {
+      return { ok: false, detail: "release hook cwd could not be resolved" };
+    }
+    let realRel: string;
+    try {
+      realRel = normalizeAbsolutePath(
+        await outside("real", resolvedRel, "", Math.max(1, Math.ceil(deadline - ctx.monotonic()))),
+      );
+    } catch {
+      return { ok: false, detail: "release hook executable not found" };
+    }
+    if (!insideRoot(realRel, realCwdForRelative)) {
+      return {
+        ok: false,
+        detail: "relative release hook command symlink escapes working directory",
+      };
+    }
+    if (basename(realRel) === "git") {
+      return { ok: false, detail: "release hook command must not invoke git directly" };
     }
     candidate = resolvedRel;
   } else {
@@ -878,16 +1188,57 @@ export async function defaultRunReleaseHookCommand(
     return { ok: false, detail: "release hook executable not found" };
   }
 
-  let launcherProg = nodeProgram();
-  if (launcherProg === undefined) {
+  const resolvedProgPath = programPath(resolvedProg);
+  if (basename(resolvedProgPath) === "git") {
+    return { ok: false, detail: "release hook command must not invoke git directly" };
+  }
+  let realResolvedProg: string;
+  try {
+    realResolvedProg = normalizeAbsolutePath(
+      await outside(
+        "real",
+        resolvedProgPath,
+        "",
+        Math.max(1, Math.ceil(deadline - ctx.monotonic())),
+      ),
+    );
+  } catch {
+    return { ok: false, detail: "release hook executable could not be resolved" };
+  }
+  if (basename(realResolvedProg) === "git") {
+    return { ok: false, detail: "release hook command must not invoke git directly" };
+  }
+  if (realCwdForRelative !== undefined && !insideRoot(realResolvedProg, realCwdForRelative)) {
+    return {
+      ok: false,
+      detail: "relative release hook command symlink escapes working directory",
+    };
+  }
+
+  const isNative = ctx.nativeRuntime ?? process.argv[0] === "scriptc";
+  let launcherProg: ResolvedProgram | undefined;
+  if (ctx.resolveLauncher !== undefined) {
     try {
-      launcherProg = await resolveProgram("node", inspectionPath);
+      launcherProg = await ctx.resolveLauncher();
     } catch {
       return { ok: false, detail: "release hook launcher runtime resolution failed" };
     }
+  } else {
+    launcherProg = nodeProgram();
+    if (launcherProg === undefined) {
+      try {
+        launcherProg = await resolveProgram("node", inspectionPath);
+      } catch {
+        return { ok: false, detail: "release hook launcher runtime resolution failed" };
+      }
+    }
   }
   if (launcherProg === undefined) {
-    return { ok: false, detail: "release hook launcher runtime not found" };
+    return {
+      ok: false,
+      detail:
+        "release hook requires a supported Node.js runtime (unsupported runtime with no node launcher available)",
+    };
   }
 
   const remaining = deadline - ctx.monotonic();
@@ -905,6 +1256,21 @@ export async function defaultRunReleaseHookCommand(
     envPairs.push(key + "=" + value);
   }
 
+  let tempRequestDir: string | undefined;
+  let stdinSpec = "-";
+  if (isNative) {
+    const tempReq = createPrivateRequestFile(
+      ctx.requestJson,
+      ctx.requestTempBaseDir,
+      ctx.readMountinfo,
+    );
+    if (!tempReq.ok) {
+      return { ok: false, detail: tempReq.detail };
+    }
+    tempRequestDir = tempReq.dir;
+    stdinSpec = tempReq.filePath;
+  }
+
   const argv = [
     "-e",
     releaseHookCommandLauncher,
@@ -912,15 +1278,30 @@ export async function defaultRunReleaseHookCommand(
     ctx.cwd,
     String(envPairs.length),
     ...envPairs,
-    programPath(resolvedProg),
+    stdinSpec,
+    resolvedProgPath,
     ...ctx.command.slice(1),
   ];
 
-  const inputBuffer = Buffer.from(ctx.requestJson, "utf8");
-  const output = await superviseProcess(launcherProg, argv, remaining, undefined, {
-    input: inputBuffer,
-    keepLockEnv: true,
-  });
+  const superviseTimeoutMs = Math.ceil(remaining) + 1;
+  let output: Buffer | undefined;
+  try {
+    if (isNative) {
+      output = await superviseProcess(launcherProg, argv, superviseTimeoutMs, true, {
+        keepLockEnv: true,
+      });
+    } else {
+      const inputBuffer = Buffer.from(ctx.requestJson, "utf8");
+      output = await superviseProcess(launcherProg, argv, superviseTimeoutMs, false, {
+        input: inputBuffer,
+        keepLockEnv: true,
+      });
+    }
+  } finally {
+    if (tempRequestDir !== undefined) {
+      rmSync(tempRequestDir, { recursive: true, force: true });
+    }
+  }
   if (ctx.monotonic() >= deadline) {
     return { ok: false, timedOut: true, detail: "release hook exceeded its timeout" };
   }
@@ -987,6 +1368,14 @@ export async function executeReleaseHook(
     return failError("resource-ownership-unknown", resolved.detail, undefined, []);
   }
   const identity = resolved.identity;
+  if (identity.checkoutId !== computeCheckoutId(identity.canonicalTarget, identity.repoCommon)) {
+    return failError(
+      "resource-ownership-unknown",
+      "Checkout identity checkoutId does not match canonicalTarget/repoCommon digest",
+      undefined,
+      [],
+    );
+  }
 
   if (options.ownerRecord === undefined) {
     return failError(
@@ -1001,6 +1390,17 @@ export async function executeReleaseHook(
     return failError(
       "resource-ownership-unknown",
       "Invalid resource owner record: " + recordValid.detail,
+      undefined,
+      [],
+    );
+  }
+  if (
+    recordValid.record.checkoutId !==
+    computeCheckoutId(recordValid.record.canonicalTarget, recordValid.record.repoCommon)
+  ) {
+    return failError(
+      "resource-ownership-unknown",
+      "Resource owner record checkoutId does not match canonicalTarget/repoCommon digest",
       undefined,
       [],
     );
@@ -1087,6 +1487,7 @@ export async function executeReleaseHook(
 
   const knownStepIds: string[] = [];
   const knownSet = new Set<string>();
+  const policyPreservedStepIds = new Set<string>();
   for (const step of options.plan.steps) {
     if (typeof step.id !== "string" || step.id === "" || controlChars.test(step.id)) {
       return failError(
@@ -1127,9 +1528,13 @@ export async function executeReleaseHook(
     }
     knownSet.add(step.id);
     knownStepIds.push(step.id);
+    if (step.preserveByPolicy === true) {
+      policyPreservedStepIds.add(step.id);
+    }
   }
 
-  // 4. Determine outstanding steps (never re-run steps already "completed").
+  // 4. Determine outstanding steps (never re-run steps already "completed" or
+  // explicitly marked preserveByPolicy on the close-plan).
   const priorById = new Map<string, StepReceipt>();
   for (const receipt of priorReceipts) {
     priorById.set(receipt.id, receipt);
@@ -1156,11 +1561,13 @@ export async function executeReleaseHook(
         );
       }
       seenRequested.add(id);
+      if (policyPreservedStepIds.has(id)) continue;
       if (priorById.get(id)?.status === "completed") continue;
       outstanding.push(id);
     }
   } else {
     for (const id of knownStepIds) {
+      if (policyPreservedStepIds.has(id)) continue;
       const priorStatus = priorById.get(id)?.status;
       if (priorStatus === "completed") continue;
       if (options.preserveVolumes && priorStatus === "preserved by policy") continue;
@@ -1168,19 +1575,32 @@ export async function executeReleaseHook(
     }
   }
 
-  // All steps already satisfied by prior receipts: do not re-invoke hook.
+  // All steps already satisfied by prior receipts or policy preservation: do not re-invoke hook.
   if (outstanding.length === 0) {
     const anyPriorPreserved = knownStepIds.some(
       (id) => priorById.get(id)?.status === "preserved by policy",
     );
-    if (anyPriorPreserved) {
+    if (policyPreservedStepIds.size > 0 || anyPriorPreserved) {
+      const timestamp = now().toISOString();
+      const policyReceipts: StepReceipt[] = [];
+      for (const id of knownStepIds) {
+        if (policyPreservedStepIds.has(id) && priorById.get(id) === undefined) {
+          policyReceipts.push({
+            id,
+            status: "preserved by policy",
+            updatedAt: timestamp,
+            detail: "preserved by policy",
+          });
+        }
+      }
+      const finalReceipts = mergeStepReceipts(priorReceipts, policyReceipts);
       return {
         ok: true,
         status: "preserved-by-policy",
         planSha256: actualPlanSha256,
         retainOwnerRecord: true,
         nextOwnerStatus: "preserved-by-policy",
-        stepReceipts: priorReceipts,
+        stepReceipts: finalReceipts,
         remainingStepIds: [],
         mutated: false,
       };
@@ -1247,7 +1667,11 @@ export async function executeReleaseHook(
 
   if (!cmdResult.ok) {
     const safeMsg =
-      cmdResult.timedOut === true ? "Release hook exceeded its timeout" : "Release hook failed";
+      cmdResult.timedOut === true
+        ? "Release hook exceeded its timeout"
+        : cmdResult.detail !== undefined && cmdResult.detail !== ""
+          ? cmdResult.detail
+          : "Release hook failed";
     return failError("release-failed", safeMsg, actualPlanSha256, outstanding);
   }
 
@@ -1257,6 +1681,7 @@ export async function executeReleaseHook(
     knownStepIds,
     outstandingStepIds: outstanding,
     preserveVolumes: options.preserveVolumes,
+    preservedStepIds: policyPreservedStepIds,
   });
   if (!validated.ok) {
     return failError("release-plan-invalid", validated.detail, actualPlanSha256, outstanding);
@@ -1275,12 +1700,29 @@ export async function executeReleaseHook(
   }
 
   const timestamp = now().toISOString();
-  const incomingReceipts: StepReceipt[] = validated.output.steps.map((step) => ({
-    id: step.id,
-    status: step.status,
-    updatedAt: timestamp,
-    ...(step.detail === undefined ? {} : { detail: step.detail }),
-  }));
+  const incomingById = new Map<string, StepReceipt>();
+  for (const step of validated.output.steps) {
+    incomingById.set(step.id, {
+      id: step.id,
+      status: step.status,
+      updatedAt: timestamp,
+      ...(step.detail === undefined ? {} : { detail: step.detail }),
+    });
+  }
+  const incomingReceipts: StepReceipt[] = [];
+  for (const id of knownStepIds) {
+    const fromHook = incomingById.get(id);
+    if (fromHook !== undefined) {
+      incomingReceipts.push(fromHook);
+    } else if (policyPreservedStepIds.has(id)) {
+      incomingReceipts.push({
+        id,
+        status: "preserved by policy",
+        updatedAt: timestamp,
+        detail: "preserved by policy",
+      });
+    }
+  }
   const mergedReceipts = mergeStepReceipts(priorReceipts, incomingReceipts);
   const mergedById = new Map<string, StepReceipt>();
   for (const receipt of mergedReceipts) {
@@ -1303,6 +1745,16 @@ export async function executeReleaseHook(
       }
     }
     const orderedRemaining = outstanding.filter((id) => remainingSet.has(id));
+    let remainingSummary =
+      orderedRemaining.length > maxDisplayedRemainingSteps
+        ? orderedRemaining.slice(0, maxDisplayedRemainingSteps).join(", ") +
+          " (+" +
+          String(orderedRemaining.length - maxDisplayedRemainingSteps) +
+          " more)"
+        : orderedRemaining.join(", ");
+    if (remainingSummary.length > releaseHookMaxDetailLength) {
+      remainingSummary = remainingSummary.slice(0, releaseHookMaxDetailLength - 3) + "...";
+    }
     return {
       ok: false,
       status: "retryable-failure",
@@ -1317,7 +1769,7 @@ export async function executeReleaseHook(
         "Release hook did not complete " +
           String(orderedRemaining.length) +
           " step(s) (" +
-          orderedRemaining.join(", ") +
+          remainingSummary +
           "); retry with: " +
           retryCommand,
       ),
@@ -1325,6 +1777,7 @@ export async function executeReleaseHook(
   }
 
   const anyPreserved =
+    policyPreservedStepIds.size > 0 ||
     validated.output.status === "preserved-by-policy" ||
     knownStepIds.some((id) => mergedById.get(id)?.status === "preserved by policy");
   if (anyPreserved) {

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -890,4 +893,481 @@ void test("defaultRunReleaseHookCommand enforces umask 077, closes inherited non
     assert.equal(childProcess.spawnSync(flockBin, ["-n", witnessLockFile, "/bin/true"]).status, 0);
   }
   assert.equal(observed.witnessEnv, null);
+});
+
+void test("B1: native scriptc temp-file request handoff delivers stdin without argv leak, cleans up on success/failure/timeout, and fails fast when launcher is unavailable", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-native-handoff");
+  const tempBase = join(scratch, "native-tmp");
+  mkdirSync(tempBase, { recursive: true, mode: 0o700 });
+
+  const request: ReleaseHookRequest = {
+    schema: 1,
+    repoCommon: fixture.identity.repoCommon,
+    canonicalTarget: fixture.targetDir,
+    adminDir: fixture.identity.adminDir,
+    planSha256: fixture.planSha256,
+    preserveVolumes: false,
+    outstandingStepIds: ["stop-container"],
+  };
+  const requestJson = JSON.stringify(request) + "\n";
+
+  // 1. Success path under nativeRuntime: true
+  const okScript = `
+    const fs = require("node:fs");
+    const raw = fs.readFileSync(0, "utf8");
+    const req = JSON.parse(raw);
+    const argvJoined = process.argv.join(" ");
+    const remainingFiles = fs.readdirSync(${JSON.stringify(tempBase)})
+      .flatMap((d) => {
+        try { return fs.readdirSync(${JSON.stringify(tempBase)} + "/" + d); } catch { return []; }
+      });
+    process.stdout.write(JSON.stringify({
+      planSha256: req.planSha256,
+      argvHasPlan: argvJoined.includes(req.planSha256),
+      remainingFiles,
+    }));
+  `;
+  const okRes = await defaultRunReleaseHookCommand({
+    command: [process.execPath, "-e", okScript],
+    cwd: fixture.targetDir,
+    timeoutMs: 5000,
+    request,
+    requestJson,
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => performance.now(),
+    nativeRuntime: true,
+    requestTempBaseDir: tempBase,
+  });
+  assert.equal(okRes.ok, true, okRes.ok ? "" : okRes.detail);
+  const parsed = JSON.parse(
+    Buffer.isBuffer(okRes.stdout) ? okRes.stdout.toString("utf8") : okRes.stdout,
+  ) as { planSha256: string; argvHasPlan: boolean; remainingFiles: string[] };
+  assert.equal(parsed.planSha256, fixture.planSha256);
+  assert.equal(parsed.argvHasPlan, false);
+  // Launcher must unlink the 0600 request file before spawning child.
+  assert.deepEqual(parsed.remainingFiles, []);
+  // Parent finally must remove the private 0700 directory.
+  assert.deepEqual(readdirSync(tempBase), []);
+
+  // 2. Non-zero failure cleans up temp file and dir.
+  const failRes = await defaultRunReleaseHookCommand({
+    command: [process.execPath, "-e", "process.exit(2);"],
+    cwd: fixture.targetDir,
+    timeoutMs: 5000,
+    request,
+    requestJson,
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => performance.now(),
+    nativeRuntime: true,
+    requestTempBaseDir: tempBase,
+  });
+  assert.equal(failRes.ok, false);
+  assert.deepEqual(readdirSync(tempBase), []);
+
+  // 3. Timeout cleans up temp file and dir.
+  const tmoRes = await defaultRunReleaseHookCommand({
+    command: [process.execPath, "-e", "setTimeout(() => {}, 10000);"],
+    cwd: fixture.targetDir,
+    timeoutMs: 300,
+    request,
+    requestJson,
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => performance.now(),
+    nativeRuntime: true,
+    requestTempBaseDir: tempBase,
+  });
+  assert.equal(tmoRes.ok, false);
+  assert.equal(tmoRes.timedOut, true);
+  assert.deepEqual(readdirSync(tempBase), []);
+
+  // 4. Unsupported runtime (no Node launcher) fails fast with clear diagnostic.
+  const noLauncherRes = await defaultRunReleaseHookCommand({
+    command: [process.execPath, "-e", "process.exit(0);"],
+    cwd: fixture.targetDir,
+    timeoutMs: 5000,
+    request,
+    requestJson,
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => performance.now(),
+    nativeRuntime: true,
+    requestTempBaseDir: tempBase,
+    resolveLauncher: () => Promise.resolve(undefined),
+  });
+  assert.equal(noLauncherRes.ok, false);
+  assert.match(noLauncherRes.detail ?? "", /unsupported|runtime/iu);
+  assert.equal((noLauncherRes.detail ?? "").includes("exceeded its timeout"), false);
+  assert.deepEqual(readdirSync(tempBase), []);
+});
+
+void test("B3 + M8 + M9: enforce ReleaseStep.preserveByPolicy, preservedStepIds, preserveVolumes retry skip, and boolean preserveVolumes guard", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-b3");
+  const digest = "b".repeat(64);
+
+  // Kill M9: non-boolean preserveVolumes must be rejected.
+  const nonBoolPreserve = parseAndValidateReleaseHookOutput(
+    JSON.stringify({
+      schema: 1,
+      planSha256: digest,
+      status: "released",
+      steps: [{ id: "step-a", status: "completed" }],
+      remainingStepIds: [],
+    }),
+    {
+      expectedPlanSha256: digest,
+      knownStepIds: ["step-a"],
+      outstandingStepIds: ["step-a"],
+      preserveVolumes: "true" as unknown as boolean,
+    },
+  );
+  assert.equal(nonBoolPreserve.ok, false);
+  assert.equal(nonBoolPreserve.reason, "release-plan-invalid");
+
+  // parseAndValidateReleaseHookOutput rejects "completed" on preservedStepIds and "released" when preserved step is outstanding.
+  const completedPreserved = parseAndValidateReleaseHookOutput(
+    JSON.stringify({
+      schema: 1,
+      planSha256: digest,
+      status: "released",
+      steps: [
+        { id: "stop-container", status: "completed" },
+        { id: "remove-volume", status: "completed" },
+      ],
+      remainingStepIds: [],
+    }),
+    {
+      expectedPlanSha256: digest,
+      knownStepIds: ["stop-container", "remove-volume"],
+      outstandingStepIds: ["stop-container"],
+      preserveVolumes: true,
+      preservedStepIds: ["remove-volume"],
+    },
+  );
+  assert.equal(completedPreserved.ok, false);
+  assert.equal(completedPreserved.reason, "release-plan-invalid");
+
+  // Plan with preserveByPolicy: true on remove-volume.
+  const planWithPolicy: ClosePlan = {
+    ownerTarget: fixture.targetDir,
+    steps: [
+      { id: "stop-container", ownerTarget: fixture.targetDir },
+      { id: "remove-volume", ownerTarget: fixture.targetDir, preserveByPolicy: true },
+      { id: "release-ports", ownerTarget: fixture.targetDir },
+    ],
+  };
+  const policySha = computeClosePlanSha256(planWithPolicy);
+
+  // Case 1: Well-behaved hook only sees non-preserved steps; executeReleaseHook forces preserved-by-policy + retainOwnerRecord: true.
+  const observedOutstanding: string[][] = [];
+  const policyOk = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: planWithPolicy,
+    expectedPlanSha256: policySha,
+    identity: fixture.identity,
+    preserveVolumes: false,
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    now: () => new Date("2026-12-19T12:00:00.000Z"),
+    runCommand: (ctx) => {
+      observedOutstanding.push([...ctx.request.outstandingStepIds]);
+      return Promise.resolve({
+        ok: true as const,
+        stdout: JSON.stringify({
+          schema: 1,
+          planSha256: policySha,
+          status: "released",
+          steps: ctx.request.outstandingStepIds.map((id) => ({ id, status: "completed" })),
+          remainingStepIds: [],
+        }),
+      });
+    },
+  });
+  assert.deepEqual(observedOutstanding, [["stop-container", "release-ports"]]);
+  assert.equal(policyOk.ok, true);
+  assert.equal(policyOk.status, "preserved-by-policy");
+  assert.equal(policyOk.retainOwnerRecord, true);
+  assert.equal(policyOk.nextOwnerStatus, "preserved-by-policy");
+  assert.deepEqual(
+    policyOk.stepReceipts.map((r) => [r.id, r.status]),
+    [
+      ["stop-container", "completed"],
+      ["remove-volume", "preserved by policy"],
+      ["release-ports", "completed"],
+    ],
+  );
+
+  // Case 2: Buggy hook claiming "completed" on policy-preserved step is rejected!
+  const policyRejected = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: planWithPolicy,
+    expectedPlanSha256: policySha,
+    identity: fixture.identity,
+    preserveVolumes: true,
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    runCommand: () =>
+      Promise.resolve({
+        ok: true as const,
+        stdout: JSON.stringify({
+          schema: 1,
+          planSha256: policySha,
+          status: "released",
+          steps: [
+            { id: "stop-container", status: "completed" },
+            { id: "remove-volume", status: "completed" },
+            { id: "release-ports", status: "completed" },
+          ],
+          remainingStepIds: [],
+        }),
+      }),
+  });
+  assert.equal(policyRejected.ok, false);
+  assert.equal(policyRejected.reason, "release-plan-invalid");
+  assert.equal(policyRejected.retainOwnerRecord, true);
+
+  // Case 3 (Kill M8): Retry with preserveVolumes: true after a prior "preserved by policy" receipt skips that step!
+  const m8Calls: string[][] = [];
+  const priorPreserved: StepReceipt[] = [
+    { id: "stop-container", status: "blocked", updatedAt: "2026-12-19T11:00:00.000Z" },
+    { id: "remove-volume", status: "preserved by policy", updatedAt: "2026-12-19T11:00:00.000Z" },
+    { id: "release-ports", status: "completed", updatedAt: "2026-12-19T11:00:00.000Z" },
+  ];
+  const m8Retry = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: true,
+    priorReceipts: priorPreserved,
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    runCommand: (ctx) => {
+      m8Calls.push([...ctx.request.outstandingStepIds]);
+      return Promise.resolve({
+        ok: true as const,
+        stdout: JSON.stringify({
+          schema: 1,
+          planSha256: fixture.planSha256,
+          status: "released",
+          steps: [{ id: "stop-container", status: "completed" }],
+          remainingStepIds: [],
+        }),
+      });
+    },
+  });
+  assert.deepEqual(m8Calls, [["stop-container"]]);
+  assert.equal(m8Retry.ok, true);
+  assert.equal(m8Retry.status, "preserved-by-policy");
+  assert.equal(m8Retry.retainOwnerRecord, true);
+});
+
+void test("B4: executeReleaseHook fails closed when identity.checkoutId does not match canonicalTarget/repoCommon digest", async (t) => {
+  const scratch = makeScratchDir(t);
+  const victim = makeFixture(scratch, "wt-victim");
+  const other = makeFixture(scratch, "wt-other");
+  let hookCalled = false;
+
+  const forgedIdentity: CheckoutIdentity = {
+    ...other.identity,
+    checkoutId: victim.ownerRecord.checkoutId,
+  };
+  const forgedRecord: ResourceOwnerRecord = {
+    ...other.ownerRecord,
+    checkoutId: victim.ownerRecord.checkoutId,
+  };
+
+  const res = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: other.plan,
+    expectedPlanSha256: other.planSha256,
+    identity: forgedIdentity,
+    preserveVolumes: false,
+    ownerRecord: forgedRecord,
+    commands: sampleCommands,
+    runCommand: () => {
+      hookCalled = true;
+      return Promise.resolve({ ok: true as const, stdout: "{}" });
+    },
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "resource-ownership-unknown");
+  assert.equal(res.retainOwnerRecord, true);
+  assert.equal(hookCalled, false);
+});
+
+void test("F1 + F2: reject retryable-failure with retryable: false and cap remainingStepIds diagnostic length", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-f1-f2");
+  const digest = "b".repeat(64);
+
+  // F1: retryable-failure with retryable: false must be rejected.
+  const retryableFalse = parseAndValidateReleaseHookOutput(
+    JSON.stringify({
+      schema: 1,
+      planSha256: digest,
+      status: "retryable-failure",
+      retryable: false,
+      steps: [{ id: "step-a", status: "blocked" }],
+      remainingStepIds: ["step-a"],
+    }),
+    {
+      expectedPlanSha256: digest,
+      knownStepIds: ["step-a"],
+      outstandingStepIds: ["step-a"],
+      preserveVolumes: false,
+    },
+  );
+  assert.equal(retryableFalse.ok, false);
+  assert.equal(retryableFalse.reason, "release-plan-invalid");
+
+  // F2: 25 remaining steps keep all 25 in remainingStepIds while capping diagnostic string.
+  const manySteps = Array.from({ length: 25 }, (_, i) => ({
+    id: "step-" + String(i).padStart(2, "0"),
+    ownerTarget: fixture.targetDir,
+  }));
+  const bigPlan: ClosePlan = { ownerTarget: fixture.targetDir, steps: manySteps };
+  const bigSha = computeClosePlanSha256(bigPlan);
+  const bigRes = await executeReleaseHook({
+    hook: makeNodeHook("process.exit(0)"),
+    plan: bigPlan,
+    expectedPlanSha256: bigSha,
+    identity: fixture.identity,
+    preserveVolumes: false,
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+    runCommand: () =>
+      Promise.resolve({
+        ok: true as const,
+        stdout: JSON.stringify({
+          schema: 1,
+          planSha256: bigSha,
+          status: "retryable-failure",
+          steps: [{ id: "step-00", status: "blocked" }],
+          remainingStepIds: manySteps.map((s) => s.id),
+        }),
+      }),
+  });
+  assert.equal(bigRes.ok, false);
+  assert.equal(bigRes.status, "retryable-failure");
+  assert.equal(bigRes.remainingStepIds.length, 25);
+  assert.ok(bigRes.diagnostic.includes("(+15 more)"), bigRes.diagnostic);
+  assert.equal(bigRes.diagnostic.includes("step-24"), false);
+  assert.ok(bigRes.diagnostic.includes(sampleCommands.releaseRetry));
+});
+
+void test("F3: stdout overflow kills grandchild promptly without timeout and preserves non-zero exit status", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-f3");
+  const pidFile = join(fixture.targetDir, "overflow-gc.pid");
+  let gcPid: number | undefined;
+  t.after(() => {
+    if (gcPid !== undefined) {
+      try {
+        process.kill(gcPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+  });
+
+  // Grandchild holding stdout open on overflow must be reaped promptly, not timed out.
+  const gcScript = `
+    const cp = require("node:child_process");
+    const fs = require("node:fs");
+    const c = cp.spawn(process.execPath, ["-e", "setTimeout(()=>{}, 15000)"], { stdio: ["ignore", 1, "ignore"] });
+    fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));
+    process.stdout.write("A".repeat(70000));
+  `;
+  const gcRes = await executeReleaseHook({
+    hook: makeNodeHook(gcScript, 3000),
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: false,
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+  });
+  assert.equal(gcRes.ok, false);
+  assert.equal(gcRes.reason, "release-plan-invalid");
+  assert.equal(existsSync(pidFile), true);
+  gcPid = Number(readFileSync(pidFile, "utf8").trim());
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.throws(() => process.kill(gcPid as number, 0), /ESRCH/u);
+
+  // Overflow + exit(2) must preserve non-zero failure as release-failed.
+  const exit2Res = await executeReleaseHook({
+    hook: makeNodeHook('process.stdout.write("A".repeat(70000)); process.exit(2);', 5000),
+    plan: fixture.plan,
+    expectedPlanSha256: fixture.planSha256,
+    identity: fixture.identity,
+    preserveVolumes: false,
+    ownerRecord: fixture.ownerRecord,
+    commands: sampleCommands,
+  });
+  assert.equal(exit2Res.ok, false);
+  assert.equal(exit2Res.reason, "release-failed");
+});
+
+void test("F4: relative command symlink escape and symlink-to-git targets are rejected", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-f4");
+  const outsideDir = join(scratch, "outside");
+  mkdirSync(outsideDir, { recursive: true, mode: 0o700 });
+  const outsideScript = join(outsideDir, "hook.sh");
+  writeFileSync(outsideScript, "#!/bin/sh\necho '{}'\n", { mode: 0o700 });
+  chmodSync(outsideScript, 0o700);
+  symlinkSync(outsideScript, join(fixture.targetDir, "hook-link.sh"));
+
+  const fakeGit = join(fixture.targetDir, "git");
+  writeFileSync(fakeGit, "#!/bin/sh\necho '{}'\n", { mode: 0o700 });
+  chmodSync(fakeGit, 0o700);
+  symlinkSync(fakeGit, join(fixture.targetDir, "not-git"));
+
+  const outsideGit = join(outsideDir, "git");
+  writeFileSync(outsideGit, "#!/bin/sh\necho '{}'\n", { mode: 0o700 });
+  chmodSync(outsideGit, 0o700);
+  const absNotGit = join(outsideDir, "not-git-abs");
+  symlinkSync(outsideGit, absNotGit);
+
+  const baseCtx = {
+    cwd: fixture.targetDir,
+    timeoutMs: 5000,
+    request: {
+      schema: 1 as const,
+      repoCommon: fixture.identity.repoCommon,
+      canonicalTarget: fixture.targetDir,
+      adminDir: fixture.identity.adminDir,
+      planSha256: fixture.planSha256,
+      preserveVolumes: false,
+      outstandingStepIds: ["stop-container"],
+    },
+    requestJson: "{}\n",
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => performance.now(),
+  };
+
+  // Relative symlink escaping cwd
+  const escapeRes = await defaultRunReleaseHookCommand({
+    ...baseCtx,
+    command: ["./hook-link.sh"],
+  });
+  assert.equal(escapeRes.ok, false);
+  assert.match(escapeRes.detail ?? "", /escapes|symlink/iu);
+
+  // Relative symlink inside cwd pointing to basename "git"
+  const relGitRes = await defaultRunReleaseHookCommand({
+    ...baseCtx,
+    command: ["./not-git"],
+  });
+  assert.equal(relGitRes.ok, false);
+  assert.match(relGitRes.detail ?? "", /git/iu);
+
+  // Absolute symlink pointing to basename "git"
+  const absGitRes = await defaultRunReleaseHookCommand({
+    ...baseCtx,
+    command: [absNotGit],
+  });
+  assert.equal(absGitRes.ok, false);
+  assert.match(absGitRes.detail ?? "", /git/iu);
 });
