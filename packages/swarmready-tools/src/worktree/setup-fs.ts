@@ -267,12 +267,68 @@ function readVerifiedFdPath(
   const normRoot = normalizeDirPath(expectedRoot);
   if (mustBeStrictlyInside) {
     if (!insideRoot(norm, normRoot)) {
-      return { ok: false, detail: "opened directory escaped allowed root" };
+      return { ok: false, detail: "opened path escaped allowed root" };
     }
   } else if (norm !== normRoot) {
-    return { ok: false, detail: "opened root directory does not match canonical path" };
+    return { ok: false, detail: "opened path does not match canonical path" };
   }
   return { ok: true, canonical: norm };
+}
+
+function verifyOpenedSourceFdPath(
+  fd: number,
+  normPrimary: string,
+  expectedCanonical: string,
+  excludes: readonly string[],
+  seams: ProcFsSeams,
+  label: "file" | "directory",
+):
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: "setup-copy-failed" | "setup-exclusion-violation" | "setup-symlink-escape";
+      readonly detail: string;
+    } {
+  let resolved: string;
+  try {
+    resolved = (seams.readFdPath ?? ((id) => readlinkSync("/proc/self/fd/" + String(id))))(fd);
+  } catch (error) {
+    return {
+      ok: false,
+      reason: "setup-copy-failed",
+      detail: "cannot resolve opened source " + label + " path (" + errCode(error) + ")",
+    };
+  }
+  if (!isValidAbsPath(resolved) || resolved.endsWith(" (deleted)")) {
+    return {
+      ok: false,
+      reason: "setup-symlink-escape",
+      detail: "opened source " + label + " is deleted or unresolvable",
+    };
+  }
+  const norm = normalizeDirPath(resolved);
+  if (!insideRoot(norm, normPrimary)) {
+    return {
+      ok: false,
+      reason: "setup-symlink-escape",
+      detail: "opened source " + label + " escaped primary checkout",
+    };
+  }
+  if (matchesExclude(relativeInsideRoot(normPrimary, norm), excludes)) {
+    return {
+      ok: false,
+      reason: "setup-exclusion-violation",
+      detail: "opened source " + label + " matches an exclusion pattern",
+    };
+  }
+  if (norm !== normalizeDirPath(expectedCanonical)) {
+    return {
+      ok: false,
+      reason: "setup-symlink-escape",
+      detail: "opened source " + label + " does not match canonical path",
+    };
+  }
+  return { ok: true };
 }
 
 function openVerifiedRootDir(
@@ -557,6 +613,17 @@ export function copyFileAnchored(options: CopyFileAnchoredOptions): CopyFileAnch
     if (!srcStat.isFile()) {
       return fail("setup-copy-failed", "source path is not a regular file");
     }
+    const srcPathCheck = verifyOpenedSourceFdPath(
+      srcFd,
+      normPrimary,
+      normSource,
+      excludes,
+      options,
+      "file",
+    );
+    if (!srcPathCheck.ok) {
+      return fail(srcPathCheck.reason, srcPathCheck.detail);
+    }
 
     const segments = relPath.split("/");
     const parentSegments = segments.slice(0, -1);
@@ -656,6 +723,13 @@ export function copyFileAnchored(options: CopyFileAnchoredOptions): CopyFileAnch
         return { ok: true, status: "copied", path: relPath };
       }
 
+      // Re-verify active parent directory stays within target before touching destination entry.
+      if (leafDirFd !== undefined) {
+        const preRenameCheck = readVerifiedFdPath(leafDirFd, targetRoot.canonical, true, options);
+        if (!preRenameCheck.ok) {
+          return fail("setup-symlink-escape", preRenameCheck.detail);
+        }
+      }
       // Pure Node lacks renameat2(RENAME_NOREPLACE) or an atomic regular-file-only swap syscall,
       // so we re-verify the destination with lstatSync immediately before renameSync to narrow
       // the TOCTOU window if the entry was replaced by a symlink, FIFO, or different file.
@@ -731,6 +805,38 @@ function pushSegmentsReversed(stack: string[], pathText: string): void {
   }
 }
 
+interface MergeSrcAlias {
+  readonly canonicalSrcRel: string;
+  readonly configuredSrcDir: string;
+  readonly sourceRelPath: string;
+}
+
+function isExcludedMergePath(
+  relPath: string,
+  srcAlias: MergeSrcAlias,
+  excludes: readonly string[],
+): boolean {
+  if (matchesExclude(relPath, excludes)) return true;
+  if (relPath === srcAlias.canonicalSrcRel) {
+    return (
+      matchesExclude(srcAlias.configuredSrcDir, excludes) ||
+      matchesExclude(srcAlias.sourceRelPath, excludes)
+    );
+  }
+  const prefix = srcAlias.canonicalSrcRel + "/";
+  if (relPath.startsWith(prefix)) {
+    const suffix = relPath.slice(prefix.length);
+    if (matchesExclude(srcAlias.configuredSrcDir + "/" + suffix, excludes)) return true;
+    if (
+      srcAlias.sourceRelPath !== srcAlias.configuredSrcDir &&
+      matchesExclude(srcAlias.sourceRelPath + "/" + suffix, excludes)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Verify a symlink target encountered during merge stays inside canonicalPrimary
 // (up to maxSymlinkHops) and does not reference an excluded path inside primary.
 function inspectMergeSymlinkTarget(
@@ -738,6 +844,7 @@ function inspectMergeSymlinkTarget(
   linkParentRel: string,
   linkTarget: string,
   excludes: readonly string[],
+  srcAlias: MergeSrcAlias,
 ): SymlinkTargetCheck {
   if (linkTarget === "" || linkTarget.includes("\0")) {
     return { status: "escape", detail: "symlink target is empty or contains NUL" };
@@ -771,7 +878,7 @@ function inspectMergeSymlinkTarget(
     }
     if (insideRoot(next, normPrimary)) {
       const nextRel = relativeInsideRoot(normPrimary, next);
-      if (matchesExclude(nextRel, excludes)) {
+      if (isExcludedMergePath(nextRel, srcAlias, excludes)) {
         return { status: "excluded" };
       }
       const st = lstatOptional(next);
@@ -808,7 +915,55 @@ function inspectMergeSymlinkTarget(
   }
   if (
     insideRoot(cur, normPrimary) &&
-    matchesExclude(relativeInsideRoot(normPrimary, cur), excludes)
+    isExcludedMergePath(relativeInsideRoot(normPrimary, cur), srcAlias, excludes)
+  ) {
+    return { status: "excluded" };
+  }
+  return { status: "ok" };
+}
+
+// Verify a preserved merge symlink will stay inside canonicalTarget when materialized
+// under targetDir and will never copy an absolute symlink pointing into primary.
+function validateMergeSymlinkForTarget(
+  canonicalTarget: string,
+  linkParentDstRel: string,
+  linkTarget: string,
+  excludes: readonly string[],
+): SymlinkTargetCheck {
+  if (linkTarget === "" || linkTarget.includes("\0")) {
+    return { status: "escape", detail: "symlink target is empty or contains NUL" };
+  }
+  if (isAbsolute(linkTarget)) {
+    return {
+      status: "escape",
+      detail: "refusing to copy absolute symlink target into target checkout",
+    };
+  }
+  const normTarget = normalizeDirPath(canonicalTarget);
+  let cur = linkParentDstRel === "" ? normTarget : normTarget + "/" + linkParentDstRel;
+  const stack: string[] = [];
+  pushSegmentsReversed(stack, linkTarget);
+  while (stack.length > 0) {
+    const seg = stack.pop() as string;
+    if (seg === "..") {
+      cur = dirname(cur);
+      if (cur !== normTarget && !insideRoot(cur, normTarget)) {
+        return { status: "escape", detail: "symlink target escapes target checkout" };
+      }
+      continue;
+    }
+    const next = cur === "/" ? "/" + seg : cur + "/" + seg;
+    if (next !== normTarget && !insideRoot(next, normTarget)) {
+      return { status: "escape", detail: "symlink target escapes target checkout" };
+    }
+    cur = next;
+  }
+  if (cur !== normTarget && !insideRoot(cur, normTarget)) {
+    return { status: "escape", detail: "resolved symlink target is outside target checkout" };
+  }
+  if (
+    insideRoot(cur, normTarget) &&
+    matchesExclude(relativeInsideRoot(normTarget, cur), excludes)
   ) {
     return { status: "excluded" };
   }
@@ -829,11 +984,12 @@ function mergeDirRecursive(
   canonicalTarget: string,
   relSrcPrefix: string,
   relDstPrefix: string,
+  srcAlias: MergeSrcAlias,
   depth: number,
   options: MergeDirectoryAnchoredOptions,
   counts: MutableMergeCounts,
 ): { readonly ok: true } | MergeWalkFailure {
-  if (depth > maxMergeDepth) {
+  if (depth >= maxMergeDepth) {
     return {
       ok: false,
       reason: "setup-copy-failed",
@@ -866,7 +1022,7 @@ function mergeDirRecursive(
     const entrySrcRel = relSrcPrefix === "" ? name : relSrcPrefix + "/" + name;
     const entryDstRel = relDstPrefix === "" ? name : relDstPrefix + "/" + name;
     if (
-      matchesExclude(entrySrcRel, options.excludes) ||
+      isExcludedMergePath(entrySrcRel, srcAlias, options.excludes) ||
       matchesExclude(entryDstRel, options.excludes)
     ) {
       counts.skippedExcluded++;
@@ -936,11 +1092,18 @@ function mergeDirRecursive(
             path: entrySrcRel,
           };
         }
-        const srcPathCheck = readVerifiedFdPath(childSrcFd, canonicalPrimary, true, options);
+        const srcPathCheck = verifyOpenedSourceFdPath(
+          childSrcFd,
+          canonicalPrimary,
+          canonicalPrimary + "/" + entrySrcRel,
+          options.excludes,
+          options,
+          "directory",
+        );
         if (!srcPathCheck.ok) {
           return {
             ok: false,
-            reason: "setup-symlink-escape",
+            reason: srcPathCheck.reason,
             detail: srcPathCheck.detail,
             path: entrySrcRel,
           };
@@ -952,6 +1115,7 @@ function mergeDirRecursive(
           canonicalTarget,
           entrySrcRel,
           entryDstRel,
+          srcAlias,
           depth + 1,
           options,
           counts,
@@ -988,6 +1152,7 @@ function mergeDirRecursive(
         relSrcPrefix,
         linkTarget,
         options.excludes,
+        srcAlias,
       );
       if (targetCheck.status === "excluded") {
         counts.skippedExcluded++;
@@ -998,6 +1163,24 @@ function mergeDirRecursive(
           ok: false,
           reason: "setup-symlink-escape",
           detail: targetCheck.detail,
+          path: entrySrcRel,
+        };
+      }
+      const dstLinkCheck = validateMergeSymlinkForTarget(
+        canonicalTarget,
+        relDstPrefix,
+        linkTarget,
+        options.excludes,
+      );
+      if (dstLinkCheck.status === "excluded") {
+        counts.skippedExcluded++;
+        continue;
+      }
+      if (dstLinkCheck.status === "escape") {
+        return {
+          ok: false,
+          reason: "setup-symlink-escape",
+          detail: dstLinkCheck.detail,
           path: entrySrcRel,
         };
       }
@@ -1075,6 +1258,22 @@ function mergeDirRecursive(
             ok: false,
             reason: "setup-copy-failed",
             detail: "source entry is not a regular file",
+            path: entrySrcRel,
+          };
+        }
+        const srcFileCheck = verifyOpenedSourceFdPath(
+          srcFileFd,
+          canonicalPrimary,
+          canonicalPrimary + "/" + entrySrcRel,
+          options.excludes,
+          options,
+          "file",
+        );
+        if (!srcFileCheck.ok) {
+          return {
+            ok: false,
+            reason: srcFileCheck.reason,
+            detail: srcFileCheck.detail,
             path: entrySrcRel,
           };
         }
@@ -1190,13 +1389,19 @@ export function mergeDirectoryAnchored(
   }
 
   let srcDirFd: number | undefined;
-  const openedTargetDirs: { readonly fd: number; readonly created: boolean }[] = [];
+  const openedTargetDirs: {
+    readonly fd: number;
+    readonly created: boolean;
+    readonly isLeaf: boolean;
+  }[] = [];
 
   try {
     const targetSegments = options.step.targetDir.split("/");
     let curDstFd = targetRoot.fd;
     let builtTargetRel = "";
-    for (const seg of targetSegments) {
+    for (let i = 0; i < targetSegments.length; i++) {
+      const seg = targetSegments[i] as string;
+      const isLeaf = i === targetSegments.length - 1;
       builtTargetRel = builtTargetRel === "" ? seg : builtTargetRel + "/" + seg;
       const segPath = anchoredPath(curDstFd, seg);
       const st = lstatOptional(segPath);
@@ -1230,7 +1435,7 @@ export function mergeDirectoryAnchored(
       if (next.created) {
         counts.createdDirs++;
       }
-      openedTargetDirs.push({ fd: next.fd, created: next.created });
+      openedTargetDirs.push({ fd: next.fd, created: next.created, isLeaf });
       curDstFd = next.fd;
     }
 
@@ -1251,11 +1456,23 @@ export function mergeDirectoryAnchored(
         options.step.sourceDir,
       );
     }
-    const srcCheck = readVerifiedFdPath(srcDirFd, primaryRoot.canonical, true, options);
+    const srcCheck = verifyOpenedSourceFdPath(
+      srcDirFd,
+      primaryRoot.canonical,
+      normSource,
+      options.excludes,
+      options,
+      "directory",
+    );
     if (!srcCheck.ok) {
-      return fail("setup-symlink-escape", srcCheck.detail, options.step.sourceDir);
+      return fail(srcCheck.reason, srcCheck.detail, options.step.sourceDir);
     }
 
+    const srcAlias: MergeSrcAlias = {
+      canonicalSrcRel,
+      configuredSrcDir: options.step.sourceDir,
+      sourceRelPath: options.source.relPath,
+    };
     const walk = mergeDirRecursive(
       srcDirFd,
       curDstFd,
@@ -1263,6 +1480,7 @@ export function mergeDirectoryAnchored(
       targetRoot.canonical,
       canonicalSrcRel,
       options.step.targetDir,
+      srcAlias,
       0,
       options,
       counts,
@@ -1280,10 +1498,14 @@ export function mergeDirectoryAnchored(
   } finally {
     safeClose(srcDirFd);
     for (let i = openedTargetDirs.length - 1; i >= 0; i--) {
-      const item = openedTargetDirs[i] as { readonly fd: number; readonly created: boolean };
+      const item = openedTargetDirs[i] as {
+        readonly fd: number;
+        readonly created: boolean;
+        readonly isLeaf: boolean;
+      };
       if (item.created) {
         try {
-          finalizeCreatedDir(item.fd, options.step.dirMode);
+          finalizeCreatedDir(item.fd, item.isLeaf ? options.step.dirMode : 0o700);
         } catch {
           // Ignore finalize errors during teardown.
         }

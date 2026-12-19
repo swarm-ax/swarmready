@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -652,4 +653,401 @@ void test("mergeDirectoryAnchored rejects escaping symlink, hop cap, depth cap, 
   assert.equal(gitRes.ok, false);
   assert.equal(gitRes.reason, "setup-exclusion-violation");
   assert.equal(hasTempFiles(target), false);
+});
+
+void test("mergeDirectoryAnchored enforces excludes against configured sourceDir when symlinked and targetDir differs (B1)", (t) => {
+  const { primary, target } = makeFixture(t);
+  mkdirSync(join(primary, "b"), { mode: 0o700 });
+  writeFileSync(join(primary, "b", "secret.txt"), "TOP_SECRET\n", { mode: 0o600 });
+  writeFileSync(join(primary, "b", "ok.txt"), "ALLOWED\n", { mode: 0o600 });
+  symlinkSync("secret.txt", join(primary, "b", "link-to-secret"));
+  symlinkSync("b", join(primary, "a"));
+
+  const step = makeMergeStep({
+    sourceDir: "a",
+    targetDir: "c",
+    exclude: ["a/secret.txt"],
+  });
+  const res = mergeDirectoryAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: {
+      stepId: "merge-step",
+      kind: "merge",
+      relPath: "a",
+      canonicalPath: join(primary, "b"),
+      isSymlink: true,
+    },
+    step,
+    excludes: step.exclude ?? [],
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.status, "merged");
+  assert.equal(res.counts.skippedExcluded, 2);
+  assert.equal(res.counts.copied, 1);
+  assert.equal(res.counts.symlinksCreated, 0);
+  assert.equal(readFileSync(join(target, "c", "ok.txt"), "utf8"), "ALLOWED\n");
+  assert.deepEqual(readdirSync(join(target, "c")), ["ok.txt"]);
+});
+
+void test("copyFileAnchored verifies opened source fd identity and blocks parent-dir symlink swap (B2)", (t) => {
+  const { root, primary, target } = makeFixture(t);
+  const outside = join(root, "outside");
+  mkdirSync(outside, { mode: 0o700 });
+  const outsideFile = join(outside, "f.env");
+  writeFileSync(outsideFile, "OUTSIDE_LEAK\n");
+
+  mkdirSync(join(primary, "secrets"), { mode: 0o700 });
+  const secretFile = join(primary, "secrets", "k.env");
+  writeFileSync(secretFile, "SECRET_LEAK\n");
+  writeFileSync(join(primary, "ok.env"), "OK\n");
+
+  // 1. Injected readFdPath returns an outside file for srcFd
+  const resOutside = copyFileAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeCopySource(primary, "ok.env"),
+    existing: "preserve",
+    excludes: [],
+    platform: "linux",
+    readFdPath: (fd) => {
+      const real = readlinkSync("/proc/self/fd/" + String(fd));
+      return real === join(primary, "ok.env") ? outsideFile : real;
+    },
+  });
+  assert.equal(resOutside.ok, false);
+  assert.equal(resOutside.reason, "setup-symlink-escape");
+  assert.equal(resOutside.detail.includes("OUTSIDE_LEAK"), false);
+  assert.deepEqual(readdirSync(target), []);
+
+  // 2. Injected readFdPath returns an excluded path inside primary for srcFd
+  const resExcluded = copyFileAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeCopySource(primary, "ok.env"),
+    existing: "preserve",
+    excludes: ["secrets"],
+    platform: "linux",
+    readFdPath: (fd) => {
+      const real = readlinkSync("/proc/self/fd/" + String(fd));
+      return real === join(primary, "ok.env") ? secretFile : real;
+    },
+  });
+  assert.equal(resExcluded.ok, false);
+  assert.equal(resExcluded.reason, "setup-exclusion-violation");
+  assert.equal(resExcluded.detail.includes("SECRET_LEAK"), false);
+  assert.deepEqual(readdirSync(target), []);
+
+  // 3. Parent directory became a symlink pointing outside primary
+  symlinkSync(outside, join(primary, "link"));
+  const resParentOutside = copyFileAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeCopySource(primary, "link/f.env"),
+    existing: "preserve",
+    excludes: [],
+  });
+  assert.equal(resParentOutside.ok, false);
+  assert.equal(resParentOutside.reason, "setup-symlink-escape");
+  assert.equal(resParentOutside.detail.includes("OUTSIDE_LEAK"), false);
+  assert.deepEqual(readdirSync(target), []);
+
+  // 4. Parent directory became a symlink pointing to excluded dir inside primary
+  symlinkSync("secrets", join(primary, "alias"));
+  const resParentExcluded = copyFileAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeCopySource(primary, "alias/k.env"),
+    existing: "preserve",
+    excludes: ["secrets"],
+  });
+  assert.equal(resParentExcluded.ok, false);
+  assert.equal(resParentExcluded.reason, "setup-exclusion-violation");
+  assert.equal(resParentExcluded.detail.includes("SECRET_LEAK"), false);
+  assert.deepEqual(readdirSync(target), []);
+});
+
+void test("mergeDirectoryAnchored verifies opened source dir fd equals expected canonical path (B2)", (t) => {
+  const { primary, target } = makeFixture(t);
+  mkdirSync(join(primary, "src"), { mode: 0o700 });
+  mkdirSync(join(primary, "secrets"), { mode: 0o700 });
+  writeFileSync(join(primary, "src", "ok.txt"), "OK\n");
+  writeFileSync(join(primary, "secrets", "k.txt"), "SECRET_LEAK\n");
+
+  // 1. readFdPath returns a different dir inside primary (not equal to normSource)
+  const mismatch = mergeDirectoryAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeMergeSource(primary, "src"),
+    step: makeMergeStep({ sourceDir: "src", targetDir: "dst", exclude: [] }),
+    excludes: [],
+    platform: "linux",
+    readFdPath: (fd) => {
+      const real = readlinkSync("/proc/self/fd/" + String(fd));
+      return real === join(primary, "src") ? join(primary, "secrets") : real;
+    },
+  });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.reason, "setup-symlink-escape");
+  assert.deepEqual(readdirSync(join(target, "dst")), []);
+
+  // 2. Parent directory of merge source became symlink to excluded dir
+  mkdirSync(join(primary, "secrets", "sub"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(primary, "secrets", "sub", "k.txt"), "SECRET_LEAK\n");
+  symlinkSync("secrets", join(primary, "alias"));
+  const swapped = mergeDirectoryAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeMergeSource(primary, "alias/sub"),
+    step: makeMergeStep({ sourceDir: "alias/sub", targetDir: "dst2", exclude: ["secrets"] }),
+    excludes: ["secrets"],
+  });
+  assert.equal(swapped.ok, false);
+  assert.equal(swapped.reason, "setup-exclusion-violation");
+  assert.deepEqual(readdirSync(join(target, "dst2")), []);
+});
+
+void test("mergeDirectoryAnchored rejects relative symlink escaping targetDir and absolute symlink into primary (F1)", (t) => {
+  const { primary, target } = makeFixture(t);
+  mkdirSync(join(primary, "a", "b"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(primary, "top.txt"), "TOP\n");
+  symlinkSync("../../top.txt", join(primary, "a", "b", "up-link"));
+
+  const relEsc = mergeDirectoryAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeMergeSource(primary, "a/b"),
+    step: makeMergeStep({ sourceDir: "a/b", targetDir: "c", exclude: [] }),
+    excludes: [],
+  });
+  assert.equal(relEsc.ok, false);
+  assert.equal(relEsc.reason, "setup-symlink-escape");
+  assert.deepEqual(readdirSync(join(target, "c")), []);
+
+  // Absolute symlink pointing inside primary must not be copied verbatim.
+  mkdirSync(join(primary, "abs"), { mode: 0o700 });
+  symlinkSync(join(primary, "top.txt"), join(primary, "abs", "abs-link"));
+  const absRes = mergeDirectoryAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeMergeSource(primary, "abs"),
+    step: makeMergeStep({ sourceDir: "abs", targetDir: "abs", exclude: [] }),
+    excludes: [],
+  });
+  assert.equal(absRes.ok, false);
+  assert.equal(absRes.reason, "setup-symlink-escape");
+  assert.deepEqual(readdirSync(join(target, "abs")), []);
+});
+
+void test("mergeDirectoryAnchored keeps newly created ancestor dirs at 0700 when dirMode is 0500 (F3)", (t) => {
+  const { primary, target } = makeFixture(t);
+  mkdirSync(join(primary, "src", "nested"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(primary, "src", "nested", "leaf.txt"), "LEAF\n");
+  writeFileSync(join(primary, "sibling.txt"), "SIBLING\n");
+
+  const step = makeMergeStep({
+    sourceDir: "src",
+    targetDir: "x/y",
+    dirMode: 0o500,
+    fileMode: 0o400,
+    exclude: [],
+  });
+  const res = mergeDirectoryAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeMergeSource(primary, "src"),
+    step,
+    excludes: [],
+  });
+
+  try {
+    assert.equal(res.ok, true);
+    assert.equal(res.status, "merged");
+    assert.equal(modeBits(join(target, "x")), 0o700);
+    assert.equal(modeBits(join(target, "x", "y")), 0o500);
+    assert.equal(modeBits(join(target, "x", "y", "nested")), 0o500);
+    assert.equal(modeBits(join(target, "x", "y", "nested", "leaf.txt")), 0o400);
+
+    // Subsequent step can still write a sibling under x/.
+    const sib = copyFileAnchored({
+      canonicalPrimary: primary,
+      canonicalTarget: target,
+      source: {
+        stepId: "sib-step",
+        kind: "copy",
+        relPath: "x/sibling.txt",
+        canonicalPath: join(primary, "sibling.txt"),
+        isSymlink: false,
+      },
+      existing: "preserve",
+      excludes: [],
+    });
+    assert.equal(sib.ok, true);
+    assert.equal(sib.status, "copied");
+    assert.equal(readFileSync(join(target, "x", "sibling.txt"), "utf8"), "SIBLING\n");
+  } finally {
+    for (const p of [join(target, "x"), join(target, "x", "y"), join(target, "x", "y", "nested")]) {
+      try {
+        chmodSync(p, 0o700);
+      } catch {
+        // Ignore cleanup chmod error.
+      }
+    }
+  }
+});
+
+void test("copyFileAnchored rejects excluded relPath, escaping child fd path, FIFO hang, and overwrite identity swap (M3/M4b/M9/M17)", (t) => {
+  const { root, primary, target } = makeFixture(t);
+  const outside = join(root, "outside");
+  mkdirSync(outside, { mode: 0o700 });
+
+  // M4b: relPath matches exclude even though canonicalRel does not
+  mkdirSync(join(primary, "real"), { mode: 0o700 });
+  writeFileSync(join(primary, "real", "data.txt"), "DATA\n");
+  symlinkSync("real/data.txt", join(primary, "alias.secret"));
+  const m4b = copyFileAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeCopySource(primary, "alias.secret", "real/data.txt", true),
+    existing: "preserve",
+    excludes: ["*.secret"],
+  });
+  assert.equal(m4b.ok, false);
+  assert.equal(m4b.reason, "setup-exclusion-violation");
+
+  // M9: readVerifiedFdPath strict-inside check on destination child directory
+  mkdirSync(join(target, "nested"), { mode: 0o700 });
+  const m9 = copyFileAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: {
+      stepId: "m9",
+      kind: "copy",
+      relPath: "nested/data.txt",
+      canonicalPath: join(primary, "real", "data.txt"),
+      isSymlink: false,
+    },
+    existing: "preserve",
+    excludes: [],
+    platform: "linux",
+    readFdPath: (fd) => {
+      const real = readlinkSync("/proc/self/fd/" + String(fd));
+      return real === join(target, "nested") ? outside : real;
+    },
+  });
+  assert.equal(m9.ok, false);
+  assert.equal(m9.reason, "setup-symlink-escape");
+  assert.deepEqual(readdirSync(join(target, "nested")), []);
+
+  // M17: FIFO source fails quickly without blocking (O_NONBLOCK)
+  const fifoPath = join(primary, "pipe.env");
+  createFifo(fifoPath);
+  const moduleUrl = new URL("./setup-fs.ts", import.meta.url).href;
+  const fifoScript = `
+    import { copyFileAnchored } from ${JSON.stringify(moduleUrl)};
+    const res = copyFileAnchored({
+      canonicalPrimary: ${JSON.stringify(primary)},
+      canonicalTarget: ${JSON.stringify(target)},
+      source: {
+        stepId: "m17",
+        kind: "copy",
+        relPath: "pipe.env",
+        canonicalPath: ${JSON.stringify(fifoPath)},
+        isSymlink: false,
+      },
+      existing: "preserve",
+      excludes: [],
+    });
+    console.log(JSON.stringify(res));
+  `;
+  const fifoOut = execFileSync(process.execPath, ["--input-type=module", "-e", fifoScript], {
+    timeout: 2000,
+    encoding: "utf8",
+  });
+  const m17 = JSON.parse(fifoOut) as { ok: boolean; reason: string; detail: string };
+  assert.equal(m17.ok, false);
+  assert.equal(m17.reason, "setup-copy-failed");
+  assert.match(m17.detail, /not a regular file/iu);
+
+  // M3: overwrite refuses replacement when destination file dev/ino changes before rename
+  mkdirSync(join(target, "sub"), { mode: 0o700 });
+  const dstReg = join(target, "sub", "reg.env");
+  writeFileSync(dstReg, "ORIGINAL\n", { mode: 0o600 });
+  let subCalls = 0;
+  const m3 = copyFileAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: {
+      stepId: "m3",
+      kind: "copy",
+      relPath: "sub/reg.env",
+      canonicalPath: join(primary, "real", "data.txt"),
+      isSymlink: false,
+    },
+    existing: "overwrite",
+    excludes: [],
+    platform: "linux",
+    readFdPath: (fd) => {
+      const real = readlinkSync("/proc/self/fd/" + String(fd));
+      if (real === join(target, "sub")) {
+        subCalls++;
+        if (subCalls === 3) {
+          const replacement = join(target, "sub", "replacement.tmp");
+          writeFileSync(replacement, "CONCURRENT_NEW\n", { mode: 0o600 });
+          renameSync(replacement, dstReg);
+        }
+      }
+      return real;
+    },
+  });
+  assert.equal(subCalls, 3);
+  assert.equal(m3.ok, false);
+  assert.equal(m3.reason, "setup-copy-failed");
+  assert.match(m3.detail, /changed during overwrite/iu);
+  assert.equal(readFileSync(dstReg, "utf8"), "CONCURRENT_NEW\n");
+});
+
+void test("mergeDirectoryAnchored enforces exact recursion depth cap of 64 levels (O4)", (t) => {
+  const { primary, target } = makeFixture(t);
+
+  // 63 nested subdirs = 64 levels total (depths 0..63): allowed.
+  const okRoot = join(primary, "depth-ok");
+  let curOk = okRoot;
+  mkdirSync(curOk, { mode: 0o700 });
+  for (let i = 0; i < maxMergeDepth - 1; i++) {
+    curOk = join(curOk, "d");
+    mkdirSync(curOk, { mode: 0o700 });
+  }
+  writeFileSync(join(curOk, "leaf.txt"), "OK_LEAF\n");
+  const okRes = mergeDirectoryAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeMergeSource(primary, "depth-ok"),
+    step: makeMergeStep({ sourceDir: "depth-ok", targetDir: "depth-ok", exclude: [] }),
+    excludes: [],
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.status, "merged");
+  assert.equal(okRes.counts.copied, 1);
+
+  // 64 nested subdirs = 65 levels total (depth 64): rejected.
+  const badRoot = join(primary, "depth-bad");
+  let curBad = badRoot;
+  mkdirSync(curBad, { mode: 0o700 });
+  for (let i = 0; i < maxMergeDepth; i++) {
+    curBad = join(curBad, "d");
+    mkdirSync(curBad, { mode: 0o700 });
+  }
+  writeFileSync(join(curBad, "leaf.txt"), "TOO_DEEP\n");
+  const badRes = mergeDirectoryAnchored({
+    canonicalPrimary: primary,
+    canonicalTarget: target,
+    source: makeMergeSource(primary, "depth-bad"),
+    step: makeMergeStep({ sourceDir: "depth-bad", targetDir: "depth-bad", exclude: [] }),
+    excludes: [],
+  });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.reason, "setup-copy-failed");
+  assert.match(badRes.detail, /depth/iu);
 });

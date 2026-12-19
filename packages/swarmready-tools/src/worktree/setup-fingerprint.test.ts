@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -488,4 +489,245 @@ void test("independent checkouts do not share fingerprint freshness", async (t) 
   });
   assert.equal(checkB.fresh, false);
   assert.equal(checkB.reason, "fingerprint-missing");
+});
+
+void test("installedPaths treats dangling symlink as missing and blocks fingerprint write (F2)", async (t) => {
+  const { target, stateHome, spec } = makeWorkspace(t);
+  const before = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+  });
+  assert.equal(before.ok, true);
+
+  // Replace installed path with a dangling symlink.
+  rmSync(join(target, "node_modules", ".ok"));
+  symlinkSync("/nonexistent-target-path", join(target, "node_modules", ".ok"));
+
+  const after = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+  });
+  assert.equal(after.ok, true);
+  assert.equal(after.allInstalledExist, false);
+  assert.deepEqual(after.missingInstalledPaths, ["node_modules/.ok"]);
+
+  const check = await checkSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+  });
+  assert.equal(check.fresh, false);
+  assert.equal(check.reason, "installed-paths-missing");
+  assert.deepEqual(check.missingInstalledPaths, ["node_modules/.ok"]);
+
+  const write = await writeStableSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+    before,
+  });
+  assert.equal(write.updated, false);
+  assert.equal(write.reason, "installed-paths-missing");
+
+  // A valid final symlink (e.g. pnpm workspace link) still counts as installed.
+  rmSync(join(target, "node_modules", ".ok"));
+  writeFileSync(join(target, "node_modules", ".real-ok"), "installed\n");
+  symlinkSync(".real-ok", join(target, "node_modules", ".ok"));
+  const validLink = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+  });
+  assert.equal(validLink.ok, true);
+  assert.equal(validLink.allInstalledExist, true);
+});
+
+void test("computeSetupFingerprint length-prefixes hash fields and checks input parent fd containment (F8/F12)", async (t) => {
+  const { root, target, spec } = makeWorkspace(t);
+
+  // F8: Removing length prefixes makes these two toolchain sequences hash identical bytes.
+  const twoCommands = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec: { ...spec, toolchainCommands: [["c1"], ["c2"]] },
+    runToolchain: async (cmd) => ({ ok: true, stdout: cmd[0] === "c1" ? "X" : "Y" }),
+  });
+  const oneColliding = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec: { ...spec, toolchainCommands: [["c1"]] },
+    runToolchain: async () => ({
+      ok: true,
+      stdout: "Xtoolchain-argc1toolchain-argc2toolchain-stdoutY",
+    }),
+  });
+  assert.equal(twoCommands.ok, true);
+  assert.equal(oneColliding.ok, true);
+  assert.notEqual(twoCommands.digest, oneColliding.digest);
+
+  // F12: Real input parent dir whose /proc/self/fd path escapes canonicalTarget must fail.
+  const outside = join(root, "outside");
+  mkdirSync(outside, { mode: 0o700 });
+  mkdirSync(join(target, "sub"), { mode: 0o700 });
+  writeFileSync(join(target, "sub", "lock.txt"), "LOCK\n");
+  const parentEscape = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec: { ...spec, inputs: ["sub/lock.txt"] },
+    runToolchain: okToolchain,
+    platform: "linux",
+    readFdPath: (fd) => {
+      const real = readlinkSync("/proc/self/fd/" + String(fd));
+      return real === join(target, "sub") ? outside : real;
+    },
+  });
+  assert.equal(parentEscape.ok, false);
+  assert.equal(parentEscape.reason, "input-escape");
+});
+
+void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad dir modes, and wrong uid (F6/F16/F17)", async (t) => {
+  const { target, stateHome, spec } = makeWorkspace(t);
+  const before = await computeSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+  });
+  assert.equal(before.ok, true);
+
+  const written = await writeStableSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+    before,
+  });
+  assert.equal(written.updated, true);
+  const fpPath = fingerprintFilePath(target, stateHome);
+  const fpDir = dirname(fpPath);
+  const swarmDir = dirname(fpDir);
+
+  // F16a: Changing an input after write must yield fingerprint-mismatch.
+  writeFileSync(join(target, "package.json"), '{"name":"changed"}\n');
+  const staleDigest = await checkSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+  });
+  assert.equal(staleDigest.fresh, false);
+  assert.equal(staleDigest.reason, "fingerprint-mismatch");
+  writeFileSync(join(target, "package.json"), '{"name":"demo"}\n');
+
+  // F16b: Mismatched projectId with same digest must yield fingerprint-mismatch.
+  writeFileSync(
+    fpPath,
+    JSON.stringify({
+      version: 1,
+      projectId: "other-project",
+      canonicalTarget: target,
+      digest: before.digest,
+    }),
+    { mode: 0o600 },
+  );
+  const wrongProject = await checkSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+  });
+  assert.equal(wrongProject.fresh, false);
+  assert.equal(wrongProject.reason, "fingerprint-mismatch");
+
+  // F16c: Mismatched canonicalTarget with same digest must yield fingerprint-mismatch.
+  writeFileSync(
+    fpPath,
+    JSON.stringify({
+      version: 1,
+      projectId: "demo",
+      canonicalTarget: target + "-other",
+      digest: before.digest,
+    }),
+    { mode: 0o600 },
+  );
+  const wrongTarget = await checkSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+  });
+  assert.equal(wrongTarget.fresh, false);
+  assert.equal(wrongTarget.reason, "fingerprint-mismatch");
+
+  // Restore valid record.
+  writeFileSync(
+    fpPath,
+    JSON.stringify({
+      version: 1,
+      projectId: "demo",
+      canonicalTarget: target,
+      digest: before.digest,
+    }),
+    { mode: 0o600 },
+  );
+
+  // F17: Storage dir with group or other permission bits must fail as fingerprint-unsafe.
+  for (const mode of [0o710, 0o705]) {
+    chmodSync(fpDir, mode);
+    const badDir = await checkSetupFingerprint({
+      projectId: "demo",
+      canonicalTarget: target,
+      spec,
+      runToolchain: okToolchain,
+      stateHome,
+    });
+    assert.equal(badDir.fresh, false);
+    assert.equal(badDir.reason, "fingerprint-unsafe");
+  }
+  chmodSync(fpDir, 0o700);
+  chmodSync(swarmDir, 0o755);
+  const badParentDir = await checkSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+  });
+  assert.equal(badParentDir.fresh, false);
+  assert.equal(badParentDir.reason, "fingerprint-unsafe");
+  chmodSync(swarmDir, 0o700);
+
+  // F6 (best-effort without chown): mismatched expectedUid fails as fingerprint-unsafe.
+  const wrongUid = await checkSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+    expectedUid: (process.geteuid?.() ?? 0) + 1,
+  });
+  assert.equal(wrongUid.fresh, false);
+  assert.equal(wrongUid.reason, "fingerprint-unsafe");
+
+  const recovered = await checkSetupFingerprint({
+    projectId: "demo",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+  });
+  assert.deepEqual(recovered, { fresh: true, digest: before.digest });
 });

@@ -16,7 +16,7 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { closeOnExec, currentUid } from "./lock-dir.ts";
 import {
@@ -615,6 +615,31 @@ function hashInputFileAnchored(
   }
 }
 
+// Follow a final installedPath symlink using lstatSync/readlinkSync (allowed by
+// worktree-program lint) so dangling links and cycles count as missing without
+// opening the target.
+function symlinkTargetExists(linkPath: string): boolean {
+  let cur = linkPath;
+  for (let hops = 0; hops < 40; hops++) {
+    let target: string;
+    try {
+      target = readlinkSync(cur);
+    } catch {
+      return false;
+    }
+    if (target === "" || target.includes("\0")) return false;
+    cur = isAbsolute(target) ? resolve(target) : resolve(dirname(cur), target);
+    let st: BigIntStats;
+    try {
+      st = lstatSync(cur, { bigint: true });
+    } catch {
+      return false;
+    }
+    if (!st.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
 function installedPathExists(canonicalTarget: string, relPath: string): boolean {
   if (!validateSafeRelativePath(relPath)) return false;
   let cur = canonicalTarget;
@@ -629,8 +654,10 @@ function installedPathExists(canonicalTarget: string, relPath: string): boolean 
     } catch {
       return false;
     }
-    if (i < segments.length - 1 && (st.isSymbolicLink() || !st.isDirectory())) {
-      return false;
+    if (i < segments.length - 1) {
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    } else if (st.isSymbolicLink()) {
+      return symlinkTargetExists(cur);
     }
   }
   return true;
