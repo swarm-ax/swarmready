@@ -19,7 +19,7 @@ import {
 import { basename, isAbsolute, resolve } from "node:path";
 
 import { createLinuxAdmissionProvider } from "./admission.ts";
-import { inspectionPath, programPath, resolveProgram, shellProgram } from "./git-program.ts";
+import { inspectionPath, nodeProgram, programPath, resolveProgram } from "./git-program.ts";
 import { closeOnExec, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { parseMounts, resolveMountForPath } from "./mounts.ts";
 import type { AdmissionHold } from "./platform.ts";
@@ -91,39 +91,74 @@ const allowedCacheKeys = new Set([
 const ignorableDirFsyncCodes = new Set(["EINVAL", "EBADF", "EROFS"]);
 const readChunkBytes = 16384;
 
-// Constant POSIX sh trampoline that enforces umask 077, closes inherited FDs 3..9
-// (POSIX sh/dash only supports single-digit FD redirections; higher FDs would be
-// parsed as a command name by exec), preserves SWARMREADY_WITNESS_LOCK if active,
-// chdirs into the target checkout, exports validated env assignments without shell
-// expansion, and execs argv directly.
-const profileCommandTrampoline = [
-  "umask 077",
-  "for fd in /proc/self/fd/*; do",
-  '  num="${fd##*/}"',
-  '  case "$num" in',
-  "    [3-9])",
-  '      if [ -n "${SWARMREADY_WITNESS_LOCK:-}" ] && [ "$(readlink "$fd" 2>/dev/null || true)" = "$SWARMREADY_WITNESS_LOCK" ]; then',
-  "        continue",
-  "      fi",
-  '      eval "exec ${num}>&-" 2>/dev/null || true',
-  "      ;;",
-  "  esac",
-  "done",
-  "CDPATH=",
-  'cd -P -- "$1" || exit 1',
-  "shift",
-  'count="$1"',
-  "shift",
-  'while [ "$count" -gt 0 ]; do',
-  '  kv="$1"',
-  "  shift",
-  '  k="${kv%%=*}"',
-  '  v="${kv#*=}"',
-  '  case "$k" in ""|[0-9]*|*[!A-Za-z0-9_]*) exit 2 ;; esac',
-  '  eval "export $k=\\"\\$v\\""',
-  "  count=$((count - 1))",
-  "done",
-  'exec "$@"',
+// Constant Node.js launcher that enforces umask 077, closes all inherited
+// non-CLOEXEC FDs >= 3 on Linux (preserving SWARMREADY_WITNESS_LOCK if active),
+// chdirs into the target checkout, validates env assignments without shell or
+// eval, spawns the resolved command directly, and forwards termination signals.
+const profileCommandLauncher = [
+  'const fs = require("node:fs");',
+  'const cp = require("node:child_process");',
+  'const os = require("node:os");',
+  "process.umask(0o077);",
+  'const keep = process.env.SWARMREADY_WITNESS_LOCK || "";',
+  'if (process.platform === "linux") {',
+  '  for (const name of fs.readdirSync("/proc/self/fd")) {',
+  "    const fd = Number(name);",
+  "    if (!Number.isInteger(fd) || fd < 3) continue;",
+  "    let fdinfo;",
+  "    try {",
+  '      fdinfo = fs.readFileSync("/proc/self/fdinfo/" + name, "latin1");',
+  "    } catch (err) {",
+  '      if (err && (err.code === "ENOENT" || err.code === "EBADF")) continue;',
+  "      process.exit(1);",
+  "    }",
+  "    const m = /^flags:\\s+([0-7]+)$/mu.exec(fdinfo);",
+  "    if (!m) process.exit(1);",
+  "    if ((Number.parseInt(m[1], 8) & 0o2000000) !== 0) continue;",
+  "    if (keep) {",
+  "      let target;",
+  "      try {",
+  '        target = fs.readlinkSync("/proc/self/fd/" + name);',
+  "      } catch {}",
+  "      if (target === keep) continue;",
+  "    }",
+  "    try {",
+  "      fs.closeSync(fd);",
+  "    } catch (err) {",
+  '      if (!err || err.code !== "EBADF") process.exit(1);',
+  "    }",
+  "  }",
+  "}",
+  "const args = process.argv.slice(1);",
+  "if (args.length < 3) process.exit(2);",
+  "const cwd = args[0];",
+  "const count = Number(args[1]);",
+  "if (!Number.isSafeInteger(count) || count < 0 || args.length < 3 + count) process.exit(2);",
+  "const env = Object.create(null);",
+  "for (let i = 0; i < count; i++) {",
+  "  const kv = args[2 + i];",
+  '  const eq = kv.indexOf("=");',
+  "  if (eq <= 0) process.exit(2);",
+  "  const k = kv.slice(0, eq);",
+  "  if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(k)) process.exit(2);",
+  "  env[k] = kv.slice(eq + 1);",
+  "}",
+  "process.chdir(cwd);",
+  "const cmd = args[2 + count];",
+  "const cmdArgs = args.slice(3 + count);",
+  'const child = cp.spawn(cmd, cmdArgs, { stdio: "inherit", env });',
+  "const forward = (sig) => {",
+  "  try {",
+  "    child.kill(sig);",
+  "  } catch {}",
+  "};",
+  'process.on("SIGTERM", forward);',
+  'process.on("SIGINT", forward);',
+  'child.on("error", () => process.exit(1));',
+  'child.on("exit", (code, signal) => {',
+  "  if (signal !== null) process.exit(128 + (os.constants.signals[signal] || 1));",
+  "  process.exit(code ?? 1);",
+  "});",
 ].join("\n");
 
 export interface LocalProfileCacheRecord {
@@ -936,6 +971,11 @@ export async function defaultRunProfileCommand(
     return { ok: false, detail: "profile command executable not found" };
   }
 
+  const launcherProg = nodeProgram() ?? (await resolveProgram("node", inspectionPath));
+  if (launcherProg === undefined) {
+    return { ok: false, detail: "profile command launcher runtime not found" };
+  }
+
   const remaining = deadline - ctx.monotonic();
   if (remaining <= 0) {
     return { ok: false, detail: "profile command timed out before launch" };
@@ -951,9 +991,9 @@ export async function defaultRunProfileCommand(
   }
 
   const argv = [
-    "-c",
-    profileCommandTrampoline,
-    "swarmready-profile",
+    "-e",
+    profileCommandLauncher,
+    "--",
     ctx.cwd,
     String(envPairs.length),
     ...envPairs,
@@ -963,7 +1003,7 @@ export async function defaultRunProfileCommand(
 
   // superviseProcess kills the process group on timeout and returns undefined on
   // nonzero exit or timeout, ensuring stdout/stderr secrets never leak on failure.
-  const output = await superviseProcess(shellProgram(), argv, remaining, undefined, {
+  const output = await superviseProcess(launcherProg, argv, remaining, undefined, {
     keepLockEnv: true,
   });
   if (output === undefined || ctx.monotonic() >= deadline) {

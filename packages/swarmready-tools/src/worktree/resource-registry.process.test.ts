@@ -297,9 +297,67 @@ void test("registry rejects /tmp, tmpfs, symlinks, oversize files, unsafe modes,
   assert.equal(existsSync(join(tmpfsStateRoot, record.projectId)), false);
   assert.equal(existsSync(tmpfsStateRoot), false);
 
+  // Malformed mountinfo or missing mnt_id must fail closed BEFORE creating stateRoot or projectDir (R2-F2).
+  const malformedMountRoot = join(scratch, "malformed-mountinfo-state");
+  const malformedMountWrite = writeResourceRecord({
+    stateRoot: malformedMountRoot,
+    record,
+    dirCheck: {
+      readFdinfo: () => "mnt_id:\t99\n",
+      readMountinfo: () => "malformed garbage\n",
+    },
+  });
+  assert.equal(malformedMountWrite.ok, false);
+  assert.match(malformedMountWrite.detail, /mount table/u);
+  assert.equal(existsSync(malformedMountRoot), false);
+  assert.equal(existsSync(join(malformedMountRoot, record.projectId)), false);
+
+  const missingMntIdRoot = join(scratch, "missing-mntid-state");
+  const missingMntIdWrite = writeResourceRecord({
+    stateRoot: missingMntIdRoot,
+    record,
+    dirCheck: {
+      readFdinfo: () => "pos:\t0\nflags:\t02000000\n",
+      readMountinfo: () => "99 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+    },
+  });
+  assert.equal(missingMntIdWrite.ok, false);
+  assert.match(missingMntIdWrite.detail, /mount id/u);
+  assert.equal(existsSync(missingMntIdRoot), false);
+  assert.equal(existsSync(join(missingMntIdRoot, record.projectId)), false);
+
+  // Regular-file state root fails closed with a non-symlink directory message (ENOTDIR wording).
+  const fileStateRoot = join(scratch, "regular-file-state");
+  writeFileSync(fileStateRoot, "not-a-dir\n", { mode: 0o700 });
+  const fileStateRead = readResourceRecord({
+    stateRoot: fileStateRoot,
+    projectId: record.projectId,
+    checkoutId: record.checkoutId,
+  });
+  assert.equal(fileStateRead.status, "invalid");
+  assert.match(fileStateRead.detail, /directory/u);
+  assert.equal(fileStateRead.detail.includes("not a symlink"), false);
+  const fileStateWrite = writeResourceRecord({ stateRoot: fileStateRoot, record });
+  assert.equal(fileStateWrite.ok, false);
+  assert.match(fileStateWrite.detail, /directory/u);
+  assert.equal(fileStateWrite.detail.includes("not a symlink"), false);
+
   // Normal write succeeds first so we have a valid project dir.
   const okWrite = writeResourceRecord({ stateRoot, record });
   assert.equal(okWrite.ok, true);
+
+  // R2-F4: verifyRegistryProcFs uses dirCheck.readMountinfo and catches parseMounts errors cleanly.
+  const badProcParseRead = readResourceRecord({
+    stateRoot,
+    projectId: record.projectId,
+    checkoutId: record.checkoutId,
+    dirCheck: {
+      readFdinfo: () => "mnt_id:\t99\n",
+      readMountinfo: () => "99 1 8:1 / / rw - ext4 /dev/sda1 rw\nmalformed-mountinfo-line\n",
+    },
+  });
+  assert.equal(badProcParseRead.status, "invalid");
+  assert.match(badProcParseRead.detail, /mountinfo/u);
 
   const projectDir = join(stateRoot, record.projectId);
 

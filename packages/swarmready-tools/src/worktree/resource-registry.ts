@@ -533,17 +533,26 @@ function validRecordFileStat(stat: BigIntStats, uid: bigint): boolean {
   );
 }
 
-function verifyRegistryProcFs():
-  | { readonly ok: true }
-  | { readonly ok: false; readonly detail: string } {
+function verifyRegistryProcFs(
+  options: RegistryOptions = {},
+): { readonly ok: true } | { readonly ok: false; readonly detail: string } {
   if (process.platform !== "linux") return { ok: true };
-  let mountinfo: string;
+  let table: ReturnType<typeof parseMounts>;
   try {
-    mountinfo = readFileSync("/proc/self/mountinfo", "latin1");
+    const mountinfo = (
+      options.dirCheck?.readMountinfo ?? (() => readFileSync("/proc/self/mountinfo", "latin1"))
+    )();
+    table = parseMounts(mountinfo);
   } catch (error) {
-    return { ok: false, detail: "cannot read /proc/self/mountinfo (" + errCode(error) + ")" };
+    const code = errCode(error);
+    return {
+      ok: false,
+      detail:
+        code !== "unknown"
+          ? "cannot read /proc/self/mountinfo (" + code + ")"
+          : "cannot parse /proc/self/mountinfo",
+    };
   }
-  const table = parseMounts(mountinfo);
   const procMount = resolveMountForPath(table, "/proc/self/fd");
   if (procMount === undefined || procMount.type !== "proc") {
     return { ok: false, detail: "/proc/self/fd is not backed by procfs" };
@@ -602,6 +611,8 @@ function checkAncestorFsTypeBeforeCreate(
       }
     }
 
+    if (process.platform !== "linux") return { ok: true };
+
     let mntId: string | undefined;
     try {
       const fdinfo = (
@@ -612,7 +623,14 @@ function checkAncestorFsTypeBeforeCreate(
     } catch {
       mntId = undefined;
     }
-    if (mntId === undefined) return { ok: true };
+    if (mntId === undefined) {
+      return {
+        ok: false,
+        detail: sanitizeDiagnostic(
+          "Cannot determine mount id for resource state directory " + projectDir + ".",
+        ),
+      };
+    }
 
     let mountinfo: string;
     try {
@@ -620,9 +638,22 @@ function checkAncestorFsTypeBeforeCreate(
         options.dirCheck?.readMountinfo ?? (() => readFileSync("/proc/self/mountinfo", "latin1"))
       )();
     } catch {
-      return { ok: true };
+      return {
+        ok: false,
+        detail: sanitizeDiagnostic(
+          "Cannot inspect mount table for resource state directory " + projectDir + ".",
+        ),
+      };
     }
     const fsType = findMountTypeById(mountinfo, mntId);
+    if (fsType === undefined) {
+      return {
+        ok: false,
+        detail: sanitizeDiagnostic(
+          "Cannot inspect mount table for resource state directory " + projectDir + ".",
+        ),
+      };
+    }
     if (fsType === "tmpfs") {
       return {
         ok: false,
@@ -675,7 +706,7 @@ function openVerifiedStateRoot(
       }
       return {
         status: "invalid",
-        detail: "Resource state root must be a real directory (not a symlink).",
+        detail: "Resource state root must be a directory.",
       };
     }
     return {
@@ -750,7 +781,7 @@ function openVerifiedProjectDirReadOnly(
         detail: sanitizeDiagnostic("Resource state directory " + dir + " must not be on tmpfs."),
       };
     }
-    const procCheck = verifyRegistryProcFs();
+    const procCheck = verifyRegistryProcFs(options);
     if (!procCheck.ok) {
       return { status: "invalid", detail: sanitizeDiagnostic(procCheck.detail) };
     }
@@ -1126,7 +1157,7 @@ export function writeResourceRecord(
       return { ok: false, detail: "resource state directory failed mode/owner verification" };
     }
 
-    const procCheck = verifyRegistryProcFs();
+    const procCheck = verifyRegistryProcFs(options);
     if (!procCheck.ok) {
       return { ok: false, detail: sanitizeDiagnostic(procCheck.detail) };
     }

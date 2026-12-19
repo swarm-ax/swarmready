@@ -1016,6 +1016,77 @@ void test("Case 2 replacement preserves preserved-by-policy status instead of si
   assert.equal(replaced.record.status, "preserved-by-policy");
 });
 
+void test("Case 2 replacement fails closed when verifyHeld returns false right before writeResourceRecord", async (t) => {
+  const scratch = makeScratchDir(t);
+  const stateRoot = join(scratch, "state");
+  const lockDir = join(scratch, "locks");
+  const hookCmd = [process.execPath, "-e", "process.exit(0)"] as const;
+  const configV1 = makeConfig({ command: [...hookCmd] });
+  const configV2 = makeConfig({
+    command: [...hookCmd],
+    ports: [
+      { name: "api", base: 4000 },
+      { name: "web", base: 5000 },
+      { name: "metrics", base: 6000 },
+    ],
+  });
+  const wt = makeCheckout(scratch, "wt-case2-lost-lock");
+
+  const init = await ensureProfile({
+    config: configV1,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    isPortAvailable: () => true,
+    runCommand: () => Promise.resolve({ ok: true }),
+  });
+  assert.equal(init.ok, true);
+
+  const realProvider = createLinuxAdmissionProvider({ lockDir });
+  let verifyCalls = 0;
+  let hookRan = false;
+  const lostBeforeWriteProvider = {
+    ...realProvider,
+    verifyHeld: (hold: Parameters<typeof realProvider.verifyHeld>[0]) => {
+      verifyCalls += 1;
+      // Call 1 is pre-command; allow it so profile.command runs.
+      // Call 2 is immediately before writeResourceRecord; simulate lock loss.
+      if (verifyCalls === 1) return realProvider.verifyHeld(hold);
+      return Promise.resolve(false);
+    },
+  };
+
+  const replaced = await ensureProfile({
+    config: configV2,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    provider: lostBeforeWriteProvider,
+    apply: true,
+    hasLiveResource: () => false,
+    isPortAvailable: () => true,
+    runCommand: () => {
+      hookRan = true;
+      return Promise.resolve({ ok: true });
+    },
+  });
+
+  assert.equal(hookRan, true);
+  assert.equal(verifyCalls, 2);
+  assert.equal(replaced.ok, false);
+  assert.equal(replaced.reason, "admission-timeout");
+
+  // Prior durable record must remain completely unchanged on disk.
+  const stored = readResourceRecord({
+    stateRoot,
+    projectId: configV1.projectId,
+    checkoutId: init.record.checkoutId,
+  });
+  assert.equal(stored.status, "found");
+  assert.equal(stored.record.configDigest, init.record.configDigest);
+  assert.deepEqual(stored.record.ports, init.record.ports);
+});
+
 void test("defaultRunProfileCommand kills spawned child and grandchild process group on timeout", async (t) => {
   const scratch = makeScratchDir(t);
   const wt = makeCheckout(scratch, "wt-tmo");
@@ -1060,23 +1131,62 @@ void test("defaultRunProfileCommand kills spawned child and grandchild process g
   assert.throws(() => process.kill(gcPid as number, 0), /ESRCH/u);
 });
 
-void test("defaultRunProfileCommand handles inherited FDs >= 10 under dash and closes inherited FDs 3..9", (t) => {
+void test("defaultRunProfileCommand closes all inherited non-CLOEXEC FDs >= 3 (including >= 10) while preserving witness lock", (t) => {
   const scratch = makeScratchDir(t);
   const wt = makeCheckout(scratch, "wt-fd10");
-  const sentinelFile = join(scratch, "inherited-sentinel.txt");
-  writeFileSync(sentinelFile, "sentinel\n", { mode: 0o600 });
+  const sentinel4 = join(scratch, "inherited-sentinel-fd4.txt");
+  const sentinel42 = join(scratch, "inherited-sentinel-fd42.txt");
+  const sentinel142 = join(scratch, "inherited-sentinel-fd142.txt");
+  const witnessLockFile = join(scratch, "witness.lock");
+  writeFileSync(sentinel4, "SECRET_FD4\n", { mode: 0o600 });
+  writeFileSync(sentinel42, "SECRET_FD42\n", { mode: 0o600 });
+  writeFileSync(sentinel142, "SECRET_FD142\n", { mode: 0o600 });
+  writeFileSync(witnessLockFile, "", { mode: 0o600 });
   const outFile = join(wt.targetDir, "fd-out.json");
+  const flockBin = existsSync("/usr/bin/flock")
+    ? "/usr/bin/flock"
+    : existsSync("/bin/flock")
+      ? "/bin/flock"
+      : undefined;
   const inspectChildScript = `
     const fs = require("node:fs");
+    const cp = require("node:child_process");
+    const openFds = [];
     const targets = [];
     for (const entry of fs.readdirSync("/proc/self/fd")) {
+      const n = Number(entry);
+      if (Number.isInteger(n)) openFds.push(n);
       try { targets.push(fs.readlinkSync("/proc/self/fd/" + entry)); } catch {}
     }
-    fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(targets));
+    const readable = {};
+    for (const fd of [4, 42, 142]) {
+      try {
+        const buf = Buffer.alloc(64);
+        const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+        readable[fd] = buf.subarray(0, bytes).toString("utf8");
+      } catch (err) {
+        readable[fd] = "ERR:" + (err && err.code ? err.code : "unknown");
+      }
+    }
+    const flockBin = ${JSON.stringify(flockBin ?? null)};
+    const witnessLockHeld = flockBin === null
+      ? null
+      : cp.spawnSync(flockBin, ["-n", ${JSON.stringify(witnessLockFile)}, "/bin/true"]).status === 1;
+    fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
+      openFds,
+      targets,
+      readable,
+      witnessLockHeld,
+      witnessEnv: process.env.SWARMREADY_WITNESS_LOCK ?? null,
+    }));
   `;
   const driver = [
     `import { defaultRunProfileCommand } from ${JSON.stringify(new URL("./resource-profile.ts", import.meta.url).href)};`,
-    "const r = await defaultRunProfileCommand({",
+    `import { flockProgram } from ${JSON.stringify(new URL("./git-program.ts", import.meta.url).href)};`,
+    `import { runWithWitnessContext } from ${JSON.stringify(new URL("./witness-context.ts", import.meta.url).href)};`,
+    `const flockBin = ${JSON.stringify(flockBin ?? null)};`,
+    `const witnessFile = ${JSON.stringify(witnessLockFile)};`,
+    "const run = () => defaultRunProfileCommand({",
     `  command: [process.execPath, "-e", ${JSON.stringify(inspectChildScript)}],`,
     `  cwd: ${JSON.stringify(wt.targetDir)},`,
     "  timeoutMs: 5000,",
@@ -1085,25 +1195,57 @@ void test("defaultRunProfileCommand handles inherited FDs >= 10 under dash and c
     '  env: { LC_ALL: "C", PATH: "/usr/bin:/bin", SWARMREADY_SLOT: "1" },',
     "  monotonic: () => performance.now(),",
     "});",
+    "const r = flockBin === null ? await run() : await runWithWitnessContext({",
+    '  scope: "test",',
+    "  prepareHelper: () => Promise.resolve({ action: 'launch', launch: { flock: flockProgram(flockBin), file: witnessFile } }),",
+    "  finishHelper: () => Promise.resolve(),",
+    "}, run);",
     "if (!r.ok) { console.error(JSON.stringify(r)); process.exit(2); }",
   ].join("\n");
-  // Inherit fd 4 (sentinel file) and fd 142 (/dev/null) without CLOEXEC via bash exec.
+  // Inherit real sentinel files on fd 4, fd 42, and fd 142 without CLOEXEC.
   const child = childProcess.spawnSync(
     "/bin/bash",
     [
       "-c",
-      'exec 4<"$3" 142>/dev/null; exec "$1" -e "$2"',
+      'exec 4<"$3" 42<"$4" 142<"$5"; exec "$1" -e "$2"',
       "fd-test",
       process.execPath,
       driver,
-      sentinelFile,
+      sentinel4,
+      sentinel42,
+      sentinel142,
     ],
     { encoding: "utf8" },
   );
   assert.equal(child.status, 0, child.stderr || child.stdout);
   assert.equal(existsSync(outFile), true);
-  // Sentinel file on fd 4 must have been closed before executing the profile command
-  // (and dash must not crash on inherited fd 142).
-  const observedTargets = JSON.parse(readFileSync(outFile, "utf8")) as string[];
-  assert.equal(observedTargets.includes(sentinelFile), false);
+  const observed = JSON.parse(readFileSync(outFile, "utf8")) as {
+    openFds: number[];
+    targets: string[];
+    readable: Record<string, string>;
+    witnessLockHeld: boolean | null;
+    witnessEnv: string | null;
+  };
+  for (const sentinel of [sentinel4, sentinel42, sentinel142]) {
+    assert.equal(observed.targets.includes(sentinel), false, `leaked sentinel ${sentinel}`);
+  }
+  for (const fd of [4, 42, 142]) {
+    assert.equal(
+      observed.readable[String(fd)]?.includes("SECRET_FD"),
+      false,
+      `fd ${String(fd)} remained readable`,
+    );
+    assert.equal(
+      observed.openFds.includes(fd) &&
+        observed.targets.some((target) => target.includes("inherited-sentinel-fd")),
+      false,
+    );
+  }
+  // Witness lock must stay held while profile.command executes (and release afterward),
+  // without leaking SWARMREADY_WITNESS_LOCK into profile.command's environment.
+  if (flockBin !== undefined) {
+    assert.equal(observed.witnessLockHeld, true);
+    assert.equal(childProcess.spawnSync(flockBin, ["-n", witnessLockFile, "/bin/true"]).status, 0);
+  }
+  assert.equal(observed.witnessEnv, null);
 });
