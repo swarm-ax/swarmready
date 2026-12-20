@@ -3,6 +3,7 @@ import { get } from "node:http";
 import { join } from "node:path";
 
 import { scanRealpath } from "./git.ts";
+import { hasUserinfo } from "./remote-url.ts";
 
 export function runtimeSockets(env: NodeJS.ProcessEnv): string[] {
   const paths = ["/var/run/docker.sock", "/run/podman/podman.sock"];
@@ -30,6 +31,25 @@ function fail(message: string, code?: string, cause?: unknown): Error {
 function socketAccessError(socket: string, error: unknown): Error {
   const code = errorCode(error);
   if (code !== undefined) {
+    if (code === "EACCES" || code === "EPERM") {
+      const path = hasUserinfo(socket)
+        ? "[redacted]"
+        : JSON.stringify(socket)
+            .slice(1, -1)
+            .replace(
+              /[\u007f-\u009f\u2028\u2029]/gu,
+              (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+            );
+      return fail(
+        "container runtime socket " +
+          path +
+          " not accessible (" +
+          code +
+          "). Grant access to the socket or set containers: none in user or host configuration if no runtime can see the checkout.",
+        code,
+        error,
+      );
+    }
     if (code.startsWith("HPE_"))
       return fail(
         "container runtime socket " + socket + ": invalid HTTP response (" + code + ")",
@@ -166,7 +186,11 @@ async function volume(socket: string, mount: Record<string, unknown>) {
     "runtime data root",
   );
 }
-export async function containerMounts(sockets: string[]): Promise<(target: string) => boolean> {
+export async function containerMounts(
+  sockets: string[],
+  onAbsent?: () => void,
+): Promise<(target: string) => boolean> {
+  let inspected = false;
   const sources = new Set<string>();
   for (const socket of sockets) {
     if (!socket.startsWith("/") || Buffer.byteLength(socket) > 107)
@@ -178,6 +202,7 @@ export async function containerMounts(sockets: string[]): Promise<(target: strin
       throw socketAccessError(socket, error);
     }
     const containers = await query(socket, "/containers/json");
+    inspected = true;
     if (!Array.isArray(containers))
       throw fail("container runtime socket " + socket + ": missing container list");
     for (const container of containers) {
@@ -194,6 +219,7 @@ export async function containerMounts(sockets: string[]): Promise<(target: strin
       }
     }
   }
+  if (!inspected) onAbsent?.();
   return (target: string) =>
     [...sources].some(
       (source) =>

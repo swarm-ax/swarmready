@@ -634,7 +634,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
       witnessDir: witnessDir ?? "",
       ...(overrides.lockDirCheck === undefined ? {} : { dirCheck: overrides.lockDirCheck }),
     });
-  const processMount: LinuxProcessMountProvider =
+  const provider: LinuxProcessMountProvider =
     overrides.processMount ??
     createLinuxProcessMountProvider({
       ...(options.processes === undefined ? {} : { processSource: options.processes }),
@@ -642,6 +642,22 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
       monotonic,
       containersConfig,
     });
+
+  const processMount: LinuxProcessMountProvider = {
+    ...provider,
+    async scanBatchWithSnapshot(candidates, allowlist, scanOptions) {
+      const result = await provider.scanBatchWithSnapshot(candidates, allowlist, scanOptions);
+      const message = result.view.containerWarning;
+      const code = "container-mounts-not-inspected";
+      if (
+        (scanOptions?.containersConfig ?? containersConfig) !== "none" &&
+        message !== undefined &&
+        !warnings.some((warning) => warning.code === code)
+      )
+        warnings.push({ code, message });
+      return result;
+    },
+  };
 
   const selectionContext: RetireSelectionContext = {
     parsed,

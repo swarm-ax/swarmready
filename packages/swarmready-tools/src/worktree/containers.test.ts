@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-void test("WL-process-container-mount inspect Unix sockets and canonical sources", async (t) => {
+void test("WL-process-container-mount WL-process-container-outside inspect Unix sockets and canonical sources", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rt-")));
   const socket = join(root, "docker.sock"),
     target = join(root, "work"),
@@ -291,7 +291,7 @@ void test("WL-process-runtime-sockets includes Unix overrides and rootless defau
     assert.throws(() => runtimeSockets({ [key]: "tcp://example.invalid" }));
 });
 
-void test("WL-process-container-query-failed rejects missing data and refused sockets", async (t) => {
+void test("WL-process-container-query-failed WL-process-no-container-runtime distinguishes absent and failing sockets", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rt-")));
   const socket = join(root, "podman.sock");
   const server = createServer((_req, res) => res.end("[{}]"));
@@ -302,6 +302,8 @@ void test("WL-process-container-query-failed rejects missing data and refused so
   server.listen(socket);
   await once(server, "listening");
   const { containerMounts } = await import("./containers.ts");
+  const absent = [join(root, "absent-docker.sock"), join(root, "absent-podman.sock")];
+  assert.equal((await containerMounts(absent))(root), false);
   await assert.rejects(containerMounts([socket]));
   await assert.rejects(containerMounts([socket + "/child"]));
   const link = join(root, "refused");
