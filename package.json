@@ -10,7 +10,7 @@
     "format": "oxfmt .",
     "format:check": "oxfmt --list-different . || { echo 'Run pnpm format' >&2; exit 1; }",
     "lint": "node packages/swarmready-tools/registry.ts && node tools/lint.ts",
-    "test": "node packages/swarmready-tools/registry.ts && node tools/test-shards.ts",
+    "test": "node packages/swarmready-tools/registry.ts && node --import ./tools/test-isolation.ts --test \"tools/**/*.test.ts\" \"packages/**/*.test.ts\"",
     "research:measure": "node tools/research/measure.ts",
     "research:rule-timing": "node tools/research/rule-timing.ts",
     "research:inventory": "node tools/research/inventory.ts",
