@@ -10,7 +10,7 @@
     "format": "oxfmt .",
     "format:check": "oxfmt --list-different . || { echo 'Run pnpm format' >&2; exit 1; }",
     "lint": "node packages/swarmready-tools/registry.ts && node tools/lint.ts",
-    "test": "node packages/swarmready-tools/registry.ts && node --import ./tools/test-isolation.ts --test \"tools/**/*.test.ts\" \"packages/**/*.test.ts\"",
+    "test": "node packages/swarmready-tools/registry.ts && node tools/test-runner.ts \"tools/**/*.test.ts\" \"packages/**/*.test.ts\"",
     "research:measure": "node tools/research/measure.ts",
     "research:rule-timing": "node tools/research/rule-timing.ts",
     "research:inventory": "node tools/research/inventory.ts",
@@ -19,7 +19,9 @@
     "presets:generate": "node tools/presets.ts",
     "test:pack": "SWARMREADY_PACK_IT=1 node --import ./tools/test-isolation.ts --test tools/pack.process.test.ts tools/tools-pack.process.test.ts",
     "precommit": "node tools/release-fragments.ts --base origin/main && pnpm format:check && pnpm check && pnpm check:native && pnpm lint && pnpm test && pnpm test:pack",
-    "check:native": "node packages/swarmready-tools/registry.ts && node packages/swarmready-tools/check-native.ts"
+    "check:native": "node packages/swarmready-tools/registry.ts && node packages/swarmready-tools/check-native.ts",
+    "check:fast-gates": "node tools/gates.ts --fast",
+    "release-fragments": "node tools/release-fragments.ts"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.97.0",

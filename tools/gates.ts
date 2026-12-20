@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import { mkdtemp, readdir, readFile, stat, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parseOptions, printReport, reportCliError } from "./diagnostic.ts";
 import { killActiveCommandGroups, repositoryRoot, runCommandAsync } from "./git.ts";
 
+let activeLogDir: string | undefined;
 const cheapGates = ["format:check", "lint", "check"];
 const lineLimit = 40;
 const gateOutputLimit = 4 * 1024 * 1024;
@@ -47,22 +49,30 @@ function failureDetails(check: string, stdout: string, stderr: string) {
 
 async function main(): Promise<void> {
   const { values } = parseOptions(
-    { options: { json: { type: "boolean" } } },
+    { options: { json: { type: "boolean" }, fast: { type: "boolean" } } },
     "pnpm --silent gates [--json]",
   );
   const json = values.json === true;
+  const fast = values.fast === true;
   const timeout = Number(process.env.SWARMREADY_GATE_TIMEOUT_MS ?? 10 * 60 * 1000);
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 2_147_483_647)
     throw new Error("Set SWARMREADY_GATE_TIMEOUT_MS to an integer from 1 to 2147483647.");
   const started = performance.now();
   const root = repositoryRoot();
-  const temp = os.tmpdir();
+  const temp = process.env.SWARMREADY_TEST_TMPDIR ?? os.tmpdir();
   await cleanLogs(temp).catch(() => {});
   const run = async (check: string, env: string[] = []) => ({
     check,
     ...(await runCommandAsync(
       env.length === 0 ? "pnpm" : "env",
-      [...env, "pnpm", "--silent", "run", check].slice(env.length === 0 ? 1 : 0),
+      [
+        ...env,
+        "pnpm",
+        "--silent",
+        "run",
+        check,
+        ...(check === "release-fragments" ? ["--base", "origin/main"] : []),
+      ].slice(env.length === 0 ? 1 : 0),
       root,
       {
         timeout,
@@ -71,10 +81,12 @@ async function main(): Promise<void> {
     )),
   });
 
-  const results = await Promise.all(cheapGates.map((check) => run(check)));
+  const checks = fast ? [...cheapGates, "check:native", "release-fragments"] : cheapGates;
+  const results = await Promise.all(checks.map((check) => run(check)));
   let logDir: string | undefined;
-  if (results.every(({ status }) => status === 0)) {
+  if (!fast && results.every(({ status }) => status === 0)) {
     logDir = await mkdtemp(path.join(temp, logPrefix));
+    activeLogDir = logDir;
     const reporter = fileURLToPath(new URL("./gates-reporter.ts", import.meta.url));
     const previous = process.env.NODE_OPTIONS ?? "";
     const options = [
@@ -101,10 +113,10 @@ async function main(): Promise<void> {
     lint?.stderr
       .split(/\r?\n/u)
       .filter((line) => /(?:^|: )swarmready-check\(line-headroom\): /u.test(line)) ?? [];
-  for (const advisory of advisories) console.error(advisory);
-  const exitCode = await reportResults(results, temp, timeout, { json, logDir });
+  if (!fast) for (const advisory of advisories) console.error(advisory);
+  const exitCode = await reportResults(results, temp, timeout, { json, logDir, fast });
   if (exitCode === 0 && logDir !== undefined) await rm(logDir, { recursive: true, force: true });
-  if (!json && exitCode === 0) {
+  if (!fast && !json && exitCode === 0) {
     console.log(
       `swarmready-check(gates): passed (${((performance.now() - started) / 1000).toFixed(2)}s)`,
     );
@@ -116,7 +128,7 @@ async function reportResults(
   results: ({ check: string } & Awaited<ReturnType<typeof runCommandAsync>>)[],
   temp: string,
   timeout: number,
-  options: { json: boolean; logDir: string | undefined },
+  options: { json: boolean; logDir: string | undefined; fast: boolean },
 ): Promise<number> {
   const { json } = options;
   let { logDir } = options;
@@ -125,7 +137,8 @@ async function reportResults(
   for (const { check, status, stdout, stderr, executionError, timedOut } of results) {
     if (status === 0) {
       if (json) printReport({ check, severity: "ok" }, json);
-      if (check === "check" && stderr.trim() !== "") console.error(stderr.trimEnd());
+      if (!options.fast && check === "check" && stderr.trim() !== "")
+        console.error(stderr.trimEnd());
       continue;
     }
 
@@ -165,7 +178,7 @@ async function reportResults(
       json,
     );
   }
-  if (results.length === cheapGates.length)
+  if (!options.fast && results.length === cheapGates.length)
     printReport(
       { check: "test", severity: "skipped", problem: "skipped because a prerequisite gate failed" },
       json,
@@ -183,6 +196,7 @@ async function testFailures(check: string, logDir: string | undefined): Promise<
 if (import.meta.main) {
   const stop = (exitCode: number) => {
     killActiveCommandGroups();
+    if (activeLogDir !== undefined) rmSync(activeLogDir, { recursive: true, force: true });
     // An escaped descendant may still hold the pipes open after the signal.
     process.exit(exitCode);
   };
