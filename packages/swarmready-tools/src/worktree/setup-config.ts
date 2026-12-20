@@ -248,6 +248,13 @@ export function sanitizeDiagnostic(value: string): string {
   return hasUserinfo(redacted) ? "<redacted>" : redacted.trim();
 }
 
+function safeQuotedConfigPath(configPath?: string): string {
+  if (configPath !== undefined && configPath !== "" && !controlChars.test(configPath)) {
+    return shellQuote(sanitizeDiagnostic(configPath));
+  }
+  return "<file>";
+}
+
 function configNext(configPath?: string): string {
   if (configPath !== undefined && configPath !== "" && !controlChars.test(configPath)) {
     return (
@@ -947,7 +954,18 @@ export function loadSetupConfig(
     return fail("setup config must be owned by the current user.", configPath);
   }
   if ((listed.mode & 0o022n) !== 0n) {
-    return fail("setup config must not be group-writable or world-writable.", configPath);
+    const mode = (listed.mode & 0o777n).toString(8).padStart(4, "0");
+    const target = safeQuotedConfigPath(configPath);
+    return fail(
+      "setup config must not be group-writable or world-writable (mode " +
+        mode +
+        "; Git under umask 0002 checks out tracked files as 0664). Run chmod 0600 " +
+        target +
+        " or chmod go-w " +
+        target +
+        ".",
+      configPath,
+    );
   }
   if (listed.size > BigInt(maxBytes)) {
     return fail("setup config exceeds " + String(maxBytes) + " bytes.", configPath);

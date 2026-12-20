@@ -557,13 +557,31 @@ void test("loadSetupConfig rejects symlink, directory, oversize, writable, hardl
   assert.equal(rBig.ok, false);
   assert.match(rBig.detail, /exceeds 1024 bytes/iu);
 
-  // Group/world-writable
+  // Group-writable (0664, as Git checks out tracked files under umask 0002)
+  const groupWritablePath = join(dir, "group-writable.json");
+  writeFileSync(groupWritablePath, JSON.stringify(siblingAConfig()), { mode: 0o600 });
+  chmodSync(groupWritablePath, 0o664);
+  const rGroupWritable = loadSetupConfig(groupWritablePath);
+  assert.equal(rGroupWritable.ok, false);
+  assert.equal(rGroupWritable.code, "WORKTREE_CONFIG");
+  assert.equal(rGroupWritable.reason, "setup-config-invalid");
+  assert.match(
+    rGroupWritable.detail,
+    /^setup config must not be group-writable or world-writable \(mode 0664; Git under umask 0002 checks out tracked files as 0664\)\. Run chmod 0600 .+ or chmod go-w .+\.$/u,
+  );
+  assert.match(rGroupWritable.detail, /chmod 0600 /u);
+  assert.match(rGroupWritable.detail, /chmod go-w /u);
+
+  // World-writable (0666)
   const writablePath = join(dir, "writable.json");
   writeFileSync(writablePath, JSON.stringify(siblingAConfig()), { mode: 0o600 });
   chmodSync(writablePath, 0o666);
   const rWritable = loadSetupConfig(writablePath);
   assert.equal(rWritable.ok, false);
-  assert.match(rWritable.detail, /writable/iu);
+  assert.equal(rWritable.code, "WORKTREE_CONFIG");
+  assert.match(rWritable.detail, /mode 0666/u);
+  assert.match(rWritable.detail, /chmod 0600 /u);
+  assert.match(rWritable.detail, /chmod go-w /u);
 
   // Wrong expectedUid
   const rUid = loadSetupConfig(validPath, { expectedUid: (process.geteuid?.() ?? 0) + 1 });
