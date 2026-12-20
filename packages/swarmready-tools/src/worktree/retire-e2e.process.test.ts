@@ -25,6 +25,7 @@ import {
   probeAdmissionHeld,
 } from "./admission.ts";
 import { advisoryCachePath, publishAdvisoryCache, readAdvisoryCache } from "./advisory.ts";
+import { containerMounts } from "./containers.ts";
 import { reasonExit, rowsError } from "./contract.ts";
 import type { Forge, Observation } from "./forge.ts";
 import { inventory } from "./inventory.ts";
@@ -36,6 +37,7 @@ import {
   writeDispatchRecord,
 } from "./journal.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
+import { alias, extendedAcl, privacyFixture } from "./process-privacy.test.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { retire, type RetireEnvironment, type RetireRuntimeOverrides } from "./retire.ts";
 import { StalledWitnessError } from "./stall-witness.ts";
@@ -439,6 +441,126 @@ void test("WL-live-retirement derives verdicts from live state for explicit --pa
   assert.equal(existsSync(clean.target), false);
   // Local branch ref preserved after landing retirement.
   assert.equal(fx.git(fx.repo, "rev-parse", "--verify", "refs/heads/feat/landed"), clean.head);
+});
+
+void test("WL-process-container-revalidation keeps a checkout when a runtime reports a new bind", async (t) => {
+  const fx = makeFixture(t);
+  const { target } = fx.addDetached("wt-runtime-revalidation");
+  const socket = join(fx.root, "runtime.sock");
+  let mounted = false;
+  let listRequests = 0;
+  const server = createServer((req, res) => {
+    if (req.url === "/containers/json") {
+      listRequests++;
+      res.end(JSON.stringify(mounted ? [{ Id: "c1" }] : []));
+    } else if (req.url === "/containers/c1/json") {
+      res.end(JSON.stringify({ Mounts: [{ Type: "bind", Source: target }] }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socket, resolve);
+  });
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  const idle = idleProcessMount();
+  const res = await retire(
+    fx.baseFlags(["--path", target]),
+    true,
+    fx.env,
+    fx.baseOverrides({
+      processMount: {
+        ...idle,
+        async scanBatchWithSnapshot(candidates, allowlist) {
+          const scan = await idle.scanBatchWithSnapshot(candidates, allowlist);
+          const overlaps = await containerMounts([socket]);
+          return {
+            ...scan,
+            view: {
+              ...scan.view,
+              match(path) {
+                const container = overlaps(path);
+                return { active: false, exposed: container, container };
+              },
+            },
+          };
+        },
+      },
+      onAfterRelease() {
+        assert.equal(listRequests, 1);
+        mounted = true;
+      },
+    }),
+  );
+  const row = first(res.rows);
+  assert.equal(row.verdict, "keep");
+  assert.equal(row.reason, "container-mount");
+  assert.equal(listRequests, 2);
+  assert.ok(existsSync(target));
+});
+
+void test("WL-process-privacy-revalidation keeps a checkout when privacy is lost after release", async (t) => {
+  const changes = [
+    { name: "directory mode", settings: () => ({ mode: 0o755 }) },
+    { name: "directory owner", settings: (owner: number) => ({ owner: owner + 1 }) },
+    { name: "extended ACL", settings: () => ({ acl: extendedAcl }) },
+    {
+      name: "overlapping bind mount",
+      settings: (_owner: number, target: string) => ({ mounts: alias(target) }),
+    },
+    { name: "failed ACL inspection", settings: () => ({ aclStatus: 1 }) },
+  ];
+  for (const change of changes) {
+    await t.test(change.name, async (subtest) => {
+      const fx = makeFixture(subtest);
+      const { target } = fx.addDetached("wt-privacy-revalidation");
+      const idle = idleProcessMount();
+      let scans = 0;
+      let privacyChecks = 0;
+      let settings: Partial<ReturnType<typeof privacyFixture>["settings"]> = {};
+      const result = await retire(
+        fx.baseFlags(["--path", target]),
+        true,
+        fx.env,
+        fx.baseOverrides({
+          processMount: {
+            ...idle,
+            async scanBatchWithSnapshot(candidates, allowlist) {
+              scans++;
+              const privacy = privacyFixture(subtest, target);
+              Object.assign(privacy.settings, settings);
+              const scan = await idle.scanBatchWithSnapshot(candidates, allowlist);
+              return {
+                ...scan,
+                view: {
+                  ...scan.view,
+                  match(path, allow, admin) {
+                    assert.equal(path, target);
+                    privacyChecks++;
+                    return privacy.check(allow, admin);
+                  },
+                },
+              };
+            },
+          },
+          onAfterRelease() {
+            assert.equal(scans, 1);
+            assert.equal(privacyChecks, 1);
+            settings = change.settings(process.getuid?.() ?? 1000, target);
+          },
+        }),
+      );
+      const row = first(result.rows);
+      assert.equal(scans, 2);
+      assert.equal(privacyChecks, 2);
+      assert.equal(row.verdict, "keep");
+      assert.equal(row.reason, "unknown-checkout-process");
+      if (change.name !== "failed ACL inspection") assert.ok(row.next.endsWith(' # "worker"'));
+      assert.ok(existsSync(target));
+    });
+  }
 });
 
 // =========================================================================

@@ -800,10 +800,12 @@ interface DesignFixture extends MountFixture {
   user?: string;
   name?: string;
   privateDir?: boolean;
+  mountOptions?: string;
+  pidNamespace?: string;
 }
 async function design(f: DesignFixture) {
   const base = "/proc/" + leader;
-  const procMount = "52 10 0:25 / /proc rw - proc proc rw\n";
+  const procMount = "52 10 0:25 / /proc rw - proc proc " + (f.mountOptions ?? "rw") + "\n";
   const own = (f.own ?? ordinary) + procMount + (f.shared === true ? (f.mount ?? "") : "");
   const other = (f.foreign ?? ordinary) + (f.mount ?? "");
   const fail = (code: string): never => {
@@ -817,8 +819,7 @@ async function design(f: DesignFixture) {
         return (
           "Name:\t" +
           (f.name ?? "worker") +
-          "\nUid:\t" +
-          (f.user ?? "1000") +
+          (path.startsWith(base) && f.user === "" ? "" : "\nUid:\t" + (f.user ?? "1000")) +
           "\nNSpid:\t" +
           process.pid
         );
@@ -852,7 +853,7 @@ async function design(f: DesignFixture) {
       return fail("ENOENT");
     },
     link(path: string) {
-      if (path.endsWith("/ns/pid")) return "pid:[4026531836]";
+      if (path.endsWith("/ns/pid")) return f.pidNamespace ?? "pid:[4026531836]";
       if (f.namespaceDenied === true && path.startsWith(base) && path.endsWith("/ns/mnt"))
         return fail("EACCES");
       if (path.endsWith("/ns/mnt"))
@@ -1049,6 +1050,64 @@ for (const [name, fixture, reason] of cases)
     assert.equal(row.reason, reason);
     if (name.startsWith("22")) assert.match(row.next, /\/shared/u);
   });
+
+void test("WL-process-same-user-unreadable rejects lookalikes of an allowlisted name", async () => {
+  for (const name of ["ssh-agent-evil", "evil-ssh-agent"]) {
+    const row = await design({
+      fault: "maps",
+      name,
+      user: String(process.getuid?.()),
+      privateDir: true,
+    });
+    assert.equal(row.reason, uncertain, name);
+    assert.ok(row.next.includes(name));
+  }
+});
+
+void test("WL-process-vanished tolerates process exit and keeps on permission denial", async () => {
+  assert.equal((await design({ taskError: "ENOENT" })).reason, idle);
+  assert.equal(
+    (await design({ fault: "maps", user: String(process.getuid?.()) })).reason,
+    uncertain,
+  );
+});
+
+void test("WL-process-unknown-owner keeps even with a private path", async () => {
+  const row = await design({ fault: "maps", privateDir: true, user: "" });
+  assert.equal(row.reason, uncertain);
+  assert.match(row.next, /lsof/u);
+});
+
+void test("WL-process-other-mount-namespace translates process references", async () => {
+  const mount = bindSub;
+  for (const fixture of [
+    { cwd: "/app" },
+    { root: sub },
+    { exe: "/app/bin" },
+    { fds: ["/app/file"] },
+    { maps: "7f0-7ff r-xp 00000000 08:01 100   /app/lib.so\n" },
+  ])
+    assert.equal((await design({ mount, ...fixture })).reason, used, JSON.stringify(fixture));
+  assert.equal((await design({ mount: bind(topic + "2"), cwd: "/app" })).reason, idle);
+});
+
+void test("WL-process-partial-view keeps when procfs hides processes or uses a nested PID namespace", async () => {
+  for (const options of [
+    "hidepid=1",
+    "hidepid=2",
+    "hidepid=invisible",
+    "hidepid=noaccess",
+    "hidepid=ptraceable",
+    "hidepid=2,gid=1000",
+    "subset=pid",
+  ]) {
+    const row = await design({ mountOptions: "rw," + options });
+    assert.equal(row.reason, uncertain, options);
+    assert.match(row.next, /lsof/u);
+  }
+  assert.equal((await design({ pidNamespace: "pid:[4026533000]" })).reason, uncertain);
+  assert.equal((await design({})).reason, idle);
+});
 
 void test(busy + "failed launch preserves the deadline reason through inventory", async () => {
   const view = await processObservation()([{ target: "/invalid\0argument" }]);
