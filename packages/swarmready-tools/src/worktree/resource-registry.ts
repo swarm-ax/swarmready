@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
+import type { InodePin } from "./journal.ts";
 import {
   closeOnExec,
   currentUid,
@@ -47,6 +48,7 @@ const tempWriteFlags =
   linuxCloseOnExec;
 
 const controlChars = /[\p{Cc}]/u;
+const decimalIntPattern = /^\d+$/u;
 const safeIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u;
 const sha256Pattern = /^[0-9a-f]{64}$/u;
 const recordFilenamePattern = /^([0-9a-f]{64})\.json$/u;
@@ -54,6 +56,7 @@ const tempFilePrefix = ".tmp-res-";
 const isoTimestampPattern =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
 const forbiddenObjectKeys = new Set(["__proto__", "constructor", "prototype"]);
+const allowedInodePinKeys = new Set(["dev", "ino", "birthtimeNs"]);
 const allowedRecordKeys = new Set([
   "version",
   "projectId",
@@ -61,6 +64,7 @@ const allowedRecordKeys = new Set([
   "repoCommon",
   "canonicalTarget",
   "adminDir",
+  "targetPin",
   "slot",
   "ports",
   "configDigest",
@@ -114,6 +118,7 @@ export interface ResourceOwnerRecord {
   readonly repoCommon: string;
   readonly canonicalTarget: string;
   readonly adminDir: string;
+  readonly targetPin?: InodePin;
   readonly slot: number;
   readonly ports: Readonly<Record<string, number>>;
   readonly configDigest: string;
@@ -122,6 +127,27 @@ export interface ResourceOwnerRecord {
   readonly updatedAt: string;
   readonly allocatedBy: string;
 }
+
+export type TargetPinProblem =
+  | "invalid-path"
+  | "missing"
+  | "symlink"
+  | "not-directory"
+  | "tmpfs"
+  | "changed"
+  | "unreadable";
+
+export interface CaptureTargetPinOptions {
+  readonly allowTmpfsForTest?: boolean;
+  readonly platform?: NodeJS.Platform;
+  readonly readMountinfo?: () => string;
+  readonly readFdinfo?: (fd: number) => string;
+  readonly readFdPath?: (fd: number) => string;
+}
+
+export type CaptureTargetPinResult =
+  | { readonly ok: true; readonly pin: InodePin }
+  | { readonly ok: false; readonly problem: TargetPinProblem; readonly detail: string };
 
 export interface RegistryOptions {
   readonly stateRoot?: string;
@@ -407,6 +433,39 @@ function isValidIsoTimestamp(value: unknown): value is string {
   return !Number.isNaN(Date.parse(value));
 }
 
+export function validateInodePin(
+  value: unknown,
+  where = "targetPin",
+): { readonly ok: true; readonly pin: InodePin } | { readonly ok: false; readonly detail: string } {
+  const checked = checkPlainObject(value, where);
+  if (typeof checked === "string") return { ok: false, detail: checked };
+  const keys = Object.getOwnPropertyNames(checked);
+  for (const key of keys) {
+    if (!allowedInodePinKeys.has(key)) {
+      return { ok: false, detail: where + " contains unknown key " + sanitizeDiagnostic(key) };
+    }
+  }
+  const dev = ownProp(checked, "dev");
+  const ino = ownProp(checked, "ino");
+  const birthtimeNs = ownProp(checked, "birthtimeNs");
+  if (typeof dev !== "string" || !decimalIntPattern.test(dev)) {
+    return { ok: false, detail: where + ".dev must be a non-negative decimal integer string" };
+  }
+  if (typeof ino !== "string" || !decimalIntPattern.test(ino)) {
+    return { ok: false, detail: where + ".ino must be a non-negative decimal integer string" };
+  }
+  if (typeof birthtimeNs !== "string" || !decimalIntPattern.test(birthtimeNs)) {
+    return {
+      ok: false,
+      detail: where + ".birthtimeNs must be a non-negative decimal integer string",
+    };
+  }
+  return {
+    ok: true,
+    pin: Object.freeze({ dev, ino, birthtimeNs }),
+  };
+}
+
 export function validateResourceOwnerRecord(value: unknown): ValidateRecordResult {
   const checked = checkPlainObject(value, "record");
   if (typeof checked === "string") return { ok: false, detail: checked };
@@ -438,6 +497,13 @@ export function validateResourceOwnerRecord(value: unknown): ValidateRecordResul
   const adminDir = ownProp(checked, "adminDir");
   if (!isValidAbsolutePath(adminDir)) {
     return { ok: false, detail: "record.adminDir must be a valid absolute path" };
+  }
+  const rawTargetPin = ownProp(checked, "targetPin");
+  let targetPin: InodePin | undefined;
+  if (rawTargetPin !== undefined) {
+    const validatedPin = validateInodePin(rawTargetPin, "record.targetPin");
+    if (!validatedPin.ok) return validatedPin;
+    targetPin = validatedPin.pin;
   }
   const slot = ownProp(checked, "slot");
   if (typeof slot !== "number" || !Number.isSafeInteger(slot) || slot < 0) {
@@ -512,6 +578,7 @@ export function validateResourceOwnerRecord(value: unknown): ValidateRecordResul
       repoCommon: normalizeAbsolutePath(repoCommon),
       canonicalTarget: normalizeAbsolutePath(canonicalTarget),
       adminDir: normalizeAbsolutePath(adminDir),
+      ...(targetPin !== undefined ? { targetPin } : {}),
       slot,
       ports: Object.freeze(frozenPorts),
       configDigest,
@@ -590,6 +657,196 @@ function findMountTypeById(mountinfo: string, mntId: string): string | undefined
     return parts[dash + 1];
   }
   return undefined;
+}
+
+// Capture a durable directory identity pin { dev, ino, birthtimeNs } for a
+// canonical checkout target using O_RDONLY | O_DIRECTORY | O_NOFOLLOW | closeOnExec
+// + fstat === lstat, rejecting symlinks, non-directories, and tmpfs/ramfs unless
+// explicitly allowed in tests.
+export function captureTargetPin(
+  canonicalTarget: string,
+  options: CaptureTargetPinOptions = {},
+): CaptureTargetPinResult {
+  if (!isValidAbsolutePath(canonicalTarget)) {
+    return {
+      ok: false,
+      problem: "invalid-path",
+      detail: "target path must be a valid absolute path without control characters or ..",
+    };
+  }
+  const normTarget = normalizeAbsolutePath(canonicalTarget);
+  let fd: number | undefined;
+  try {
+    try {
+      fd = openSync(normTarget, dirOpenFlags);
+    } catch (error) {
+      const code = errCode(error);
+      if (code === "ENOENT") {
+        return { ok: false, problem: "missing", detail: "target directory does not exist" };
+      }
+      if (code === "ELOOP") {
+        return {
+          ok: false,
+          problem: "symlink",
+          detail: "target directory must not be a symlink",
+        };
+      }
+      if (code === "ENOTDIR") {
+        try {
+          if (lstatSync(normTarget, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+            return {
+              ok: false,
+              problem: "symlink",
+              detail: "target directory must not be a symlink",
+            };
+          }
+        } catch {
+          // Fall through to non-directory failure.
+        }
+        return {
+          ok: false,
+          problem: "not-directory",
+          detail: "target path is not a directory",
+        };
+      }
+      return {
+        ok: false,
+        problem: "unreadable",
+        detail: "cannot open target directory (" + code + ")",
+      };
+    }
+
+    let opened: BigIntStats;
+    let listed: BigIntStats;
+    try {
+      opened = fstatSync(fd, { bigint: true });
+      listed = lstatSync(normTarget, { bigint: true });
+    } catch (error) {
+      return {
+        ok: false,
+        problem: "unreadable",
+        detail: "cannot stat target directory (" + errCode(error) + ")",
+      };
+    }
+    if (listed.isSymbolicLink()) {
+      return {
+        ok: false,
+        problem: "symlink",
+        detail: "target directory must not be a symlink",
+      };
+    }
+    if (!opened.isDirectory() || !listed.isDirectory()) {
+      return {
+        ok: false,
+        problem: "not-directory",
+        detail: "target path is not a directory",
+      };
+    }
+    if (opened.dev !== listed.dev || opened.ino !== listed.ino) {
+      return {
+        ok: false,
+        problem: "changed",
+        detail: "target directory changed during pin capture",
+      };
+    }
+
+    const platform = options.platform ?? process.platform;
+    if (platform === "linux") {
+      const procCheck = verifyRegistryProcFs(
+        options.readMountinfo !== undefined
+          ? { dirCheck: { readMountinfo: options.readMountinfo } }
+          : {},
+      );
+      if (!procCheck.ok) {
+        return {
+          ok: false,
+          problem: "unreadable",
+          detail: sanitizeDiagnostic(procCheck.detail),
+        };
+      }
+
+      let resolvedFdPath: string;
+      try {
+        resolvedFdPath = (
+          options.readFdPath ?? ((id: number) => readlinkSync("/proc/self/fd/" + String(id)))
+        )(fd);
+      } catch (error) {
+        return {
+          ok: false,
+          problem: "unreadable",
+          detail: "cannot resolve opened target directory path (" + errCode(error) + ")",
+        };
+      }
+      if (
+        !isValidAbsolutePath(resolvedFdPath) ||
+        resolvedFdPath.endsWith(" (deleted)") ||
+        normalizeAbsolutePath(resolvedFdPath) !== normTarget
+      ) {
+        return {
+          ok: false,
+          problem: "changed",
+          detail: "target directory path is deleted or does not match canonical target",
+        };
+      }
+
+      let mntId: string | undefined;
+      try {
+        const fdinfo = (
+          options.readFdinfo ??
+          ((id: number) => readFileSync("/proc/self/fdinfo/" + String(id), "latin1"))
+        )(fd);
+        mntId = /^mnt_id:\s+(\d+)$/mu.exec(fdinfo)?.[1];
+      } catch {
+        mntId = undefined;
+      }
+      if (mntId === undefined) {
+        return {
+          ok: false,
+          problem: "unreadable",
+          detail: "cannot determine mount id for target directory",
+        };
+      }
+
+      let mountinfo: string;
+      try {
+        mountinfo = (
+          options.readMountinfo ?? (() => readFileSync("/proc/self/mountinfo", "latin1"))
+        )();
+      } catch {
+        return {
+          ok: false,
+          problem: "unreadable",
+          detail: "cannot inspect mount table for target directory",
+        };
+      }
+      const fsType = findMountTypeById(mountinfo, mntId);
+      if (fsType === undefined) {
+        return {
+          ok: false,
+          problem: "unreadable",
+          detail: "cannot determine filesystem type for target directory",
+        };
+      }
+      if ((fsType === "tmpfs" || fsType === "ramfs") && options.allowTmpfsForTest !== true) {
+        return {
+          ok: false,
+          problem: "tmpfs",
+          detail: sanitizeDiagnostic("target directory must not reside on " + fsType),
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      pin: Object.freeze({
+        dev: String(opened.dev),
+        ino: String(opened.ino),
+        birthtimeNs: String(opened.birthtimeNs),
+      }),
+    };
+  } finally {
+    safeClose(fd);
+  }
 }
 
 function checkAncestorFsTypeBeforeCreate(

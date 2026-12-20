@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -122,8 +122,19 @@ interface HeldLock {
 }
 
 interface HoldState {
+  readonly id: string;
   readonly locks: readonly HeldLock[];
   released: boolean;
+}
+
+const activeHoldStates = new WeakMap<AdmissionHold, HoldState>();
+
+// Return the per-acquisition random holdId for a live AdmissionHold, or
+// undefined once released or for an unrecognized hold object.
+export function holdId(hold: AdmissionHold): string | undefined {
+  const state = activeHoldStates.get(hold);
+  if (state === undefined || state.released) return undefined;
+  return state.id;
 }
 
 export type FlockRunner = (
@@ -147,6 +158,7 @@ export interface LinuxAdmissionLockProvider extends AdmissionLockProvider {
   readonly lockDir: string | undefined;
   diagnoseDirectory(dir: string): DirectoryCheck;
   lockPaths(hold: AdmissionHold): readonly string[];
+  holdId?(hold: AdmissionHold): string | undefined;
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -360,8 +372,14 @@ export function createLinuxAdmissionProvider(
       for (;;) {
         const locks = await tryAcquireAll(flock, dir, sorted, mode);
         if (locks !== undefined) {
-          const hold: AdmissionHold = Object.freeze({ keys: Object.freeze([...sorted]) });
-          holds.set(hold, { locks, released: false });
+          const id = randomBytes(32).toString("hex");
+          const hold: AdmissionHold = Object.freeze<AdmissionHold>({
+            keys: Object.freeze([...sorted]),
+            holdId: id,
+          });
+          const state: HoldState = { id, locks, released: false };
+          holds.set(hold, state);
+          activeHoldStates.set(hold, state);
           return hold;
         }
         const remaining = deadline - monotonic();
@@ -412,10 +430,17 @@ export function createLinuxAdmissionProvider(
       return state.locks.map((lock) => lock.path);
     },
 
+    holdId(hold: AdmissionHold): string | undefined {
+      const state = holds.get(hold);
+      if (state === undefined || state.released) return undefined;
+      return state.id;
+    },
+
     release(hold: AdmissionHold): Promise<void> {
       const state = holds.get(hold);
       if (state === undefined || state.released) return Promise.resolve();
       state.released = true;
+      activeHoldStates.delete(hold);
       closeFdsReverse(state.locks);
       return Promise.resolve();
     },

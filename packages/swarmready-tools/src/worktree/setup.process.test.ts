@@ -19,6 +19,13 @@ import { childProcess, execFileSync } from "../test/worktree-process.ts";
 import { contract, reasonExit } from "./contract.ts";
 import { resolveProgram } from "./git-program.ts";
 import { superviseSetupCommand } from "./git.ts";
+import {
+  captureGitFilePin,
+  captureTargetPin,
+  readSetupOwnerReceipt,
+  verifyTargetPinMatches,
+} from "./owner-receipt.ts";
+import { computeCheckoutId } from "./resource-registry.ts";
 import type { ProjectWorktreeConfig } from "./setup-config.ts";
 import { fingerprintFilePath } from "./setup-fingerprint.ts";
 import { runWorktreeSetup, type RunWorktreeSetupOptions } from "./setup.ts";
@@ -1599,4 +1606,98 @@ void test("#671: setup --check returns setup-exclusion-violation when merge targ
   });
   assert.equal(applyRes.ok, false);
   assert.equal(applyRes.reason, "setup-exclusion-violation");
+});
+
+void test("W8-1: setup writes SetupOwnerReceipt with targetPin and gitFilePin; --check and primary write zero receipts", async (t) => {
+  const { root, stateHome, primary, wtCreate, git, writeConfig, runSetup } = initRepo(
+    t,
+    "w8-1-setup-receipt-",
+  );
+  const journalRoot = join(root, "custom-journal");
+  writeFileSync(join(primary, ".env.sample"), "KEY=1\n", { mode: 0o600 });
+
+  const cfgPath = writeConfig("receipt.json", {
+    version: 1,
+    projectId: "demo-w8",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "copy-sample",
+        from: "primary",
+        paths: [".env.sample"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: {
+      ...baseCommands(),
+      repair: "swarmready worktree recover --config /path/to/cfg.json",
+    },
+  });
+
+  // --check must be strictly zero-write and never create journalRoot.
+  const checkRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    journalRoot,
+    check: true,
+  });
+  assert.equal(checkRes.ok, false);
+  assert.equal(existsSync(journalRoot), false);
+
+  // Primary checkout setup must not write a linked-worktree owner receipt.
+  const primaryRes = await runSetup({
+    configPath: cfgPath,
+    target: primary,
+    stateHome,
+    journalRoot,
+  });
+  assert.equal(primaryRes.ok, true);
+  assert.equal(primaryRes.mode, "primary");
+  assert.equal(existsSync(journalRoot), false);
+
+  // Successful non-primary setup writes SetupOwnerReceipt outside target and admin.
+  const setupRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    journalRoot,
+  });
+  assert.equal(setupRes.ok, true);
+  assert.ok(setupRes.ownerReceiptPath !== undefined);
+  assert.equal(lstatSync(setupRes.ownerReceiptPath).mode & 0o777, 0o600);
+
+  const repoCommon = join(primary, ".git");
+  const loaded = readSetupOwnerReceipt({
+    journalRoot,
+    repoCommon,
+    canonicalTarget: wtCreate,
+  });
+  assert.equal(loaded.status, "ok");
+  assert.equal(loaded.receipt.projectId, "demo-w8");
+  assert.equal(loaded.receipt.ownerId, computeCheckoutId(wtCreate, repoCommon));
+
+  const liveTargetPin = captureTargetPin(wtCreate);
+  assert.equal(liveTargetPin.ok, true);
+  assert.equal(verifyTargetPinMatches(liveTargetPin.pin, loaded.receipt.targetPin), true);
+
+  const liveGitPin = captureGitFilePin(wtCreate);
+  assert.equal(liveGitPin.ok, true);
+  assert.ok(loaded.receipt.gitFilePin !== undefined);
+  assert.equal(verifyTargetPinMatches(liveGitPin.pin, loaded.receipt.gitFilePin), true);
+
+  // Replacing the target worktree directory at the same path causes setup to fail closed on owner-conflict.
+  git(primary, "worktree", "remove", "--force", wtCreate);
+  git(primary, "worktree", "add", wtCreate, "feat/create");
+  const replacedRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    journalRoot,
+  });
+  assert.equal(replacedRes.ok, false);
+  assert.equal(replacedRes.reason, "setup-install-failed");
+  assert.match(replacedRes.detail ?? "", /owner receipt/iu);
 });

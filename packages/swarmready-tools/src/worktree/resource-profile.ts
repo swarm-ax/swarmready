@@ -24,6 +24,7 @@ import { closeOnExec, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { parseMounts, resolveMountForPath } from "./mounts.ts";
 import type { AdmissionHold } from "./platform.ts";
 import {
+  captureTargetPin,
   computeProfileConfigDigest,
   isRecordOwnedByCheckout,
   isValidAbsolutePath,
@@ -1284,6 +1285,21 @@ async function isRecordLive(
   return false;
 }
 
+function captureProfileTargetPin(canonicalTarget: string, options: EnsureProfileOptions) {
+  const readMountinfo = options.readMountinfo ?? options.dirCheck?.readMountinfo;
+  const readFdPath = options.readFdPath ?? options.dirCheck?.readFdPath;
+  const readFdinfo = options.dirCheck?.readFdinfo;
+  return captureTargetPin(canonicalTarget, {
+    ...(options.allowTmpfsForTest !== undefined
+      ? { allowTmpfsForTest: options.allowTmpfsForTest }
+      : {}),
+    ...(options.platform !== undefined ? { platform: options.platform } : {}),
+    ...(readMountinfo !== undefined ? { readMountinfo } : {}),
+    ...(readFdinfo !== undefined ? { readFdinfo } : {}),
+    ...(readFdPath !== undefined ? { readFdPath } : {}),
+  });
+}
+
 export async function ensureProfile(options: EnsureProfileOptions): Promise<EnsureProfileResult> {
   const checked = validateInputs(options.config, options.identity, options.canonicalPrimary);
   if (!checked.ok) return checked;
@@ -1573,15 +1589,32 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
           if (!cmdResult.ok) return cmdResult;
         }
 
+        const targetPinResult = captureProfileTargetPin(resolvedIdentity.canonicalTarget, options);
+        if (!targetPinResult.ok) {
+          return {
+            ok: false,
+            reason:
+              targetPinResult.problem === "symlink" ? "cache-symlink-escape" : "invalid-identity",
+            inspectCommand: commands.inspectResource,
+            diagnostic: sanitizeDiagnostic(
+              "Cannot capture target directory identity: " +
+                targetPinResult.detail +
+                "; inspect with: " +
+                commands.inspectResource,
+            ),
+          };
+        }
+
         // Preserve existing status (e.g. "preserved-by-policy") rather than silently
         // resetting policy-preserved records back to "active" during config replacement.
-        const updatedRecord: ResourceOwnerRecord = Object.freeze({
+        const updatedRecord: ResourceOwnerRecord = Object.freeze<ResourceOwnerRecord>({
           version: 1,
           projectId: resolvedIdentity.projectId,
           checkoutId: resolvedIdentity.checkoutId,
           repoCommon: resolvedIdentity.repoCommon,
           canonicalTarget: resolvedIdentity.canonicalTarget,
           adminDir: resolvedIdentity.adminDir,
+          targetPin: targetPinResult.pin,
           slot: selection.slot,
           ports: selection.ports,
           configDigest,
@@ -1684,14 +1717,31 @@ export async function ensureProfile(options: EnsureProfileOptions): Promise<Ensu
         if (!cmdResult.ok) return cmdResult;
       }
 
+      const targetPinResult = captureProfileTargetPin(resolvedIdentity.canonicalTarget, options);
+      if (!targetPinResult.ok) {
+        return {
+          ok: false,
+          reason:
+            targetPinResult.problem === "symlink" ? "cache-symlink-escape" : "invalid-identity",
+          inspectCommand: commands.inspectResource,
+          diagnostic: sanitizeDiagnostic(
+            "Cannot capture target directory identity: " +
+              targetPinResult.detail +
+              "; inspect with: " +
+              commands.inspectResource,
+          ),
+        };
+      }
+
       const timestamp = now().toISOString();
-      const newRecord: ResourceOwnerRecord = Object.freeze({
+      const newRecord: ResourceOwnerRecord = Object.freeze<ResourceOwnerRecord>({
         version: 1,
         projectId: resolvedIdentity.projectId,
         checkoutId: resolvedIdentity.checkoutId,
         repoCommon: resolvedIdentity.repoCommon,
         canonicalTarget: resolvedIdentity.canonicalTarget,
         adminDir: resolvedIdentity.adminDir,
+        targetPin: targetPinResult.pin,
         slot: selection.slot,
         ports: selection.ports,
         configDigest,

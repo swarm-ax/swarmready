@@ -1,9 +1,36 @@
-import { lstatSync, readdirSync, readlinkSync, type BigIntStats } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readlinkSync,
+  readSync,
+  type BigIntStats,
+} from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { ToolError } from "../shared/output.ts";
 import { resolveProgram } from "./git-program.ts";
-import { superviseSetupCommand, type GitInspection, type SetupCommandResult } from "./git.ts";
+import {
+  discoverGit,
+  superviseSetupCommand,
+  type GitInspection,
+  type SetupCommandResult,
+} from "./git.ts";
+import {
+  closeOnExec,
+  defaultJournalDir,
+  isTmpPath,
+  type DirectoryCheckOptions,
+} from "./lock-dir.ts";
+import {
+  captureTargetPin,
+  createSetupOwnerReceipt,
+  writeSetupOwnerReceipt,
+  type InodePin,
+} from "./owner-receipt.ts";
 import { hasUserinfo } from "./remote-url.ts";
 import {
   loadSetupConfig,
@@ -32,9 +59,12 @@ import {
   validateMergeSymlinkForTarget,
   type MergeSrcAlias,
 } from "./setup-fs.ts";
-import { preflightSetup, type VerifiedSource } from "./setup-preflight.ts";
+import { canonicalizePath, preflightSetup, type VerifiedSource } from "./setup-preflight.ts";
 import { closeInherited } from "./supervise-process.ts";
 
+const utf8Fatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const linuxCloseOnExec = process.platform === "linux" ? closeOnExec : 0;
+const maxGitPointerBytes = 8192;
 const controlChars = /[\p{Cc}]/u;
 const maxCanonicalPathBytes = 4096;
 const defaultToolchainTimeoutMs = 10000;
@@ -76,6 +106,7 @@ export interface SetupResult {
   readonly canonicalPrimary?: string;
   readonly canonicalTarget?: string;
   readonly sourceMode?: "explicit" | "common-dir";
+  readonly ownerReceiptPath?: string;
   readonly completed: readonly SetupStepOutcome[];
   readonly failed?: SetupStepOutcome;
   readonly pending: readonly string[];
@@ -105,8 +136,10 @@ export interface RunWorktreeSetupOptions {
   readonly cwd?: string;
   readonly check?: boolean;
   readonly allowTmpTarget?: boolean;
+  readonly allowTmpfsForTest?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly stateHome?: string;
+  readonly journalRoot?: string;
   readonly expectedUid?: number;
   readonly git?: GitInspection;
   readonly platform?: NodeJS.Platform;
@@ -819,6 +852,144 @@ function procFsSeams(options: RunWorktreeSetupOptions) {
   };
 }
 
+function readSmallNoFollowFile(
+  filePath: string,
+): { readonly ok: true; readonly text: string; readonly pin: InodePin } | { readonly ok: false } {
+  let fd: number | undefined;
+  try {
+    const listed = lstatSync(filePath, { bigint: true });
+    if (listed.isSymbolicLink() || !listed.isFile() || listed.size > BigInt(maxGitPointerBytes)) {
+      return { ok: false };
+    }
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | linuxCloseOnExec,
+    );
+    const opened = fstatSync(fd, { bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.dev !== listed.dev ||
+      opened.ino !== listed.ino ||
+      opened.size > BigInt(maxGitPointerBytes)
+    ) {
+      return { ok: false };
+    }
+    const buf = Buffer.alloc(maxGitPointerBytes + 1);
+    let len = 0;
+    for (;;) {
+      const n = readSync(fd, buf, len, buf.length - len, null);
+      if (n === 0) break;
+      len += n;
+      if (len > maxGitPointerBytes) return { ok: false };
+    }
+    const text = utf8Fatal.decode(buf.subarray(0, len));
+    return {
+      ok: true,
+      text,
+      pin: Object.freeze({
+        dev: String(opened.dev),
+        ino: String(opened.ino),
+        birthtimeNs: String(opened.birthtimeNs),
+      }),
+    };
+  } catch {
+    return { ok: false };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore descriptor close errors during cleanup.
+      }
+    }
+  }
+}
+
+async function inspectLinkedWorktreeGitMeta(
+  canonicalTarget: string,
+  options: RunWorktreeSetupOptions,
+): Promise<
+  | {
+      readonly found: true;
+      readonly repoCommon: string;
+      readonly canonicalAdmin: string;
+      readonly gitFilePin: InodePin;
+    }
+  | { readonly found: false }
+> {
+  const dotGit = readSmallNoFollowFile(join(canonicalTarget, ".git"));
+  if (!dotGit.ok) return { found: false };
+  const trimmed = dotGit.text.replace(/\r?\n$/u, "");
+  if (!trimmed.startsWith("gitdir: ")) return { found: false };
+  const rawAdmin = trimmed.slice("gitdir: ".length);
+  if (rawAdmin === "" || rawAdmin.includes("\0") || controlChars.test(rawAdmin)) {
+    return { found: false };
+  }
+  const absAdmin = isAbsolute(rawAdmin) ? rawAdmin : resolve(canonicalTarget, rawAdmin);
+  const adminCanon = canonicalizePath(absAdmin);
+  if (!adminCanon.ok) return { found: false };
+  try {
+    const adminStat = lstatSync(adminCanon.canonical, { bigint: true });
+    if (adminStat.isSymbolicLink() || !adminStat.isDirectory()) return { found: false };
+  } catch {
+    return { found: false };
+  }
+
+  let repoCommon: string | undefined;
+  const commonFile = readSmallNoFollowFile(join(adminCanon.canonical, "commondir"));
+  if (commonFile.ok) {
+    const rawCommon = commonFile.text.replace(/\r?\n$/u, "");
+    if (rawCommon !== "" && !rawCommon.includes("\0") && !controlChars.test(rawCommon)) {
+      const absCommon = isAbsolute(rawCommon)
+        ? rawCommon
+        : resolve(adminCanon.canonical, rawCommon);
+      const commonCanon = canonicalizePath(absCommon);
+      if (commonCanon.ok) {
+        try {
+          const commonStat = lstatSync(commonCanon.canonical, { bigint: true });
+          if (!commonStat.isSymbolicLink() && commonStat.isDirectory()) {
+            repoCommon = commonCanon.canonical;
+          }
+        } catch {
+          // Fall through to git discovery fallback.
+        }
+      }
+    }
+  }
+
+  if (repoCommon === undefined) {
+    try {
+      const raw = await discoverGit(
+        undefined,
+        canonicalTarget,
+        options.cwd ?? process.cwd(),
+        "common-dir",
+        options.git,
+      );
+      const decoded = utf8Fatal.decode(raw).replace(/\r?\n$/u, "");
+      if (isAbsolute(decoded) && !decoded.includes("\0") && !controlChars.test(decoded)) {
+        const commonCanon = canonicalizePath(decoded);
+        if (commonCanon.ok) {
+          const commonStat = lstatSync(commonCanon.canonical, { bigint: true });
+          if (!commonStat.isSymbolicLink() && commonStat.isDirectory()) {
+            repoCommon = commonCanon.canonical;
+          }
+        }
+      }
+    } catch {
+      return { found: false };
+    }
+  }
+
+  if (repoCommon === undefined) return { found: false };
+  return {
+    found: true,
+    repoCommon,
+    canonicalAdmin: adminCanon.canonical,
+    gitFilePin: dotGit.pin,
+  };
+}
+
 async function runCommandStep(
   step: CommandStep,
   config: ProjectWorktreeConfig,
@@ -1372,6 +1543,127 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
     completed.push(stepRes.outcome);
   }
 
+  const explicitJournalRoot = options.journalRoot !== undefined;
+  const effectiveJournalRoot =
+    options.journalRoot ??
+    (options.stateHome !== undefined && options.stateHome !== ""
+      ? join(normalizeDirPath(options.stateHome), "swarmready", "journal")
+      : defaultJournalDir(baseEnv));
+
+  let ownerReceiptPath: string | undefined;
+  if (
+    effectiveJournalRoot !== undefined &&
+    (explicitJournalRoot || !isTmpPath(effectiveJournalRoot))
+  ) {
+    const meta = await inspectLinkedWorktreeGitMeta(canonicalTarget, options);
+    if (!meta.found) {
+      if (explicitJournalRoot) {
+        return {
+          ok: false,
+          mode: "setup",
+          reason: "setup-target-invalid",
+          projectId: config.projectId,
+          canonicalPrimary,
+          canonicalTarget,
+          sourceMode,
+          completed,
+          pending: [],
+          detail: sanitizeDiagnostic(
+            "Cannot record setup owner receipt: target checkout lacks a readable linked Git .git pointer and admin directory.",
+          ),
+          next: repair,
+        };
+      }
+    } else {
+      const targetPinResult = captureTargetPin(canonicalTarget, {
+        allowTmpfsForTest: options.allowTmpfsForTest === true || options.allowTmpTarget === true,
+        ...procFsSeams(options),
+      });
+      if (!targetPinResult.ok) {
+        return {
+          ok: false,
+          mode: "setup",
+          reason:
+            targetPinResult.problem === "symlink" ? "setup-symlink-escape" : "setup-target-invalid",
+          projectId: config.projectId,
+          canonicalPrimary,
+          canonicalTarget,
+          sourceMode,
+          completed,
+          pending: [],
+          detail: sanitizeDiagnostic(
+            "Cannot capture target directory identity pin: " + targetPinResult.detail,
+          ),
+          next: repair,
+        };
+      }
+      const created = createSetupOwnerReceipt({
+        projectId: config.projectId,
+        repoCommon: meta.repoCommon,
+        canonicalTarget,
+        canonicalAdmin: meta.canonicalAdmin,
+        targetPin: targetPinResult.pin,
+        gitFilePin: meta.gitFilePin,
+      });
+      if (!created.ok) {
+        return {
+          ok: false,
+          mode: "setup",
+          reason: "setup-install-failed",
+          projectId: config.projectId,
+          canonicalPrimary,
+          canonicalTarget,
+          sourceMode,
+          completed,
+          pending: [],
+          detail: sanitizeDiagnostic("Cannot construct setup owner receipt: " + created.detail),
+          next: repair,
+        };
+      }
+      const hasDirCheck =
+        options.readMountinfo !== undefined ||
+        options.readFdinfo !== undefined ||
+        options.readFdPath !== undefined;
+      const dirCheck: DirectoryCheckOptions | undefined = hasDirCheck
+        ? {
+            ...(options.readMountinfo !== undefined
+              ? { readMountinfo: options.readMountinfo }
+              : {}),
+            ...(options.readFdinfo !== undefined ? { readFdinfo: options.readFdinfo } : {}),
+            ...(options.readFdPath !== undefined ? { readFdPath: options.readFdPath } : {}),
+          }
+        : undefined;
+      const written = writeSetupOwnerReceipt({
+        receipt: created.receipt,
+        journalRoot: effectiveJournalRoot,
+        ...(options.expectedUid !== undefined ? { expectedUid: options.expectedUid } : {}),
+        ...(options.allowTmpfsForTest !== undefined
+          ? { allowTmpfsForTest: options.allowTmpfsForTest }
+          : {}),
+        ...(dirCheck !== undefined ? { dirCheck } : {}),
+      });
+      if (!written.ok) {
+        if (explicitJournalRoot || written.reason === "owner-conflict") {
+          return {
+            ok: false,
+            mode: "setup",
+            reason: "setup-install-failed",
+            projectId: config.projectId,
+            canonicalPrimary,
+            canonicalTarget,
+            sourceMode,
+            completed,
+            pending: [],
+            detail: sanitizeDiagnostic("Failed to persist setup owner receipt: " + written.detail),
+            next: repair,
+          };
+        }
+      } else {
+        ownerReceiptPath = written.path;
+      }
+    }
+  }
+
   return {
     ok: true,
     mode: "setup",
@@ -1379,6 +1671,7 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
     canonicalPrimary,
     canonicalTarget,
     sourceMode,
+    ...(ownerReceiptPath !== undefined ? { ownerReceiptPath } : {}),
     completed,
     pending: [],
   };

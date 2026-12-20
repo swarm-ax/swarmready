@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import {
+  captureTargetPin,
   computeCheckoutId,
   computeProfileConfigDigest,
   defaultResourceStateRoot,
@@ -28,6 +29,7 @@ import {
   resourceRecordMaxBytes,
   resourceRecordVersion,
   resolveCheckoutIdentity,
+  validateInodePin,
   validateResourceOwnerRecord,
   writeResourceRecord,
   type CheckoutIdentity,
@@ -594,5 +596,53 @@ void test("#673: overmounted /proc/self/fd or /proc/self/fdinfo rejects before c
       false,
       label + " must not create projectDir",
     );
+  }
+});
+
+void test("W8-1: ResourceOwnerRecord supports optional targetPin with strict validation and captureTargetPin", (t) => {
+  const scratch = makeScratchDir(t, "w8-1-reg-pin-");
+  const stateRoot = join(scratch, "state");
+  const targetDir = join(scratch, "worktrees", "wt-pin");
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+
+  const pinRes = captureTargetPin(targetDir);
+  assert.equal(pinRes.ok, true);
+  assert.equal(validateInodePin(pinRes.pin).ok, true);
+
+  // Backwards compatibility: record without targetPin still validates and round-trips.
+  const withoutPin = makeSampleRecord(scratch, {
+    canonicalTarget: targetDir,
+    checkoutId: computeCheckoutId(targetDir, join(scratch, "repo", ".git")),
+  });
+  const validWithout = validateResourceOwnerRecord(withoutPin);
+  assert.equal(validWithout.ok, true);
+  assert.equal(validWithout.record.targetPin, undefined);
+
+  // Record with valid targetPin persists and round-trips cleanly.
+  const withPin: ResourceOwnerRecord = { ...withoutPin, targetPin: pinRes.pin };
+  const writeRes = writeResourceRecord({ stateRoot, record: withPin });
+  assert.equal(writeRes.ok, true);
+  const readRes = readResourceRecord({
+    stateRoot,
+    projectId: withPin.projectId,
+    checkoutId: withPin.checkoutId,
+  });
+  assert.equal(readRes.status, "found");
+  assert.deepEqual(readRes.record.targetPin, pinRes.pin);
+
+  // Strict rejection of malformed or partial targetPin values.
+  const badPins: readonly unknown[] = [
+    null,
+    {},
+    { dev: "1", ino: "2" },
+    { dev: "1", ino: "2", birthtimeNs: "3", extra: "4" },
+    { dev: "-1", ino: "2", birthtimeNs: "3" },
+    { dev: "1", ino: 2, birthtimeNs: "3" },
+    { dev: "1", ino: "2", birthtimeNs: "" },
+    JSON.parse('{"__proto__":{"x":1},"dev":"1","ino":"2","birthtimeNs":"3"}') as unknown,
+  ];
+  for (const badPin of badPins) {
+    const invalid = validateResourceOwnerRecord({ ...withoutPin, targetPin: badPin });
+    assert.equal(invalid.ok, false, "expected invalid targetPin: " + JSON.stringify(badPin));
   }
 });
