@@ -7,7 +7,7 @@ on:
   merge_group:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && format('main-{0}', github.run_id) || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('merge-group-{0}', github.ref) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && format('main-{0}', github.run_id) || github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.event.action == 'edited' && 'metadata' || 'full') || format('merge-group-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -16,37 +16,71 @@ permissions:
   issues: read
 
 jobs:
-  validate:
-    name: validate
+  plan:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
+    runs-on: ubuntu-latest
+    outputs:
+      reuse: ${{ steps.prior-validation.outputs.verified || 'false' }}
+      tools: ${{ steps.paths.outputs.tools }}
+      docs-only: ${{ steps.paths.outputs.docs-only }}
+    steps:
+      - name: Find validation for the merged commit
+        id: prior-validation
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if run_id=$(timeout 8s gh api --method GET \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/validate.yml/runs" \
+            -f event=merge_group -f status=success -f head_sha="$GITHUB_SHA" -f per_page=10 \
+            --jq "[.workflow_runs[] | select(.event == \"merge_group\" and .status == \"completed\" and .conclusion == \"success\" and .head_sha == \"$GITHUB_SHA\")] | .[0].id // empty") && [[ "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "Reusing successful merge queue validation from run $run_id."
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.prior-validation.outputs.verified != 'true'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: paths
+        if: steps.prior-validation.outputs.verified != 'true'
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            BASE_SHA=$(git rev-parse HEAD^1)
+          fi
+          # An unavailable push base requires the full suite.
+          if [[ $GITHUB_EVENT_NAME == push ]] && ! git cat-file -e "${BASE_SHA}^{commit}"; then
+            echo 'tools=true' >> "$GITHUB_OUTPUT"
+            echo 'docs-only=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          export BASE_SHA
+          bash -e tools/tools-changed.sh tsconfig.json tools/git.ts \
+            .github/workflows/validate.yml .github/actions/validation-setup/action.yml
+          status=0
+          git diff --quiet --no-ext-diff --no-renames "$BASE_SHA" HEAD -- . \
+            ':(exclude,glob)docs/**/*.md' \
+            ':(exclude,glob)research/**/*.md' \
+            ':(exclude,glob)changes/**/*.md' || status=$?
+          case "$status" in
+            0) echo 'docs-only=true' >> "$GITHUB_OUTPUT" ;;
+            1) echo 'docs-only=false' >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+
+  fast-gates:
+    needs: plan
+    if: needs.plan.outputs.reuse == 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '0' || '1' }}
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .nvmrc
-          package-manager-cache: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - run: pnpm install --frozen-lockfile
-      - name: Check native coverage and run native smoke tests
-        run: |
-          pnpm check:native
-          if ! command -v clang >/dev/null; then
-            python3 -m venv "$RUNNER_TEMP/native-tools"
-            bin="$RUNNER_TEMP/native-tools/bin"
-            # Hashes of the PyPI manylinux x86_64 and aarch64 wheels.
-            echo 'ziglang==0.16.0' \
-              '--hash=sha256:9fcda73f62b851dd72a54b710ad40a209896db14cfb13649e62191243556342b' \
-              '--hash=sha256:e27d409812b11e0fb89ed0200cf2e55b6464d43f9461553104e4a4f9a94a1fd5' \
-              > "$RUNNER_TEMP/native-tools.txt"
-            "$bin/pip" install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/native-tools.txt"
-            printf '%s\n' '#!/bin/bash' 'exec "$(dirname "$0")/python-zig" cc "${@//x86_64-unknown-linux-gnu/x86_64-linux-gnu}"' > "$bin/clang"
-            chmod +x "$bin/clang"
-            export PATH="$bin:$PATH"
-          fi
-          pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts
+          fetch-depth: 0
+      - uses: ./.github/actions/validation-setup
       - name: Check pull request changelog fragments
         if: github.event_name == 'pull_request'
         run: node tools/release-fragments.ts --base HEAD^1
@@ -66,24 +100,14 @@ jobs:
       - uses: ./.github/actions/validate
         with:
           command: check
-      - name: Check pull request sections and privacy
+      - uses: ./.github/actions/pr-metadata
         if: github.event_name == 'pull_request'
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          body_file=$(mktemp)
-          trap 'rm -f "$body_file"' EXIT
-          printf 'Pull request title: %s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > "$body_file"
-          node tools/check.ts --pr-body "$body_file" --pr-sections "$body_file"
-      - name: Check pull request commit subjects
-        if: github.event_name == 'pull_request'
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          SWARMREADY_COMMIT_TYPES: ${{ vars.SWARMREADY_COMMIT_TYPES }}
-        run: node tools/commit-subject.ts --commit-range "${PR_BASE}..${PR_HEAD}" --allow-merge-commits --pr-title="$PR_TITLE"
+        with:
+          title: ${{ github.event.pull_request.title }}
+          body: ${{ github.event.pull_request.body }}
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          commit-types: ${{ vars.SWARMREADY_COMMIT_TYPES }}
       - name: Remove private terms file
         if: always()
         uses: ./.github/actions/private-terms
@@ -96,33 +120,173 @@ jobs:
       - uses: ./.github/actions/validate
         with:
           command: lint
-      - name: Find validation for the merged commit
-        id: prior-validation
-        if: github.event_name == 'push'
+      - run: pnpm check:native
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.reuse == 'false'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    outputs:
+      shard-1: ${{ steps.complete.outputs.shard-1 }}
+      shard-2: ${{ steps.complete.outputs.shard-2 }}
+      shard-3: ${{ steps.complete.outputs.shard-3 }}
+      shard-4: ${{ steps.complete.outputs.shard-4 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/validation-setup
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/swarmready-actionlint/*.tar.gz
+          key: actionlint-${{ hashFiles('tools/lint-checks/actionlint.ts') }}-${{ runner.os }}-${{ runner.arch }}
+      - run: |
+          node packages/swarmready-tools/registry.ts
+          pnpm exec node --import ./tools/test-isolation.ts --test --test-shard="$SHARD/4" "tools/**/*.test.ts" "packages/**/*.test.ts"
+        env:
+          SWARMREADY_ACTIONLINT_IT: "1"
+          SHARD: ${{ matrix.shard }}
+      - id: complete
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: echo "shard-$SHARD=success" >> "$GITHUB_OUTPUT"
+
+  native-smoke:
+    needs: plan
+    if: needs.plan.outputs.reuse == 'false' && needs.plan.outputs.tools == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/validation-setup
+      - run: node packages/swarmready-tools/registry.ts
+      - name: Run native smoke tests
+        run: |
+          if ! command -v clang >/dev/null; then
+            python3 -m venv "$RUNNER_TEMP/native-tools"
+            bin="$RUNNER_TEMP/native-tools/bin"
+            # Hashes of the PyPI manylinux x86_64 and aarch64 wheels.
+            echo 'ziglang==0.16.0' \
+              '--hash=sha256:9fcda73f62b851dd72a54b710ad40a209896db14cfb13649e62191243556342b' \
+              '--hash=sha256:e27d409812b11e0fb89ed0200cf2e55b6464d43f9461553104e4a4f9a94a1fd5' \
+              > "$RUNNER_TEMP/native-tools.txt"
+            "$bin/pip" install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/native-tools.txt"
+            printf '%s\n' '#!/bin/bash' 'exec "$(dirname "$0")/python-zig" cc "${@//x86_64-unknown-linux-gnu/x86_64-linux-gnu}"' > "$bin/clang"
+            chmod +x "$bin/clang"
+            export PATH="$bin:$PATH"
+          fi
+          pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts
+
+  pack-test:
+    needs: plan
+    if: needs.plan.outputs.reuse == 'false' && needs.plan.outputs.docs-only == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/validation-setup
+      - run: pnpm test:pack
+
+  edited-metadata:
+    if: github.event_name == 'pull_request' && github.event.action == 'edited'
+    runs-on: ubuntu-latest
+    outputs:
+      prior: ${{ steps.prior.outputs.verified }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Prepare private terms
+        uses: ./.github/actions/private-terms
+        with:
+          command: prepare
+          private-terms: ${{ secrets.SWARMREADY_PRIVATE_TERMS }}
+          required: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          missing-message: Private-term scan requires the SWARMREADY_PRIVATE_TERMS secret for same-repository pull requests.
+      - uses: ./.github/actions/pr-metadata
+        with:
+          title: ${{ github.event.pull_request.title }}
+          body: ${{ github.event.pull_request.body }}
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          commit-types: ${{ vars.SWARMREADY_COMMIT_TYPES }}
+      - name: Remove private terms file
+        if: always()
+        uses: ./.github/actions/private-terms
+        with:
+          command: cleanup
+      - name: Require a prior successful validation for the same pull request revision
+        id: prior
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if run_id=$(timeout 8s gh api --method GET \
             "repos/$GITHUB_REPOSITORY/actions/workflows/validate.yml/runs" \
-            -f event=merge_group -f status=success -f head_sha="$GITHUB_SHA" -f per_page=10 \
-            --jq "[.workflow_runs[] | select(.event == \"merge_group\" and .status == \"completed\" and .conclusion == \"success\" and .head_sha == \"$GITHUB_SHA\")] | .[0].id // empty") && [[ "$run_id" =~ ^[0-9]+$ ]]; then
-            echo "Reusing successful merge queue validation from run $run_id."
-            echo "verified=true" >> "$GITHUB_OUTPUT"
+            -f event=pull_request -f status=success -f head_sha="$PR_HEAD" -f per_page=100 |
+            jq -r --arg head "$PR_HEAD" --arg base "$PR_BASE" --argjson number "$PR_NUMBER" '
+              [.workflow_runs[] | select(
+                .event == "pull_request" and .status == "completed" and .conclusion == "success"
+                and .head_sha == $head
+                and any(.pull_requests[]?; .number == $number and .head.sha == $head and .base.sha == $base)
+              )] | .[0].id // empty') && [[ "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "Reusing successful pull request validation from run $run_id."
+            echo 'verified=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::No successful validation found for this pull request head and base. Inspect the previous validate run. Close and reopen the pull request to run the full validation suite."
+            exit 1
           fi
-      - uses: ./.github/actions/validate
-        if: steps.prior-validation.outputs.verified != 'true'
-        with:
-          command: test
-      - name: Check pack inputs changed
-        id: pack-inputs
-        if: github.event_name == 'pull_request'
+
+  validate:
+    name: validate
+    if: always()
+    needs: [plan, fast-gates, test, native-smoke, pack-test, edited-metadata]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every applicable validation lane
+        env:
+          EDITED: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' }}
+          METADATA: ${{ needs.edited-metadata.result }}
+          PRIOR: ${{ needs.edited-metadata.outputs.prior }}
+          PLAN: ${{ needs.plan.result }}
+          REUSE: ${{ needs.plan.outputs.reuse }}
+          TOOLS: ${{ needs.plan.outputs.tools }}
+          DOCS_ONLY: ${{ needs.plan.outputs.docs-only }}
+          FAST: ${{ needs.fast-gates.result }}
+          TEST: ${{ needs.test.result }}
+          SHARDS: ${{ format('{0},{1},{2},{3}', needs.test.outputs.shard-1, needs.test.outputs.shard-2, needs.test.outputs.shard-3, needs.test.outputs.shard-4) }}
+          NATIVE: ${{ needs.native-smoke.result }}
+          PACK: ${{ needs.pack-test.result }}
         run: |
-          if git diff --quiet --no-ext-diff --no-renames HEAD^1 HEAD -- . \
-            ':(exclude,glob)docs/**/*.md' \
-            ':(exclude,glob)research/**/*.md' \
-            ':(exclude,glob)changes/**/*.md'; then
-            echo "Only repository documentation or changelog fragments changed."
-            echo "docs-only=true" >> "$GITHUB_OUTPUT"
+          if [[ $EDITED == true && $METADATA == success && $PRIOR == true &&
+                $PLAN == skipped && $FAST == skipped && $TEST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
+            exit 0
           fi
-      - run: pnpm test:pack
-        if: steps.prior-validation.outputs.verified != 'true' && steps.pack-inputs.outputs.docs-only != 'true'
+          if [[ $EDITED == false && $METADATA == skipped && $PLAN == success ]]; then
+            if [[ $REUSE == true && $GITHUB_EVENT_NAME == push &&
+                  $FAST == skipped && $TEST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
+              exit 0
+            fi
+            if [[ $REUSE == false && $FAST == success && $TEST == success &&
+                  $SHARDS == success,success,success,success ]] &&
+               [[ ( $TOOLS == true && $NATIVE == success ) || ( $TOOLS == false && $NATIVE == skipped ) ]] &&
+               [[ ( $DOCS_ONLY == false && $PACK == success ) || ( $DOCS_ONLY == true && $PACK == skipped ) ]]; then
+              exit 0
+            fi
+          fi
+          echo "::error::Validation reported metadata=$METADATA, prior=$PRIOR, plan=$PLAN, reuse=$REUSE, fast-gates=$FAST, test=$TEST ($SHARDS), tools=$TOOLS, native-smoke=$NATIVE, docs-only=$DOCS_ONLY, pack-test=$PACK. Inspect the failing jobs, then run gh run rerun $GITHUB_RUN_ID --failed."
+          exit 1

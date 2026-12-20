@@ -1,0 +1,39 @@
+name: pr-metadata
+description: Check pull request sections, privacy, and commit subjects
+inputs:
+  title:
+    description: Pull request title
+    required: true
+  body:
+    description: Pull request body
+    required: false
+  base:
+    description: Base commit SHA
+    required: true
+  head:
+    description: Head commit SHA
+    required: true
+  commit-types:
+    description: Allowed commit types
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Check pull request sections and privacy
+      shell: bash
+      env:
+        PR_TITLE: ${{ inputs.title }}
+        PR_BODY: ${{ inputs.body }}
+      run: |
+        body_file=$(mktemp)
+        trap 'rm -f "$body_file"' EXIT
+        printf 'Pull request title: %s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > "$body_file"
+        node tools/pr-body.ts --file "$body_file"
+    - name: Check pull request commit subjects
+      shell: bash
+      env:
+        PR_BASE: ${{ inputs.base }}
+        PR_HEAD: ${{ inputs.head }}
+        PR_TITLE: ${{ inputs.title }}
+        SWARMREADY_COMMIT_TYPES: ${{ inputs.commit-types }}
+      run: node tools/commit-subject.ts --commit-range "${PR_BASE}..${PR_HEAD}" --allow-merge-commits --pr-title="$PR_TITLE"

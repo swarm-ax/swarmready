@@ -1,3 +1,8 @@
+import { readFile } from "node:fs/promises";
+
+import { parseOptions, reportCliError, singleLine } from "./diagnostic.ts";
+import { checkPrivacyFiles, termsFromEnvironment } from "./privacy.ts";
+
 const sections = ["Summary", "Verification", "Performance", "AX impact", "Not verified"];
 const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/u;
 const fenceMarker = /^ {0,3}(`{3,}|~{3,})(.*)$/u;
@@ -40,4 +45,26 @@ export function checkPrBody(pathname: string, source: string): string[] {
       (section) =>
         `${pathname}: swarmready-check(pr-sections): Advisory: Missing or empty "## ${section}". Copy it from .github/pull_request_template.md and fill it in or write n/a: <reason>.`,
     );
+}
+
+if (import.meta.main) {
+  const usage = "node tools/pr-body.ts --file <file>";
+  try {
+    const { values } = parseOptions(
+      { args: process.argv.slice(2), options: { file: { type: "string" } } },
+      usage,
+    );
+    const pathname = values.file;
+    if (pathname === undefined || pathname === "") throw new Error(usage);
+    const contents = await readFile(pathname);
+    for (const advisory of checkPrBody(pathname, contents.toString("utf8"))) {
+      console.error(singleLine(advisory));
+    }
+    const { terms } = await termsFromEnvironment();
+    const errors = checkPrivacyFiles([{ pathname, contents }], terms);
+    for (const error of errors) console.error(singleLine(error));
+    process.exitCode = errors.length === 0 ? 0 : 1;
+  } catch (error) {
+    reportCliError("pr-body", error);
+  }
 }

@@ -49,13 +49,55 @@ try {
   process.env.XDG_CONFIG_HOME = join(dir, "config");
   const bin = join(dir, "swarmready");
   const probe = join(dir, "probe");
-  const native = ["--node-islands", "off"];
-  run("scriptc", ["build", "native-probe.ts", ...native, "-o", probe]);
+  const configProbe = join(dir, "config-probe");
+  // Installed binaries run without their build checkout. Build from a copy and
+  // delete it, so no check below can read the sources.
+  const source = join(dir, "source");
+  const pkg = join(source, "packages", "swarmready-tools");
+  cpSync(join(cwd, "src"), join(pkg, "src"), { recursive: true });
+  cpSync(join(cwd, "package.json"), join(pkg, "package.json"));
+  cpSync(join(cwd, "..", "..", "tsconfig.json"), join(source, "tsconfig.json"));
+  symlinkSync(join(cwd, "node_modules"), join(pkg, "node_modules"));
+  symlinkSync(join(cwd, "..", "..", "node_modules"), join(source, "node_modules"));
+
+  const builds = [
+    { entry: "native-probe.ts", output: probe, at: cwd },
+    { entry: "native-config-probe.ts", output: configProbe, at: cwd },
+    { entry: "src/cli.ts", output: bin, at: pkg },
+  ];
+  // Wait for every compiler before the temporary directory is removed, even on failure.
+  const results = await Promise.allSettled(
+    builds.map(async ({ entry, output, at }) => {
+      const cache = output + "-build";
+      const result = await runCommandAsync(
+        "env",
+        [
+          "SCRIPTC_STATE_DIR=" + join(cache, "state"),
+          "SCRIPTC_CACHE_DIR=" + join(cache, "scriptc-cache"),
+          "ZIG_LOCAL_CACHE_DIR=" + join(cache, "zig-cache"),
+          "scriptc",
+          "build",
+          entry,
+          "--node-islands",
+          "off",
+          "-o",
+          output,
+        ],
+        at,
+      );
+      assert.equal(
+        result.status,
+        0,
+        "scriptc build " + entry + "\n" + result.stdout + result.stderr,
+      );
+    }),
+  );
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
+  }
   run(probe, [join(dir, "store")]);
   // The coverage gate misses some runtime copies, so compare the configuration
   // loader's observable results with Node.
-  const configProbe = join(dir, "config-probe");
-  run("scriptc", ["build", "native-config-probe.ts", ...native, "-o", configProbe]);
   const data = join(dir, "config-data");
   const fromNode = run(process.execPath, ["native-config-probe.ts", data]);
   assert.match(fromNode.stdout, /^refused short\.invalid EVIDENCE_RESTRICTED config\.hostname$/mu);
@@ -74,16 +116,6 @@ try {
     [0, fromNode.stdout, fromNode.stderr],
     "native-config-probe.ts differs from Node. Reproduce: pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts",
   );
-  // Installed binaries run without their build checkout. Build from a copy and
-  // delete it, so no check below can read the sources.
-  const source = join(dir, "source");
-  const pkg = join(source, "packages", "swarmready-tools");
-  cpSync(join(cwd, "src"), join(pkg, "src"), { recursive: true });
-  cpSync(join(cwd, "package.json"), join(pkg, "package.json"));
-  cpSync(join(cwd, "..", "..", "tsconfig.json"), join(source, "tsconfig.json"));
-  symlinkSync(join(cwd, "node_modules"), join(pkg, "node_modules"));
-  symlinkSync(join(cwd, "..", "..", "node_modules"), join(source, "node_modules"));
-  run("scriptc", ["build", "src/cli.ts", ...native, "-o", bin], 0, pkg);
   rmSync(source, { recursive: true });
   symlinkSync(bin, bin + "-evidence");
   assert.equal(
