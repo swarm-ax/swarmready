@@ -122,6 +122,7 @@ interface HeldLock {
 }
 
 interface HoldState {
+  readonly mode: "shared" | "exclusive";
   readonly id: string;
   readonly locks: readonly HeldLock[];
   released: boolean;
@@ -183,9 +184,15 @@ function validLockFileStat(stat: BigIntStats, uid: number): boolean {
   return stat.isFile() && stat.uid === BigInt(uid) && (stat.mode & 0o077n) === 0n;
 }
 
+// Member views can omit exclusive verification. The Linux provider itself
+// always supplies it, backed by the private state of its own acquisitions.
+interface LinuxAdmissionProvider extends LinuxAdmissionLockProvider {
+  verifyHeldExclusive(hold: AdmissionHold, requiredKeys: readonly AdmissionKey[]): Promise<boolean>;
+}
+
 export function createLinuxAdmissionProvider(
   options: LinuxAdmissionOptions = {},
-): LinuxAdmissionLockProvider {
+): LinuxAdmissionProvider {
   const holds = new WeakMap<AdmissionHold, HoldState>();
   const monotonic = options.monotonic ?? (() => performance.now());
   const now = options.now ?? (() => Date.now());
@@ -347,6 +354,31 @@ export function createLinuxAdmissionProvider(
     }
   }
 
+  function verifyHeld(hold: AdmissionHold): Promise<boolean> {
+    const state = holds.get(hold);
+    if (state === undefined || state.released) return Promise.resolve(false);
+    const uid = euid();
+    if (uid === undefined) return Promise.resolve(false);
+    for (const lock of state.locks) {
+      try {
+        const opened = fstatSync(lock.fd, { bigint: true });
+        const listed = lstatSync(lock.path, { bigint: true });
+        if (
+          !validLockFileStat(opened, uid) ||
+          !validLockFileStat(listed, uid) ||
+          opened.dev !== lock.dev ||
+          opened.ino !== lock.ino ||
+          listed.dev !== lock.dev ||
+          listed.ino !== lock.ino
+        )
+          return Promise.resolve(false);
+      } catch {
+        return Promise.resolve(false);
+      }
+    }
+    return Promise.resolve(true);
+  }
+
   return {
     get lockDir() {
       return options.lockDir ?? defaultLockDir();
@@ -366,14 +398,21 @@ export function createLinuxAdmissionProvider(
       deadline: number,
     ): Promise<AdmissionHold | undefined> {
       const sorted = sortAdmissionKeys(keys);
+      // Snapshot the bytes before the first await. Public hold keys and their
+      // buffers remain caller-owned and cannot establish lock coverage.
+      const privateKeys = sorted.map(({ rank, scope, key }) => ({
+        rank,
+        scope: Buffer.from(scope),
+        key: Buffer.from(key),
+      }));
       const dir = requireValidDir(resolveDir());
       const flock = requireFlock();
       let step = 0;
       for (;;) {
-        const locks = await tryAcquireAll(flock, dir, sorted, mode);
+        const locks = await tryAcquireAll(flock, dir, privateKeys, mode);
         if (locks !== undefined) {
           const id = randomBytes(32).toString("hex");
-          const state: HoldState = { id, locks, released: false };
+          const state: HoldState = { id, mode, locks, released: false };
           const hold: AdmissionHold = Object.freeze<AdmissionHold>({
             keys: Object.freeze([...sorted]),
             get holdId(): string | undefined {
@@ -395,29 +434,22 @@ export function createLinuxAdmissionProvider(
       }
     },
 
-    verifyHeld(hold: AdmissionHold): Promise<boolean> {
+    verifyHeld,
+
+    verifyHeldExclusive(hold, requiredKeys) {
       const state = holds.get(hold);
-      if (state === undefined || state.released) return Promise.resolve(false);
-      const uid = euid();
-      if (uid === undefined) return Promise.resolve(false);
-      for (const lock of state.locks) {
-        try {
-          const opened = fstatSync(lock.fd, { bigint: true });
-          const listed = lstatSync(lock.path, { bigint: true });
-          if (
-            !validLockFileStat(opened, uid) ||
-            !validLockFileStat(listed, uid) ||
-            opened.dev !== lock.dev ||
-            opened.ino !== lock.ino ||
-            listed.dev !== lock.dev ||
-            listed.ino !== lock.ino
-          )
-            return Promise.resolve(false);
-        } catch {
-          return Promise.resolve(false);
-        }
+      if (
+        state === undefined ||
+        state.released ||
+        state.mode !== "exclusive" ||
+        requiredKeys.length === 0 ||
+        !requiredKeys.every((key) =>
+          state.locks.some((lock) => compareAdmissionKeys(lock.key, key) === 0),
+        )
+      ) {
+        return Promise.resolve(false);
       }
-      return Promise.resolve(true);
+      return verifyHeld(hold);
     },
 
     mutatorFds(hold: AdmissionHold): readonly number[] {
