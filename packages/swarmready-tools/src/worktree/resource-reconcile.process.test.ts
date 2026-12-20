@@ -1646,7 +1646,8 @@ void test("rev680-r1 F1: corrupt invalidRecords filename and rejected records ma
     }
   }
 
-  // 3. Safe own-property extraction: inherited properties and throwing getters never throw or taint /w.
+  // 3. Safe own-property extraction: inherited properties and throwing getters never invoke getters or taint /w.
+  let safeGetterCalls = 0;
   const protoWithKeys = { checkoutId: checkoutIdW, canonicalTarget: targetW };
   const inheritedRecord = Object.create(protoWithKeys) as unknown as ResourceOwnerRecord;
   const getterRecord = Object.defineProperties(
@@ -1655,12 +1656,14 @@ void test("rev680-r1 F1: corrupt invalidRecords filename and rejected records ma
       checkoutId: {
         enumerable: true,
         get() {
+          safeGetterCalls += 1;
           throw new Error("getter must not run");
         },
       },
       canonicalTarget: {
         enumerable: true,
         get() {
+          safeGetterCalls += 1;
           throw new Error("getter must not run");
         },
       },
@@ -1677,6 +1680,7 @@ void test("rev680-r1 F1: corrupt invalidRecords filename and rejected records ma
     pathExists: () => false,
     commands: inspectCommands,
   });
+  assert.equal(safeGetterCalls, 0);
   assert.equal(safeRes.ok, true);
   assert.equal(safeRes.counts.invalidRecords, 2);
   assert.equal(safeRes.counts.prunableEligibleReview, 1);
@@ -1853,4 +1857,261 @@ void test("rev680-r1 N1: groups sharing a checkoutId emit unique, deterministic 
   assert.equal(regFwd.counts.ownershipUnknown, 4);
   assert.equal(new Set(regFwd.entries.map((e) => e.key)).size, regFwd.entries.length);
   assert.equal(JSON.stringify(regFwd), JSON.stringify(regRev));
+});
+
+void test("rev680-r2 F1: rejects accessors without invoking getters, toJSON, or prototype conversion across all inputs and permutations", () => {
+  const targetW = "/w";
+  const repoCommon = "/repo/.git";
+  const checkoutIdW = computeCheckoutId(targetW, repoCommon);
+  const inspectCommands = { inspectResource: "inspect" };
+  const validBaseRecord: ResourceOwnerRecord = {
+    version: 1,
+    projectId: "demo-app",
+    checkoutId: checkoutIdW,
+    repoCommon,
+    canonicalTarget: targetW,
+    adminDir: "/repo/.git/worktrees/w",
+    slot: 1,
+    ports: { web: 3001 },
+    configDigest: "d".repeat(64),
+    status: "active",
+    createdAt: "2026-12-19T10:00:00.000Z",
+    updatedAt: "2026-12-19T10:00:00.000Z",
+    allocatedBy: "worktree-resource",
+  };
+
+  // 1. Exact rev680-r2 repro in both orders, both without and with valid version/projectId.
+  for (const withHeader of [false, true]) {
+    const outputs: string[] = [];
+    for (const reverse of [false, true]) {
+      let getterCalls = 0;
+      const b: Record<string, unknown> = { checkoutId: checkoutIdW };
+      const a: Record<string, unknown> = withHeader ? { version: 1, projectId: "demo-app" } : {};
+      Object.defineProperty(a, "checkoutId", {
+        enumerable: true,
+        get() {
+          getterCalls += 1;
+          delete b["checkoutId"];
+          throw new Error("getter must not run");
+        },
+      });
+      const res = reconcileProjectResources({
+        projectId: "demo-app",
+        registrations: [{ path: targetW, repoCommon, prunable: true, missingAtMs: 0 }],
+        records: (reverse ? [b, a] : [a, b]) as unknown as ResourceOwnerRecord[],
+        containers: [],
+        evidenceRefs: [],
+        nowMs: 100_000,
+        graceSeconds: 1,
+        pathExists: () => false,
+        commands: inspectCommands,
+      });
+      assert.equal(getterCalls, 0, `withHeader=${String(withHeader)} reverse=${String(reverse)}`);
+      assert.equal(res.ok, true);
+      assert.equal(
+        res.counts.prunableEligibleReview,
+        0,
+        `withHeader=${String(withHeader)} reverse=${String(reverse)}`,
+      );
+      assert.equal(res.counts.invalidRecords, 2);
+      const entryW = res.entries.find(
+        (e) => e.canonicalTarget === targetW && e.registrationPresent,
+      );
+      assert.ok(entryW !== undefined);
+      assert.equal(entryW.classification, "ownership-unknown");
+      assert.equal(entryW.recordCount, 0);
+      outputs.push(JSON.stringify(res));
+    }
+    assert.equal(outputs[0], outputs[1], `withHeader=${String(withHeader)} order-independent`);
+  }
+
+  // 2. Null-prototype record with throwing getter must not throw TypeError from String(value) or invoke getter.
+  let nullProtoGetterCalls = 0;
+  const nullProtoRec = Object.create(null) as Record<string, unknown>;
+  Object.defineProperty(nullProtoRec, "checkoutId", {
+    enumerable: true,
+    get() {
+      nullProtoGetterCalls += 1;
+      throw new Error("null-proto getter must not run");
+    },
+  });
+  const nullProtoRes = reconcileProjectResources({
+    projectId: "demo-app",
+    registrations: [{ path: targetW, repoCommon, prunable: true, missingAtMs: 0 }],
+    records: [nullProtoRec as unknown as ResourceOwnerRecord],
+    containers: [],
+    evidenceRefs: [],
+    nowMs: 100_000,
+    graceSeconds: 1,
+    pathExists: () => false,
+    commands: inspectCommands,
+  });
+  assert.equal(nullProtoGetterCalls, 0);
+  assert.equal(nullProtoRes.ok, true);
+  assert.equal(nullProtoRes.counts.invalidRecords, 1);
+  assert.equal(nullProtoRes.counts.prunableEligibleReview, 1);
+
+  // 3. Nested accessor (in record.ports) and top-level sibling accessor must reject record,
+  //    never invoke getters, and preserve valid own data checkoutId/canonicalTarget for Pass 4d.
+  let nestedGetterCalls = 0;
+  const nestedPorts = Object.defineProperty({ api: 3002 }, "web", {
+    enumerable: true,
+    get() {
+      nestedGetterCalls += 1;
+      return 3001;
+    },
+  });
+  const recWithNestedAccessor = {
+    ...validBaseRecord,
+    ports: nestedPorts,
+  } as unknown as ResourceOwnerRecord;
+
+  const recWithSiblingAccessor = Object.defineProperty({ ...validBaseRecord }, "status", {
+    enumerable: true,
+    get() {
+      nestedGetterCalls += 1;
+      return "active";
+    },
+  }) as unknown as ResourceOwnerRecord;
+
+  for (const candidate of [recWithNestedAccessor, recWithSiblingAccessor]) {
+    const res = reconcileProjectResources({
+      projectId: "demo-app",
+      registrations: [{ path: targetW, repoCommon, prunable: true, missingAtMs: 0 }],
+      records: [candidate],
+      containers: [],
+      evidenceRefs: [],
+      nowMs: 100_000,
+      graceSeconds: 1,
+      pathExists: () => false,
+      commands: inspectCommands,
+    });
+    assert.equal(nestedGetterCalls, 0);
+    assert.equal(res.ok, true);
+    assert.equal(res.counts.invalidRecords, 1);
+    assert.equal(res.counts.prunableEligibleReview, 0);
+    const entryW = res.entries.find((e) => e.canonicalTarget === targetW && e.registrationPresent);
+    assert.ok(entryW !== undefined);
+    assert.equal(entryW.classification, "ownership-unknown");
+    assert.equal(entryW.recordCount, 0);
+  }
+
+  // 4. Trapped toJSON / Symbol.toPrimitive / toString / valueOf and getters on registrations,
+  //    containers, evidenceRefs, invalidRecords, and rejected records must never fire (0 calls)
+  //    and produce identical output in both permutations.
+  const makeTrappedInputs = () => {
+    let calls = 0;
+    const bump = () => {
+      calls += 1;
+      return "trapped";
+    };
+    const trappedValue = {
+      toJSON: bump,
+      toString: bump,
+      valueOf: bump,
+      [Symbol.toPrimitive]: bump,
+    };
+
+    const recTrapped = {
+      checkoutId: checkoutIdW,
+      toJSON: bump,
+      toString: bump,
+      valueOf: bump,
+      [Symbol.toPrimitive]: bump,
+      nested: trappedValue,
+    } as unknown as ResourceOwnerRecord;
+
+    const regTrapped = Object.defineProperties(
+      { path: "relative/bad", prunable: true, missingAtMs: trappedValue },
+      {
+        prunableReason: {
+          enumerable: true,
+          get() {
+            calls += 1;
+            return "bad";
+          },
+        },
+        toJSON: { value: bump },
+      },
+    ) as unknown as GitRegistrationEntry;
+
+    const ctrTrapped = Object.defineProperties(
+      { id: "", canonicalTarget: targetW, running: true, name: trappedValue },
+      {
+        projectId: {
+          enumerable: true,
+          get() {
+            calls += 1;
+            return "demo-app";
+          },
+        },
+        toJSON: { value: bump },
+      },
+    ) as unknown as ContainerEntry;
+
+    const evTrapped = Object.defineProperties(
+      { path: "", checkoutId: checkoutIdW, digestVerified: trappedValue },
+      {
+        canonicalTarget: {
+          enumerable: true,
+          get() {
+            calls += 1;
+            return targetW;
+          },
+        },
+        toJSON: { value: bump },
+      },
+    ) as unknown as EvidenceRefEntry;
+
+    const invalidTrapped = Object.defineProperties(
+      { filename: "corrupt.json" },
+      {
+        detail: {
+          enumerable: true,
+          get() {
+            calls += 1;
+            return "corrupt";
+          },
+        },
+        toJSON: { value: bump },
+      },
+    ) as unknown as { readonly filename: string; readonly detail: string };
+
+    return {
+      getCalls: () => calls,
+      recTrapped,
+      regTrapped,
+      ctrTrapped,
+      evTrapped,
+      invalidTrapped,
+    };
+  };
+
+  const trappedOutputs: string[] = [];
+  for (const reverse of [false, true]) {
+    const t = makeTrappedInputs();
+    const validReg: GitRegistrationEntry = {
+      path: targetW,
+      repoCommon,
+      prunable: true,
+      missingAtMs: 0,
+    };
+    const res = reconcileProjectResources({
+      projectId: "demo-app",
+      registrations: reverse ? [t.regTrapped, validReg] : [validReg, t.regTrapped],
+      records: [t.recTrapped],
+      invalidRecords: [t.invalidTrapped],
+      containers: [t.ctrTrapped],
+      evidenceRefs: [t.evTrapped],
+      nowMs: 100_000,
+      graceSeconds: 1,
+      pathExists: () => false,
+      commands: inspectCommands,
+    });
+    assert.equal(t.getCalls(), 0, `trapped inputs reverse=${String(reverse)}`);
+    assert.equal(res.ok, true);
+    assert.equal(res.counts.prunableEligibleReview, 0);
+    trappedOutputs.push(JSON.stringify(res));
+  }
+  assert.equal(trappedOutputs[0], trappedOutputs[1]);
 });

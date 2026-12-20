@@ -172,17 +172,321 @@ interface RejectedOwnershipRef {
   readonly detail: string;
 }
 
+const maxSafeInspectDepth = 16;
+
 function stableDigest(payload: string): string {
   return createHash("sha256").update(payload).digest("hex").slice(0, 16);
 }
 
-function safeJsonFragment(value: unknown): string {
-  try {
-    const raw: unknown = JSON.stringify(value);
-    return typeof raw === "string" ? raw : "undefined";
-  } catch {
-    return String(value);
+function encodeString(value: string): string {
+  return "s:" + String(value.length) + ":" + value;
+}
+
+function encodePrimitiveOrTag(value: unknown): string | undefined {
+  if (value === undefined) return "u";
+  if (value === null) return "n";
+  if (typeof value === "boolean") return value ? "b:1" : "b:0";
+  if (typeof value === "number") {
+    if (Number.isNaN(value)) return "d:NaN";
+    if (value === 0 && 1 / value === -Infinity) return "d:-0";
+    return "d:" + String(value);
   }
+  if (typeof value === "bigint") return "i:" + String(value);
+  if (typeof value === "string") return encodeString(value);
+  if (typeof value === "symbol") return "y";
+  if (typeof value === "function") return "f";
+  return undefined;
+}
+
+function encodeSafePrimitive(value: unknown): string {
+  return encodePrimitiveOrTag(value) ?? "x";
+}
+
+function safeCanonicalSerialize(
+  value: unknown,
+  seen: Set<object> = new Set<object>(),
+  depth = 0,
+): string {
+  const primitive = encodePrimitiveOrTag(value);
+  if (primitive !== undefined) return primitive;
+  if (typeof value !== "object" || value === null) return "x";
+  if (depth >= maxSafeInspectDepth) return "max-depth";
+  if (seen.has(value)) return "cycle";
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      let keys: string[];
+      try {
+        keys = Object.getOwnPropertyNames(value).sort(cmpAscii);
+      } catch {
+        return "a:" + String(value.length) + ":keys-err";
+      }
+      const parts: string[] = [];
+      for (const key of keys) {
+        if (key === "length") continue;
+        let desc: PropertyDescriptor | undefined;
+        try {
+          desc = Object.getOwnPropertyDescriptor(value, key);
+        } catch {
+          parts.push(encodeString(key) + "=desc-err");
+          continue;
+        }
+        if (desc === undefined) continue;
+        if (!("value" in desc)) {
+          parts.push(encodeString(key) + "=accessor");
+        } else {
+          parts.push(encodeString(key) + "=" + safeCanonicalSerialize(desc.value, seen, depth + 1));
+        }
+      }
+      return "a:" + String(value.length) + ":[" + parts.join(",") + "]";
+    }
+
+    let protoTag = "other";
+    try {
+      const proto: unknown = Object.getPrototypeOf(value);
+      protoTag = proto === Object.prototype ? "obj" : proto === null ? "null" : "nonplain";
+    } catch {
+      protoTag = "proto-err";
+    }
+
+    let keys: string[];
+    try {
+      keys = Object.getOwnPropertyNames(value).sort(cmpAscii);
+    } catch {
+      return "o:" + protoTag + ":keys-err";
+    }
+
+    const parts: string[] = [];
+    for (const key of keys) {
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = Object.getOwnPropertyDescriptor(value, key);
+      } catch {
+        parts.push(encodeString(key) + "=desc-err");
+        continue;
+      }
+      if (desc === undefined) continue;
+      if (!("value" in desc)) {
+        parts.push(encodeString(key) + "=accessor");
+      } else {
+        parts.push(encodeString(key) + "=" + safeCanonicalSerialize(desc.value, seen, depth + 1));
+      }
+    }
+
+    let symbolCount = 0;
+    try {
+      symbolCount = Object.getOwnPropertySymbols(value).length;
+    } catch {
+      symbolCount = -1;
+    }
+
+    return "o:" + protoTag + ":y" + String(symbolCount) + ":{" + parts.join(",") + "}";
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function findAccessorProperty(
+  value: unknown,
+  path: string,
+  seen: Set<object> = new Set<object>(),
+  depth = 0,
+): string | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  if (depth >= maxSafeInspectDepth || seen.has(value)) return undefined;
+  seen.add(value);
+  try {
+    let keys: string[];
+    try {
+      keys = Object.getOwnPropertyNames(value).sort(cmpAscii);
+    } catch {
+      return path;
+    }
+    for (const key of keys) {
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = Object.getOwnPropertyDescriptor(value, key);
+      } catch {
+        return path + "." + key;
+      }
+      if (desc === undefined) continue;
+      if (!("value" in desc)) {
+        return path + "." + key;
+      }
+      const nested = findAccessorProperty(desc.value, path + "." + key, seen, depth + 1);
+      if (nested !== undefined) return nested;
+    }
+    let syms: symbol[];
+    try {
+      syms = Object.getOwnPropertySymbols(value);
+    } catch {
+      return path;
+    }
+    for (const sym of syms) {
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = Object.getOwnPropertyDescriptor(value, sym);
+      } catch {
+        return path + ".[symbol]";
+      }
+      if (desc !== undefined && !("value" in desc)) {
+        return path + ".[symbol]";
+      }
+    }
+    return undefined;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+type SafeCloneResult =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly detail: string };
+
+function cloneSafePlainValue(
+  value: unknown,
+  path: string,
+  seen: Set<object>,
+  depth: number,
+): SafeCloneResult {
+  if (typeof value !== "object" || value === null) {
+    return { ok: true, value };
+  }
+  if (depth >= maxSafeInspectDepth) {
+    return { ok: false, detail: path + " exceeds maximum nesting depth" };
+  }
+  if (seen.has(value)) {
+    return { ok: false, detail: path + " contains circular reference" };
+  }
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      let keys: string[];
+      try {
+        keys = Object.getOwnPropertyNames(value).sort(cmpAscii);
+      } catch {
+        return { ok: false, detail: path + " cannot be inspected" };
+      }
+      for (const key of keys) {
+        let desc: PropertyDescriptor | undefined;
+        try {
+          desc = Object.getOwnPropertyDescriptor(value, key);
+        } catch {
+          return {
+            ok: false,
+            detail: path + "." + sanitizeDiagnostic(key) + " cannot be inspected",
+          };
+        }
+        if (desc !== undefined && !("value" in desc)) {
+          return {
+            ok: false,
+            detail: path + "." + sanitizeDiagnostic(key) + " must not be an accessor property",
+          };
+        }
+      }
+      if (value.length > 256) {
+        return { ok: false, detail: path + " must be a JSON object" };
+      }
+      const copy: unknown[] = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const desc = Object.getOwnPropertyDescriptor(value, String(i));
+        if (desc === undefined) {
+          copy.push(undefined);
+          continue;
+        }
+        const child = cloneSafePlainValue(
+          desc.value,
+          path + "[" + String(i) + "]",
+          seen,
+          depth + 1,
+        );
+        if (!child.ok) return child;
+        copy.push(child.value);
+      }
+      return { ok: true, value: copy };
+    }
+
+    let proto: unknown;
+    try {
+      proto = Object.getPrototypeOf(value);
+    } catch {
+      return { ok: false, detail: path + " must be a plain object" };
+    }
+    if (proto !== Object.prototype && proto !== null) {
+      return { ok: false, detail: path + " must be a plain object" };
+    }
+
+    let syms: symbol[];
+    try {
+      syms = Object.getOwnPropertySymbols(value);
+    } catch {
+      return { ok: false, detail: path + " cannot be inspected" };
+    }
+    for (const sym of syms) {
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = Object.getOwnPropertyDescriptor(value, sym);
+      } catch {
+        return { ok: false, detail: path + " cannot be inspected" };
+      }
+      if (desc !== undefined && !("value" in desc)) {
+        return { ok: false, detail: path + " must not contain accessor properties" };
+      }
+    }
+
+    let keys: string[];
+    try {
+      keys = Object.getOwnPropertyNames(value).sort(cmpAscii);
+    } catch {
+      return { ok: false, detail: path + " cannot be inspected" };
+    }
+
+    const copy = Object.create(null) as Record<string, unknown>;
+    for (const key of keys) {
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = Object.getOwnPropertyDescriptor(value, key);
+      } catch {
+        return {
+          ok: false,
+          detail: path + "." + sanitizeDiagnostic(key) + " cannot be inspected",
+        };
+      }
+      if (desc === undefined) continue;
+      if (!("value" in desc)) {
+        return {
+          ok: false,
+          detail: path + "." + sanitizeDiagnostic(key) + " must not be an accessor property",
+        };
+      }
+      const child = cloneSafePlainValue(desc.value, path + "." + key, seen, depth + 1);
+      if (!child.ok) return child;
+      Object.defineProperty(copy, key, {
+        value: child.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return { ok: true, value: copy };
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function snapshotRecordForValidation(
+  rawRec: unknown,
+):
+  | { readonly ok: true; readonly copy: Record<string, unknown> }
+  | { readonly ok: false; readonly detail: string } {
+  if (typeof rawRec !== "object" || rawRec === null || Array.isArray(rawRec)) {
+    return { ok: false, detail: "record must be a JSON object" };
+  }
+  const cloned = cloneSafePlainValue(rawRec, "record", new Set<object>(), 0);
+  if (!cloned.ok) return cloned;
+  return { ok: true, copy: cloned.value as Record<string, unknown> };
 }
 
 function buildUnknownContentHash(
@@ -196,62 +500,68 @@ function buildUnknownContentHash(
     readonly record?: ResourceOwnerRecord;
     readonly container?: ContainerEntry;
     readonly evidenceRef?: EvidenceRefEntry;
+    readonly rawFingerprint?: string;
   },
 ): string {
   const reg = init?.registration;
   const rec = init?.record;
   const ctr = init?.container;
   const ev = init?.evidenceRef;
-  const payload = safeJsonFragment({
-    detail,
-    checkoutId: init?.checkoutId ?? null,
-    canonicalTarget: init?.canonicalTarget ?? null,
-    repoCommon: init?.repoCommon ?? null,
-    adminDir: init?.adminDir ?? null,
-    registration:
-      reg === undefined
-        ? null
-        : {
-            path: reg.path,
-            adminDir: reg.adminDir ?? null,
-            repoCommon: reg.repoCommon ?? null,
-            prunable: reg.prunable,
-            prunableReason: reg.prunableReason ?? null,
-            missingAtMs: reg.missingAtMs ?? null,
-          },
-    record:
-      rec === undefined
-        ? null
-        : {
-            projectId: rec.projectId,
-            checkoutId: rec.checkoutId,
-            repoCommon: rec.repoCommon,
-            canonicalTarget: rec.canonicalTarget,
-            adminDir: rec.adminDir,
-            slot: rec.slot,
-            status: rec.status,
-          },
-    container:
-      ctr === undefined
-        ? null
-        : {
-            id: ctr.id,
-            name: ctr.name ?? null,
-            projectId: ctr.projectId ?? null,
-            canonicalTarget: ctr.canonicalTarget ?? null,
-            checkoutId: ctr.checkoutId ?? null,
-            running: ctr.running,
-          },
-    evidenceRef:
-      ev === undefined
-        ? null
-        : {
-            checkoutId: ev.checkoutId ?? null,
-            canonicalTarget: ev.canonicalTarget ?? null,
-            path: ev.path,
-            digestVerified: ev.digestVerified ?? null,
-          },
-  });
+  const payload = [
+    encodeString("detail") + "=" + encodeString(detail),
+    encodeString("checkoutId") + "=" + encodeSafePrimitive(init?.checkoutId ?? null),
+    encodeString("canonicalTarget") + "=" + encodeSafePrimitive(init?.canonicalTarget ?? null),
+    encodeString("repoCommon") + "=" + encodeSafePrimitive(init?.repoCommon ?? null),
+    encodeString("adminDir") + "=" + encodeSafePrimitive(init?.adminDir ?? null),
+    encodeString("rawFingerprint") + "=" + encodeSafePrimitive(init?.rawFingerprint ?? null),
+    encodeString("registration") +
+      "=" +
+      (reg === undefined
+        ? "n"
+        : [
+            encodeSafePrimitive(reg.path),
+            encodeSafePrimitive(reg.adminDir ?? null),
+            encodeSafePrimitive(reg.repoCommon ?? null),
+            encodeSafePrimitive(reg.prunable),
+            encodeSafePrimitive(reg.prunableReason ?? null),
+            encodeSafePrimitive(reg.missingAtMs ?? null),
+          ].join(",")),
+    encodeString("record") +
+      "=" +
+      (rec === undefined
+        ? "n"
+        : [
+            encodeSafePrimitive(rec.projectId),
+            encodeSafePrimitive(rec.checkoutId),
+            encodeSafePrimitive(rec.repoCommon),
+            encodeSafePrimitive(rec.canonicalTarget),
+            encodeSafePrimitive(rec.adminDir),
+            encodeSafePrimitive(rec.slot),
+            encodeSafePrimitive(rec.status),
+          ].join(",")),
+    encodeString("container") +
+      "=" +
+      (ctr === undefined
+        ? "n"
+        : [
+            encodeSafePrimitive(ctr.id),
+            encodeSafePrimitive(ctr.name ?? null),
+            encodeSafePrimitive(ctr.projectId ?? null),
+            encodeSafePrimitive(ctr.canonicalTarget ?? null),
+            encodeSafePrimitive(ctr.checkoutId ?? null),
+            encodeSafePrimitive(ctr.running),
+          ].join(",")),
+    encodeString("evidenceRef") +
+      "=" +
+      (ev === undefined
+        ? "n"
+        : [
+            encodeSafePrimitive(ev.checkoutId ?? null),
+            encodeSafePrimitive(ev.canonicalTarget ?? null),
+            encodeSafePrimitive(ev.path),
+            encodeSafePrimitive(ev.digestVerified ?? null),
+          ].join(",")),
+  ].join(";");
   return stableDigest(payload);
 }
 
@@ -451,6 +761,7 @@ export function reconcileProjectResources(
       readonly record?: ResourceOwnerRecord;
       readonly container?: ContainerEntry;
       readonly evidenceRef?: EvidenceRefEntry;
+      readonly rawFingerprint?: string;
     },
   ): JoinedGroup => {
     const cleanDetail = sanitizeDiagnostic(detail);
@@ -479,63 +790,109 @@ export function reconcileProjectResources(
 
   // Surface caller-provided invalid registry entries without silently dropping any.
   for (const invalid of options.invalidRecords ?? []) {
+    const rawFilename = safeOwnDataProperty(invalid, "filename");
+    const rawDetail = safeOwnDataProperty(invalid, "detail");
+    const filenameStr = typeof rawFilename === "string" ? rawFilename : "";
+    const detailStr = typeof rawDetail === "string" ? rawDetail : "Invalid registry entry metadata";
     const cleanEntry: InvalidRegistryEntry = Object.freeze({
-      filename: sanitizeDiagnostic(invalid.filename),
-      detail: sanitizeDiagnostic(invalid.detail),
+      filename: sanitizeDiagnostic(filenameStr),
+      detail: sanitizeDiagnostic(detailStr),
     });
     surfacedInvalidRecords.push(cleanEntry);
-    const filenameCheckoutId = extractCheckoutIdFromRecordFilename(invalid.filename);
+    const filenameCheckoutId = extractCheckoutIdFromRecordFilename(filenameStr);
     const unknownDetail =
       "Corrupt resource registry entry " + cleanEntry.filename + ": " + cleanEntry.detail;
-    createUnknownGroup(
-      unknownDetail,
-      filenameCheckoutId === undefined ? undefined : { checkoutId: filenameCheckoutId },
-    );
+    createUnknownGroup(unknownDetail, {
+      ...(filenameCheckoutId === undefined ? {} : { checkoutId: filenameCheckoutId }),
+      ...(typeof rawFilename === "string" && typeof rawDetail === "string"
+        ? {}
+        : { rawFingerprint: safeCanonicalSerialize(invalid) }),
+    });
     recordRejectedOwnershipRef(filenameCheckoutId, undefined, unknownDetail);
   }
 
   // Pass 1: Validate and normalize all inputs without mutating any group state.
   const validRegistrations: NormalizedRegistration[] = [];
-  for (const reg of options.registrations) {
-    if (!isValidAbsolutePath(reg.path)) {
-      createUnknownGroup("Git registration has invalid path", { registration: reg });
+  for (const rawReg of options.registrations) {
+    const rawPath = safeOwnDataProperty(rawReg, "path");
+    const rawRepoCommon = safeOwnDataProperty(rawReg, "repoCommon");
+    const rawAdminDir = safeOwnDataProperty(rawReg, "adminDir");
+    const rawPrunable = safeOwnDataProperty(rawReg, "prunable");
+    const rawPrunableReason = safeOwnDataProperty(rawReg, "prunableReason");
+    const rawMissingAtMs = safeOwnDataProperty(rawReg, "missingAtMs");
+    const safeReg: GitRegistrationEntry = Object.freeze({
+      path: typeof rawPath === "string" ? rawPath : "",
+      ...(typeof rawAdminDir === "string" ? { adminDir: rawAdminDir } : {}),
+      ...(typeof rawRepoCommon === "string" ? { repoCommon: rawRepoCommon } : {}),
+      prunable: rawPrunable === true,
+      ...(typeof rawPrunableReason === "string" ? { prunableReason: rawPrunableReason } : {}),
+      ...(typeof rawMissingAtMs === "number" ? { missingAtMs: rawMissingAtMs } : {}),
+    });
+    const validTarget = isValidAbsolutePath(rawPath) ? normalizeAbsolutePath(rawPath) : undefined;
+    const validRepoCommon = isValidAbsolutePath(rawRepoCommon)
+      ? normalizeAbsolutePath(rawRepoCommon)
+      : undefined;
+    const partialCheckoutId =
+      validTarget !== undefined && validRepoCommon !== undefined
+        ? computeCheckoutId(validTarget, validRepoCommon)
+        : undefined;
+
+    const regAccessor = findAccessorProperty(rawReg, "registration");
+    if (regAccessor !== undefined) {
+      const detail =
+        "Git registration contains accessor property " + sanitizeDiagnostic(regAccessor);
+      createUnknownGroup(detail, {
+        ...(partialCheckoutId === undefined ? {} : { checkoutId: partialCheckoutId }),
+        ...(validTarget === undefined ? {} : { canonicalTarget: validTarget }),
+        ...(validRepoCommon === undefined ? {} : { repoCommon: validRepoCommon }),
+        registration: safeReg,
+        rawFingerprint: safeCanonicalSerialize(rawReg),
+      });
+      recordRejectedOwnershipRef(partialCheckoutId, validTarget, detail);
       continue;
     }
-    const canonicalTarget = normalizeAbsolutePath(reg.path);
+    if (validTarget === undefined) {
+      createUnknownGroup("Git registration has invalid path", {
+        registration: safeReg,
+        rawFingerprint: safeCanonicalSerialize(rawReg),
+      });
+      continue;
+    }
+    const canonicalTarget = validTarget;
     let repoCommon: string | undefined;
-    if (reg.repoCommon !== undefined) {
-      if (!isValidAbsolutePath(reg.repoCommon)) {
+    if (rawRepoCommon !== undefined) {
+      if (validRepoCommon === undefined) {
         const detail = "Git registration has invalid repoCommon path";
         createUnknownGroup(detail, {
           canonicalTarget,
-          registration: reg,
+          registration: safeReg,
+          rawFingerprint: safeCanonicalSerialize(rawReg),
         });
         recordRejectedOwnershipRef(undefined, canonicalTarget, detail);
         continue;
       }
-      repoCommon = normalizeAbsolutePath(reg.repoCommon);
+      repoCommon = validRepoCommon;
     }
     let adminDir: string | undefined;
-    if (reg.adminDir !== undefined) {
-      if (!isValidAbsolutePath(reg.adminDir)) {
+    if (rawAdminDir !== undefined) {
+      if (!isValidAbsolutePath(rawAdminDir)) {
         const detail = "Git registration has invalid adminDir path";
-        const partialCheckoutId =
-          repoCommon === undefined ? undefined : computeCheckoutId(canonicalTarget, repoCommon);
         createUnknownGroup(detail, {
           ...(partialCheckoutId === undefined ? {} : { checkoutId: partialCheckoutId }),
           canonicalTarget,
           ...(repoCommon === undefined ? {} : { repoCommon }),
-          registration: reg,
+          registration: safeReg,
+          rawFingerprint: safeCanonicalSerialize(rawReg),
         });
         recordRejectedOwnershipRef(partialCheckoutId, canonicalTarget, detail);
         continue;
       }
-      adminDir = normalizeAbsolutePath(reg.adminDir);
+      adminDir = normalizeAbsolutePath(rawAdminDir);
     }
     const checkoutId =
       repoCommon === undefined ? undefined : computeCheckoutId(canonicalTarget, repoCommon);
     validRegistrations.push({
-      raw: reg,
+      raw: safeReg,
       canonicalTarget,
       ...(repoCommon === undefined ? {} : { repoCommon }),
       ...(adminDir === undefined ? {} : { adminDir }),
@@ -545,7 +902,10 @@ export function reconcileProjectResources(
 
   const validRecords: ResourceOwnerRecord[] = [];
   for (const rawRec of options.records) {
-    const validated = validateResourceOwnerRecord(rawRec);
+    const snapshot = snapshotRecordForValidation(rawRec);
+    const validated = snapshot.ok
+      ? validateResourceOwnerRecord(snapshot.copy)
+      : ({ ok: false, detail: snapshot.detail } as const);
     if (!validated.ok) {
       const cleanDetail = sanitizeDiagnostic(validated.detail);
       const rawCheckoutId = safeOwnDataProperty(rawRec, "checkoutId");
@@ -562,8 +922,9 @@ export function reconcileProjectResources(
         validCanonicalTarget !== undefined && validRepoCommon !== undefined
           ? computeCheckoutId(validCanonicalTarget, validRepoCommon)
           : undefined;
+      const rawFingerprint = safeCanonicalSerialize(rawRec);
       const entry: InvalidRegistryEntry = Object.freeze({
-        filename: "invalid-record-" + stableDigest(safeJsonFragment(rawRec) + "\0" + cleanDetail),
+        filename: "invalid-record-" + stableDigest(rawFingerprint + "\0" + cleanDetail),
         detail: cleanDetail,
       });
       surfacedInvalidRecords.push(entry);
@@ -572,6 +933,7 @@ export function reconcileProjectResources(
         ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
         ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
         ...(validRepoCommon === undefined ? {} : { repoCommon: validRepoCommon }),
+        rawFingerprint,
       });
       recordRejectedOwnershipRef(validCheckoutId, validCanonicalTarget, unknownDetail);
       if (derivedCheckoutId !== undefined && derivedCheckoutId !== validCheckoutId) {
@@ -628,9 +990,21 @@ export function reconcileProjectResources(
 
   const validContainers: NormalizedContainer[] = [];
   const foreignContainers: ContainerEntry[] = [];
-  for (const container of options.containers) {
-    const rawCheckoutId = container.checkoutId;
-    const rawTarget = container.canonicalTarget;
+  for (const rawContainer of options.containers) {
+    const rawId = safeOwnDataProperty(rawContainer, "id");
+    const rawName = safeOwnDataProperty(rawContainer, "name");
+    const rawProjectId = safeOwnDataProperty(rawContainer, "projectId");
+    const rawCheckoutId = safeOwnDataProperty(rawContainer, "checkoutId");
+    const rawTarget = safeOwnDataProperty(rawContainer, "canonicalTarget");
+    const rawRunning = safeOwnDataProperty(rawContainer, "running");
+    const container: ContainerEntry = Object.freeze({
+      id: typeof rawId === "string" ? rawId : "",
+      ...(typeof rawName === "string" ? { name: rawName } : {}),
+      ...(typeof rawProjectId === "string" ? { projectId: rawProjectId } : {}),
+      ...(typeof rawTarget === "string" ? { canonicalTarget: rawTarget } : {}),
+      ...(typeof rawCheckoutId === "string" ? { checkoutId: rawCheckoutId } : {}),
+      running: rawRunning === true,
+    });
     const validCheckoutId =
       rawCheckoutId !== undefined && isValidCheckoutId(rawCheckoutId) ? rawCheckoutId : undefined;
     const validCanonicalTarget =
@@ -638,12 +1012,37 @@ export function reconcileProjectResources(
         ? normalizeAbsolutePath(rawTarget)
         : undefined;
 
-    if (!isNonEmptySafe(container.id)) {
+    const ctrAccessor = findAccessorProperty(rawContainer, "container");
+    if (ctrAccessor !== undefined) {
+      const detail =
+        "Container entry contains accessor property " + sanitizeDiagnostic(ctrAccessor);
+      createUnknownGroup(detail, {
+        ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+        ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+        container,
+        rawFingerprint: safeCanonicalSerialize(rawContainer),
+      });
+      recordRejectedOwnershipRef(validCheckoutId, validCanonicalTarget, detail);
+      continue;
+    }
+    if (!isNonEmptySafe(rawId)) {
       const detail = "Container entry has invalid id";
       createUnknownGroup(detail, {
         ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
         ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
         container,
+        rawFingerprint: safeCanonicalSerialize(rawContainer),
+      });
+      recordRejectedOwnershipRef(validCheckoutId, validCanonicalTarget, detail);
+      continue;
+    }
+    if (rawProjectId !== undefined && typeof rawProjectId !== "string") {
+      const detail = "Container " + container.id + " has invalid projectId";
+      createUnknownGroup(detail, {
+        ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+        ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+        container,
+        rawFingerprint: safeCanonicalSerialize(rawContainer),
       });
       recordRejectedOwnershipRef(validCheckoutId, validCanonicalTarget, detail);
       continue;
@@ -657,6 +1056,7 @@ export function reconcileProjectResources(
       createUnknownGroup(detail, {
         ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
         container,
+        rawFingerprint: safeCanonicalSerialize(rawContainer),
       });
       recordRejectedOwnershipRef(undefined, validCanonicalTarget, detail);
       continue;
@@ -666,6 +1066,7 @@ export function reconcileProjectResources(
       createUnknownGroup(detail, {
         ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
         container,
+        rawFingerprint: safeCanonicalSerialize(rawContainer),
       });
       recordRejectedOwnershipRef(validCheckoutId, undefined, detail);
       continue;
@@ -685,9 +1086,17 @@ export function reconcileProjectResources(
   }
 
   const validEvidence: NormalizedEvidenceRef[] = [];
-  for (const ev of options.evidenceRefs) {
-    const rawCheckoutId = ev.checkoutId;
-    const rawTarget = ev.canonicalTarget;
+  for (const rawEv of options.evidenceRefs) {
+    const rawCheckoutId = safeOwnDataProperty(rawEv, "checkoutId");
+    const rawTarget = safeOwnDataProperty(rawEv, "canonicalTarget");
+    const rawPath = safeOwnDataProperty(rawEv, "path");
+    const rawDigestVerified = safeOwnDataProperty(rawEv, "digestVerified");
+    const ev: EvidenceRefEntry = Object.freeze({
+      ...(typeof rawCheckoutId === "string" ? { checkoutId: rawCheckoutId } : {}),
+      ...(typeof rawTarget === "string" ? { canonicalTarget: rawTarget } : {}),
+      path: typeof rawPath === "string" ? rawPath : "",
+      ...(typeof rawDigestVerified === "boolean" ? { digestVerified: rawDigestVerified } : {}),
+    });
     const validCheckoutId =
       rawCheckoutId !== undefined && isValidCheckoutId(rawCheckoutId) ? rawCheckoutId : undefined;
     const validCanonicalTarget =
@@ -695,12 +1104,26 @@ export function reconcileProjectResources(
         ? normalizeAbsolutePath(rawTarget)
         : undefined;
 
-    if (!isNonEmptySafe(ev.path)) {
+    const evAccessor = findAccessorProperty(rawEv, "evidenceRef");
+    if (evAccessor !== undefined) {
+      const detail =
+        "Evidence reference contains accessor property " + sanitizeDiagnostic(evAccessor);
+      createUnknownGroup(detail, {
+        ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
+        ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
+        evidenceRef: ev,
+        rawFingerprint: safeCanonicalSerialize(rawEv),
+      });
+      recordRejectedOwnershipRef(validCheckoutId, validCanonicalTarget, detail);
+      continue;
+    }
+    if (!isNonEmptySafe(rawPath)) {
       const detail = "Evidence reference has invalid path";
       createUnknownGroup(detail, {
         ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
         ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
         evidenceRef: ev,
+        rawFingerprint: safeCanonicalSerialize(rawEv),
       });
       recordRejectedOwnershipRef(validCheckoutId, validCanonicalTarget, detail);
       continue;
@@ -711,6 +1134,7 @@ export function reconcileProjectResources(
       createUnknownGroup(detail, {
         ...(validCanonicalTarget === undefined ? {} : { canonicalTarget: validCanonicalTarget }),
         evidenceRef: ev,
+        rawFingerprint: safeCanonicalSerialize(rawEv),
       });
       recordRejectedOwnershipRef(undefined, validCanonicalTarget, detail);
       continue;
@@ -721,6 +1145,7 @@ export function reconcileProjectResources(
       createUnknownGroup(detail, {
         ...(validCheckoutId === undefined ? {} : { checkoutId: validCheckoutId }),
         evidenceRef: ev,
+        rawFingerprint: safeCanonicalSerialize(rawEv),
       });
       recordRejectedOwnershipRef(validCheckoutId, undefined, detail);
       continue;
