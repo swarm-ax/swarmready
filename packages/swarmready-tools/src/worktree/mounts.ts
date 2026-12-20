@@ -263,6 +263,57 @@ export interface Match {
   uncertain?: string;
 }
 const maxStackedHops = 8;
+// Standard non-stacking kernel filesystems whose superblock key=/... options
+// (such as btrfs subvol=/... or cifs/smb3 unc=//... and prefixpath=/...) are
+// not VFS paths in the mounting namespace.
+const nonStackingKernelFs = new Set([
+  "autofs",
+  "bcachefs",
+  "binfmt_misc",
+  "bpf",
+  "btrfs",
+  "cgroup",
+  "cgroup2",
+  "cifs",
+  "configfs",
+  "debugfs",
+  "devpts",
+  "devtmpfs",
+  "efivarfs",
+  "erofs",
+  "exfat",
+  "ext2",
+  "ext3",
+  "ext4",
+  "f2fs",
+  "hugetlbfs",
+  "iso9660",
+  "jfs",
+  "mqueue",
+  "msdos",
+  "nfs",
+  "nfs4",
+  "nfsd",
+  "nsfs",
+  "ntfs",
+  "ntfs3",
+  "proc",
+  "pstore",
+  "ramfs",
+  "reiserfs",
+  "rpc_pipefs",
+  "securityfs",
+  "selinuxfs",
+  "smb3",
+  "squashfs",
+  "sysfs",
+  "tmpfs",
+  "tracefs",
+  "udf",
+  "vfat",
+  "xfs",
+  "zfs",
+]);
 interface Key {
   device: string;
   root: string;
@@ -286,13 +337,13 @@ export function mountMatcher(
   const byDevice = new Map<string, Mount[]>();
   for (const table of tables) for (const m of table) push(byDevice, m.device, m);
   const unknown: Mount[] = [];
-  const exports = probes.readTable
-    ? (exportPaths(probes.readTable)?.map((path) => canonical(path, 0)) ?? null)
-    : [];
   const layers = new Map<string, { mount: Mount; root: string }[]>();
   // Every table that lists a layer resolves it in the inspector's namespace too.
   // null: the namespace cannot name the path; undefined: no usable mount.
-  const located = new Map<string, { device: string; root: string } | null | undefined>();
+  const located = new Map<
+    string,
+    { path: string; device: string; root: string } | null | undefined
+  >();
   function at(raw: string, index: number) {
     const key = index + "\0" + raw;
     if (located.has(key)) return located.get(key);
@@ -303,10 +354,13 @@ export function mountMatcher(
         ? null
         : !base || !base.root.startsWith("/")
           ? undefined
-          : { device: base.device, root: append(base.root, suffix(path, base.point)) };
+          : { path, device: base.device, root: append(base.root, suffix(path, base.point)) };
     located.set(key, result);
     return result;
   }
+  const exports = probes.readTable
+    ? (exportPaths(probes.readTable)?.map((raw) => at(raw, 0) ?? null) ?? null)
+    : [];
   // Docker layers exist only in the host namespace. Keep a layer unless no namespace resolves it.
   function locate(raw: string, table: number) {
     if (!raw.startsWith("/")) return undefined;
@@ -324,7 +378,8 @@ export function mountMatcher(
       if (mount.opaque || (!mount.root.startsWith("/") && mount.type !== "nsfs"))
         unknown.push(mount);
       if (fuse(mount.type) && mount.source.startsWith("/") && probes.directory) {
-        const directory = probes.directory(mount.source, index);
+        const source = canonical(mount.source, index);
+        const directory = source === null ? null : probes.directory(source, index);
         if (directory !== true) {
           if (
             directory === null ||
@@ -336,7 +391,7 @@ export function mountMatcher(
         }
       }
       // A foreign filesystem may expose a path through an unfamiliar option.
-      if (index !== 0 && !mount.stacked) {
+      if (index !== 0 && !mount.stacked && !nonStackingKernelFs.has(mount.type)) {
         for (const option of mount.sbOptions.split(",")) {
           const eq = option.indexOf("=");
           if (eq < 0) continue;
@@ -393,20 +448,11 @@ export function mountMatcher(
       active: ancestors.has(target),
       exposed: home.stacked || home.type === "nsfs",
     };
-    if (
-      !nfs(home) &&
-      home.type !== "cifs" &&
-      home.type !== "smb3" &&
-      (!exports ||
-        exports.some((path) => path === null || under(path, target) || under(target, path)))
-    ) {
-      match.exposed = true;
-      match.uncertain = target;
-    }
+    const targetPath = canonical(target, 0) ?? target;
     // Removal descends into a nested mount and deletes its files.
     const nested = nestedMount(
       own,
-      canonical(target, 0) ?? target,
+      targetPath,
       admin === undefined ? undefined : (canonical(admin, 0) ?? admin),
     );
     if (nested !== undefined) {
@@ -459,6 +505,26 @@ export function mountMatcher(
         seen.add(identity);
         queue.push({ device: mount.device, root: sbPath, home: false, depth });
       }
+    }
+    if (
+      !nfs(home) &&
+      home.type !== "cifs" &&
+      home.type !== "smb3" &&
+      (!exports ||
+        exports.some(
+          (entry) =>
+            entry === null ||
+            under(entry.path, targetPath) ||
+            under(targetPath, entry.path) ||
+            queue.some(
+              (key) =>
+                entry.device === key.device &&
+                (under(entry.root, key.root) || under(key.root, entry.root)),
+            ),
+        ))
+    ) {
+      match.exposed = true;
+      match.uncertain ??= target;
     }
     for (const m of unknown) opaque(m);
     return match;

@@ -93,10 +93,12 @@ export function exportPaths(readTable: (kind: ExportTable) => string): string[] 
         if (eq <= 0 || !section) return null;
         const key = line.slice(0, eq).replace(/[ \t]/gu, "").toLowerCase();
         if (["include", "copy", "configfile", "registryshares"].includes(key)) return null;
+        const value = line.slice(eq + 1).replace(/^[ \t]+/u, "");
+        if (key === "configbackend" && value.toLowerCase() !== "file") return null;
+        if (key === "usersharemaxshares" && !/^0+$/u.test(value)) return null;
         if (key === "path" || key === "directory") {
-          const path = line.slice(eq + 1).replace(/^[ \t]+/u, "");
-          if (!path.startsWith("/") || path.includes("%")) return null;
-          paths.push(path);
+          if (!value.startsWith("/") || value.includes("%")) return null;
+          paths.push(value);
           hasPath = true;
         }
       }

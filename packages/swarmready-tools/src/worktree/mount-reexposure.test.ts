@@ -197,14 +197,29 @@ void test(label + "foreign path option with ambiguous coverage", () => {
 
 for (const [kind, text] of [
   ["smb", "[global]\ninclude = /other"],
+  ["smb", "[global]\nconfig backend = registry"],
+  ["smb", "[global]\nconfig backend ="],
+  ["smb", "[global]\nusershare max shares = 100"],
+  ["smb", "[global]\nusershare max shares = -1"],
   ["smb", "[share]\nread only = yes"],
   ["nfs", "/work/wt\\040dir *(rw)"],
   ["nfs", "/work/wt\\000dir *(rw)"],
   ["nfs", "/other " + "a".repeat(1024 * 1024)],
 ] as const)
-  void test(label + kind + " export syntax " + text.slice(0, 18).replaceAll("\n", " "), () => {
+  void test(label + kind + " export syntax " + text.slice(0, 36).replaceAll("\n", " "), () => {
     const match = mountMatcher([parseMounts(root)], new Set(), lexical, {
       readTable: (table) => (table === kind ? text : ""),
     })("/work/wt dir");
     assert.equal(match.exposed, true);
   });
+
+void test(label + "smb file config backend and disabled usershares stay clear", () => {
+  const match = mountMatcher([parseMounts(root)], new Set(), lexical, {
+    readTable: (table) =>
+      table === "smb"
+        ? "[global]\nconfig backend = file\nusershare max shares = 0\nusershare allow guests = yes\n[other]\npath = /other\n"
+        : "",
+  })("/work/wt");
+  assert.equal(match.exposed, false);
+  assert.equal(match.uncertain, undefined);
+});

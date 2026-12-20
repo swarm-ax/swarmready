@@ -1487,10 +1487,19 @@ for (const type of ["overlay overlay rw,lowerdir=/gone", "fuse.bindfs /gone rw"]
         let reads = 0;
         const view = linuxPaths({
           ...fs,
-          symlink(path) {
-            if (path === "/gone" && (++reads === 1 || !returns)) return fail("ENOENT");
-            return undefined;
-          },
+          ...(type.startsWith("fuse.")
+            ? {
+                directory(path) {
+                  if (path === "/gone" && (++reads === 1 || !returns)) return fail("ENOENT");
+                  return true;
+                },
+              }
+            : {
+                symlink(path) {
+                  if (path === "/gone" && (++reads === 1 || !returns)) return fail("ENOENT");
+                  return undefined;
+                },
+              }),
         });
         assert.equal(view.match?.("/ck/wt").exposed, true);
         assert.equal(reads, 2);
@@ -1498,20 +1507,20 @@ for (const type of ["overlay overlay rw,lowerdir=/gone", "fuse.bindfs /gone rw"]
     );
 
 for (const [name, expected] of [
-  ["mapped file", true],
-  ["chroot", true],
-  ["live thread", true],
-  ["inherited fd", true],
-  ["unstable table", true],
-  ["unreadable maps", true],
-  ["sibling", false],
-  ["vanished task", false],
+  ["mapped file", "active"],
+  ["chroot", "active"],
+  ["live thread", "active"],
+  ["inherited fd", "active"],
+  ["unstable table", "partial"],
+  ["unreadable maps", "uncertain"],
+  ["sibling", "clear"],
+  ["vanished task", "clear"],
 ] as const)
   void test("WL-mount-reexposure-fixtures " + name, () => {
     const target = "/ck/wt";
     const { fs } = fixture({
       target,
-      foreign: ext4("21", "10", "8:1", target, "/app"),
+      ...(name === "chroot" ? {} : { foreign: ext4("21", "10", "8:1", target, "/app") }),
       cwd: name === "sibling" ? target + "2" : "/",
     });
     let changes = 0;
@@ -1550,8 +1559,128 @@ for (const [name, expected] of [
     });
     const m = view.match?.(target);
     assert.ok(m);
-    assert.equal(view.partial === true || m.active || m.uncertain !== undefined, expected);
+    if (expected === "active") {
+      assert.equal(view.partial, false);
+      assert.equal(m.active, true);
+    } else if (expected === "partial") {
+      assert.equal(view.partial, true);
+    } else if (expected === "uncertain") {
+      assert.equal(view.partial, false);
+      assert.equal(m.active, false);
+      assert.notEqual(m.uncertain, undefined);
+    } else {
+      assert.equal(view.partial, false);
+      assert.equal(m.active, false);
+      assert.equal(m.uncertain, undefined);
+    }
   });
+
+void test("WL-mount-reexposure-fixtures foreign btrfs and cifs/smb3 non-VFS sbOptions stay clear", () => {
+  for (const [desc, foreignTable, missing] of [
+    [
+      "btrfs missing subvol",
+      "900 899 0:44 /@machines/c / rw - btrfs /dev/nvme1n1p2 rw,subvol=/@machines/c\n",
+      ["ns:/@machines/c"],
+    ],
+    [
+      "btrfs subvol colliding lexically with checkout",
+      "900 899 0:44 /work/wt / rw - btrfs /dev/nvme1n1p2 rw,subvol=/work/wt\n",
+      [],
+    ],
+    [
+      "cifs unc and prefixpath",
+      rootMount +
+        "901 10 0:45 / /mnt/c rw - cifs //server/share rw,unc=//server/share,prefixpath=/sub\n",
+      ["ns://server/share", "ns:/sub"],
+    ],
+    [
+      "smb3 unc and prefixpath",
+      rootMount +
+        "902 10 0:46 / /mnt/s rw - smb3 //server/share rw,unc=//server/share,prefixpath=/sub\n",
+      ["ns://server/share", "ns:/sub"],
+    ],
+  ] as const) {
+    const { fs } = fixture({
+      target: "/work/wt",
+      own: ext4("20", "10", "8:2", "/", "/work"),
+      foreign: "",
+      links: {},
+      missing: [...missing],
+    });
+    const m = linuxPaths({
+      ...fs,
+      read(path) {
+        if (path.startsWith(base) && path.endsWith("/mountinfo")) return foreignTable;
+        return fs.read(path);
+      },
+    }).match?.("/work/wt");
+    assert.ok(m, desc);
+    assert.equal(m.exposed, false, desc);
+    assert.equal(m.uncertain, undefined, desc);
+  }
+});
+
+void test("WL-mount-reexposure-fixtures local export overlapping via bind mount keeps", () => {
+  for (const [desc, bindRoot, kind, tableText, expectedExposed, missing] of [
+    ["nfs bind export", "/work", "nfs", "/srv/share *(rw)\n", true, []],
+    ["smb bind export", "/work", "smb", "[share]\npath = /srv/share\n", true, []],
+    ["unrelated bind export", "/other", "nfs", "/srv/share *(rw)\n", false, []],
+    ["unresolvable export path", "/other", "nfs", "/gone *(rw)\n", true, ["own:/gone"]],
+  ] as const) {
+    const { fs } = fixture({
+      target: "/work/wt",
+      own: "20 10 8:1 " + bindRoot + " /srv/share rw - ext4 /dev/sda1 rw\n",
+      ...(missing.length ? { links: {}, missing: [...missing] } : {}),
+    });
+    const m = linuxPaths({
+      ...fs,
+      readTable: (k) => (k === kind ? tableText : ""),
+    }).match?.("/work/wt");
+    assert.ok(m, desc);
+    assert.equal(m.exposed, expectedExposed, desc);
+    assert.equal(m.uncertain !== undefined, expectedExposed, desc);
+  }
+});
+
+void test("WL-mount-reexposure-fixtures foreign FUSE probes.directory resolves symlinks in foreign namespace", () => {
+  const { fs } = fixture({
+    target: "/ck/wt",
+    foreign: "90 10 0:95 / /view rw - fuse.bindfs /lnk rw,user_id=1000,group_id=1000\n",
+    links: { "ns:/lnk": "/ck" },
+  });
+  const probed: string[] = [];
+  const m = linuxPaths({
+    ...fs,
+    directory(path) {
+      probed.push(path);
+      // Simulates an absolute symlink resolved against inspector's root being non-dir
+      // while the resolved foreign target is a directory.
+      if (path === reader + "/lnk") return false;
+      return path === reader + "/ck";
+    },
+  }).match?.("/ck/wt");
+  assert.ok(m);
+  assert.equal(m.exposed, true);
+  assert.deepEqual(probed, [reader + "/ck"]);
+
+  // EACCES on symlink + directory probe still fails closed (Y50).
+  const { fs: deniedFs } = fixture({
+    target: "/ck/wt",
+    foreign:
+      "91 10 0:96 / /pub rw - fuse.sshfs /var/lib/private/x rw,user_id=0,group_id=0,allow_other\n",
+    links: {},
+    denied: ["ns:/var/lib/private"],
+  });
+  const deniedMatch = linuxPaths({
+    ...deniedFs,
+    directory(path) {
+      if (path === reader + "/var/lib/private/x") return fail("EACCES");
+      return true;
+    },
+  }).match?.("/ck/wt");
+  assert.ok(deniedMatch);
+  assert.equal(deniedMatch.exposed, true);
+});
 
 void test("WL-mount-reexposure-fixtures scan snapshots both local tables and resolves exports once", () => {
   const { fs } = fixture({ target: "/ck/wt", links: { "own:/alias": "/ck" } });
