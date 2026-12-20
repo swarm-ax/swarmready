@@ -13,6 +13,9 @@ const workflow = parse(readFileSync(".github/workflows/validate.yml", "utf8")) a
 
 const full = {
   GITHUB_EVENT_NAME: "pull_request",
+  EDITED: "false",
+  METADATA: "skipped",
+  PRIOR: "",
   PLAN: "success",
   REUSE: "false",
   TOOLS: "true",
@@ -61,12 +64,31 @@ void test("validate accepts only successful or explicitly inapplicable lanes", (
   }
 });
 
-void test("pull request edits only publish the metadata check", () => {
-  const metadata = parse(readFileSync(".github/workflows/pr-metadata.yml", "utf8")) as {
-    on: { pull_request: { types: string[] } };
-    jobs: Record<string, unknown>;
+void test("pull request edits require valid metadata and prior validation", () => {
+  assert.equal(workflow.on.pull_request.types.includes("edited"), true);
+  const script = workflow.jobs.validate.steps[0]?.run;
+  assert.ok(typeof script === "string" && script.length > 0);
+  const edited = {
+    ...full,
+    ...reused,
+    GITHUB_EVENT_NAME: "pull_request",
+    EDITED: "true",
+    METADATA: "success",
+    PRIOR: "true",
+    PLAN: "skipped",
+    REUSE: "",
   };
-  assert.equal(workflow.on.pull_request.types.includes("edited"), false);
-  assert.deepEqual(metadata.on, { pull_request: { types: ["edited"] } });
-  assert.deepEqual(Object.keys(metadata.jobs), ["pr-metadata"]);
+  const cases = [
+    [{}, 0],
+    [{ METADATA: "failure" }, 1],
+    [{ PRIOR: "" }, 1],
+    [{ TEST: "success" }, 1],
+  ] as const;
+  for (const [overrides, expected] of cases) {
+    const env = Object.entries({ ...edited, ...overrides }).map(
+      ([key, value]) => key + "=" + value,
+    );
+    const result = runCommand("env", [...env, "bash", "-ec", script], process.cwd());
+    assert.equal(result.status, expected, JSON.stringify(overrides));
+  }
 });

@@ -3,11 +3,11 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, edited]
   merge_group:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && format('main-{0}', github.run_id) || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('merge-group-{0}', github.ref) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && format('main-{0}', github.run_id) || github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.event.action == 'edited' && 'metadata' || 'full') || format('merge-group-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   plan:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-latest
     outputs:
       reuse: ${{ steps.prior-validation.outputs.verified || 'false' }}
@@ -192,14 +193,75 @@ jobs:
       - uses: ./.github/actions/validation-setup
       - run: pnpm test:pack
 
+  edited-metadata:
+    if: github.event_name == 'pull_request' && github.event.action == 'edited'
+    runs-on: ubuntu-latest
+    outputs:
+      prior: ${{ steps.prior.outputs.verified }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Prepare private terms
+        uses: ./.github/actions/private-terms
+        with:
+          command: prepare
+          private-terms: ${{ secrets.SWARMREADY_PRIVATE_TERMS }}
+          required: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          missing-message: Private-term scan requires the SWARMREADY_PRIVATE_TERMS secret for same-repository pull requests.
+      - uses: ./.github/actions/pr-metadata
+        with:
+          title: ${{ github.event.pull_request.title }}
+          body: ${{ github.event.pull_request.body }}
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          commit-types: ${{ vars.SWARMREADY_COMMIT_TYPES }}
+      - name: Remove private terms file
+        if: always()
+        uses: ./.github/actions/private-terms
+        with:
+          command: cleanup
+      - name: Require a prior successful validation for the same pull request revision
+        id: prior
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if run_id=$(timeout 8s gh api --method GET \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/validate.yml/runs" \
+            -f event=pull_request -f status=success -f head_sha="$PR_HEAD" -f per_page=100 |
+            jq -r --arg head "$PR_HEAD" --arg base "$PR_BASE" --argjson number "$PR_NUMBER" '
+              [.workflow_runs[] | select(
+                .event == "pull_request" and .status == "completed" and .conclusion == "success"
+                and .head_sha == $head
+                and any(.pull_requests[]?; .number == $number and .head.sha == $head and .base.sha == $base)
+              )] | .[0].id // empty') && [[ "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "Reusing successful pull request validation from run $run_id."
+            echo 'verified=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::No successful validation found for this pull request head and base. Inspect the previous validate run. Close and reopen the pull request to run the full validation suite."
+            exit 1
+          fi
+
   validate:
     name: validate
     if: always()
-    needs: [plan, fast-gates, test, native-smoke, pack-test]
+    needs: [plan, fast-gates, test, native-smoke, pack-test, edited-metadata]
     runs-on: ubuntu-latest
     steps:
       - name: Require every applicable validation lane
         env:
+          EDITED: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' }}
+          METADATA: ${{ needs.edited-metadata.result }}
+          PRIOR: ${{ needs.edited-metadata.outputs.prior }}
           PLAN: ${{ needs.plan.result }}
           REUSE: ${{ needs.plan.outputs.reuse }}
           TOOLS: ${{ needs.plan.outputs.tools }}
@@ -210,7 +272,11 @@ jobs:
           NATIVE: ${{ needs.native-smoke.result }}
           PACK: ${{ needs.pack-test.result }}
         run: |
-          if [[ $PLAN == success ]]; then
+          if [[ $EDITED == true && $METADATA == success && $PRIOR == true &&
+                $PLAN == skipped && $FAST == skipped && $TEST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
+            exit 0
+          fi
+          if [[ $EDITED == false && $METADATA == skipped && $PLAN == success ]]; then
             if [[ $REUSE == true && $GITHUB_EVENT_NAME == push &&
                   $FAST == skipped && $TEST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
               exit 0
@@ -222,5 +288,5 @@ jobs:
               exit 0
             fi
           fi
-          echo "::error::Validation reported plan=$PLAN, reuse=$REUSE, fast-gates=$FAST, test=$TEST ($SHARDS), tools=$TOOLS, native-smoke=$NATIVE, docs-only=$DOCS_ONLY, pack-test=$PACK. Inspect the failing jobs, then run gh run rerun $GITHUB_RUN_ID --failed."
+          echo "::error::Validation reported metadata=$METADATA, prior=$PRIOR, plan=$PLAN, reuse=$REUSE, fast-gates=$FAST, test=$TEST ($SHARDS), tools=$TOOLS, native-smoke=$NATIVE, docs-only=$DOCS_ONLY, pack-test=$PACK. Inspect the failing jobs, then run gh run rerun $GITHUB_RUN_ID --failed."
           exit 1

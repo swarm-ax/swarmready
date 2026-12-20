@@ -212,6 +212,7 @@ await test("tools path detection compares the event base to HEAD, including rena
     ".github/workflows/tools-main.yml",
     "tools/tools-changed.sh",
     "tools/tools-matrix.ts",
+    '"$@"',
   ]);
   assert.match(step.run, /bash -e tools\/tools-changed\.sh\s*$/u);
   assert.equal(
@@ -226,11 +227,11 @@ await test("tools path detection compares the event base to HEAD, including rena
   assert.equal(mainBuild.needs, "changes");
   assert.equal(mainBuild.if, "needs.changes.outputs.tools == 'true'");
   const output = join(dir, "output");
-  function detect(base: string, expected: string) {
+  function detect(base: string, expected: string, ...extraPaths: string[]) {
     writeFileSync(output, "");
     const result = runCommand(
       "env",
-      [`BASE_SHA=${base}`, `GITHUB_OUTPUT=${output}`, "bash", "-e", script],
+      [`BASE_SHA=${base}`, `GITHUB_OUTPUT=${output}`, "bash", "-e", script, ...extraPaths],
       dir,
     );
     assert.equal(result.status, expected === "" ? 128 : 0, result.stdout + result.stderr);
@@ -252,6 +253,7 @@ await test("tools path detection compares the event base to HEAD, including rena
   commit("more docs");
   detect(base, "tools=true\n");
   detect(moved, "tools=false\n");
+  detect(moved, "tools=true\n", "README.md");
   detect("missing-base", "");
 });
 
