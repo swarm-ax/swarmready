@@ -6,6 +6,7 @@ import {
   type EligibilityOptions,
   type EligibilityResult,
 } from "./eligibility.ts";
+import { withNeededUntil } from "./export-proof.ts";
 import { inspectionTimeout, outsideLstatBatch } from "./git.ts";
 import { utf8PathBytes, type CheckoutPins } from "./journal.ts";
 import { captureCheckoutPins, pinsEqual, type LstatBatchFn } from "./recovery.ts";
@@ -44,16 +45,7 @@ export async function revalidateCandidates(
   const witness = options.stallWitness ?? createLinuxStallWitness();
 
   const proof =
-    options.proof === undefined
-      ? undefined
-      : {
-          store: options.proof.store,
-          repo: options.proof.repo,
-          root: options.proof.root,
-          neededUntil: Math.max(options.proof.neededUntil, neededUntil),
-          now: options.proof.now,
-        };
-
+    options.proof === undefined ? undefined : withNeededUntil(options.proof, neededUntil);
   const evalOptions: EligibilityOptions = {
     ignored: options.ignored,
     proof,

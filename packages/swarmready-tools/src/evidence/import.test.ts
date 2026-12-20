@@ -488,3 +488,19 @@ void test("the CLI prints the plan and applies only with --apply", async (t) => 
   const missing = await runEvidenceCli(["import", "--repo", KEY, "--entries", file], { config });
   assert.equal(missing.exitCode, 2);
 });
+
+void test("full verification requires a live import pointer for this run", async (t) => {
+  const { repo, base, source } = fixture(t);
+  await apply(repo, source, [entry("a", new Date(Date.now() - DAY).toISOString())]);
+  const [id] = runs(base);
+  assert.ok(id !== undefined);
+  const path = join(base, "import", fingerprint("a") + ".json");
+  const original = indexed(base, "a");
+  assert.ok((await repo.verifyRun(id)).ok);
+  writeFileSync(path, JSON.stringify({ ...original, prunedAt: new Date().toISOString() }));
+  assert.equal((await repo.verifyRun(id)).ok, false);
+  rmSync(path);
+  assert.equal((await repo.verifyRun(id)).ok, false);
+  symlinkSync(join(base, "runs", id, "manifest.json"), path);
+  assert.equal((await repo.verifyRun(id)).ok, false);
+});

@@ -1,4 +1,4 @@
-import type { ProofPolicy } from "./export-proof.ts";
+import type { ProofPolicy, VerifiedSetRun } from "./export-proof.ts";
 import type { Forge } from "./forge.ts";
 import type { GitProgram } from "./git-program.ts";
 import type { GitInspection, RemoteLookup } from "./git.ts";
@@ -204,6 +204,9 @@ export interface Context {
   processScanObservedAt?: number | undefined;
   mountTable?: import("./mounts.ts").Table | undefined;
   containerInspection?: "skipped-by-config" | undefined;
+  evidenceSetProof?:
+    | { readonly setDigest: string; readonly runs: readonly VerifiedSetRun[] }
+    | undefined;
   evidenceFiles?: EvidenceFileSummary[] | undefined;
   ignoredEntries?: IgnoredEntrySummary[] | undefined;
   prunedDisposable?: PrunedDisposableSummary[] | undefined;

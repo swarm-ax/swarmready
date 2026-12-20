@@ -20,7 +20,7 @@ import {
   holdId,
   pathAdmissionKey,
 } from "./admission.ts";
-import { exported } from "./export-proof.ts";
+import { exported, exportedHashedSet, hashLeaf, statPin, withNeededUntil } from "./export-proof.ts";
 import { createOptions, type Context, type Pass, type Options } from "./gate.ts";
 import { gate as processes } from "./gates/checkout-process.ts";
 import { gate as branch, validPolicy } from "./gates/protected-branch.ts";
@@ -515,6 +515,9 @@ async function verifyTree(
   const now = ctx.options.now ?? Date.now;
   const cutoff = now() - (ctx.options.minIdleHours ?? 24) * 3600000;
 
+  const members: { path: string; bytes: number; sha256: string }[] = [];
+  const expected = new Set<string>();
+  let total = 0;
   async function walk(fd: number, prefix: string, dir: BigIntStats) {
     requireProof(
       Number(dir.mtimeNs) / 1e6 <= cutoff && dir.uid === euid && (dir.mode & 0o700n) === 0o700n,
@@ -568,34 +571,52 @@ async function verifyTree(
           if (item.classification === "evidence") {
             const policy = ctx.options.proof;
             requireProof(policy !== undefined && st.isFile());
-            // Digest only the fd-relative leaf. Preserve the canonical identity for
-            // evidence lookup and exclude both original roots from the store.
-            const storeRoot = await outside("real", policy.root);
-            requireProof(storeRoot !== target && !storeRoot.startsWith(target + "/"));
-            requireProof(
-              await exported(
-                {
-                  repo: policy.repo,
-                  now: policy.now,
-                  root: storeRoot,
-                  neededUntil: Math.max(policy.neededUntil, now() + defaultCommitBudgetMs),
-                  store: {
-                    findRefs: (filter) =>
-                      policy.store.findRefs({
-                        worktree: target,
-                        path: rel,
-                        ...(filter.sha256 === undefined ? {} : { sha256: filter.sha256 }),
-                      }),
-                    verifyRef: (ref) => policy.store.verifyRef(ref),
+            if (policy.mode === "set") {
+              total += item.size;
+              requireProof(
+                st.nlink === 1n &&
+                  total <= (policy.set?.maxBytes ?? 256 * 1024 * 1024) &&
+                  members.length < (policy.set?.maxEntries ?? 10000),
+              );
+              const sha256 = hashLeaf(path, item.size, statPin(st), () => clock() >= deadline);
+              requireProof(sha256 !== undefined);
+              members.push({ path: rel, bytes: item.size, sha256 });
+              if (item.proofRef?.startsWith("set:v1:") === true) {
+                const digest = /^set:v1:([a-f0-9]{64}):[a-zA-Z0-9._-]+$/u.exec(item.proofRef)?.[1];
+                requireProof(digest !== undefined);
+                expected.add(digest);
+              }
+            } else {
+              requireProof(item.proofRef?.startsWith("set:") !== true);
+              // Digest only the fd-relative leaf. Preserve the canonical identity for
+              // evidence lookup and exclude both original roots from the store.
+              const storeRoot = await outside("real", policy.root);
+              requireProof(storeRoot !== target && !storeRoot.startsWith(target + "/"));
+              requireProof(
+                await exported(
+                  {
+                    repo: policy.repo,
+                    now: policy.now,
+                    root: storeRoot,
+                    neededUntil: Math.max(policy.neededUntil, now() + defaultCommitBudgetMs),
+                    store: {
+                      findRefs: (filter) =>
+                        policy.store.findRefs({
+                          worktree: target,
+                          path: rel,
+                          ...(filter.sha256 === undefined ? {} : { sha256: filter.sha256 }),
+                        }),
+                      verifyRef: (ref) => policy.store.verifyRef(ref),
+                    },
                   },
-                },
-                fdPath(fd),
-                name,
-                item.size,
-                admin,
-                () => clock() >= deadline,
-              ),
-            );
+                  fdPath(fd),
+                  name,
+                  item.size,
+                  admin,
+                  () => clock() >= deadline,
+                ),
+              );
+            }
           }
         } else {
           const blob = tracked.get(rel);
@@ -627,6 +648,20 @@ async function verifyTree(
   }
   await walk(targetFd, "", root);
   requireProof(entries.has(".git") && tracked.size === 0 && ignored.size === 0 && dirs.size === 0);
+  if (members.length) {
+    const policy = ctx.options.proof;
+    requireProof(policy?.mode === "set");
+    const result = await exportedHashedSet(
+      withNeededUntil(policy, now() + defaultCommitBudgetMs),
+      target,
+      members,
+      admin,
+      () => clock() >= deadline,
+    );
+    requireProof(
+      result.ok && clock() < deadline && [...expected].every((d) => d === result.setDigest),
+    );
+  }
   return entries;
 }
 

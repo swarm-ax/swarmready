@@ -143,6 +143,7 @@ export interface RepoEvidenceStore {
   pin(options: PinOptions): Promise<PinRecord>;
   unpin(pinId: string, options?: { idempotencyKey?: string }): Promise<UnpinResult>;
   query(filter: RunFilter): Promise<PagedRunSummaries>;
+  verifyRun(runId: string, options?: VerifyRunOptions): Promise<RunVerificationResult>;
   verify(runId: string): Promise<VerifyResult>;
   extract(runId: string, destDir: string): Promise<void>;
   size(options?: SizeOptions): Promise<StoreSizeReport>;
@@ -522,3 +523,87 @@ export interface IsolatedEvidenceEnv {
   /** Restore prior `process.env` values (if applied) and remove the temp dir (if created by this helper). */
   cleanup(): void;
 }
+
+export interface VerifyRunOptions {
+  /** @internal Poll a synchronous deadline before checking the signal. */
+  readonly pollDeadline?: () => void;
+  /** Verify required store index, change-request, and import pointers (default: true). */
+  readonly checkLinks?: boolean;
+  /** Re-screen stored paths, sourcePaths, and file bytes with the store's active SensitivityPolicy (default: true). */
+  readonly checkSensitivity?: boolean;
+  /** Reject runs with manifest.sensitivityOverride.approved === true unless true (default: false). */
+  readonly allowSensitivityOverride?: boolean;
+  /** Reject any stray/unlisted files or non-regular entries inside runs/<runId>/files/ (default: true). */
+  readonly checkExtraFiles?: boolean;
+  /** Require at least one valid change-request link pointer on this run (default: false). */
+  readonly requireChangeRequestLink?: boolean;
+  /** Maximum total logical bytes to read/hash/screen (default: 256 * 1024 * 1024). */
+  readonly maxBytes?: number;
+  /** Maximum manifest entries / walked store entries to inspect (default: 10_000). */
+  readonly maxEntries?: number;
+  /** Optional cancellation signal checked between directories, files, and 64 KiB read chunks. */
+  readonly signal?: AbortSignal;
+}
+
+export type RunVerificationIssueReason =
+  | "repo-mismatch"
+  | "run-not-found"
+  | "invalid-manifest"
+  | "missing"
+  | "digest"
+  | "mode"
+  | "invalid"
+  | "extra-file"
+  | "link-missing"
+  | "link-invalid"
+  | "sensitivity"
+  | "sensitivity-override"
+  | "limit-exceeded"
+  | "aborted";
+
+export interface RunVerificationIssue {
+  readonly path: string;
+  readonly reason: RunVerificationIssueReason;
+}
+
+export interface VerifiedRunMember {
+  readonly path: string;
+  readonly sourcePath: string | null;
+  readonly bytes: number;
+  readonly sha256: string;
+  readonly kind: "file" | "link";
+  readonly target?: string | undefined;
+}
+
+export type RunVerificationResult =
+  | {
+      readonly ok: true;
+      readonly version: 1;
+      readonly repo: string;
+      readonly runId: string;
+      readonly producer: string;
+      readonly source: {
+        readonly worktree: string | null;
+        readonly branch: string | null;
+        readonly headSha: string | null;
+        readonly initialChangeRequest: string | null;
+      };
+      readonly summary: {
+        readonly fileCount: number;
+        readonly logicalBytes: number;
+      };
+      readonly setDigest: string;
+      readonly sourceSetDigest: string | null;
+      readonly members: readonly VerifiedRunMember[];
+      readonly retention: Retention;
+      readonly linksVerified: boolean;
+      readonly sensitivityVerified: boolean;
+      readonly sensitivityOverrideApproved: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly version: 1;
+      readonly repo: string;
+      readonly runId: string;
+      readonly issues: readonly RunVerificationIssue[];
+    };

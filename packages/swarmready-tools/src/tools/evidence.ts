@@ -329,6 +329,22 @@ async function execute(args: string[], options: EvidenceCliOptions): Promise<unk
       return new ToolResult(data, rows.join(" | ") || "No runs.");
     }
     case "verify": {
+      if (has("full")) {
+        const result = await repo.verifyRun(id);
+        return new ToolResult(
+          result,
+          result.ok
+            ? id + " verified " + result.summary.fileCount + " files, set " + result.setDigest
+            : "Full verification failed.",
+          result.ok
+            ? null
+            : new ToolError(
+                "EVIDENCE_INVALID_RUN",
+                "Full verification failed: " + result.issues.map((i) => i.reason).join(", ") + ".",
+                "Restore a trusted backup or regenerate the run.",
+              ),
+        );
+      }
       const data = await repo.verify(id);
       return new ToolResult(
         data,

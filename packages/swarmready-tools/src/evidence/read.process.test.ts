@@ -20,7 +20,7 @@ import { promisify } from "node:util";
 
 import { currentOwner, fingerprint } from "../shared/index.ts";
 import { isolateEvidenceConfig } from "../test/evidence-env.ts";
-import { createEvidenceStore, type EvidenceRef } from "./index.ts";
+import { createEvidenceStore, runEvidenceCli, type EvidenceRef } from "./index.ts";
 import { makeStore } from "./store.ts";
 
 isolateEvidenceConfig();
@@ -452,4 +452,193 @@ void test("implicit Git selectors require a checkout", async (t) => {
     ],
     { cwd: temp, env: { ...process.env, GIT_CEILING_DIRECTORIES: temp } },
   );
+});
+
+void test("full verification checks every file, companion and index", async (t) => {
+  const { write, repo, base } = fixture(t);
+  const { runId } = await write();
+  const result = await repo.verifyRun(runId);
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(result.sourceSetDigest, null);
+  for (const options of [
+    { maxBytes: 3 },
+    { maxEntries: 1 },
+    { signal: AbortSignal.abort() },
+    { requireChangeRequestLink: true },
+  ])
+    assert.equal((await repo.verifyRun(runId, options)).ok, false);
+  const files = join(base, "runs", runId, "files");
+  const path = join(files, "sub/file");
+  assert.ok(result.members[0]);
+  const blob = join(
+    base,
+    "blobs/sha256",
+    result.members[0].sha256.slice(0, 2),
+    result.members[0].sha256,
+  );
+  unlinkSync(path);
+  writeFileSync(path, "data", { mode: 0o400 });
+  assert.ok((await repo.verifyRun(runId)).ok);
+  assert.equal((await repo.verifyRun(runId, { maxBytes: 4 })).ok, false);
+  for (const file of [path, blob]) {
+    chmodSync(file, 0o600);
+    assert.equal((await repo.verifyRun(runId)).ok, false);
+    writeFileSync(file, "oops");
+    chmodSync(file, 0o400);
+    assert.equal((await repo.verifyRun(runId)).ok, false);
+    unlinkSync(file);
+    assert.equal((await repo.verifyRun(runId)).ok, false);
+    writeFileSync(file, "data", { mode: 0o400 });
+  }
+  const stray = join(files, "stray");
+  writeFileSync(stray, "");
+  assert.equal((await repo.verifyRun(runId)).ok, false);
+  unlinkSync(stray);
+  symlinkSync(path, stray);
+  assert.equal((await repo.verifyRun(runId)).ok, false);
+  unlinkSync(stray);
+  await repo.linkChangeRequest({ changeRequest: "pr-42", runIds: [runId] });
+  assert.ok((await repo.verifyRun(runId, { requireChangeRequestLink: true })).ok);
+});
+
+void test("full verification rejects missing, swapped and malformed index records", async (t) => {
+  const { temp, host, root } = fixture(t);
+  const worktree = join(temp, "checkout");
+  mkdirSync(worktree);
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: worktree, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test",
+    "-c",
+    "commit.gpgSign=false",
+    "commit",
+    "--allow-empty",
+    "-qm",
+    "initial",
+  );
+  writeFileSync(join(worktree, "report"), "ok");
+  const repo = host.openRepo({ worktree });
+  const { runId } = await repo.putFiles(
+    { base: worktree, producer: "proof", pr: 7, actor: { agentRunId: "worker" } },
+    ["report"],
+  );
+  const base = join(root, "v2", repo.repo, "links");
+  const files = readdirSync(base, { recursive: true, encoding: "utf8" }).filter(
+    (path) => path.endsWith(runId + ".json") || path.endsWith(".worktree.json"),
+  );
+  assert.equal(files.length, 8);
+  for (const rel of files) {
+    const path = join(base, rel);
+    const original = readFileSync(path);
+    const copy = join(temp, "copy");
+    writeFileSync(copy, original);
+    unlinkSync(path);
+    assert.equal((await repo.verifyRun(runId)).ok, false, rel);
+    symlinkSync(copy, path);
+    assert.equal((await repo.verifyRun(runId)).ok, false, rel);
+    unlinkSync(path);
+    writeFileSync(
+      path,
+      JSON.stringify({
+        ...(JSON.parse(original.toString()) as Record<string, unknown>),
+        path: "wrong",
+        fileCount: 999,
+      }),
+    );
+    assert.equal((await repo.verifyRun(runId)).ok, false, rel);
+    writeFileSync(path, original);
+    assert.ok((await repo.verifyRun(runId)).ok, rel);
+  }
+  const pin = await repo.pin({ runIds: [runId], ref: "test", reason: "audit", days: null });
+  writeFileSync(join(root, "v2", repo.repo, "pins", pin.pinId + ".json"), "{");
+  assert.equal((await repo.verifyRun(runId)).ok, false);
+});
+
+void test("full verification screens distinct stored paths sharing an inode and redacts refusals", async (t) => {
+  const { repo, root } = fixture(t);
+  const { runId, directory } = await repo.withDurableRun({ producer: "test" }, async ({ dir }) => {
+    for (const path of ["a", "b"]) writeFileSync(join(dir, path), "connect sample.invalid now");
+  });
+  assert.equal(statSync(join(directory, "files/a")).ino, statSync(join(directory, "files/b")).ino);
+  const seen: string[] = [];
+  const reader = createEvidenceStore({
+    root,
+    policy: {
+      inspectPath() {},
+      inspector(path) {
+        return {
+          update() {
+            seen.push(path);
+          },
+          finish() {},
+        };
+      },
+    },
+  }).openRepo(repo.repo);
+  assert.ok((await reader.verifyRun(runId)).ok);
+  assert.deepEqual(seen.sort(), ["a", "b"]);
+  for (const sensitivity of [
+    { blockedContentPatterns: ["connect"] },
+    { blockedHostnames: ["sample.invalid"] },
+    { blockedPathGlobs: ["b"] },
+  ]) {
+    const strict = createEvidenceStore({ root, sensitivity }).openRepo(repo.repo);
+    const result = await strict.verifyRun(runId);
+    assert.ok(!result.ok);
+    assert.equal(result.issues[0]?.reason, "sensitivity");
+    assert.doesNotMatch(JSON.stringify(result), /sample.invalid|connect/u);
+    assert.ok((await strict.verifyRun(runId, { checkSensitivity: false })).ok);
+  }
+  const controller = new AbortController();
+  const cancelling = createEvidenceStore({
+    root,
+    policy: {
+      inspectPath() {},
+      inspector() {
+        return {
+          update() {
+            controller.abort();
+          },
+          finish() {},
+        };
+      },
+    },
+  }).openRepo(repo.repo);
+  const stopped = await cancelling.verifyRun(runId, { signal: controller.signal });
+  assert.ok(!stopped.ok && stopped.issues[0]?.reason === "aborted");
+});
+
+void test("full verification validates manifest mode, link targets and override consent", async (t) => {
+  const { repo, write, config } = fixture(t);
+  const { runId, directory, manifest } = await write();
+  const path = join(directory, "manifest.json");
+  chmodSync(path, 0o600);
+  assert.equal((await repo.verifyRun(runId)).ok, false);
+  const patch = (data: unknown) => {
+    chmodSync(path, 0o600);
+    writeFileSync(path, JSON.stringify(data));
+    chmodSync(path, 0o400);
+  };
+  for (const target of ["", "a\nb", "https://token@localhost", "x".repeat(4097)]) {
+    patch({ ...manifest, files: [{ ...manifest.files[0], kind: "link", target }] });
+    assert.equal((await repo.verifyRun(runId)).ok, false);
+  }
+  for (const reason of ["", "\t", "https://token@localhost", "approved"]) {
+    patch({ ...manifest, sensitivityOverride: { approved: true, reason } });
+    assert.equal((await repo.verifyRun(runId)).ok, false);
+    assert.equal(
+      (await repo.verifyRun(runId, { allowSensitivityOverride: true })).ok,
+      reason === "approved",
+    );
+  }
+  const cli = () => runEvidenceCli(["verify", runId, "--full", "--repo", repo.repo], { config });
+  assert.notEqual((await cli()).exitCode, 0);
+  patch(manifest);
+  const result = await cli();
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(result.envelope.data, await repo.verifyRun(runId));
 });

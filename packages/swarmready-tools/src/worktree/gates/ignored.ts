@@ -2,7 +2,7 @@ import { lstatSync, opendirSync } from "node:fs";
 import { join } from "node:path";
 
 import { shellQuote } from "../../shared/output.ts";
-import { exported } from "../export-proof.ts";
+import { exported, exportedSet, statPin, type CheckoutEvidenceCandidate } from "../export-proof.ts";
 import type { Gate, Context, Failure } from "../gate.ts";
 import { inspectionTimeout } from "../git.ts";
 import {
@@ -89,6 +89,12 @@ export async function inspectIgnored(
   const ignoredEntries: NonNullable<Context["ignoredEntries"]> = [];
   const prunedDisposable: NonNullable<Context["prunedDisposable"]> = [];
 
+  const pending: CheckoutEvidenceCandidate[] = [];
+  let bytes = 0;
+  const refused = {
+    reason: "evidence-export-proof",
+    next: policy.exportCommand ?? "swarmready help worktree",
+  };
   async function visit(path: string, directory: boolean): Promise<Failure | undefined> {
     if (expired()) return failure;
     const full = join(root, path);
@@ -127,11 +133,26 @@ export async function inspectIgnored(
       }
       return undefined;
     }
+    const match = (pattern: string) => matches(pattern, path);
+    const evidence = policy.evidence?.some(match) === true;
+    if (evidence && options.proof?.mode === "set" && !stat.isFile()) return refused;
     if ((!stat.isFile() && !stat.isSymbolicLink()) || !Number.isSafeInteger(stat.size))
       return failure;
     const kind = stat.isSymbolicLink() ? "symlink" : "file";
-    const match = (pattern: string) => matches(pattern, path);
-    if (policy.evidence?.some(match) === true) {
+    if (evidence) {
+      if (options.proof?.mode === "set") {
+        const pin = lstatSync(full, { bigint: true });
+        bytes += stat.size;
+        if (
+          !pin.isFile() ||
+          pin.nlink !== 1n ||
+          pending.length >= (options.proof.set?.maxEntries ?? 10000) ||
+          bytes > (options.proof.set?.maxBytes ?? 256 * 1024 * 1024)
+        )
+          return refused;
+        pending.push({ relPath: path, size: stat.size, pin: statPin(pin) });
+        return undefined;
+      }
       const verified =
         stat.isFile() && (await exported(options.proof, root, path, stat.size, admin, expired));
       if (expired()) return failure;
@@ -188,6 +209,20 @@ export async function inspectIgnored(
     if (names.length && expired()) return failure;
   } catch {
     return failure;
+  }
+  if (pending.length) {
+    const result = await exportedSet(options.proof, root, pending, admin, expired);
+    if (result.timedOut === true || expired()) return failure;
+    if (!result.ok || !result.members || result.setDigest === undefined || !result.runs)
+      return refused;
+    for (const { path, bytes: size, sha256 } of result.members) {
+      const id = result.runByPath?.get(path);
+      if (id === undefined) return refused;
+      const proofRef = "set:v1:" + result.setDigest + ":" + id;
+      evidenceFiles.push({ relPath: path, size, sha256, proofRef });
+      ignoredEntries.push({ path, size, kind: "file", classification: "evidence", proofRef });
+    }
+    if (recordTo) recordTo.evidenceSetProof = { setDigest: result.setDigest, runs: result.runs };
   }
   if (recordTo !== undefined) {
     recordTo.evidenceFiles = evidenceFiles;
