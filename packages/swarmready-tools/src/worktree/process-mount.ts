@@ -20,10 +20,12 @@ export interface LinuxProcessMountOptions {
 }
 
 export interface ScanBatchOptions {
+  readonly containerMountAllowlist?: readonly import("./user-config.ts").ContainerMountRule[];
   readonly containersConfig?: "default" | "none";
 }
 
 export interface LinuxProcessMountProvider extends ProcessMountProvider {
+  readonly hasMountExceptions?: boolean;
   diffDetailed(
     before: Table,
     after: Table,
@@ -114,6 +116,7 @@ export function createLinuxProcessMountProvider(
       options.processSource,
       options.witness,
       effectiveContainers,
+      scanOptions?.containerMountAllowlist,
     );
     const view = await observer(
       candidates.map(

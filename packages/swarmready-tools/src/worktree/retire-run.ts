@@ -644,9 +644,35 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     });
 
   const processMount: LinuxProcessMountProvider = {
-    ...provider,
+    diffDetailed: (before, after, targets, mode) =>
+      provider.diffDetailed(before, after, targets, mode),
+    diffMountSnapshot: (before, after, paths) => provider.diffMountSnapshot(before, after, paths),
+    readMountSnapshot: () => provider.readMountSnapshot(),
+    checkNestedMounts: (table, target, admin) => provider.checkNestedMounts(table, target, admin),
+    scanBatch: (targets, deadline) => provider.scanBatch(targets, deadline),
+    hasMountExceptions:
+      (initialPref.containerMountAllowlist?.length ?? 0) > 0 && containersConfig !== "none",
     async scanBatchWithSnapshot(candidates, allowlist, scanOptions) {
-      const result = await provider.scanBatchWithSnapshot(candidates, allowlist, scanOptions);
+      // Never expand permissions mid-run. Re-read the trusted file for each
+      // supervised pass, including seal, discard and missing-admin verification.
+      const rules = initialPref.containerMountAllowlist;
+      let effectiveScan = scanOptions;
+      if (rules !== undefined && rules.length > 0 && containersConfig !== "none") {
+        const live = await readPref([
+          options.repo,
+          ...candidates.flatMap((c) =>
+            [c.target, c.admin].filter((p): p is string => p !== undefined),
+          ),
+        ]);
+        const unchanged =
+          live.status === "ok" &&
+          JSON.stringify(live.containerMountAllowlist) === JSON.stringify(rules);
+        effectiveScan = {
+          containersConfig: scanOptions?.containersConfig ?? containersConfig,
+          containerMountAllowlist: unchanged ? rules : [],
+        };
+      }
+      const result = await provider.scanBatchWithSnapshot(candidates, allowlist, effectiveScan);
       const message = result.view.containerWarning;
       const code = "container-mounts-not-inspected";
       if (
@@ -1928,6 +1954,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
                 payload: childSeal.payload,
                 dispatchRecord: childSeal.dispatchRecord,
                 baselineMountTable: childSeal.finalMountTable,
+                processAllowlist: options.processAllowlist,
                 admission: childView,
                 hold,
                 processMount,
@@ -2298,6 +2325,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           payload: sealRes.payload,
           dispatchRecord: sealRes.dispatchRecord,
           baselineMountTable: sealRes.finalMountTable,
+          processAllowlist: options.processAllowlist,
           admission: memberAdmission,
           hold,
           processMount,

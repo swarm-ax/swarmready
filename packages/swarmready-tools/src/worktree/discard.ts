@@ -16,6 +16,7 @@ import {
 import { join } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
+import { containerNext } from "./containers.ts";
 import {
   defaultJournalDir,
   ensureRepoJournalDirectory,
@@ -262,7 +263,7 @@ export async function executeManualEvidenceDiscard(
       return {
         ok: false,
         reason: "container-mount",
-        next: "docker ps && podman ps",
+        next: containerNext(match.containerMounts),
         mutated: false,
         detail: "container mount present before discard",
       };

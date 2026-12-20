@@ -248,6 +248,8 @@ async function unregistered(ctx: Context, target: string, admin: string) {
   }
 }
 
+class BlockingContainer extends Error {}
+
 async function liveContext(
   input: MissingAdminInput,
   proof: Proof,
@@ -376,7 +378,13 @@ async function liveContext(
   requireProof(clock() < deadline && scan.mountTable !== undefined);
   checkMounts(input, scan.mountTable);
   ctx.processes = () => Promise.resolve(scan.view);
-  requireProof(!(await processes.check(ctx, pass)) && clock() < deadline);
+  const decision = await processes.check(ctx, pass);
+  if (decision?.reason === "container-mount") {
+    // Preserve the recovery command and append only the mount evidence.
+    const comment = decision.next.indexOf(" # ");
+    if (comment >= 0) throw new BlockingContainer(decision.next.slice(comment));
+  }
+  requireProof(!decision && clock() < deadline);
   return ctx;
 }
 
@@ -725,11 +733,13 @@ export async function verifyMissingAdmin(
     } finally {
       closeSync(parentFd);
     }
-  } catch {
+  } catch (error) {
     return {
       ok: false,
       reason: removing ? "remove-failed" : "recovery-required",
-      next: safeRepairCommand(repairCommand),
+      next:
+        safeRepairCommand(repairCommand) +
+        (error instanceof BlockingContainer ? error.message : ""),
     };
   }
 }

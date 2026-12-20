@@ -14,6 +14,7 @@ import { isAbsolute, join } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
 import { holdId, type LinuxAdmissionLockProvider } from "./admission.ts";
+import { containerNext } from "./containers.ts";
 import type { CandidateEligibility, PeerGitBaseline } from "./eligibility.ts";
 import { exported } from "./export-proof.ts";
 import { checkRemovabilityRoot, unremovableNext } from "./gates/tree-walk.ts";
@@ -694,7 +695,11 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   }
 
   // --- Step 6.0b: Per-candidate process/container/privacy re-scan (F21 + F28) ---
-  if (options.candidateIndex > 0 || monotonic() - options.processScanObservedAt > 1000) {
+  if (
+    options.processMount.hasMountExceptions === true ||
+    options.candidateIndex > 0 ||
+    monotonic() - options.processScanObservedAt > 1000
+  ) {
     options.onEvent?.("helper:6.0b-scan");
     const scan = await options.processMount.scanBatchWithSnapshot(
       [{ target, admin }],
@@ -745,7 +750,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         return {
           ok: false,
           reason: "container-mount",
-          next: "docker ps && podman ps",
+          next: containerNext(m.containerMounts),
           detail: "6.0b container mount",
         };
       if (m.active)

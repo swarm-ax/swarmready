@@ -1767,3 +1767,75 @@ void test("rev662-r1 F7: !pinRes.ok returns early Keep, Step 4.1 rejects unset a
     }
   }
 });
+
+for (const change of [false, true])
+  void test(
+    "WL-process-container-revalidation read-only exception at removal, changed=" + String(change),
+    async (t) => {
+      const fx = makeFixture(t);
+      const { target } = fx.addDetached("wt-scoped");
+      const socket = join(fx.root, "runtime.sock");
+      const config = join(fx.configDir, "worktree.json");
+      writeFileSync(
+        config,
+        JSON.stringify({
+          containerMountAllowlist: [
+            { source: "/", destination: "/host", image: "prom/node-exporter", readOnly: true },
+          ],
+        }),
+        { mode: 0o600 },
+      );
+      let writable = false;
+      const server = createServer((req, res) =>
+        res.end(
+          JSON.stringify(
+            req.url === "/containers/json"
+              ? [{ Id: "c1", Image: "prom/node-exporter", Names: ["/metrics"] }]
+              : { Mounts: [{ Type: "bind", Source: "/", Destination: "/host", RW: writable }] },
+          ),
+        ),
+      );
+      await new Promise<void>((resolve) => server.listen(socket, resolve));
+      t.after(() => server.close());
+      const idle = idleProcessMount();
+      const result = await retire(
+        fx.baseFlags(["--path", target, "--user-config", config]),
+        true,
+        fx.env,
+        fx.baseOverrides({
+          processMount: {
+            ...idle,
+            async scanBatchWithSnapshot(candidates, allow, options) {
+              const scan = await idle.scanBatchWithSnapshot(candidates, allow);
+              const mounts = await containerMounts(
+                [socket],
+                undefined,
+                options?.containerMountAllowlist,
+              );
+              return {
+                ...scan,
+                view: {
+                  ...scan.view,
+                  match(path) {
+                    return {
+                      active: false,
+                      exposed: mounts(path),
+                      container: mounts(path),
+                      containerMounts: mounts.matches([path]),
+                    };
+                  },
+                },
+              };
+            },
+          },
+          onBeforeRemove() {
+            writable = change;
+          },
+        }),
+      );
+      const row = first(result.rows);
+      assert.equal(row.reason, change ? "container-mount" : "retired", JSON.stringify(row));
+      if (change) assert.match(row.next, /"rw"/u);
+      assert.equal(existsSync(target), change);
+    },
+  );
