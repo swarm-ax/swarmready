@@ -25,9 +25,17 @@ function shardJob() {
   return { job, command };
 }
 
-function cli(shard: number | string, total: number | string, cwd = process.cwd()) {
+function cli(
+  shard: number | string,
+  total: number | string,
+  cwd = process.cwd(),
+  nullSeparated = false,
+) {
   const planner = join(process.cwd(), "tools/test-shards.ts");
-  return runCommand(process.execPath, [planner, String(shard), String(total)], cwd);
+  const args = nullSeparated
+    ? [planner, "--null", String(shard), String(total)]
+    : [planner, String(shard), String(total)];
+  return runCommand(process.execPath, args, cwd);
 }
 
 void test("validate runs every workspace test file in exactly one weighted Node shard", () => {
@@ -37,9 +45,13 @@ void test("validate runs every workspace test file in exactly one weighted Node 
     /^pnpm exec node |\npnpm exec node /mu,
     "Use pnpm exec so test subprocesses can find workspace binaries.",
   );
-  const planned = /plan=\$\(node tools\/test-shards\.ts "\$SHARD" (?<total>\d+)\)/u.exec(command);
-  assert.ok(planned?.groups !== undefined, "Read the shard's files from the planner.");
+  const planned = /node tools\/test-shards\.ts --null "\$SHARD" (?<total>\d+)/u.exec(command);
+  assert.ok(
+    planned?.groups !== undefined,
+    "Read the shard's NUL-delimited files from the planner.",
+  );
   const total = Number(planned.groups["total"]);
+  assert.match(command, /mapfile -d '' -t files/u, "Split planner output on NUL bytes.");
   assert.match(command, /--test "\$\{files\[@\]\}"/u, "Run exactly the planned files.");
   assert.doesNotMatch(command, /--test-shard|\*\*\/\*\.test\.ts/u, "Do not re-glob in the job.");
   assert.deepEqual(
@@ -50,9 +62,9 @@ void test("validate runs every workspace test file in exactly one weighted Node 
   const files = listTestFiles();
   assert.ok(files.length > 100, "Run from the repository root.");
   const shards = job.strategy.matrix.shard.map((shard) => {
-    const result = cli(shard, total);
+    const result = cli(shard, total, process.cwd(), true);
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    return result.stdout.split("\n").filter(Boolean);
+    return result.stdout.split("\0").filter(Boolean);
   });
   assert.deepEqual(shards.flat().sort(), files, "Each test file must run in exactly one shard.");
 
@@ -122,7 +134,12 @@ void test("shard planner fails closed on bad input", () => {
 void test("test file discovery matches the workspace globs and skips node_modules", () => {
   const scratch = mkdtempSync(join(tmpdir(), "test-shards-"));
   try {
-    const expected = ["packages/a/b.test.ts", "tools/c.test.ts", "tools/deep/d.process.test.ts"];
+    const expected = [
+      "packages/a/b.test.ts",
+      "tools/c.test.ts",
+      "tools/deep/d.process.test.ts",
+      "tools/line\nbreak.test.ts",
+    ];
     for (const file of [
       ...expected,
       "packages/sample/node_modules/dependency/ignored.test.ts",
@@ -131,8 +148,11 @@ void test("test file discovery matches the workspace globs and skips node_module
       mkdirSync(dirname(join(scratch, file)), { recursive: true });
       writeFileSync(join(scratch, file), "");
     }
-    assert.deepEqual(listTestFiles(scratch), expected);
+    assert.deepEqual(listTestFiles(scratch), [...expected].sort());
     assert.deepEqual(testPatterns, ["tools/**/*.test.ts", "packages/**/*.test.ts"]);
+    const result = cli(1, 1, scratch, true);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.split("\0").filter(Boolean).sort(), [...expected].sort());
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

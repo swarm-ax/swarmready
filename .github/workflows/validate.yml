@@ -147,8 +147,12 @@ jobs:
       - run: |
           node packages/swarmready-tools/registry.ts
           # The planner fails the job unless the four shards cover every test file exactly once.
-          plan=$(node tools/test-shards.ts "$SHARD" 4)
-          mapfile -t files <<< "$plan"
+          plan=$(mktemp)
+          trap 'rm -f "$plan"' EXIT
+          node tools/test-shards.ts --null "$SHARD" 4 > "$plan"
+          mapfile -d '' -t files < "$plan"
+          rm -f "$plan"
+          trap - EXIT
           pnpm exec node --import ./tools/test-isolation.ts --test "${files[@]}"
         env:
           SWARMREADY_ACTIONLINT_IT: "1"

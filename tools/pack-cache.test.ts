@@ -3,10 +3,32 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { gzipSync } from "node:zlib";
 
 import { runCommand } from "./git.ts";
 import { reusePack, swarmreadyToolsPack } from "./pack-cache.ts";
+
+async function writeTarball(target: string, marker: string): Promise<void> {
+  const staging = await mkdtemp(path.join(os.tmpdir(), "swarmready-pack-fixture-"));
+  try {
+    await mkdir(path.join(staging, "package"));
+    await writeFile(path.join(staging, "package/package.json"), JSON.stringify({ marker }));
+    const result = runCommand("tar", ["-czf", target, "-C", staging, "package"], staging);
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+}
+
+function readTarballMarker(archive: string): string {
+  const result = runCommand(
+    "tar",
+    ["-xOzf", archive, "package/package.json"],
+    path.dirname(archive),
+  );
+  assert.equal(result.status, 0, result.stderr);
+  return (JSON.parse(result.stdout) as { marker: string }).marker;
+}
 
 void test("pack cache follows worktree bytes and preserves fresh CI builds", async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "swarmready-pack-cache-test-"));
@@ -41,10 +63,10 @@ void test("pack cache follows worktree bytes and preserves fresh CI builds", asy
     const destination = await mkdtemp(path.join(temp, "consumer-"));
     const name = await reusePack(root, destination, async () => {
       builds++;
-      await writeFile(path.join(destination, archive), gzipSync(String(builds)));
+      await writeTarball(path.join(destination, archive), String(builds));
       return archive;
     });
-    return gunzipSync(await readFile(path.join(destination, name))).toString();
+    return readTarballMarker(path.join(destination, name));
   }
 
   assert.equal(await run(), "1");
@@ -64,7 +86,7 @@ void test("pack cache follows worktree bytes and preserves fresh CI builds", asy
   assert.equal(await run(), "6");
 });
 
-void test("tools pack cache keys on its package bytes and rebuilds a damaged entry", async (t) => {
+void test("tools pack cache keys on all package sources and rebuilds invalid tarballs", async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "swarmready-tools-pack-cache-test-"));
   const previous = { CI: process.env.CI, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
   t.after(async () => {
@@ -87,7 +109,7 @@ void test("tools pack cache keys on its package bytes and rebuilds a damaged ent
   await writeFile(path.join(root, "packages/swarmready/package.json"), '{"version":"1.2.3"}');
   await writeFile(
     path.join(root, ".gitignore"),
-    "/packages/swarmready-tools/dist/\n*.generated.ts\n",
+    "/packages/swarmready-tools/dist/\npackages/swarmready-tools/src/ignored.ts\n",
   );
   const source = path.join(tools, "src/main.ts");
   await writeFile(source, "first");
@@ -107,33 +129,43 @@ void test("tools pack cache keys on its package bytes and rebuilds a damaged ent
       destination,
       async () => {
         builds++;
-        await writeFile(path.join(destination, archive), gzipSync(String(builds)));
+        await writeTarball(path.join(destination, archive), String(builds));
         return archive;
       },
       swarmreadyToolsPack,
     );
     assert.equal(name, archive);
-    return gunzipSync(await readFile(path.join(destination, name))).toString();
+    return readTarballMarker(path.join(destination, name));
   }
 
   assert.equal(await run(), "1");
   assert.equal(await run(), "1");
-  // Ignored build output, such as a generated registry, must not move the key.
-  await writeFile(path.join(tools, "src/registry.generated.ts"), "generated");
+  // Build output directories (dist/, .pack/) must not move the key.
   await mkdir(path.join(tools, "dist"));
   await writeFile(path.join(tools, "dist/cli.js"), "built");
+  await mkdir(path.join(tools, ".pack"));
+  await writeFile(path.join(tools, ".pack/manifest.json"), "{}");
   assert.equal(await run(), "1");
-  await writeFile(source, "second");
+  // Git-ignored source files under src/ are still compiled by build.ts and must invalidate the key.
+  await writeFile(path.join(tools, "src/ignored.ts"), "export const extra = 1;\n");
   assert.equal(await run(), "2");
-  // Truncated cache entries fail closed: the next run rebuilds and republishes a valid archive.
+  await writeFile(source, "second");
+  assert.equal(await run(), "3");
+  // A valid gzip stream whose payload is not a valid tarball fails closed and rebuilds.
   const entries = (await readdir(path.join(cache, "swarmready-pack"))).filter((file) =>
     file.endsWith(".tgz"),
   );
   assert.ok(entries.length > 0);
   for (const entry of entries) {
+    await writeFile(path.join(cache, "swarmready-pack", entry), gzipSync("not a tar archive"));
+  }
+  assert.equal(await run(), "4");
+  assert.equal(await run(), "4");
+  // Truncated cache entries also fail closed and rebuild.
+  for (const entry of entries) {
     const damaged = path.join(cache, "swarmready-pack", entry);
     await writeFile(damaged, (await readFile(damaged)).subarray(0, 8));
   }
-  assert.equal(await run(), "3");
-  assert.equal(await run(), "3");
+  assert.equal(await run(), "5");
+  assert.equal(await run(), "5");
 });

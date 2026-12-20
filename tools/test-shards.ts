@@ -75,11 +75,13 @@ export function shardLoads(shards: readonly (readonly string[])[], weights: Test
 }
 
 function main(): void {
-  const [shardArg, totalArg, ...rest] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const nullSeparated = args[0] === "--null";
+  const [shardArg, totalArg, ...rest] = nullSeparated ? args.slice(1) : args;
   const shard = Number(shardArg);
   const total = Number(totalArg);
   if (rest.length > 0 || !Number.isSafeInteger(shard) || !Number.isSafeInteger(total)) {
-    throw new Error("Run node tools/test-shards.ts <shard> <total>.");
+    throw new Error("Run node tools/test-shards.ts [--null] <shard> <total>.");
   }
   if (shard < 1 || shard > total) throw new Error(`Pass a shard from 1 to ${total}.`);
   const files = listTestFiles();
@@ -87,7 +89,8 @@ function main(): void {
   const selected = planShards(files, readTestWeights(), total)[shard - 1] ?? [];
   if (selected.length === 0)
     throw new Error(`Shard ${shard}/${total} has no test files. Lower the shard total.`);
-  process.stdout.write(selected.join("\n") + "\n");
+  const separator = nullSeparated ? "\0" : "\n";
+  process.stdout.write(selected.join(separator) + separator);
 }
 
 if (import.meta.main) {

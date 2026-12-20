@@ -2,9 +2,8 @@ import { createHash } from "node:crypto";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { gunzipSync } from "node:zlib";
 
-import { gitFiles } from "./git.ts";
+import { runCommand } from "./git.ts";
 
 const sharedInputs = [
   ".gitattributes",
@@ -18,8 +17,8 @@ const sharedInputs = [
   "package.json",
   "pnpm-lock.yaml",
   "pnpm-workspace.yaml",
-  "rules/",
-  "tools/",
+  "rules",
+  "tools",
   "tsconfig.json",
 ];
 
@@ -28,31 +27,43 @@ export interface PackTarget {
   directory: string;
   /** Archive name without its version: `swarm-ax-swarmready` for `swarm-ax-swarmready-1.2.3.tgz`. */
   archive: string;
-  /** Key on `git ls-files --exclude-standard`, so generated and ignored files cannot move the key. */
-  standardExcludes: boolean;
 }
 
 export const swarmreadyPack: PackTarget = {
   directory: "packages/swarmready",
   archive: "swarm-ax-swarmready",
-  standardExcludes: false,
 };
 export const swarmreadyToolsPack: PackTarget = {
   directory: "packages/swarmready-tools",
   archive: "swarm-ax-swarmready-tools",
-  standardExcludes: true,
 };
 
-function inputsFor(target: PackTarget): string[] {
-  return [
-    ...sharedInputs,
-    `${target.directory}/`,
-    `:(exclude)${target.directory}/dist/`,
-    `:(exclude)${target.directory}/.pack/`,
-  ];
-}
-
 const retention = 7 * 24 * 60 * 60 * 1000;
+
+async function walk(
+  root: string,
+  relative: string,
+  targetRoot: string,
+  out: Set<string>,
+): Promise<boolean> {
+  const location = path.join(root, relative);
+  const info = await lstat(location).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (info === undefined) return true;
+  if (info.isFile()) {
+    out.add(relative.split(path.sep).join("/"));
+    return true;
+  }
+  if (!info.isDirectory()) return false;
+  for (const entry of await readdir(location)) {
+    if (entry === "node_modules") continue;
+    if (relative === targetRoot && (entry === "dist" || entry === ".pack")) continue;
+    const child = path.posix.join(relative.split(path.sep).join("/"), entry);
+    if (!(await walk(root, child, targetRoot, out))) return false;
+  }
+  return true;
+}
 
 async function key(root: string, target: PackTarget): Promise<string | undefined> {
   // A worktree can have a new root lockfile and still use an earlier installation.
@@ -70,18 +81,11 @@ async function key(root: string, target: PackTarget): Promise<string | undefined
       process.env.npm_config_user_agent,
     ]),
   );
-  const files = [
-    ...new Set(
-      gitFiles(root, [
-        "--cached",
-        "--others",
-        ...(target.standardExcludes ? ["--exclude-standard"] : []),
-        "--exclude=node_modules/",
-        "--",
-        ...inputsFor(target),
-      ]),
-    ),
-  ].sort();
+  const collected = new Set<string>();
+  for (const entry of [...sharedInputs, target.directory]) {
+    if (!(await walk(root, entry, target.directory, collected))) return undefined;
+  }
+  const files = [...collected].sort();
   for (const file of files) {
     const location = path.join(root, file);
     const info = await lstat(location).catch((error: NodeJS.ErrnoException) => {
@@ -108,13 +112,13 @@ async function prune(cache: string): Promise<void> {
   }
 }
 
-/** A truncated or corrupted gzip stream throws, so a damaged cache entry rebuilds instead of installing. */
-async function intact(file: string): Promise<boolean> {
-  try {
-    return gunzipSync(await readFile(file)).length > 0;
-  } catch {
-    return false;
-  }
+/** A valid gzip stream can still carry a non-tar payload; verify the tarball lists package/package.json. */
+function intact(file: string): boolean {
+  const result = runCommand("tar", ["-tzf", file], path.dirname(file));
+  if (result.status !== 0) return false;
+  return result.stdout
+    .split(/\r?\n/u)
+    .some((entry) => entry === "package/package.json" || entry === "./package/package.json");
 }
 
 export async function reusePack(
@@ -141,7 +145,7 @@ export async function reusePack(
     () => true,
     () => false,
   );
-  if (restored && (await intact(restoredTo))) return archive;
+  if (restored && intact(restoredTo)) return archive;
   if (restored) {
     // Drop the damaged entry and its copy. The build below publishes a verified replacement.
     await rm(restoredTo, { force: true });
@@ -150,7 +154,7 @@ export async function reusePack(
   const built = await build();
   if (
     built === archive &&
-    (await intact(path.join(destination, built))) &&
+    intact(path.join(destination, built)) &&
     (await key(root, target).catch(() => undefined)) === digest
   ) {
     // Publish via a same-filesystem rename. Independent worktrees can race on a cache miss.
