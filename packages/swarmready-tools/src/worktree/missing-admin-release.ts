@@ -1,8 +1,21 @@
-import { createHash } from "node:crypto";
-import { closeSync, constants, fsyncSync, lstatSync, openSync, unlinkSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
+  readSync,
+  renameSync,
+  writeFileSync,
+  type BigIntStats,
+  lstatSync,
+  openSync,
+  unlinkSync,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
-import { atomicWrite, isTimestamp, readOptional } from "../shared/files.ts";
+import { isTimestamp } from "../shared/files.ts";
 import { ToolError } from "../shared/output.ts";
 import {
   adminAdmissionKey,
@@ -22,7 +35,7 @@ import {
 } from "./journal.ts";
 import { closeOnExec, currentUid } from "./lock-dir.ts";
 import {
-  captureGitFilePin,
+  type InodePin,
   captureTargetPin,
   readSetupOwnerReceipt,
   verifyTargetPinMatches,
@@ -31,7 +44,7 @@ import {
 import { ownershipPass } from "./ownership.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
 import { registrations, type Registration } from "./registrations.ts";
-import { executeReleaseHook } from "./release-hook.ts";
+import { defaultRunReleaseHookCommand, executeReleaseHook } from "./release-hook.ts";
 import {
   computeClosePlanSha256,
   defaultReleaseBudgetMs,
@@ -50,7 +63,8 @@ import {
   type ResourceOwnerRecord,
 } from "./resource-registry.ts";
 import { selectExplicitSlot, withResourcePoolLock } from "./resource-slots.ts";
-import { loadSetupConfig, sanitizeDiagnostic } from "./setup-config.ts";
+import { loadSetupConfig, sanitizeDiagnostic, validateSafeRelativePath } from "./setup-config.ts";
+import { superviseProcess } from "./supervise-process.ts";
 
 function usage(): never {
   throw new ToolError(
@@ -84,7 +98,7 @@ function parse(args: readonly string[]) {
       value === "" ||
       value.startsWith("--") ||
       hasUserinfo(value) ||
-      /[\p{Cc}]/u.test(value)
+      /[\p{Cc}\p{Cs}]/u.test(value)
     )
       usage();
     flags.set(flag, value);
@@ -133,28 +147,153 @@ interface Allocation {
   plan: ClosePlan;
 }
 
-function privateJson(path: string): unknown {
-  const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  if (!before) return undefined;
+const safeFlags = constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec;
+const directoryFlags = safeFlags | constants.O_DIRECTORY | constants.O_RDONLY;
+const maxBytes = 65536;
+const anchored = (fd: number, name: string) => join("/proc/self/fd", String(fd), name);
+
+function pin(stat: BigIntStats): InodePin {
+  return { dev: String(stat.dev), ino: String(stat.ino), birthtimeNs: String(stat.birthtimeNs) };
+}
+
+function sameDirectory(fd: number, path: string, expected: InodePin, privateDir = true) {
+  const stat = fstatSync(fd, { bigint: true });
   const uid = currentUid();
-  if (
-    uid === undefined ||
-    !before.isFile() ||
-    before.uid !== BigInt(uid) ||
-    before.nlink !== 1n ||
-    (before.mode & 0o7777n) !== 0o600n
-  )
-    throw Error();
-  const text = readOptional(path, undefined, 65536);
-  const after = lstatSync(path, { bigint: true });
-  if (
-    text === undefined ||
-    after.dev !== before.dev ||
-    after.ino !== before.ino ||
-    after.ctimeNs !== before.ctimeNs
-  )
-    throw Error();
-  return JSON.parse(text) as unknown;
+  return (
+    stat.isDirectory() &&
+    (!privateDir ||
+      (uid !== undefined && stat.uid === BigInt(uid) && (stat.mode & 0o7777n) === 0o700n)) &&
+    verifyTargetPinMatches(pin(stat), expected) &&
+    verifyTargetPinMatches(pin(stat), pin(lstatSync(path, { bigint: true })))
+  );
+}
+
+function privateFile(stat: BigIntStats) {
+  const uid = currentUid();
+  return (
+    uid !== undefined &&
+    stat.isFile() &&
+    stat.uid === BigInt(uid) &&
+    stat.nlink === 1n &&
+    (stat.mode & 0o7777n) === 0o600n
+  );
+}
+
+// Capture and read the same file descriptor, including the checkout's .git pointer.
+function readPinned(path: string, git?: SetupOwnerReceipt): string | undefined {
+  const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!before) return;
+  if (!before.isFile() || before.size > BigInt(maxBytes)) throw Error();
+  const fd = openSync(path, constants.O_RDONLY | safeFlags);
+  try {
+    const verify = (stat: BigIntStats) => {
+      if (
+        !stat.isFile() ||
+        stat.dev !== before.dev ||
+        stat.ino !== before.ino ||
+        stat.ctimeNs !== before.ctimeNs ||
+        stat.size !== before.size ||
+        (git === undefined
+          ? !privateFile(stat)
+          : git.gitFilePin !== undefined && !verifyTargetPinMatches(pin(stat), git.gitFilePin))
+      )
+        throw Error();
+    };
+    verify(fstatSync(fd, { bigint: true }));
+    const bytes = Buffer.alloc(Number(before.size) + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const n = readSync(fd, bytes, length, bytes.length - length, null);
+      if (n === 0) break;
+      length += n;
+    }
+    if (length !== bytes.length - 1) throw Error();
+    verify(fstatSync(fd, { bigint: true }));
+    verify(lstatSync(path, { bigint: true }));
+    return new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(
+      bytes.subarray(0, length),
+    );
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function privateJson(path: string): unknown {
+  const text = readPinned(path);
+  return text === undefined ? undefined : (JSON.parse(text) as unknown);
+}
+
+function syncDirectory(fd: number) {
+  try {
+    fsyncSync(fd);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EINVAL" && code !== "EBADF" && code !== "EROFS") throw error;
+  }
+}
+
+function writeProgress(dirFd: number, path: string, text: string) {
+  if (Buffer.byteLength(text) > maxBytes) throw Error();
+  const temp = anchored(dirFd, "." + randomUUID() + ".tmp");
+  const fd = openSync(
+    temp,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | safeFlags,
+    0o600,
+  );
+  let renamed = false;
+  try {
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, text);
+    fsyncSync(fd);
+    const stat = fstatSync(fd, { bigint: true });
+    const listed = lstatSync(temp, { bigint: true });
+    if (
+      !privateFile(stat) ||
+      stat.dev !== listed.dev ||
+      stat.ino !== listed.ino ||
+      stat.size !== BigInt(Buffer.byteLength(text))
+    )
+      throw Error();
+    renameSync(temp, path);
+    renamed = true;
+    syncDirectory(dirFd);
+  } finally {
+    closeSync(fd);
+    if (!renamed) unlinkSync(temp);
+  }
+}
+
+function exactFields(value: unknown, keys: readonly string[]): boolean {
+  if (typeof value !== "object" || !value || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return (
+    (proto === Object.prototype || proto === null) &&
+    Object.getOwnPropertyNames(value).length === keys.length &&
+    keys.every(
+      (key) =>
+        key !== "__proto__" &&
+        key !== "constructor" &&
+        key !== "prototype" &&
+        Object.hasOwn(value, key),
+    )
+  );
+}
+
+function shortBranch(branch: unknown) {
+  return (
+    typeof branch === "string" &&
+    branch !== "HEAD" &&
+    branch !== "@" &&
+    !branch.startsWith("refs/") &&
+    !branch.startsWith("-") &&
+    !branch.endsWith(".") &&
+    !branch.includes("..") &&
+    !branch.includes("@{") &&
+    !/[\s\p{Cc}\p{Cs}~^:?*[\\]/u.test(branch) &&
+    branch
+      .split("/")
+      .every((part) => part !== "" && !part.startsWith(".") && !part.endsWith(".lock"))
+  );
 }
 
 function allocationAt(
@@ -164,6 +303,19 @@ function allocationAt(
 ): Allocation | undefined {
   try {
     const data = privateJson(path) as Allocation;
+    if (
+      !exactFields(data, [
+        "schema",
+        "bindingSha256",
+        "volumeStepIds",
+        "branch",
+        "head",
+        "recordDir",
+        "planSha256",
+        "plan",
+      ])
+    )
+      return;
     const { plan, recordDir, head, branch, volumeStepIds, planSha256 } = data;
     if (
       data.schema !== 1 ||
@@ -171,25 +323,25 @@ function allocationAt(
         digest({ owner, command, head, branch, recordDir, volumeStepIds, planSha256 }) ||
       typeof data.head !== "string" ||
       !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(data.head) ||
-      (data.branch !== null &&
-        (typeof data.branch !== "string" || !data.branch || /[\p{Cc}]/u.test(data.branch))) ||
+      (branch !== null && !shortBranch(branch)) ||
       typeof recordDir !== "string" ||
-      recordDir
-        .split("/")
-        .some((part) => !part || part === "." || part === ".." || part === ".git") ||
+      /\p{Cs}/u.test(recordDir) ||
+      !validateSafeRelativePath(recordDir) ||
+      !exactFields(plan, ["ownerTarget", "steps"]) ||
       plan.ownerTarget !== owner.canonicalTarget ||
       !Array.isArray(plan.steps as unknown) ||
       !plan.steps.length ||
       plan.steps.length > 256 ||
       plan.steps.some(
         (step) =>
+          !exactFields(step, ["id", "ownerTarget"]) ||
           step.ownerTarget !== owner.canonicalTarget ||
           typeof step.id !== "string" ||
-          !/^[\w.-]{1,128}$/u.test(step.id) ||
-          Object.keys(step).length !== 2,
+          !/^[\w.-]{1,128}$/u.test(step.id),
       ) ||
       new Set(plan.steps.map((step) => step.id)).size !== plan.steps.length ||
       !Array.isArray(volumeStepIds) ||
+      new Set(volumeStepIds).size !== volumeStepIds.length ||
       volumeStepIds.some((id) => !plan.steps.some((step) => step.id === id)) ||
       computeClosePlanSha256(plan) !== data.planSha256
     )
@@ -208,16 +360,15 @@ function progressAt(path: string, allocation: Allocation): StepReceipt[] {
         schema: number;
         allocationSha256: string;
         planSha256: string;
-        pending?: string;
         steps: StepReceipt[];
       }
     | undefined;
   if (file === undefined) return [];
   if (
+    !exactFields(file, ["schema", "allocationSha256", "planSha256", "steps"]) ||
     file.schema !== 1 ||
     file.allocationSha256 !== digest(allocation) ||
     file.planSha256 !== allocation.planSha256 ||
-    file.pending !== undefined ||
     !Array.isArray(file.steps)
   )
     throw Error();
@@ -225,9 +376,9 @@ function progressAt(path: string, allocation: Allocation): StepReceipt[] {
     const step = allocation.plan.steps[index];
     if (
       !step ||
+      !exactFields(item, ["id", "status", "updatedAt"]) ||
       item.id !== step.id ||
       !isTimestamp(item.updatedAt) ||
-      Object.keys(item).length !== 3 ||
       !(
         item.status === "completed" ||
         (item.status === "preserved by policy" && allocation.volumeStepIds.includes(step.id)) ||
@@ -251,15 +402,19 @@ function missing(path: string): boolean {
 function pinned(target: string, admin: string, receipt: SetupOwnerReceipt) {
   const live = captureTargetPin(target);
   if (!live.ok || !verifyTargetPinMatches(live.pin, receipt.targetPin)) return false;
-  const git = captureGitFilePin(target);
-  if (!git.ok || (receipt.gitFilePin && !verifyTargetPinMatches(git.pin, receipt.gitFilePin)))
-    return false;
-  const pointer = readOptional(join(target, ".git"), undefined, 65536)?.replace(/\r?\n$/u, "");
-  return (
-    pointer?.startsWith("gitdir: ") === true &&
-    resolve(target, pointer.slice(8)) === admin &&
-    missing(admin)
-  );
+  const fd = openSync(target, directoryFlags);
+  try {
+    if (!sameDirectory(fd, target, live.pin, false)) return false;
+    const pointer = readPinned(anchored(fd, ".git"), receipt)?.replace(/\r?\n$/u, "");
+    return (
+      pointer?.startsWith("gitdir: ") === true &&
+      resolve(target, pointer.slice(8)) === admin &&
+      missing(admin) &&
+      sameDirectory(fd, target, live.pin, false)
+    );
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function inside(path: string, root: string): boolean {
@@ -268,7 +423,7 @@ function inside(path: string, root: string): boolean {
 
 interface Keep {
   verdict: "keep";
-  reason: RecoverReason;
+  reason: RecoverReason | "user-retirement-disabled" | "unknown-retirement-preference";
   message: string;
   next: string;
   mutated: boolean;
@@ -294,7 +449,7 @@ export async function recover(
   );
   let mutated = false;
   let steps: StepReceipt[] = [];
-  const keep = (reason: RecoverReason = "recovery-required", detail = ""): Keep => ({
+  const keep = (reason: Keep["reason"], detail: string): Keep => ({
     verdict: "keep",
     reason,
     next,
@@ -302,6 +457,7 @@ export async function recover(
     steps,
     message: sanitizeDiagnostic("Checkout kept (" + reason + "). " + detail),
   });
+  const inspect = (detail: string) => keep("recovery-required", detail);
   const intact = () =>
     keep(
       "recovery-required",
@@ -313,25 +469,27 @@ export async function recover(
       inside(cwd, target) ||
       (await outside("real", target)) !== target
     )
-      return keep();
+      return inspect("Run on Linux outside the canonical checkout path.");
     const discover = () => discoverGit(undefined, repo, cwd, "common-dir");
     const raw = await discover();
-    if (raw[raw.length - 1] !== 10) return keep();
+    if (raw[raw.length - 1] !== 10) return inspect("Verify the Git common directory.");
     const common = await outside(
       "real",
       new TextDecoder("utf8", { fatal: true }).decode(raw.subarray(0, -1)),
     );
-    if (inside(common, target) || inside(target, common)) return keep();
+    if (inside(common, target) || inside(target, common))
+      return inspect("Keep the checkout separate from the Git common directory.");
     const lookup = { repoCommon: common, canonicalTarget: target };
     const setup = readSetupOwnerReceipt(lookup);
-    if (setup.status !== "ok" || setup.receipt.projectId !== config.projectId) return keep();
+    if (setup.status !== "ok" || setup.receipt.projectId !== config.projectId)
+      return inspect("Verify the setup owner receipt and project ID.");
     const { receipt } = setup;
     const admin = Buffer.from(receipt.canonicalAdminHex, "hex").toString("utf8");
     if (
       dirname(admin) !== join(common, "worktrees") ||
       admin !== join(common, "worktrees", basename(admin))
     )
-      return keep();
+      return inspect("Verify the recorded Git administration path.");
     if (!missing(admin)) return intact();
     const list = async (): Promise<Registration | undefined> => {
       const entries = registrations(await discoverGit(undefined, repo, cwd, "registrations"));
@@ -358,10 +516,12 @@ export async function recover(
     );
     if (!hold)
       return keep("admission-timeout", admissionTimeoutDiagnostic(admission.lockDir ?? "", keys()));
+    let journalFd: number | undefined;
     try {
       const { profile } = config,
         hook = config.retire?.releaseHook;
-      if (!profile || profile.projectId !== config.projectId || !hook) return keep();
+      if (!profile || profile.projectId !== config.projectId || !hook)
+        return inspect("Configure a matching project profile and release hook.");
       const projectId = profile.projectId,
         checkoutId = receipt.ownerId;
       const registry: ReadResourceRecordOptions = { projectId, checkoutId, dirCheck: { excluded } };
@@ -378,7 +538,8 @@ export async function recover(
             (await admission.verifyHeld(hold));
           const identity = { ...lookup, projectId, checkoutId, adminDir: admin };
           const owner = readResourceRecord(registry);
-          if (owner.status !== "found" || !(await held())) return keep();
+          if (owner.status !== "found" || !(await held()))
+            return inspect("Verify the resource owner record and admission locks.");
           const { record } = owner;
           if (
             !isRecordOwnedByCheckout(record, identity) ||
@@ -389,53 +550,70 @@ export async function recover(
             !pinned(target, admin, receipt) ||
             record.configDigest !== computeProfileConfigDigest(profile)
           )
-            return keep();
+            return inspect("Verify the checkout pins, active resource owner and profile digest.");
           const root = defaultJournalDir();
-          if (root === undefined) return keep();
+          if (root === undefined) return inspect("Configure a private setup journal directory.");
           const journal = dirname(setup.path);
-          const close = join(journal, "close-" + checkoutId + ".json");
-          const progress = join(journal, "release-" + checkoutId + ".json");
+          const journalPin = pin(lstatSync(journal, { bigint: true }));
+          const verified = () =>
+            verifyRepoJournalDirectory(root, Buffer.from(common), { excluded });
+          const dir = verified();
+          if (!dir.ok || dir.canonical !== journal)
+            return inspect("Verify the setup journal directory.");
+          const fd = openSync(journal, directoryFlags);
+          journalFd = fd;
+          const journalHeld = () => sameDirectory(fd, journal, journalPin);
+          if (!journalHeld()) return inspect("The setup journal directory changed.");
+          const resourceDir = dirname(owner.path);
+          const resourcePin = pin(lstatSync(resourceDir, { bigint: true }));
+          const close = anchored(fd, "close-" + checkoutId + ".json");
+          const progress = anchored(fd, "release-" + checkoutId + ".json");
           const allocation = allocationAt(close, record, hook.command);
-          if (!allocation) return keep("release-plan-invalid");
+          if (!allocation)
+            return keep("release-plan-invalid", "Verify the allocation and its close plan.");
           const { plan, planSha256, branch, head } = allocation;
           const allocationSha256 = digest(allocation);
           const live = async () => {
+            if (!(await held())) return false;
             const current = readSetupOwnerReceipt({ ...lookup, canonicalAdmin: admin });
             const registered = readResourceRecord(registry);
-            const dir = verifyRepoJournalDirectory(root, Buffer.from(common), { excluded });
+            const dir = verified();
+            if (!dir.ok || dir.canonical !== journal || !journalHeld()) return false;
+            const currentClose = privateJson(close);
             return (
-              dir.ok &&
-              dir.canonical === journal &&
+              currentClose !== undefined &&
               current.status === "ok" &&
               digest(current.receipt) === digest(receipt) &&
               registered.status === "found" &&
               digest(registered.record) === digest(record) &&
               pinned(target, admin, receipt) &&
-              digest(privateJson(close)) === allocationSha256 &&
-              (await held())
+              digest(currentClose) === allocationSha256 &&
+              journalHeld()
             );
           };
           try {
             steps = progressAt(progress, allocation);
           } catch {
-            return keep("record-failed");
+            return keep(
+              "record-failed",
+              "Reconcile pending or invalid release receipts before retrying.",
+            );
           }
           const deadline = performance.now() + defaultReleaseBudgetMs;
           const processMount = observer ?? createLinuxProcessMountProvider();
-          const save = async (pending?: string) => {
-            if (!(await live())) return false;
-            return atomicWrite(
-              progress,
-              JSON.stringify({ schema: 1, allocationSha256, planSha256, steps, pending }) + "\n",
-            );
-          };
-          for (const [i, step] of plan.steps.entries()) {
+          const serialize = (pending?: string) =>
+            JSON.stringify({ schema: 1, allocationSha256, planSha256, steps, pending }) + "\n";
+          const save = (pending?: string) => writeProgress(fd, progress, serialize(pending));
+          // Finalization is a separate mutation, even on a fully receipted retry.
+          for (let i = 0; i <= plan.steps.length; i++) {
+            const step = plan.steps[i];
             if (steps[i]?.status === "completed" || steps[i]?.status === "preserved by policy")
               continue;
-            if (!(await live())) return keep();
+            if (!(await live())) return inspect("Recheck admission, checkout pins and allocation.");
             const primary = await list();
             if (!primary) return intact();
-            if (primary.head && primary.head.length !== head.length) return keep();
+            if (primary.head && primary.head.length !== head.length)
+              return inspect("Verify the repository object format against the allocation.");
             const ownership = await ownershipPass(options, head.length);
             const clear = () =>
               ownership.check({
@@ -454,13 +632,13 @@ export async function recover(
                 target,
                 admin,
               }) === "clear";
-            if (!clear()) return keep();
+            if (!clear()) return inspect("Verify that orchestration ownership is clear.");
             const { view, mountTable } = await processMount.scanBatchWithSnapshot(
               [{ target, admin }],
               options.processAllowlist,
             );
             if (!mountTable || view.failure !== undefined || view.partial !== false || !view.match)
-              return keep();
+              return inspect("Retry with a complete process and mount scan.");
             const match = view.match(target, options.processAllowlist, admin);
             if (
               match.active ||
@@ -468,10 +646,11 @@ export async function recover(
               match.nested !== undefined ||
               match.uncertain !== undefined
             )
-              return keep();
+              return inspect("Check for active processes, containers or nested mounts.");
             // Repeat allocation's conflict and stopped-port probes under its pool lock.
             const resources = listProjectResources({ projectId, dirCheck: { excluded } });
-            if (!resources.ok || resources.invalidEntries.length > 0) return keep();
+            if (!resources.ok || resources.invalidEntries.length > 0)
+              return inspect("Inspect invalid resource registry entries.");
             const available = await selectExplicitSlot({
               profile,
               requestedSlot: record.slot,
@@ -485,11 +664,18 @@ export async function recover(
               Object.keys(available.ports).length !== Object.keys(record.ports).length ||
               Object.entries(available.ports).some(([name, port]) => record.ports[name] !== port)
             )
-              return keep();
+              return inspect("Check the recorded slot and ports for conflicts.");
             let recordDir = target;
             for (const part of allocation.recordDir.split("/")) {
               recordDir = join(recordDir, part);
-              if (!lstatSync(recordDir).isDirectory()) return keep("unsafe-record-entry");
+              const entry = lstatSync(recordDir, { throwIfNoEntry: false });
+              if (!entry)
+                return keep("unsafe-record-entry", "The resource record directory is missing.");
+              if (!entry.isDirectory())
+                return keep(
+                  "unsafe-record-entry",
+                  "Check the resource record path for links or non-directories.",
+                );
             }
             // Run the shared preference and recursive record-directory gates without
             // dispatching executable plan steps. Only the configured JSON hook may run.
@@ -508,17 +694,39 @@ export async function recover(
               recoveryCommand: next,
               releaseBudgetMs: deadline - performance.now(),
             });
-            if (!barrier.ok)
-              return keep(
-                barrier.reason === "unsafe-record-entry"
-                  ? "unsafe-record-entry"
-                  : "recovery-required",
-              );
+            if (!barrier.ok) {
+              switch (barrier.reason) {
+                case "unsafe-record-entry":
+                  return keep(
+                    barrier.reason,
+                    "Inspect the resource record directory for unsafe entries.",
+                  );
+                case "admission-lost":
+                  return keep(barrier.reason, "Reacquire checkout admission before retrying.");
+                case "user-retirement-disabled":
+                case "unknown-retirement-preference":
+                  return keep(
+                    barrier.reason,
+                    "Check the user retirement preference before retrying.",
+                  );
+                default:
+                  return inspect("The resource release safety check failed.");
+              }
+            }
             if (!(await list())) return intact();
-            if (!clear() || !(await live()) || performance.now() >= deadline) return keep();
+            if (!clear()) return inspect("Checkout ownership changed during recovery.");
+            if (!(await live()))
+              return keep("admission-lost", "Recheck the locks, checkout pins and allocation.");
+            if (performance.now() >= deadline)
+              return keep("release-failed", "The release budget expired before dispatch.");
+            if (step === undefined) break;
             let status: StepReceipt["status"] = "preserved by policy";
             if (!(preserve && allocation.volumeStepIds.includes(step.id))) {
-              if (!(await save(step.id))) return keep("admission-lost");
+              const launch = {
+                dispatched: false,
+                prepared: false,
+                previous: undefined as string | undefined,
+              };
               const result = await executeReleaseHook({
                 hook,
                 deadlineMs: deadline,
@@ -528,16 +736,48 @@ export async function recover(
                 ownerRecord: record,
                 commands: config.commands,
                 preserveVolumes: preserve,
-                priorReceipts: steps,
+                // A previous blocked receipt is not evidence about this invocation.
+                priorReceipts: steps.slice(0, i),
                 outstandingStepIds: [step.id],
                 cwd: repo,
                 hasLiveOwnership: async () => clear() && (await live()),
                 beforeSpawn: async () => {
                   if (!clear() || !(await live())) return false;
-                  mutated = true;
+                  launch.previous = readPinned(progress);
+                  launch.prepared = true;
+                  save(step.id);
                   return true;
                 },
+                // The runner can still time out after beforeSpawn. Once the
+                // supervisor takes over, a crash requires reconciliation.
+                runCommand: (ctx) =>
+                  defaultRunReleaseHookCommand({
+                    ...ctx,
+                    supervise: (...args) => {
+                      launch.dispatched = true;
+                      mutated = true;
+                      return superviseProcess(...args);
+                    },
+                  }),
               });
+              if (!launch.dispatched) {
+                // Undo only our own pending write, including a failed directory sync.
+                if (launch.prepared && readPinned(progress) === serialize(step.id)) {
+                  if (launch.previous === undefined) {
+                    unlinkSync(progress);
+                    syncDirectory(fd);
+                  } else writeProgress(fd, progress, launch.previous);
+                }
+                return keep(
+                  result.ok ? "release-plan-invalid" : result.reason,
+                  "Release hook launch failed before dispatch. Verify ownership and the hook command.",
+                );
+              }
+              if (!result.ok && result.status === "error")
+                return keep(
+                  result.reason,
+                  "Reconcile the pending hook. No validated result was received.",
+                );
               // A selected step may complete while the hook API still reports later
               // steps as outstanding. Accept only this step's receipt.
               if (
@@ -547,17 +787,32 @@ export async function recover(
                     !steps.some((prior) => prior.id === r.id && prior.status === r.status),
                 )
               )
-                return keep("release-plan-invalid");
+                return keep(
+                  "release-plan-invalid",
+                  "Reconcile the pending hook. Its receipts contradict the plan.",
+                );
               const item = result.stepReceipts.find((r) => r.id === step.id);
-              if (item?.status === "preserved by policy") return keep("release-plan-invalid");
-              status = item?.status === "completed" ? "completed" : "blocked";
+              if (!item || item.status === "preserved by policy")
+                return keep(
+                  result.ok ? "release-plan-invalid" : result.reason,
+                  "Reconcile the pending hook. Its step receipt is missing or invalid.",
+                );
+              status = item.status;
             }
+            if (!(await live()))
+              return keep("admission-lost", "Recheck admission and reconcile any pending hook.");
             steps[i] = { id: step.id, status, updatedAt: new Date().toISOString() };
-            if (!(await save())) return keep("admission-lost");
-            if (status === "blocked") return keep("release-failed");
+            try {
+              save();
+            } catch {
+              return keep("record-failed", "Reconcile the release result before retrying.");
+            }
+            if (status === "blocked")
+              return keep(
+                "release-failed",
+                "The hook reported a blocked step. Inspect the resource before retrying.",
+              );
           }
-          if (!(await list())) return intact();
-          if (!(await live())) return keep("admission-lost");
           if (steps.some((s) => s.status === "preserved by policy")) {
             const update = writeResourceRecord({
               record: {
@@ -567,18 +822,21 @@ export async function recover(
               },
               dirCheck: { excluded },
             });
-            if (!update.ok) return keep("record-failed");
+            if (!update.ok)
+              return keep("record-failed", "Verify the preserved resource owner record.");
           } else {
-            const fd = openSync(
-              dirname(owner.path),
-              constants.O_DIRECTORY | constants.O_NOFOLLOW | closeOnExec,
-            );
+            const ownerFd = openSync(resourceDir, directoryFlags);
             try {
-              if (!(await live())) return keep("admission-lost");
-              unlinkSync(join("/proc/self/fd", String(fd), checkoutId + ".json"));
-              fsyncSync(fd);
+              if (!(await live()) || !sameDirectory(ownerFd, resourceDir, resourcePin))
+                return keep(
+                  "admission-lost",
+                  "Verify the resource directory and ownership before retrying.",
+                );
+              unlinkSync(anchored(ownerFd, checkoutId + ".json"));
+              mutated = true;
+              syncDirectory(ownerFd);
             } finally {
-              closeSync(fd);
+              closeSync(ownerFd);
             }
           }
           mutated = true;
@@ -590,9 +848,13 @@ export async function recover(
       );
       return pool.ok ? pool.value : keep("admission-timeout", pool.diagnostic);
     } finally {
-      await admission.release(hold);
+      try {
+        if (journalFd !== undefined) closeSync(journalFd);
+      } finally {
+        await admission.release(hold);
+      }
     }
   } catch {
-    return keep();
+    return inspect("Verify repository access and recovery records before retrying.");
   }
 }

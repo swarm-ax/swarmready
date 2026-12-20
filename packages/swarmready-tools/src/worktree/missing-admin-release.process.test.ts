@@ -23,6 +23,7 @@ import { test, type TestContext } from "node:test";
 import { childProcess, execFileSync } from "../test/worktree-process.ts";
 import { createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { builtInRecoveryCommand, defaultJournalDir } from "./journal.ts";
+import { recover } from "./missing-admin-release.ts";
 import { ownerReceiptPath } from "./owner-receipt.ts";
 import { computeClosePlanSha256 } from "./release.ts";
 import { computeCheckoutId, readResourceRecord } from "./resource-registry.ts";
@@ -74,6 +75,50 @@ if(mode==="wrong-uid"){
   };
   syncBuiltinESMExports();
 }
+if(mode==="beforeSpawn" || mode==="hasLiveOwnership"){
+  const original=fs.lstatSync;
+  fs.lstatSync=(path,...rest)=>{
+    if(String(path).includes("/close-") && new Error().stack.includes(mode) && fs.existsSync(path))
+      fs.renameSync(path,path+".saved");
+    return original(path,...rest);
+  };
+  syncBuiltinESMExports();
+}
+if(mode==="failed-sync"){
+  const original=fs.fsyncSync;
+  let failed=false;
+  fs.fsyncSync=fd=>{
+    if(!failed && fs.fstatSync(fd).isDirectory() && new Error().stack.includes("writeProgress")){
+      failed=true;
+      throw Object.assign(Error(),{code:"EIO"});
+    }
+    return original(fd);
+  };
+  syncBuiltinESMExports();
+}
+if(mode.startsWith("swap-")){
+  const original=fs.fstatSync;
+  fs.fstatSync=(fd,...rest)=>{
+    const stat=original(fd,...rest);
+    const path=fs.readlinkSync("/proc/self/fd/"+fd);
+    if((mode==="swap-close" && path.includes("/close-")) ||
+       (mode==="swap-progress" && path.includes("/release-")) ||
+       (mode==="swap-owner-dir" && stat.isDirectory() && path.endsWith("/demo") && new Error().stack.includes("missing-admin-release.ts") && !new Error().stack.includes("resource-registry.ts")))
+      stat.ino+=typeof stat.ino==="bigint"?1n:1;
+    return stat;
+  };
+  syncBuiltinESMExports();
+}
+if(mode==="anchored"){
+  const open=fs.openSync, rename=fs.renameSync;
+  const check=path=>{
+    if((String(path).endsWith("/wt/.git")||String(path).includes("/close-")||String(path).includes("/release-"))&&!String(path).startsWith("/proc/self/fd/"))
+      throw Error("Unanchored recovery I/O");
+  };
+  fs.openSync=(path,...args)=>{ check(path); return open(path,...args); };
+  fs.renameSync=(from,to)=>{ check(from); check(to); return rename(from,to); };
+  syncBuiltinESMExports();
+}
 const observer=createLinuxProcessMountProvider({
   processSource:()=>({paths:[],complete:mode!=="proc",partial:mode==="proc",match:()=>({
     active:mode==="active", exposed:false,container:mode==="container",nested:mode==="nested"?"/nested":undefined
@@ -96,7 +141,7 @@ interface Options {
 
 function fixture(
   t: TestContext,
-  opts: { intact?: boolean; preserve?: boolean; fallback?: boolean } = {},
+  opts: { intact?: boolean; preserve?: boolean; fallback?: boolean; missingBinary?: boolean } = {},
 ) {
   const base =
     process.env.XDG_STATE_HOME?.startsWith("/tmp") === false
@@ -152,13 +197,15 @@ function fixture(
       const name=fs.readdirSync(lockDir).find(n=>n.startsWith("1-"));
       fs.unlinkSync(lockDir+"/"+name);
     }
+    if(fs.existsSync(${JSON.stringify(join(root, "crash"))}))process.exit(1);
+    if(fs.existsSync(${JSON.stringify(join(root, "forge"))}))req.planSha256="0".repeat(64);
     const blocked=fs.existsSync(${JSON.stringify(fail)}) && id==="volume";
     console.log(JSON.stringify({schema:1,planSha256:req.planSha256,
       status:blocked?"retryable-failure":"released",remainingStepIds:blocked?[id]:[],
       steps:[{id,status:blocked?"blocked":"completed"}]}));
   `,
   );
-  const command = [process.execPath, hook];
+  const command = [opts.missingBinary === true ? join(root, "absent") : process.execPath, hook];
   const projectId = "demo";
   const config = join(root, "project.json");
   write(config, {
@@ -216,7 +263,7 @@ function fixture(
       { id: "volume", ownerTarget: target },
     ],
   };
-  const bind = (planSha256: string) =>
+  const bind = (planSha256: string, overrides: Record<string, unknown> = {}) =>
     digest({
       owner: owner.record,
       command,
@@ -225,6 +272,7 @@ function fixture(
       recordDir: ".worktree/records",
       volumeStepIds: ["volume"],
       planSha256,
+      ...overrides,
     });
   const allocation = {
     schema: 1,
@@ -298,6 +346,17 @@ function fixture(
   }
   return {
     check,
+    config,
+    completed: {
+      schema: 1,
+      allocationSha256: digest(allocation),
+      planSha256: allocation.planSha256,
+      steps: plan.steps.map(({ id }) => ({
+        id,
+        status: "completed",
+        updatedAt: new Date().toISOString(),
+      })),
+    },
     root,
     common,
     env,
@@ -438,6 +497,16 @@ void test("WL-missing-git-admin: path1 blocks on active or unknown orchestration
   ]) {
     write(file, { ...snapshot, claims: [{ state: "active", owner_ref: "thread", ...selector }] });
     f.check({ ownership });
+    if (selector.branch !== undefined) {
+      const patch = { branch: selector.branch };
+      write(f.close, {
+        ...f.allocation,
+        ...patch,
+        bindingSha256: f.bind(f.allocation.planSha256, patch),
+      });
+      f.check({ ownership, reason: "release-plan-invalid" });
+      write(f.close, f.allocation);
+    }
   }
   write(file, { ...snapshot, complete: false });
   f.check({ ownership });
@@ -530,3 +599,132 @@ void test("WL-missing-git-admin: path1 built-in fallback when repair command unc
   assert.ok(!next.includes("cat ") && !next.includes("@"));
   f.check({ next, calls: ["service", "volume"] });
 });
+
+for (const mode of ["forge", "crash"]) {
+  void test("reconcile a hook after " + mode + " before retrying", (t) => {
+    const f = fixture(t);
+    write(join(f.root, mode), true);
+    const calls = ["service"];
+    f.check({ calls, reason: mode === "forge" ? "release-plan-invalid" : "release-failed" });
+    assert.equal(read(f.progress).pending, "service");
+    assert.deepEqual(read(f.progress).steps, []);
+    f.check({ calls, reason: "record-failed" });
+    assert.ok(existsSync(f.owner));
+  });
+}
+for (const scan of ["missing-binary", "beforeSpawn", "hasLiveOwnership", "failed-sync"]) {
+  void test("leave no receipt when launch fails at " + scan, (t) => {
+    const f = fixture(t, { missingBinary: scan === "missing-binary" });
+    assert.equal(
+      f.check({
+        scan,
+        reason: scan === "hasLiveOwnership" ? "resource-ownership-unknown" : "release-failed",
+      }).mutated,
+      false,
+    );
+    assert.equal(existsSync(f.progress), false);
+    assert.ok(existsSync(f.owner));
+    if (scan !== "missing-binary") {
+      if (scan !== "failed-sync") renameSync(f.close + ".saved", f.close);
+      f.check({ calls: ["service", "volume"] });
+    }
+  });
+}
+
+void test("reject noncanonical branches, duplicate volumes and unsafe record paths even with matching bindings", (t) => {
+  const f = fixture(t);
+  for (const patch of [
+    ...["-flag", "HEAD", "a b", "a..b", "a.lock", "x/.y", "a@{b", "a[", "x\ud800"].map(
+      (branch) => ({ branch }),
+    ),
+    { volumeStepIds: ["volume", "volume"] },
+    ...["rec\nord", "rec\\ord", "rec\ud800ord"].map((recordDir) => ({ recordDir })),
+  ]) {
+    write(f.close, {
+      ...f.allocation,
+      ...patch,
+      bindingSha256: f.bind(f.allocation.planSha256, patch),
+    });
+    f.check({ reason: "release-plan-invalid" });
+  }
+});
+void test("reject unknown keys throughout the allocation and progress files", (t) => {
+  const f = fixture(t);
+  const { allocation, completed } = f;
+  for (const key of ["__proto__", "constructor", "prototype", "extra"]) {
+    const extra = { [key]: true };
+    for (const data of [
+      { ...allocation, ...extra },
+      { ...allocation, plan: { ...allocation.plan, ...extra } },
+      {
+        ...allocation,
+        plan: { ...allocation.plan, steps: [{ ...allocation.plan.steps[0], ...extra }] },
+      },
+    ]) {
+      write(f.close, data);
+      f.check({ reason: "release-plan-invalid" });
+    }
+    write(f.close, allocation);
+    for (const data of [
+      { ...completed, ...extra },
+      { ...completed, steps: [{ ...completed.steps[0], ...extra }] },
+    ]) {
+      write(f.progress, data);
+      f.check({ reason: "record-failed" });
+    }
+  }
+});
+void test("recheck every gate on terminal receipts before removing or updating the owner", (t) => {
+  const f = fixture(t);
+  const prefs = join(f.root, "prefs");
+  write(prefs, { retire: "off" });
+  for (const status of ["completed", "preserved by policy"]) {
+    write(f.progress, {
+      ...f.completed,
+      steps: [f.completed.steps[0], { ...f.completed.steps[1], status }],
+    });
+    f.check({ ownership: null });
+    assert.equal(read(f.owner).status, "active");
+    f.check({ scan: "active" });
+    assert.equal(read(f.owner).status, "active");
+    const link = join(f.records, "link");
+    symlinkSync(f.primary, link);
+    f.check({ reason: "unsafe-record-entry" });
+    unlinkSync(link);
+    f.check({ flags: ["--user-config", prefs], reason: "user-retirement-disabled" });
+    assert.equal(read(f.owner).status, "active");
+  }
+  write(f.progress, f.completed);
+  f.check();
+  assert.equal(existsSync(f.owner), false);
+});
+void test("reject missing record directory and malformed CLI values", (t) => {
+  const f = fixture(t);
+  rmSync(f.records, { recursive: true });
+  f.check({ reason: "unsafe-record-entry" });
+  return assert.rejects(
+    recover(["--target", f.target, "--config", f.config, "--ownership", "\ud800"]),
+    /Invalid worktree recover options/,
+  );
+});
+void test("anchor git pointer and journal I/O to directory descriptors", (t) => {
+  const f = fixture(t);
+  f.check({ scan: "anchored", calls: ["service", "volume"] });
+  assert.equal(existsSync(f.owner), false);
+});
+for (const scan of ["swap-close", "swap-progress", "swap-owner-dir"]) {
+  void test("refuse a different opened inode at " + scan, (t) => {
+    const f = fixture(t);
+    write(f.progress, f.completed);
+    f.check({
+      scan,
+      reason:
+        scan === "swap-close"
+          ? "release-plan-invalid"
+          : scan === "swap-progress"
+            ? "record-failed"
+            : "admission-lost",
+    });
+    assert.ok(existsSync(f.owner));
+  });
+}
