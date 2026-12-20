@@ -23,7 +23,7 @@ import {
   type GitInspection,
 } from "./git.ts";
 import { lookupIdentities, resolveIdentities } from "./identity-batch.ts";
-import { utf8PathBytes } from "./journal.ts";
+import { hashPathBytes, utf8PathBytes } from "./journal.ts";
 import type { DirectoryCheckOptions } from "./lock-dir.ts";
 import { parseMounts, type Table } from "./mounts.ts";
 import { processObservation } from "./observation.ts";
@@ -431,6 +431,7 @@ async function inspectInventoryBody(
   const listCommand = gitRepo + " worktree list --porcelain";
   const requestedPath = options.inventoryPath;
   let selectedIndex: number | undefined;
+  const selectedTargetHashes = new Set<string>();
   try {
     return await witness.wrapHelper(repoScope, async () => {
       if (program === undefined || !(await validPolicy(effective, git)))
@@ -445,7 +446,16 @@ async function inspectInventoryBody(
       );
       if (requestedPath !== undefined) {
         const requestedBytes = utf8PathBytes(requestedPath);
-        const result = await outsideCanonicalTarget(requestedBytes);
+        let result: Awaited<ReturnType<typeof outsideCanonicalTarget>>;
+        try {
+          result = await outsideCanonicalTarget(requestedBytes);
+        } catch {
+          throw new ToolError(
+            "WORKTREE_DISCOVERY",
+            "Could not match --path to a Git registration.",
+            safeRetry,
+          );
+        }
         const canonical = result.ok ? result.canonical : requestedBytes;
         const canonicalRaw = canonical.toString("latin1");
         const requestedRaw = requestedBytes.toString("latin1");
@@ -458,13 +468,18 @@ async function inspectInventoryBody(
             (target !== undefined && canonical.equals(utf8PathBytes(target)))
           );
         });
-        if (index < 0)
+        const entry = entries[index];
+        if (entry === undefined)
           throw new ToolError(
             actionRequired,
             "registration-missing: --path must match a registered worktree in --repo-dir.",
             hasUserinfo(listCommand) ? "swarmready help worktree" : listCommand,
           );
         selectedIndex = index;
+        selectedTargetHashes.add(hashPathBytes(canonical));
+        selectedTargetHashes.add(hashPathBytes(Buffer.from(entry.raw, "latin1")));
+        const target = targets[index];
+        if (target !== undefined) selectedTargetHashes.add(hashPathBytes(utf8PathBytes(target)));
       }
       const registeredPaths = [
         ...entries.filter((e) => e.pathValid).map((e) => e.path),
@@ -546,7 +561,12 @@ async function inspectInventoryBody(
       });
       for (const finding of journalScan.findings) {
         const registeredIndex = "registeredIndex" in finding ? finding.registeredIndex : undefined;
-        if (selectedIndex !== undefined && registeredIndex !== selectedIndex) continue;
+        if (
+          selectedIndex !== undefined &&
+          registeredIndex !== selectedIndex &&
+          !(registeredIndex === undefined && selectedTargetHashes.has(finding.targetHash))
+        )
+          continue;
         const rowIndex = selectedIndex === undefined ? registeredIndex : 0;
         const safeNext = hasUserinfo(finding.next) ? "swarmready help worktree" : finding.next;
         if (
