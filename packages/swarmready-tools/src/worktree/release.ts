@@ -73,7 +73,7 @@ const receiptMaxBytes = 1 << 20;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const receiptControlChars = /[\p{Cc}]/u;
 const receiptIsoTimestampPattern =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](\d{2}):(\d{2}))$/u;
 const receiptForbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
 const allowedReceiptRootKeys = new Set([
   "schema",
@@ -322,6 +322,40 @@ function receiptOwnProp(obj: Record<string, unknown>, key: string): unknown {
   return Object.hasOwn(obj, key) ? obj[key] : undefined;
 }
 
+function isValidReceiptIsoTimestamp(value: string): boolean {
+  const match = receiptIsoTimestampPattern.exec(value);
+  if (match === null) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const frac = match[7];
+  const ms = frac === undefined ? 0 : Number(frac.padEnd(3, "0").slice(0, 3));
+  const tz = match[8];
+  if (tz !== "Z") {
+    const tzHour = Number(match[9]);
+    const tzMinute = Number(match[10]);
+    if (tzHour > 23 || tzMinute > 59) return false;
+  }
+  const timestamp = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  if (!Number.isFinite(timestamp)) return false;
+  const check = new Date(timestamp);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() + 1 !== month ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second ||
+    check.getUTCMilliseconds() !== ms
+  ) {
+    return false;
+  }
+  return !Number.isNaN(Date.parse(value));
+}
+
 function readExistingReceiptsStrict(
   receiptPath: string,
   expectedTargetHash: string,
@@ -418,11 +452,7 @@ function readExistingReceiptsStrict(
         return { ok: false };
       }
       const updatedAt = receiptOwnProp(rawItem, "updatedAt");
-      if (
-        typeof updatedAt !== "string" ||
-        !receiptIsoTimestampPattern.test(updatedAt) ||
-        Number.isNaN(Date.parse(updatedAt))
-      ) {
+      if (typeof updatedAt !== "string" || !isValidReceiptIsoTimestamp(updatedAt)) {
         return { ok: false };
       }
       if (Object.hasOwn(rawItem, "detail")) {
@@ -1475,8 +1505,11 @@ export async function executeResourceReleaseWithHook(
     admissionLostBeforeLaunch: false,
     budgetExhaustedBeforeLaunch: false,
     initialRecordFailed: false,
+    initialReceiptWritten: false,
+    beforeSpawnCalled: false,
     hookLaunched: false,
   };
+  let launchDeadlineMs = deadlineMs;
 
   const wrappedHasLiveOwnership =
     options.hasLiveOwnership === undefined
@@ -1494,23 +1527,17 @@ export async function executeResourceReleaseWithHook(
           return true;
         };
 
-  const baseRunCommand = options.runCommand ?? defaultRunReleaseHookCommand;
-  const wrappedRunCommand: ReleaseHookCommandRunner = async (ctx) => {
+  const beforeSpawn = async (): Promise<boolean> => {
+    launchState.beforeSpawnCalled = true;
     if (!(await options.admission.verifyHeld(options.hold))) {
       launchState.admissionLostBeforeLaunch = true;
-      return { ok: false, detail: "admission lost before hook launch" };
+      return false;
     }
-    const remainingBeforeLaunch = deadlineMs - monotonic();
-    if (!(remainingBeforeLaunch > 0)) {
+    if (!(Math.min(deadlineMs, launchDeadlineMs) - monotonic() > 0)) {
       launchState.budgetExhaustedBeforeLaunch = true;
-      return {
-        ok: false,
-        timedOut: true,
-        detail: "D_release deadline exceeded before hook launch",
-      };
+      return false;
     }
-    const launchTimeoutMs = Math.min(ctx.timeoutMs, Math.max(1, Math.floor(remainingBeforeLaunch)));
-    if (!priorExisted) {
+    if (!priorExisted && !launchState.initialReceiptWritten) {
       if (
         !writeReceiptAtomic(repoJournalDir.canonical, receiptPath, {
           schema: 1,
@@ -1521,15 +1548,41 @@ export async function executeResourceReleaseWithHook(
         })
       ) {
         launchState.initialRecordFailed = true;
-        return { ok: false, detail: "failed to persist initial release receipt" };
+        return false;
       }
+      launchState.initialReceiptWritten = true;
     }
     launchState.hookLaunched = true;
-    return baseRunCommand({
+    return true;
+  };
+
+  const baseRunCommand = options.runCommand ?? defaultRunReleaseHookCommand;
+  const wrappedRunCommand: ReleaseHookCommandRunner = async (ctx) => {
+    if (!(await options.admission.verifyHeld(options.hold))) {
+      launchState.admissionLostBeforeLaunch = true;
+      return { ok: false, detail: "admission lost before hook launch" };
+    }
+    const launchStart = monotonic();
+    const remainingBeforeLaunch = deadlineMs - launchStart;
+    if (!(remainingBeforeLaunch > 0)) {
+      launchState.budgetExhaustedBeforeLaunch = true;
+      return {
+        ok: false,
+        timedOut: true,
+        detail: "D_release deadline exceeded before hook launch",
+      };
+    }
+    const launchTimeoutMs = Math.min(ctx.timeoutMs, Math.max(1, Math.floor(remainingBeforeLaunch)));
+    launchDeadlineMs = Math.min(deadlineMs, launchStart + launchTimeoutMs);
+    const result = await baseRunCommand({
       ...ctx,
       timeoutMs: launchTimeoutMs,
       deadlineMs,
     });
+    if (!launchState.beforeSpawnCalled && result.ok) {
+      launchState.hookLaunched = true;
+    }
+    return result;
   };
 
   const hookResult = await executeReleaseHook({
@@ -1546,6 +1599,7 @@ export async function executeResourceReleaseWithHook(
     ...(wrappedHasLiveOwnership === undefined ? {} : { hasLiveOwnership: wrappedHasLiveOwnership }),
     commands: options.commands,
     runCommand: wrappedRunCommand,
+    beforeSpawn,
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     ...(options.env === undefined ? {} : { env: options.env }),
     deadlineMs,

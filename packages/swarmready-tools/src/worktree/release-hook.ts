@@ -462,6 +462,7 @@ export interface ReleaseHookCommandContext {
   readonly nativeRuntime?: boolean;
   readonly requestTempBaseDir?: string;
   readonly resolveLauncher?: () => Promise<ResolvedProgram | undefined>;
+  readonly beforeSpawn?: () => boolean | Promise<boolean>;
   readonly supervise?: typeof superviseProcess;
 }
 
@@ -487,6 +488,7 @@ export interface ExecuteReleaseHookOptions {
   ) => boolean | Promise<boolean>;
   readonly commands: Pick<SetupCommands, "releaseRetry" | "inspectResource">;
   readonly runCommand?: ReleaseHookCommandRunner;
+  readonly beforeSpawn?: () => boolean | Promise<boolean>;
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly deadlineMs?: number;
@@ -1367,10 +1369,25 @@ export async function defaultRunReleaseHookCommand(
     ...ctx.command.slice(1),
   ];
 
-  const superviseTimeoutMs = Math.min(2147483647, Math.ceil(remaining) + 1);
   const runSupervise = ctx.supervise ?? superviseProcess;
   let output: Buffer | undefined;
   try {
+    if (ctx.beforeSpawn !== undefined) {
+      let allowed = false;
+      try {
+        allowed = (await ctx.beforeSpawn()) === true;
+      } catch {
+        return { ok: false, detail: "release hook pre-spawn check failed" };
+      }
+      if (!allowed) {
+        return { ok: false, detail: "release hook launch aborted before spawn" };
+      }
+    }
+    const remainingForSpawn = deadline - ctx.monotonic();
+    if (remainingForSpawn <= 0) {
+      return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
+    }
+    const superviseTimeoutMs = Math.min(2147483647, Math.ceil(remainingForSpawn) + 1);
     if (isNative) {
       output = await runSupervise(launcherProg, argv, superviseTimeoutMs, true, {
         keepLockEnv: true,
@@ -1862,6 +1879,7 @@ export async function executeReleaseHook(
       requestJson,
       env: Object.freeze(hookEnv),
       monotonic,
+      ...(options.beforeSpawn === undefined ? {} : { beforeSpawn: options.beforeSpawn }),
       ...(options.readMountinfo === undefined ? {} : { readMountinfo: options.readMountinfo }),
     });
   } catch {

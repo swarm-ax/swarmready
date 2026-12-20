@@ -27,8 +27,10 @@ import {
   resourcePoolAdmissionKey,
 } from "./admission.ts";
 import { emptyOptions } from "./gate.ts";
+import { nodeProgram } from "./git-program.ts";
 import { inventoryWithResources } from "./inventory.ts";
 import { utf8PathBytes } from "./journal.ts";
+import { defaultRunReleaseHookCommand } from "./release-hook.ts";
 import {
   computeClosePlanSha256,
   executeResourceReleaseWithHook,
@@ -43,6 +45,7 @@ import {
 } from "./resource-registry.ts";
 import { loadSetupConfig, parseSetupConfig, type ReleaseHookConfig } from "./setup-config.ts";
 import { runWorktreeSetup } from "./setup.ts";
+import { superviseProcess } from "./supervise-process.ts";
 
 const repoRoot = join(import.meta.dirname, "..", "..", "..", "..");
 const committedSampleConfigPath = join(repoRoot, "docs", "examples", "worktree-setup.config.json");
@@ -1158,6 +1161,182 @@ void test("rev683-r1 F1 (concurrency): losing admission during hasLiveOwnership 
   } finally {
     await provider.release(hold5);
   }
+
+  // 1f. Losing admission during async executable/launcher resolution (controlled via resolveLauncher)
+  // must abort before superviseProcess is invoked, clean up any native temp request dir,
+  // avoid writing a new receipt or replacing a prior receipt, and return admission-lost with mutated=false.
+  const hold6 = await acquireHold();
+  try {
+    const tempBase = join(root, "f1-native-tmp");
+    mkdirSync(tempBase, { recursive: true, mode: 0o700 });
+    let superviseCalled = false;
+    const lostDuringResolveFresh = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold: hold6,
+      journalDir,
+      userConfigPath,
+      attemptId: "f1-drop-in-resolve-fresh",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      commands,
+      runCommand: (ctx) =>
+        defaultRunReleaseHookCommand({
+          ...ctx,
+          nativeRuntime: true,
+          requestTempBaseDir: tempBase,
+          resolveLauncher: async () => {
+            await provider.release(hold6);
+            return nodeProgram();
+          },
+          supervise: (executable, args, timeout, native, opts) => {
+            superviseCalled = true;
+            return superviseProcess(executable, args, timeout, native, opts);
+          },
+        }),
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(lostDuringResolveFresh.ok, false);
+    assert.equal(lostDuringResolveFresh.reason, "admission-lost");
+    assert.equal(lostDuringResolveFresh.retainOwnerRecord, true);
+    assert.equal(lostDuringResolveFresh.mutated, false);
+    assert.equal(
+      superviseCalled,
+      false,
+      "superviseProcess must not be called after admission loss",
+    );
+    assert.equal(existsSync(hookMarker), false, "hook must not execute after admission loss");
+    assert.equal(
+      lostDuringResolveFresh.receiptPath !== undefined &&
+        existsSync(lostDuringResolveFresh.receiptPath),
+      false,
+      "fresh receipt file must not be created when admission is lost before spawn",
+    );
+    assert.deepEqual(readdirSync(tempBase), [], "native temp request dir must be cleaned up");
+  } finally {
+    await provider.release(hold6);
+  }
+
+  // 1f-ii. Same controlled resolution-phase admission loss when a valid prior partial receipt exists:
+  // supervisor is never called and the prior receipt file remains byte-for-byte untouched.
+  const hold7 = await acquireHold();
+  try {
+    let superviseCalled = false;
+    const lostDuringResolveRetry = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold: hold7,
+      journalDir,
+      userConfigPath,
+      attemptId: "f1-partial-loss",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      commands,
+      runCommand: (ctx) =>
+        defaultRunReleaseHookCommand({
+          ...ctx,
+          resolveLauncher: async () => {
+            await provider.release(hold7);
+            return nodeProgram();
+          },
+          supervise: (executable, args, timeout, native, opts) => {
+            superviseCalled = true;
+            return superviseProcess(executable, args, timeout, native, opts);
+          },
+        }),
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(lostDuringResolveRetry.ok, false);
+    assert.equal(lostDuringResolveRetry.reason, "admission-lost");
+    assert.equal(lostDuringResolveRetry.retainOwnerRecord, true);
+    assert.equal(lostDuringResolveRetry.mutated, false);
+    assert.equal(superviseCalled, false);
+    assert.equal(existsSync(hookMarker), false);
+    assert.deepEqual(
+      readFileSync(priorReceiptPath),
+      priorReceiptBytes,
+      "prior valid receipt file must remain untouched on pre-spawn admission loss",
+    );
+  } finally {
+    await provider.release(hold7);
+  }
+
+  // 1f-iii. When admission stays held through resolution and pre-spawn check, the remaining
+  // supervisor timeout is recalculated AFTER both async resolution and the pre-spawn check.
+  const hold8 = await acquireHold();
+  try {
+    let clock = 0;
+    let verifyCalls = 0;
+    let observedSuperviseTimeoutMs: number | undefined;
+    const timingProvider = {
+      ...provider,
+      async verifyHeld(h: typeof hold8): Promise<boolean> {
+        verifyCalls += 1;
+        // Call 1: pre-release, Call 2: pre-hook, Call 3: before runner, Call 4: pre-spawn check.
+        if (verifyCalls === 4) {
+          clock += 500;
+        }
+        return provider.verifyHeld(h);
+      },
+    };
+    const recalculated = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: timingProvider,
+      hold: hold8,
+      journalDir,
+      userConfigPath,
+      attemptId: "f1-recalc-timeout",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      releaseBudgetMs: 5000,
+      monotonic: () => clock,
+      commands,
+      runCommand: (ctx) =>
+        defaultRunReleaseHookCommand({
+          ...ctx,
+          resolveLauncher: () => {
+            clock = 2500;
+            return Promise.resolve(nodeProgram());
+          },
+          supervise: (executable, args, timeout, native, opts) => {
+            observedSuperviseTimeoutMs = timeout;
+            return superviseProcess(executable, args, timeout, native, opts);
+          },
+        }),
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(
+      recalculated.ok,
+      true,
+      recalculated.ok ? "" : (recalculated.diagnostic ?? recalculated.reason),
+    );
+    assert.equal(recalculated.status, "released");
+    // 5000 - (2500 during resolveLauncher + 500 during pre-spawn verifyHeld) = 2000 -> ceil + 1 = 2001.
+    assert.equal(observedSuperviseTimeoutMs, 2001);
+  } finally {
+    await provider.release(hold8);
+  }
 });
 
 void test("rev683-r1 F2 (integrity): corrupt prior receipt file fails closed with record-failed, retainOwnerRecord, zero hook execution, and preserves file untouched", async (t) => {
@@ -1330,6 +1509,71 @@ void test("rev683-r1 F2 (integrity): corrupt prior receipt file fails closed wit
         }),
       },
       {
+        name: "impossible calendar date 2026-02-30",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            {
+              ...(doc.steps as Record<string, unknown>[])[0],
+              updatedAt: "2026-02-30T10:00:00.000Z",
+            },
+            (doc.steps as Record<string, unknown>[])[1],
+          ],
+        }),
+      },
+      {
+        name: "non-leap-year calendar date 2025-02-29",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            {
+              ...(doc.steps as Record<string, unknown>[])[0],
+              updatedAt: "2025-02-29T10:00:00.000Z",
+            },
+            (doc.steps as Record<string, unknown>[])[1],
+          ],
+        }),
+      },
+      {
+        name: "impossible calendar date 2026-04-31",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            {
+              ...(doc.steps as Record<string, unknown>[])[0],
+              updatedAt: "2026-04-31T10:00:00.000Z",
+            },
+            (doc.steps as Record<string, unknown>[])[1],
+          ],
+        }),
+      },
+      {
+        name: "out-of-range month 2026-13-01",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            {
+              ...(doc.steps as Record<string, unknown>[])[0],
+              updatedAt: "2026-13-01T10:00:00.000Z",
+            },
+            (doc.steps as Record<string, unknown>[])[1],
+          ],
+        }),
+      },
+      {
+        name: "non-leap century date 1900-02-29",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            {
+              ...(doc.steps as Record<string, unknown>[])[0],
+              updatedAt: "1900-02-29T10:00:00.000Z",
+            },
+            (doc.steps as Record<string, unknown>[])[1],
+          ],
+        }),
+      },
+      {
         name: "non-string step detail",
         mutate: (doc) => ({
           ...doc,
@@ -1375,6 +1619,38 @@ void test("rev683-r1 F2 (integrity): corrupt prior receipt file fails closed wit
         `${tc.name}: corrupt receipt file must not be overwritten`,
       );
     }
+
+    // Valid leap-year calendar date (2024-02-29) must still be accepted cleanly.
+    const leapPayload = structuredClone(validPayload);
+    leapPayload.steps[0] = {
+      ...leapPayload.steps[0],
+      updatedAt: "2024-02-29T10:00:00.000Z",
+    };
+    writeFileSync(initial.receiptPath, JSON.stringify(leapPayload) + "\n", { mode: 0o600 });
+    const leapRes = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold,
+      journalDir,
+      userConfigPath,
+      attemptId: "f2-attempt",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      hasLiveOwnership: () => true,
+      commands,
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(leapRes.ok, true, leapRes.ok ? "" : (leapRes.diagnostic ?? leapRes.reason));
+    assert.equal(leapRes.status, "released");
+    assert.equal(leapRes.retainOwnerRecord, false);
+    assert.equal(existsSync(hookMarker), false);
   } finally {
     await provider.release(hold);
   }
