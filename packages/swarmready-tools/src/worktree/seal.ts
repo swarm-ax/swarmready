@@ -5,6 +5,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readdirSync,
   readlinkSync,
   readSync,
   type BigIntStats,
@@ -12,7 +13,7 @@ import {
 import { isAbsolute, join } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
-import type { LinuxAdmissionLockProvider } from "./admission.ts";
+import { holdId, type LinuxAdmissionLockProvider } from "./admission.ts";
 import type { CandidateEligibility, PeerGitBaseline } from "./eligibility.ts";
 import { exported } from "./export-proof.ts";
 import { checkRemovabilityRoot, unremovableNext } from "./gates/tree-walk.ts";
@@ -46,7 +47,11 @@ import { closeOnExec, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { nestedMountNext, type Table } from "./mounts.ts";
 import type { AdmissionHold } from "./platform.ts";
 import type { LinuxProcessMountProvider } from "./process-mount.ts";
-import { persistRecoveryRecord } from "./recovery-record.ts";
+import {
+  ignoredPolicyDigest,
+  persistRecoveryRecord,
+  type IgnoredEntryMeta,
+} from "./recovery-record.ts";
 import { registrations } from "./registrations.ts";
 import { defaultCommitBudgetMs, defaultSealBudgetMs } from "./revalidation.ts";
 import { StalledWitnessError } from "./stall-witness.ts";
@@ -105,6 +110,7 @@ export type SealCandidateResult =
       readonly payload: Step7LaunchPayload;
       readonly dispatchRecord: DispatchRecord;
       readonly recoveryRecordPath: string;
+      readonly recoveryRecordDigest: string;
       readonly dispatchPath: string;
       readonly finalMountTable: Table;
     }
@@ -116,7 +122,7 @@ export type SealCandidateResult =
       readonly batchHalted?: boolean;
     };
 
-function readRegularBounded(
+export function readRegularBounded(
   filePath: string,
   maxBytes: number,
   monotonic: () => number,
@@ -171,6 +177,7 @@ interface HeadTreeEntry {
   readonly mode: number;
   readonly type: string;
   readonly oid: string;
+  readonly size?: bigint;
 }
 
 function normalizeGitMode(mode: number): number {
@@ -180,7 +187,7 @@ function normalizeGitMode(mode: number): number {
   return (mode & 0o111) !== 0 ? 0o100755 : 0o100644;
 }
 
-function parseLsTreeZ(raw: Buffer):
+export function parseLsTreeZ(raw: Buffer):
   | { readonly ok: true; readonly entries: Map<string, HeadTreeEntry> }
   | {
       readonly ok: false;
@@ -217,9 +224,9 @@ function parseLsTreeZ(raw: Buffer):
         detail: "malformed ls-tree record at 6.2",
       };
     }
-    const meta = rec.slice(0, tab).split(" ");
+    const meta = rec.slice(0, tab).trim().split(/\s+/u);
     const relPath = rec.slice(tab + 1);
-    if (meta.length !== 3 || relPath === "") {
+    if ((meta.length !== 3 && meta.length !== 4) || relPath === "") {
       return {
         ok: false,
         reason: "inspection-incomplete",
@@ -229,6 +236,7 @@ function parseLsTreeZ(raw: Buffer):
     const modeStr = meta[0] ?? "";
     const type = meta[1] ?? "";
     const oid = meta[2] ?? "";
+    const sizeStr = meta[3];
     if (!/^[0-7]{6}$/u.test(modeStr) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(oid)) {
       return {
         ok: false,
@@ -251,9 +259,115 @@ function parseLsTreeZ(raw: Buffer):
         detail: "unexpected HEAD tree type at 6.2: " + type,
       };
     }
-    entries.set(relPath, { mode: normalizeGitMode(mode), type, oid });
+    let size: bigint | undefined;
+    if (sizeStr !== undefined) {
+      if (!/^\d+$/u.test(sizeStr)) {
+        return {
+          ok: false,
+          reason: "inspection-incomplete",
+          detail: "invalid ls-tree size at 6.2",
+        };
+      }
+      size = BigInt(sizeStr);
+    }
+    entries.set(relPath, {
+      mode: normalizeGitMode(mode),
+      type,
+      oid,
+      ...(size === undefined ? {} : { size }),
+    });
   }
   return { ok: true, entries };
+}
+
+function verifyLooseWorktreeRefs(
+  admin: string,
+  expectedNames: ReadonlySet<string>,
+  monotonic: () => number,
+  deadlineMs: number,
+): boolean {
+  const dirOpenFlags =
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | closeOnExec;
+  const fileOpenFlags =
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec;
+
+  function statOptional(path: string): BigIntStats | undefined {
+    try {
+      return lstatSync(path, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+
+  function walkDir(dirPath: string, expectedSt: BigIntStats, prefix: string): void {
+    if (monotonic() >= deadlineMs) throw new Error("seal expired");
+    const fd = openSync(dirPath, dirOpenFlags);
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (!opened.isDirectory() || opened.dev !== expectedSt.dev || opened.ino !== expectedSt.ino) {
+        throw new Error("worktree refs directory changed");
+      }
+      const base = process.platform === "linux" ? "/proc/self/fd/" + fd : dirPath;
+      for (const raw of readdirSync(base, { encoding: "buffer" })) {
+        if (monotonic() >= deadlineMs) throw new Error("seal expired");
+        const name = utf8.decode(raw);
+        const childPath = base + "/" + name;
+        const refName = prefix + "/" + name;
+        const childSt = lstatSync(childPath, { bigint: true });
+        if (childSt.dev !== opened.dev) throw new Error("worktree refs mount crossing");
+        if (childSt.isDirectory()) {
+          walkDir(childPath, childSt, refName);
+        } else if (childSt.isFile()) {
+          if (!expectedNames.has(refName)) throw new Error("unlisted loose worktree ref");
+          const fileFd = openSync(childPath, fileOpenFlags);
+          try {
+            const fileSt = fstatSync(fileFd, { bigint: true });
+            if (!fileSt.isFile() || fileSt.dev !== childSt.dev || fileSt.ino !== childSt.ino) {
+              throw new Error("loose worktree ref changed");
+            }
+          } finally {
+            closeSync(fileFd);
+          }
+        } else {
+          throw new Error("non-regular entry in refs/worktree");
+        }
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  try {
+    const refsPath = join(admin, "refs");
+    const refsSt = statOptional(refsPath);
+    if (refsSt === undefined) return true;
+    if (!refsSt.isDirectory()) return false;
+    const refsFd = openSync(refsPath, dirOpenFlags);
+    try {
+      const openedRefs = fstatSync(refsFd, { bigint: true });
+      if (
+        !openedRefs.isDirectory() ||
+        openedRefs.dev !== refsSt.dev ||
+        openedRefs.ino !== refsSt.ino
+      ) {
+        return false;
+      }
+      const wtPath =
+        process.platform === "linux"
+          ? "/proc/self/fd/" + refsFd + "/worktree"
+          : join(refsPath, "worktree");
+      const wtSt = statOptional(wtPath);
+      if (wtSt === undefined) return true;
+      if (!wtSt.isDirectory() || wtSt.dev !== openedRefs.dev) return false;
+      walkDir(wtPath, wtSt, "refs/worktree");
+      return true;
+    } finally {
+      closeSync(refsFd);
+    }
+  } catch {
+    return false;
+  }
 }
 
 function peerEntryEquals(a: PeerGitEntry, b: PeerGitEntry): boolean {
@@ -468,6 +582,18 @@ function editsNextCommand(target: string, overrides: readonly string[]): string 
     baseCommand +
     " -c core.ignoreCase=false -c core.trustctime=true -c core.checkStat=default -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null --no-optional-locks -c status.showUntrackedFiles=normal -c core.fsmonitor=false status --porcelain --untracked-files=all"
   );
+}
+
+function hasAttributesFile(paths: readonly string[]): boolean | undefined {
+  for (const path of paths) {
+    try {
+      if (lstatSync(path, { throwIfNoEntry: false }) !== undefined) return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+    }
+  }
+  return false;
 }
 
 // Step 6: seal the final observation per candidate within D_seal (5,000 ms).
@@ -722,6 +848,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   }
 
   // --- Step 6.2: HEAD tree read -> mountinfo diff #2 -> Nanosecond index verification & F15 recheck ---
+  const overrides = ctx.treeConfig?.overrides ?? [];
   const lsTreeCap = remainingCap();
   if (lsTreeCap <= 0) {
     return {
@@ -737,7 +864,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     headTreeRaw = await inspectGit(
       requireProgram(program),
       options.common,
-      ["--git-dir=" + options.common, "ls-tree", "-r", "-z", entry.head],
+      ["--git-dir=" + options.common, "ls-tree", "-r", "-l", "-z", entry.head],
       undefined,
       lsTreeCap,
     );
@@ -772,6 +899,104 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   }
   const headEntries = parsedHeadTree.entries;
 
+  const attrNormalizedPaths = new Set<string>();
+  const localAttrs =
+    headEntries.size > 0 &&
+    (overrides.length > 0 ||
+      hasAttributesFile([
+        join(admin, "info", "attributes"),
+        join(options.common, "info", "attributes"),
+        join(target, ".gitattributes"),
+      ]));
+  if (localAttrs === undefined) {
+    return {
+      ok: false,
+      reason: "inspection-incomplete",
+      next: options.retryCommand,
+      detail: "cannot inspect gitattributes at 6.2",
+    };
+  }
+  const mayHaveFilterAttrs =
+    localAttrs ||
+    [...headEntries.keys()].some(
+      (path) => path === ".gitattributes" || path.endsWith("/.gitattributes"),
+    );
+  if (mayHaveFilterAttrs) {
+    if (readSmallText(join(target, ".git")) === undefined) {
+      return {
+        ok: false,
+        reason: "checkout-changed",
+        next: listNext,
+        detail: "unreadable checkout .git file before 6.2 check-attr",
+      };
+    }
+    const attrCap = remainingCap();
+    if (attrCap <= 0) {
+      return {
+        ok: false,
+        reason: "inspection-timeout",
+        next: options.retryCommand,
+        detail: "D_seal expired before 6.2 check-attr",
+      };
+    }
+    const attrStart = monotonic();
+    const blobPaths = [...headEntries.entries()]
+      .filter(([, meta]) => meta.mode !== 0o120000)
+      .map(([path]) => path);
+    if (blobPaths.length > 0) {
+      try {
+        const attrRaw = await inspectGitInput(
+          requireProgram(program),
+          target,
+          [...overrides, "check-attr", "-z", "--stdin", "filter", "ident", "working-tree-encoding"],
+          blobPaths.join("\0") + "\0",
+          checkoutCeiling(target),
+          attrCap,
+        );
+        const tokens = utf8.decode(attrRaw).split("\0");
+        if (tokens.pop() !== "" || tokens.length % 3 !== 0) {
+          return {
+            ok: false,
+            reason: "inspection-incomplete",
+            next: options.retryCommand,
+            detail: "malformed check-attr output at 6.2",
+          };
+        }
+        for (let i = 0; i < tokens.length; i += 3) {
+          const path = tokens[i];
+          const value = tokens[i + 2];
+          if (
+            path !== undefined &&
+            value !== undefined &&
+            value !== "unspecified" &&
+            value !== "unset"
+          ) {
+            attrNormalizedPaths.add(path);
+          }
+        }
+      } catch (error) {
+        if (
+          error instanceof StalledWitnessError ||
+          monotonic() >= deadlineMs ||
+          monotonic() - attrStart >= attrCap - 10
+        ) {
+          return {
+            ok: false,
+            reason: "inspection-timeout",
+            next: options.retryCommand,
+            detail: "check-attr timed out at 6.2",
+          };
+        }
+        return {
+          ok: false,
+          reason: "inspection-incomplete",
+          next: options.retryCommand,
+          detail: "check-attr failed at 6.2",
+        };
+      }
+    }
+  }
+
   const diff2 = runDiff("6.2");
   if (!diff2.ok) return diff2;
   if (monotonic() >= deadlineMs) {
@@ -796,6 +1021,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     }
     sparsePatterns = sparsePatternsRaw.split("\n").filter((line) => line.trim() !== "");
   }
+  const normalizedBlobs = new Map<string, string>();
   const skippedPaths: string[] = [];
   const includedPaths: string[] = [];
   const expectedSkipWorktree =
@@ -814,7 +1040,6 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         : "unable to read admin/index at 6.2",
     };
   }
-  const overrides = ctx.treeConfig?.overrides ?? [];
   const editsNext = editsNextCommand(target, overrides);
   if (options.step5IndexDigest !== undefined) {
     const actualIndexDigest = createHash("sha256").update(indexRead.data).digest("hex");
@@ -960,8 +1185,12 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       stBefore.size === BigInt(idxEntry.size) &&
       stBefore.mtimeNs === expectedMtimeNs &&
       stBefore.ctimeNs === expectedCtimeNs;
+    const sizeDiffers =
+      !expectSymlink && headEntry.size !== undefined && stBefore.size !== headEntry.size;
+    const needsNormalizationCheck =
+      !expectSymlink && (sizeDiffers || attrNormalizedPaths.has(idxEntry.path));
 
-    if (!statMatches) {
+    if (!statMatches || needsNormalizationCheck) {
       // Hash file contents (or symlink target) and verify before/after lstat stability.
       let content: Buffer;
       if (expectSymlink) {
@@ -1047,6 +1276,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
               detail: "tracked file content mismatch at 6.2: " + idxEntry.path,
             };
           }
+          normalizedBlobs.set(idxEntry.path, createHash("sha256").update(content).digest("hex"));
         } catch (error) {
           if (
             error instanceof StalledWitnessError ||
@@ -1464,6 +1694,46 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   }
 
   // --- Step 6.4: mountinfo diff #4 -> Re-verify evidence proofs & persist compact recovery record ---
+  // Collect the per-worktree publication inputs while Git can still resolve them.
+  // Keep the last helper before the mount bracket for the in-process reads.
+  let worktreeRefOids: string[];
+  const worktreeRefNames = new Set<string>();
+  try {
+    const cap = remainingCap();
+    if (cap <= 0) throw new Error("seal expired");
+    const raw = await inspectGit(
+      requireProgram(program),
+      target,
+      [...overrides, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/worktree/"],
+      checkoutCeiling(target),
+      cap,
+    );
+    const oidSet = new Set<string>();
+    for (const row of utf8.decode(raw).split("\n").filter(Boolean)) {
+      const parts = row.split("\t");
+      if (parts.length !== 2) throw new Error("invalid ref row");
+      const [name, oid] = parts;
+      if (
+        name === undefined ||
+        oid === undefined ||
+        !name.startsWith("refs/worktree/") ||
+        worktreeRefNames.has(name) ||
+        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid)
+      ) {
+        throw new Error("invalid ref");
+      }
+      worktreeRefNames.add(name);
+      oidSet.add(oid);
+    }
+    worktreeRefOids = [...oidSet];
+  } catch {
+    return {
+      ok: false,
+      reason: monotonic() >= deadlineMs ? "inspection-timeout" : "inspection-incomplete",
+      next: options.retryCommand,
+      detail: "cannot record per-worktree refs at 6.4",
+    };
+  }
   const diff4 = runDiff("6.4");
   if (!diff4.ok) return diff4;
   if (monotonic() >= deadlineMs) {
@@ -1472,6 +1742,17 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       reason: "inspection-timeout",
       next: options.retryCommand,
       detail: "D_seal expired at 6.4",
+    };
+  }
+  if (!verifyLooseWorktreeRefs(admin, worktreeRefNames, monotonic, deadlineMs)) {
+    return {
+      ok: false,
+      reason: monotonic() >= deadlineMs ? "inspection-timeout" : "inspection-incomplete",
+      next: options.retryCommand,
+      detail:
+        monotonic() >= deadlineMs
+          ? "D_seal expired verifying loose worktree refs at 6.4"
+          : "unreadable or unverified loose worktree refs at 6.4",
     };
   }
   for (const ev of ctx.evidenceFiles ?? []) {
@@ -1527,6 +1808,49 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     }
   }
 
+  const ignoredEntryMeta: IgnoredEntryMeta[] = [];
+  try {
+    for (const item of ctx.ignoredEntries ?? []) {
+      const { kind, classification } = item;
+      const st = lstatSync(join(target, item.path), { bigint: true });
+      if (
+        (kind !== "file" && kind !== "symlink") ||
+        !(kind === "file" ? st.isFile() : st.isSymbolicLink()) ||
+        st.size !== BigInt(item.size) ||
+        (classification !== "disposable" &&
+          classification !== "copied-config" &&
+          classification !== "evidence" &&
+          classification !== "unknown")
+      ) {
+        return {
+          ok: false,
+          reason: "tree-changed",
+          next: options.retryCommand,
+          detail: "ignored entry changed at 6.4",
+        };
+      }
+      ignoredEntryMeta.push({
+        relPath: item.path,
+        kind,
+        size: item.size,
+        mode: Number(st.mode & 0o7777n),
+        dev: String(st.dev),
+        ino: String(st.ino),
+        mtimeNs: String(st.mtimeNs),
+        ctimeNs: String(st.ctimeNs),
+        classification,
+        proofRef: item.proofRef,
+      });
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: "tree-changed",
+      next: options.retryCommand,
+      detail: "cannot stat ignored entries at 6.4",
+    };
+  }
+  const admissionHoldId = holdId(options.hold);
   const attemptId = options.attemptId ?? randomUUID();
   const commonBytes = utf8PathBytes(options.common);
   const canonicalTargetBytes = utf8PathBytes(target);
@@ -1537,6 +1861,18 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     {
       ...(options.generation === undefined ? {} : { generation: options.generation }),
       attemptId,
+      ...(admissionHoldId === undefined ? {} : { admissionHoldId }),
+      checksAttested: {
+        stagedAndHiddenClean: true,
+        unlocked: true,
+        noOperationMarkers: true,
+        localOnlyRefsVerified: true,
+        lfsStorageSafe: true,
+        worktreeRefOids,
+      },
+      ignoredEntryMeta,
+      ignoredPolicyDigest: ignoredPolicyDigest(ctx.options.ignored),
+      normalizedBlobs: Object.fromEntries(normalizedBlobs),
       commonBytes,
       canonicalTargetBytes,
       rawTargetBytes,
@@ -1684,6 +2020,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     payload,
     dispatchRecord,
     recoveryRecordPath: persisted.path,
+    recoveryRecordDigest: persisted.digest,
     dispatchPath: writtenDispatch.path,
     finalMountTable: diff5.table,
   };

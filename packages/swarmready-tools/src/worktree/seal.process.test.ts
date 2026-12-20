@@ -31,7 +31,11 @@ import {
 import { isTmpPath } from "./lock-dir.ts";
 import { parseMounts } from "./mounts.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
-import { buildRecoveryRecord, maxRecoveryRecordBytes } from "./recovery-record.ts";
+import {
+  buildRecoveryRecord,
+  maxRecoveryRecordBytes,
+  validateRecoveryRecord,
+} from "./recovery-record.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { revalidateCandidates } from "./revalidation.ts";
 import { hashIndexSnapshot, sealCandidate, type SealCandidateResult } from "./seal.ts";
@@ -272,6 +276,14 @@ void test("Step 6: happy path seals launch payload, persists compact recovery re
   // WL-copied-ignored-config: zero secret values in Step 6.4 recovery record!
   const recRaw = readFileSync(step5.recoveryRecordPath, "utf8");
   assert.ok(!recRaw.includes("super-secret-value-12345"));
+  const record = JSON.parse(recRaw) as Record<string, unknown>;
+  assert.equal(validateRecoveryRecord(record).ok, true);
+  for (const normalizedBlobs of [
+    { "../outside": "a".repeat(64) },
+    { "tracked.txt": "a".repeat(63) },
+  ]) {
+    assert.equal(validateRecoveryRecord({ ...record, normalizedBlobs }).ok, false);
+  }
   assert.ok(recRaw.includes(head));
   assert.ok(recRaw.includes("cache/"));
 
@@ -1737,6 +1749,96 @@ void test("r1 Item 7 (mutants): D_seal budget gates, dispatch-before-diff5 with 
   assert.equal(bigRes.ok, false, ">16 MiB tracked file hash read must fail closed");
   assert.equal(bigRes.reason, "inspection-incomplete");
 });
+
+for (const location of ["admin/info", "common/info", "target"]) {
+  void test(`Step 6.2 handles ${location} gitattributes lookup errors`, async (t) => {
+    const { root, repo, common, head, lockDir, journalDir, cfgPath, git, witness } = makeFixture(t);
+    const wt = join(root, "wt-attrs");
+    git(repo, "worktree", "add", "-b", "attrs", wt);
+    const admin = realpathSync(git(wt, "rev-parse", "--absolute-git-dir"));
+    agedTree(wt);
+    agedTree(admin);
+
+    const pinned = await captureCheckoutPins(utf8PathBytes(wt), utf8PathBytes(admin));
+    assert.equal(pinned.ok, true);
+    const admission = createLinuxAdmissionProvider({ lockDir });
+    const hold = await admission.acquire(
+      [pathAdmissionKey(common, wt), adminAdmissionKey(common, admin)],
+      "exclusive",
+      performance.now() + 2000,
+    );
+    assert.ok(hold);
+    t.after(() => admission.release(hold));
+
+    const releasedAt = Date.now() - 2000;
+    const now = () => releasedAt + 500;
+    const baseMount = "10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n";
+
+    const reval = await withTestGit(() =>
+      revalidateCandidates({
+        repo,
+        cwd: repo,
+        defaultBranch: "main",
+        refs: [],
+        patterns: [],
+        ownership: "none",
+        minIdleHours: 24,
+        releasedAt,
+        now,
+        stallWitness: witness,
+        forge: makePassForge(head, releasedAt, now),
+        processMount: makeCleanProcMount(baseMount),
+        expectedPinsByTarget: new Map([[wt, pinned.pins]]),
+      }),
+    );
+    const cand = reval.candidates.find((c) => c.target === wt);
+    assert.ok(cand !== undefined && cand.decision.verdict === "pass");
+    const peerGitBaseline = reval.peerGitBaseline;
+    assert.ok(peerGitBaseline !== undefined);
+
+    const runSeal = () =>
+      sealCandidate({
+        candidateIndex: 0,
+        repo,
+        common,
+        candidate: cand,
+        pins: pinned.pins,
+        baselineMountTable: parseMounts(baseMount),
+        processScanObservedAt: reval.processScanObservedAt,
+        peerGitBaseline: peerGitBaseline,
+        releasedAt,
+        admission,
+        hold,
+        processMount: makeCleanProcMount(baseMount),
+        journalDir,
+        userConfigPath: cfgPath,
+        now,
+        retryCommand: "R",
+        recoveryCommand: "H",
+        exportCommand: "E",
+      });
+
+    if (location === "admin/info") {
+      writeFileSync(join(admin, "info"), "not a directory");
+      const result = await withTestGit(runSeal);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      return;
+    }
+    const dir = location === "target" ? wt : join(common, "info");
+    chmodSync(dir, 0o000);
+    try {
+      const result = await withTestGit(runSeal);
+      assert.deepEqual(result, {
+        ok: false,
+        reason: "inspection-incomplete",
+        next: "R",
+        detail: "cannot inspect gitattributes at 6.2",
+      });
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+  });
+}
 
 void test("r1 Item 8 (unusable-environment matrix): unreadable index, unreadable sparse config, mode-000 .git file, missing git on PATH, and CLI worktree inventory --json after seal without S5", async (t) => {
   const { root, repo, common, cfgPath, git, witness } = makeFixture(t);
