@@ -180,6 +180,11 @@ void test("recover always requires action without changing inventory or retire e
     assert.equal(data.recover.exit[reason], 1);
     assert.equal(reasonExit(reason), 0);
   }
+  for (const reason of ["user-retirement-disabled", "unknown-retirement-preference"]) {
+    assert.ok(data.recover.reasons.includes(reason), reason);
+    assert.equal(data.recover.exit[reason], 1, reason);
+    assert.equal(reasonExit(reason), 0, reason);
+  }
   assert.equal(data.recover.exit["recovery-required"], 1);
   assert.equal(data.exit.byReason["recovery-required"], 1);
 });

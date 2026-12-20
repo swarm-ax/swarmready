@@ -81,6 +81,8 @@ export const resourceExits: Readonly<Record<string, 1>> = {
 
 // A recovered resource still leaves a checkout requiring operator action.
 const recoverExits = {
+  "user-retirement-disabled": 1,
+  "unknown-retirement-preference": 1,
   "recovery-required": 1,
   "admission-timeout": 1,
   "admission-lost": 1,

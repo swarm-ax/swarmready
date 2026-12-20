@@ -423,7 +423,7 @@ function inside(path: string, root: string): boolean {
 
 interface Keep {
   verdict: "keep";
-  reason: RecoverReason | "user-retirement-disabled" | "unknown-retirement-preference";
+  reason: RecoverReason;
   message: string;
   next: string;
   mutated: boolean;
