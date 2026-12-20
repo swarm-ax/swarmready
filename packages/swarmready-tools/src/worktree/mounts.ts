@@ -1,4 +1,5 @@
 import { shellQuote } from "../shared/output.ts";
+import { exportPaths, type ExportTable } from "./mount-exports.ts";
 
 // mountinfo uses paths relative to the reader's root. Bind sources are
 // identified by filesystem device and root, never by the source label.
@@ -86,10 +87,12 @@ function overlay(options: string): Layer[] {
     }
     layers.push({ key, path });
   }
-  return layers.length ? layers : [{ key: "lowerdir", path: "" }];
+  if (!layers.some((l) => l.key === "lowerdir" || l.key === "lowerdir+"))
+    layers.push({ key: "lowerdir", path: "" });
+  return layers;
 }
 function fuse(type: string) {
-  return type === "fuse" || type.startsWith("fuse.");
+  return type === "fuseblk" || type === "fuse" || type.startsWith("fuse.");
 }
 function stacking(type: string, source: string, options: string) {
   if (type === "overlay" || type === "overlayfs")
@@ -153,6 +156,8 @@ export function parseMounts(data: string, root = "/"): Table {
     )
       throw new Error("Invalid mountinfo entry");
     ids.add(id);
+    if ([sourceRoot, point, type, source].some((value) => /\\(?![0-3][0-7]{2})/u.test(value)))
+      throw new Error("Invalid mountinfo entry");
     const decoded = decode(source);
     const readOnly = flags.split(",").includes("ro") || options.split(",").includes("ro");
     mounts.push({
@@ -216,6 +221,21 @@ function translate(checkout: string, root: string, point: string) {
 function nfs(m: Mount) {
   return m.type === "nfs" || m.type === "nfs4";
 }
+function nfsExport(source: string) {
+  const parts = /^(\[[^\]]+\]|[^:]+):(\/.*)$/su.exec(source);
+  if (parts?.[2] === undefined || parts[1] === undefined) return undefined;
+  const path = lexical(parts[2]);
+  return path === null ? undefined : { server: parts[1].toLowerCase(), path };
+}
+function sharedExport(a: Mount, b: Mount) {
+  const left = nfsExport(a.source),
+    right = nfsExport(b.source);
+  return (
+    !left ||
+    !right ||
+    (left.server === right.server && (under(left.path, right.path) || under(right.path, left.path)))
+  );
+}
 function push<T>(map: Map<string, T[]>, key: string, value: T) {
   const list = map.get(key);
   if (list) list.push(value);
@@ -255,6 +275,10 @@ export function mountMatcher(
   tables: Table[],
   ancestors: Set<string>,
   canonical: (path: string, table: number) => string | null = lexical,
+  probes: {
+    readTable?: (kind: ExportTable) => string;
+    directory?: (path: string, table: number) => boolean | null;
+  } = {},
 ) {
   const own = tables[0] ?? [];
   const resolvers = tables.map(resolver);
@@ -262,6 +286,9 @@ export function mountMatcher(
   const byDevice = new Map<string, Mount[]>();
   for (const table of tables) for (const m of table) push(byDevice, m.device, m);
   const unknown: Mount[] = [];
+  const exports = probes.readTable
+    ? (exportPaths(probes.readTable)?.map((path) => canonical(path, 0)) ?? null)
+    : [];
   const layers = new Map<string, { mount: Mount; root: string }[]>();
   // Every table that lists a layer resolves it in the inspector's namespace too.
   // null: the namespace cannot name the path; undefined: no usable mount.
@@ -294,7 +321,32 @@ export function mountMatcher(
   }
   for (const [index, table] of tables.entries())
     for (const mount of table) {
-      if (mount.opaque) unknown.push(mount);
+      if (mount.opaque || (!mount.root.startsWith("/") && mount.type !== "nsfs"))
+        unknown.push(mount);
+      if (fuse(mount.type) && mount.source.startsWith("/") && probes.directory) {
+        const directory = probes.directory(mount.source, index);
+        if (directory !== true) {
+          if (
+            directory === null ||
+            mount.type === "fuseblk" ||
+            mount.sbOptions.split(",").some((o) => o === "allow_other" || o === "allow_root")
+          )
+            unknown.push(mount);
+          continue;
+        }
+      }
+      // A foreign filesystem may expose a path through an unfamiliar option.
+      if (index !== 0 && !mount.stacked) {
+        for (const option of mount.sbOptions.split(",")) {
+          const eq = option.indexOf("=");
+          if (eq < 0) continue;
+          const path = decode(option.slice(eq + 1));
+          if (!path.startsWith("/")) continue;
+          const place = at(path, index);
+          if (!place) unknown.push(mount);
+          else push(layers, place.device, { mount, root: place.root });
+        }
+      }
       for (const { path } of mount.layers) {
         const found = locate(path, index);
         if (found === undefined) unknown.push(mount);
@@ -329,14 +381,28 @@ export function mountMatcher(
     if (!home || !home.root.startsWith("/") || !under(target, home.point))
       return { active: false, exposed: true, uncertain: target };
     const homeId = home.id;
-    const ownMounts = new Set(own);
+
     // Only the checkout's own entry, by mount ID, is not another view of it.
-    const self = (m: Mount) => m.id === homeId && ownMounts.has(m);
+    const self = (m: Mount) =>
+      m.id === homeId && m.device === home.device && m.root === home.root && m.point === home.point;
     if (nfs(home))
       for (const m of tables.flat())
-        if (!self(m) && (m.device === home.device || (nfs(m) && m.source === home.source)))
+        if (m !== home && (m.device === home.device || (nfs(m) && sharedExport(m, home))))
           return { active: false, exposed: true, uncertain: m.point };
-    const match: Match = { active: ancestors.has(target), exposed: false };
+    const match: Match = {
+      active: ancestors.has(target),
+      exposed: home.stacked || home.type === "nsfs",
+    };
+    if (
+      !nfs(home) &&
+      home.type !== "cifs" &&
+      home.type !== "smb3" &&
+      (!exports ||
+        exports.some((path) => path === null || under(path, target) || under(target, path)))
+    ) {
+      match.exposed = true;
+      match.uncertain = target;
+    }
     // Removal descends into a nested mount and deletes its files.
     const nested = nestedMount(
       own,
@@ -355,7 +421,7 @@ export function mountMatcher(
     }
     function check(m: Mount, prefix: string | undefined, key: Key) {
       if (prefix === undefined) return;
-      if (!(key.home && self(m)) && prefix !== target) match.exposed = true;
+      if (!(key.home && self(m))) match.exposed = true;
       if (ancestors.has(prefix)) match.active = true;
     }
     function opaque(m: Mount) {

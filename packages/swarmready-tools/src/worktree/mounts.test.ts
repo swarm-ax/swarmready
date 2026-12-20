@@ -1477,3 +1477,93 @@ void test("WL-process-unknown-mount-namespace non-ENOENT error on snapshot re-re
   const m = view.match?.("/ck/wt");
   assert.ok(m?.active === true || view.partial === true, "non-ENOENT snapshot re-read must keep");
 });
+
+for (const type of ["overlay overlay rw,lowerdir=/gone", "fuse.bindfs /gone rw"])
+  for (const returns of [true, false])
+    void test(
+      "WL-mount-reexposure-fixtures vanished " + type + " returns " + String(returns),
+      () => {
+        const { fs } = fixture({ target: "/ck/wt", own: "40 10 0:90 / /view rw - " + type + "\n" });
+        let reads = 0;
+        const view = linuxPaths({
+          ...fs,
+          symlink(path) {
+            if (path === "/gone" && (++reads === 1 || !returns)) return fail("ENOENT");
+            return undefined;
+          },
+        });
+        assert.equal(view.match?.("/ck/wt").exposed, true);
+        assert.equal(reads, 2);
+      },
+    );
+
+for (const [name, expected] of [
+  ["mapped file", true],
+  ["chroot", true],
+  ["live thread", true],
+  ["inherited fd", true],
+  ["unstable table", true],
+  ["unreadable maps", true],
+  ["sibling", false],
+  ["vanished task", false],
+] as const)
+  void test("WL-mount-reexposure-fixtures " + name, () => {
+    const target = "/ck/wt";
+    const { fs } = fixture({
+      target,
+      foreign: ext4("21", "10", "8:1", target, "/app"),
+      cwd: name === "sibling" ? target + "2" : "/",
+    });
+    let changes = 0;
+    let vanished = false;
+    const view = linuxPaths({
+      ...fs,
+      list(path) {
+        if (path === "/proc" && vanished) return ["1", self];
+        if (path === base + "/task" && name === "live thread") return ["9999"];
+        if (path === "/proc/1/task/1/fd" && name === "inherited fd") return ["3"];
+        return fs.list(path);
+      },
+      read(path) {
+        if (path.startsWith(base + "/")) {
+          if (name === "vanished task" && path.endsWith("/stat")) {
+            vanished = true;
+            return fail("ENOENT");
+          }
+          if (path.endsWith("/maps")) {
+            if (name === "mapped file")
+              return "00400000-00401000 r--p 00000000 08:01 1 /app/lib.so";
+            if (name === "unreadable maps") return fail("EACCES");
+          }
+          if (name === "unstable table" && path.endsWith("/mountinfo"))
+            return fs.read(path) + tmpfs(String(80 + changes++), "10", "0:90", "/other");
+        }
+        return fs.read(path);
+      },
+      link(path) {
+        if (path.startsWith(base + "/") && path.endsWith("/root") && name === "chroot")
+          return target;
+        if (path === base + "/task/9999/cwd" && name === "live thread") return "/app";
+        if (path === "/proc/1/task/1/fd/3") return "/app/file";
+        return fs.link(path);
+      },
+    });
+    const m = view.match?.(target);
+    assert.ok(m);
+    assert.equal(view.partial === true || m.active || m.uncertain !== undefined, expected);
+  });
+
+void test("WL-mount-reexposure-fixtures scan snapshots both local tables and resolves exports once", () => {
+  const { fs } = fixture({ target: "/ck/wt", links: { "own:/alias": "/ck" } });
+  const calls: string[] = [];
+  const view = linuxPaths({
+    ...fs,
+    readTable(kind) {
+      calls.push(kind);
+      return kind === "nfs" ? "/other *(rw)" : "[docs]\npath = /alias/wt";
+    },
+  });
+  assert.equal(view.match?.("/ck/wt").uncertain, "/ck/wt");
+  assert.equal(view.match("/ck/wt2").exposed, false);
+  assert.deepEqual(calls, ["nfs", "smb"]);
+});
