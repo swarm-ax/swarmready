@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   linkSync,
@@ -70,25 +71,57 @@ function modeBits(path: string): number {
   return Number(lstatSync(path, { bigint: true }).mode & 0o777n);
 }
 
-void test("fingerprintFilePath places records outside source tree and separates checkouts", () => {
-  const p1 = fingerprintFilePath("/repo/one", "/state/root");
-  const p2 = fingerprintFilePath("/repo/two", "/state/root");
+void test("fingerprintFilePath places records outside source tree and separates checkouts and steps", () => {
+  const p1 = fingerprintFilePath("/repo/one", "install-deps", "/state/root");
+  const p2 = fingerprintFilePath("/repo/two", "install-deps", "/state/root");
+  const p3 = fingerprintFilePath("/repo/one", "build-tools", "/state/root");
   assert.notEqual(p1, p2);
+  assert.notEqual(p1, p3);
+  assert.notEqual(p2, p3);
   assert.ok(p1.startsWith("/state/root/swarmready/worktree-setup-fingerprints/"));
   assert.ok(p1.endsWith(".json"));
   assert.equal(p1.startsWith("/repo/one"), false);
+
+  // Similar prefixes and special valid step ID characters never collide.
+  const specialIds = [
+    "install",
+    "install-deps",
+    "install_deps",
+    "install.deps",
+    "Install",
+    "a-b",
+    "a_b",
+    "a.b",
+    "step1",
+    "step10",
+    "build/sub",
+    "build:sub",
+  ];
+  const paths = new Set(
+    specialIds.map((id) => fingerprintFilePath("/repo/one", id, "/state/root")),
+  );
+  assert.equal(paths.size, specialIds.length);
+  for (const path of paths) {
+    assert.match(
+      path,
+      /^\/state\/root\/swarmready\/worktree-setup-fingerprints\/[0-9a-f]{64}-[0-9a-f]{64}\.json$/,
+    );
+  }
+
+  assert.throws(() => fingerprintFilePath("/repo/one", "", "/state/root"));
+  assert.throws(() => fingerprintFilePath("/repo/one", "bad\nstep", "/state/root"));
 
   const prevXdg = process.env.XDG_STATE_HOME;
   try {
     process.env.XDG_STATE_HOME = "/custom/xdg";
     assert.ok(
-      fingerprintFilePath("/repo/one").startsWith(
+      fingerprintFilePath("/repo/one", "install").startsWith(
         "/custom/xdg/swarmready/worktree-setup-fingerprints/",
       ),
     );
     delete process.env.XDG_STATE_HOME;
     assert.ok(
-      fingerprintFilePath("/repo/one").startsWith(
+      fingerprintFilePath("/repo/one", "install").startsWith(
         join(homedir(), ".local", "state", "swarmready", "worktree-setup-fingerprints") + "/",
       ),
     );
@@ -102,12 +135,14 @@ void test("computeSetupFingerprint is order-independent, deduplicates inputs, an
   const { target, spec } = makeWorkspace(t);
   const a = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
   });
   const b = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, inputs: ["package.json", "pnpm-lock.yaml", "package.json"] },
     runToolchain: okToolchain,
@@ -117,8 +152,29 @@ void test("computeSetupFingerprint is order-independent, deduplicates inputs, an
   assert.equal(a.digest, b.digest);
   assert.equal(a.allInstalledExist, true);
 
+  const diffStep = await computeSetupFingerprint({
+    projectId: "demo",
+    stepId: "install-2",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+  });
+  assert.equal(diffStep.ok, true);
+  assert.notEqual(diffStep.digest, a.digest);
+
+  const emptyStep = await computeSetupFingerprint({
+    projectId: "demo",
+    stepId: "",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+  });
+  assert.equal(emptyStep.ok, false);
+  assert.equal(emptyStep.reason, "invalid-options");
+
   const diffProject = await computeSetupFingerprint({
     projectId: "other",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -128,6 +184,7 @@ void test("computeSetupFingerprint is order-independent, deduplicates inputs, an
 
   const diffTool = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: async () => ({ ok: true, stdout: "v26.16.0\n" }),
@@ -138,6 +195,7 @@ void test("computeSetupFingerprint is order-independent, deduplicates inputs, an
   writeFileSync(join(target, "pnpm-lock.yaml"), "lockfileVersion: 10\n");
   const diffInput = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -155,6 +213,7 @@ void test("computeSetupFingerprint rejects escaping, symlinked, non-regular, ove
 
   const escape = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, inputs: ["../outside.txt"] },
     runToolchain: okToolchain,
@@ -164,6 +223,7 @@ void test("computeSetupFingerprint rejects escaping, symlinked, non-regular, ove
 
   const symInput = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, inputs: ["link-input"] },
     runToolchain: okToolchain,
@@ -173,6 +233,7 @@ void test("computeSetupFingerprint rejects escaping, symlinked, non-regular, ove
 
   const dirInput = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, inputs: ["dir-input"] },
     runToolchain: okToolchain,
@@ -184,6 +245,7 @@ void test("computeSetupFingerprint rejects escaping, symlinked, non-regular, ove
   symlinkSync(root, symParent);
   const parentRes = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, inputs: ["sym-parent/outside.txt"] },
     runToolchain: okToolchain,
@@ -193,6 +255,7 @@ void test("computeSetupFingerprint rejects escaping, symlinked, non-regular, ove
 
   const tooLarge = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -203,6 +266,7 @@ void test("computeSetupFingerprint rejects escaping, symlinked, non-regular, ove
 
   const toolFail = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: async () => ({ ok: false, stdout: "", detail: "boom" }),
@@ -212,6 +276,7 @@ void test("computeSetupFingerprint rejects escaping, symlinked, non-regular, ove
 
   const toolBig = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: async () => ({ ok: true, stdout: "x".repeat(32) }),
@@ -225,6 +290,7 @@ void test("writeStableSetupFingerprint persists 0600 file in 0700 dir and skips 
   const { target, stateHome, spec } = makeWorkspace(t);
   const before = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -235,6 +301,7 @@ void test("writeStableSetupFingerprint persists 0600 file in 0700 dir and skips 
   writeFileSync(join(target, "package.json"), '{"name":"mutated"}\n');
   const drifted = await writeStableSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -248,6 +315,7 @@ void test("writeStableSetupFingerprint persists 0600 file in 0700 dir and skips 
   writeFileSync(join(target, "package.json"), '{"name":"demo"}\n');
   const written = await writeStableSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -256,7 +324,7 @@ void test("writeStableSetupFingerprint persists 0600 file in 0700 dir and skips 
   });
   assert.equal(written.updated, true);
   assert.equal(written.digest, before.digest);
-  const fpPath = fingerprintFilePath(target, stateHome);
+  const fpPath = fingerprintFilePath(target, "install", stateHome);
   assert.equal(written.path, fpPath);
   assert.equal(modeBits(fpPath), 0o600);
   assert.equal(modeBits(dirname(fpPath)), 0o700);
@@ -268,6 +336,7 @@ void test("writeStableSetupFingerprint persists 0600 file in 0700 dir and skips 
 
   const fresh = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -279,6 +348,7 @@ void test("writeStableSetupFingerprint persists 0600 file in 0700 dir and skips 
   rmSync(join(target, "node_modules", ".ok"));
   const staleMissing = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -290,6 +360,7 @@ void test("writeStableSetupFingerprint persists 0600 file in 0700 dir and skips 
 
   const writeMissing = await writeStableSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -304,6 +375,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   const { root, target, stateHome, spec } = makeWorkspace(t);
   const computed = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -313,6 +385,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   // Missing
   const missing = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -325,6 +398,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   for (const badUid of [Number.NaN, Number.POSITIVE_INFINITY, 1.5, -1]) {
     const res = await checkSetupFingerprint({
       projectId: "demo",
+      stepId: "install",
       canonicalTarget: target,
       spec,
       runToolchain: okToolchain,
@@ -335,6 +409,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
     assert.equal(res.reason, "invalid-uid");
     const wres = await writeStableSetupFingerprint({
       projectId: "demo",
+      stepId: "install",
       canonicalTarget: target,
       spec,
       runToolchain: okToolchain,
@@ -346,7 +421,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
     assert.equal(wres.reason, "invalid-uid");
   }
 
-  const fpPath = fingerprintFilePath(target, stateHome);
+  const fpPath = fingerprintFilePath(target, "install", stateHome);
   mkdirSync(dirname(fpPath), { recursive: true, mode: 0o700 });
   chmodSync(dirname(dirname(fpPath)), 0o700);
   chmodSync(dirname(fpPath), 0o700);
@@ -356,6 +431,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   chmodSync(fpPath, 0o600);
   const corrupt = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -365,14 +441,37 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   assert.equal(corrupt.reason, "fingerprint-corrupt");
   assert.equal(readFileSync(fpPath, "utf8"), "{bad json");
 
+  // Legacy v1 record placed at the per-step path
+  writeFileSync(
+    fpPath,
+    JSON.stringify({
+      version: 1,
+      projectId: "demo",
+      canonicalTarget: target,
+      digest: computed.digest,
+    }),
+    { mode: 0o600 },
+  );
+  const legacyAtPerStep = await checkSetupFingerprint({
+    projectId: "demo",
+    stepId: "install",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+  });
+  assert.equal(legacyAtPerStep.fresh, false);
+  assert.equal(legacyAtPerStep.reason, "fingerprint-corrupt");
+
   // Extra key / forbidden key
   writeFileSync(
     fpPath,
-    `{"version":1,"projectId":"demo","canonicalTarget":${JSON.stringify(target)},"digest":${JSON.stringify(computed.digest)},"extra":true}`,
+    `{"version":2,"projectId":"demo","stepId":"install","canonicalTarget":${JSON.stringify(target)},"digest":${JSON.stringify(computed.digest)},"extra":true}`,
     { mode: 0o600 },
   );
   const extra = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -385,8 +484,9 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   writeFileSync(
     fpPath,
     JSON.stringify({
-      version: 1,
+      version: 2,
       projectId: "demo",
+      stepId: "install",
       canonicalTarget: target,
       digest: computed.digest,
     }),
@@ -395,6 +495,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   chmodSync(fpPath, 0o644);
   const badMode = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -409,6 +510,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   linkSync(fpPath, hardAlias);
   const hardRes = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -422,6 +524,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   writeFileSync(fpPath, "a".repeat(fingerprintMaxRecordBytes + 1), { mode: 0o600 });
   const bigRes = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -436,8 +539,9 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   writeFileSync(
     decoy,
     JSON.stringify({
-      version: 1,
+      version: 2,
       projectId: "demo",
+      stepId: "install",
       canonicalTarget: target,
       digest: computed.digest,
     }),
@@ -446,6 +550,7 @@ void test("checkSetupFingerprint rejects missing, corrupt, unsafe, hardlinked, s
   symlinkSync(decoy, fpPath);
   const symRes = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -465,6 +570,7 @@ void test("independent checkouts do not share fingerprint freshness", async (t) 
 
   const beforeA = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: targetA,
     spec,
     runToolchain: okToolchain,
@@ -472,6 +578,7 @@ void test("independent checkouts do not share fingerprint freshness", async (t) 
   assert.equal(beforeA.ok, true);
   const writtenA = await writeStableSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: targetA,
     spec,
     runToolchain: okToolchain,
@@ -482,6 +589,7 @@ void test("independent checkouts do not share fingerprint freshness", async (t) 
 
   const checkB = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: targetB,
     spec,
     runToolchain: okToolchain,
@@ -491,10 +599,53 @@ void test("independent checkouts do not share fingerprint freshness", async (t) 
   assert.equal(checkB.reason, "fingerprint-missing");
 });
 
+void test("legacy single-file <hash>.json is treated cleanly as unrecorded without crashing", async (t) => {
+  const { target, stateHome, spec } = makeWorkspace(t);
+  const computed = await computeSetupFingerprint({
+    projectId: "demo",
+    stepId: "install",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+  });
+  assert.equal(computed.ok, true);
+
+  const fpDir = join(stateHome, "swarmready", "worktree-setup-fingerprints");
+  mkdirSync(dirname(fpDir), { recursive: true, mode: 0o700 });
+  mkdirSync(fpDir, { mode: 0o700 });
+  chmodSync(dirname(fpDir), 0o700);
+  chmodSync(fpDir, 0o700);
+
+  const legacyHash = createHash("sha256").update(target, "utf8").digest("hex");
+  const legacyPath = join(fpDir, legacyHash + ".json");
+  writeFileSync(
+    legacyPath,
+    JSON.stringify({
+      version: 1,
+      projectId: "demo",
+      canonicalTarget: target,
+      digest: computed.digest,
+    }),
+    { mode: 0o600 },
+  );
+
+  const check = await checkSetupFingerprint({
+    projectId: "demo",
+    stepId: "install",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+  });
+  assert.equal(check.fresh, false);
+  assert.equal(check.reason, "fingerprint-missing");
+});
+
 void test("installedPaths treats dangling symlink as missing and blocks fingerprint write (F2)", async (t) => {
   const { target, stateHome, spec } = makeWorkspace(t);
   const before = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -507,6 +658,7 @@ void test("installedPaths treats dangling symlink as missing and blocks fingerpr
 
   const after = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -517,6 +669,7 @@ void test("installedPaths treats dangling symlink as missing and blocks fingerpr
 
   const check = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -528,6 +681,7 @@ void test("installedPaths treats dangling symlink as missing and blocks fingerpr
 
   const write = await writeStableSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -543,6 +697,7 @@ void test("installedPaths treats dangling symlink as missing and blocks fingerpr
   symlinkSync(".real-ok", join(target, "node_modules", ".ok"));
   const validLink = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -557,12 +712,14 @@ void test("computeSetupFingerprint length-prefixes hash fields and checks input 
   // F8: Removing length prefixes makes these two toolchain sequences hash identical bytes.
   const twoCommands = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, toolchainCommands: [["c1"], ["c2"]] },
     runToolchain: async (cmd) => ({ ok: true, stdout: cmd[0] === "c1" ? "X" : "Y" }),
   });
   const oneColliding = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, toolchainCommands: [["c1"]] },
     runToolchain: async () => ({
@@ -581,6 +738,7 @@ void test("computeSetupFingerprint length-prefixes hash fields and checks input 
   writeFileSync(join(target, "sub", "lock.txt"), "LOCK\n");
   const parentEscape = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, inputs: ["sub/lock.txt"] },
     runToolchain: okToolchain,
@@ -594,10 +752,11 @@ void test("computeSetupFingerprint length-prefixes hash fields and checks input 
   assert.equal(parentEscape.reason, "input-escape");
 });
 
-void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad dir modes, and wrong uid (F6/F16/F17)", async (t) => {
+void test("checkSetupFingerprint rejects digest/projectId/stepId/target mismatches, bad dir modes, and wrong uid (F6/F16/F17)", async (t) => {
   const { target, stateHome, spec } = makeWorkspace(t);
   const before = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -606,6 +765,7 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
 
   const written = await writeStableSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -613,7 +773,7 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
     before,
   });
   assert.equal(written.updated, true);
-  const fpPath = fingerprintFilePath(target, stateHome);
+  const fpPath = fingerprintFilePath(target, "install", stateHome);
   const fpDir = dirname(fpPath);
   const swarmDir = dirname(fpDir);
 
@@ -621,6 +781,7 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
   writeFileSync(join(target, "package.json"), '{"name":"changed"}\n');
   const staleDigest = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -634,8 +795,9 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
   writeFileSync(
     fpPath,
     JSON.stringify({
-      version: 1,
+      version: 2,
       projectId: "other-project",
+      stepId: "install",
       canonicalTarget: target,
       digest: before.digest,
     }),
@@ -643,6 +805,7 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
   );
   const wrongProject = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -651,12 +814,36 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
   assert.equal(wrongProject.fresh, false);
   assert.equal(wrongProject.reason, "fingerprint-mismatch");
 
+  // Mismatched stepId with same digest must yield fingerprint-mismatch.
+  writeFileSync(
+    fpPath,
+    JSON.stringify({
+      version: 2,
+      projectId: "demo",
+      stepId: "other-step",
+      canonicalTarget: target,
+      digest: before.digest,
+    }),
+    { mode: 0o600 },
+  );
+  const wrongStep = await checkSetupFingerprint({
+    projectId: "demo",
+    stepId: "install",
+    canonicalTarget: target,
+    spec,
+    runToolchain: okToolchain,
+    stateHome,
+  });
+  assert.equal(wrongStep.fresh, false);
+  assert.equal(wrongStep.reason, "fingerprint-mismatch");
+
   // F16c: Mismatched canonicalTarget with same digest must yield fingerprint-mismatch.
   writeFileSync(
     fpPath,
     JSON.stringify({
-      version: 1,
+      version: 2,
       projectId: "demo",
+      stepId: "install",
       canonicalTarget: target + "-other",
       digest: before.digest,
     }),
@@ -664,6 +851,7 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
   );
   const wrongTarget = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -676,8 +864,9 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
   writeFileSync(
     fpPath,
     JSON.stringify({
-      version: 1,
+      version: 2,
       projectId: "demo",
+      stepId: "install",
       canonicalTarget: target,
       digest: before.digest,
     }),
@@ -689,6 +878,7 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
     chmodSync(fpDir, mode);
     const badDir = await checkSetupFingerprint({
       projectId: "demo",
+      stepId: "install",
       canonicalTarget: target,
       spec,
       runToolchain: okToolchain,
@@ -701,6 +891,7 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
   chmodSync(swarmDir, 0o755);
   const badParentDir = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -713,6 +904,7 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
   // F6 (best-effort without chown): mismatched expectedUid fails as fingerprint-unsafe.
   const wrongUid = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -724,6 +916,7 @@ void test("checkSetupFingerprint rejects digest/projectId/target mismatches, bad
 
   const recovered = await checkSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec,
     runToolchain: okToolchain,
@@ -743,6 +936,7 @@ void test("#669 installedPaths supports pnpm-style intermediate symlinks, reject
 
   const pnpmOk = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, installedPaths: ["node_modules/pkg/index.js"] },
     runToolchain: okToolchain,
@@ -754,6 +948,7 @@ void test("#669 installedPaths supports pnpm-style intermediate symlinks, reject
   symlinkSync(".pnpm/missing@1.0.0/node_modules/missing", join(target, "node_modules", "dangling"));
   const dangling = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, installedPaths: ["node_modules/dangling/index.js"] },
     runToolchain: okToolchain,
@@ -767,6 +962,7 @@ void test("#669 installedPaths supports pnpm-style intermediate symlinks, reject
   symlinkSync("cyc-a", join(target, "node_modules", "cyc-b"));
   const cyclic = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, installedPaths: ["node_modules/cyc-a/index.js"] },
     runToolchain: okToolchain,
@@ -783,6 +979,7 @@ void test("#669 installedPaths supports pnpm-style intermediate symlinks, reject
   for (const rel of ["node_modules/esc-abs/index.js", "node_modules/esc-rel/index.js"]) {
     const escaped = await computeSetupFingerprint({
       projectId: "demo",
+      stepId: "install",
       canonicalTarget: target,
       spec: { ...spec, installedPaths: [rel] },
       runToolchain: okToolchain,
@@ -804,6 +1001,7 @@ void test("#669 installedPaths supports pnpm-style intermediate symlinks, reject
 
   const realRes = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, installedPaths: ["via-real"] },
     runToolchain: okToolchain,
@@ -813,6 +1011,7 @@ void test("#669 installedPaths supports pnpm-style intermediate symlinks, reject
 
   const lexRes = await computeSetupFingerprint({
     projectId: "demo",
+    stepId: "install",
     canonicalTarget: target,
     spec: { ...spec, installedPaths: ["via-root-lexical"] },
     runToolchain: okToolchain,
