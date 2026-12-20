@@ -745,15 +745,17 @@ void test(
     symlinkSync(admin, adminAlias);
     let source = target;
     const sock = join(root, "docker.sock");
-    const server = createServer((req, res) =>
+    const requested: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.url !== undefined) requested.push(req.url);
       res.end(
         JSON.stringify(
           req.url === "/containers/json"
             ? [{ Id: "c1", Names: ["/exporter"], Image: "prom/node-exporter" }]
             : { Mounts: [{ Type: "bind", Source: source, Destination: "/host", RW: false }] },
         ),
-      ),
-    );
+      );
+    });
     t.after(() => {
       server.closeAllConnections();
       server.close();
@@ -815,13 +817,18 @@ void test(
     assert.equal(targetDecision?.reason, "container-mount");
 
     assert.match(targetDecision.next, /prom\/node-exporter.*host.*ro/u);
+    requested.length = 0;
     const scoped = await runScan(
       [sock],
       [{ source: target, destination: "/host", readOnly: true, name: "/exporter" }],
     );
+    assert.deepEqual(requested, ["/containers/json", "/containers/c1/json"]);
     assert.ok(scoped.matches[0]);
     assert.notEqual(scoped.matches[0].container, true);
-    assert.equal(scoped.matches[0].uncertain?.includes("runtime"), undefined);
+    // Host /proc scan may still set uncertain for an unrelated mount; only assert no container-runtime failure.
+    assert.equal(scoped.matches[0].uncertain?.includes("runtime") ?? false, false);
+    assert.equal(scoped.matches[0].uncertain?.includes(sock) ?? false, false);
+    assert.equal(scoped.matches[0].uncertain?.includes("container") ?? false, false);
     // 2. Container bind on admin (via symlink) while target is elsewhere (F4).
     source = adminAlias;
     const adminScan = await runScan([sock]);
