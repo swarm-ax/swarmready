@@ -18,7 +18,7 @@ import { closeInherited } from "../worktree/supervise-process.ts";
 export const schema = {
   name: "worktree",
   description:
-    "Worktree inventory, guarded retire, and setup. Missing policy keeps; --config FILE for setup.",
+    "Worktree lifecycle. Run release hooks with retire --config FILE --apply [--preserve-volumes].",
   commands: ["inventory", "contract", "retire", "setup", "resource", "recover"],
   flags: [
     "--help",
