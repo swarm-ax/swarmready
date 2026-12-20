@@ -332,6 +332,7 @@ export function mountMatcher(
   } = {},
 ) {
   const own = tables[0] ?? [];
+  const ownSet = new Set(own);
   const resolvers = tables.map(resolver);
   const resolveOwn = resolvers[0] ?? (() => undefined);
   const byDevice = new Map<string, Mount[]>();
@@ -465,8 +466,10 @@ export function mountMatcher(
       match.exposed = true;
       match.uncertain ??= chain;
     }
+    const localPrefixes: string[] = [targetPath];
     function check(m: Mount, prefix: string | undefined, key: Key) {
       if (prefix === undefined) return;
+      if (ownSet.has(m) && prefix !== targetPath) localPrefixes.push(prefix);
       if (!(key.home && self(m))) match.exposed = true;
       if (ancestors.has(prefix)) match.active = true;
     }
@@ -514,8 +517,9 @@ export function mountMatcher(
         exports.some(
           (entry) =>
             entry === null ||
-            under(entry.path, targetPath) ||
-            under(targetPath, entry.path) ||
+            localPrefixes.some(
+              (prefix) => under(entry.path, prefix) || under(prefix, entry.path),
+            ) ||
             queue.some(
               (key) =>
                 entry.device === key.device &&

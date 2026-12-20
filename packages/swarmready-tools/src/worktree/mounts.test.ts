@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { gate as checkoutProcessGate } from "./gates/checkout-process.ts";
 import { linuxPaths } from "./linux-process.ts";
+import { lexical, mountMatcher, parseMounts } from "./mounts.ts";
 
 // Mount shapes from the #481 review. Every procfs link verifies, so the mount
 // tables alone decide the verdict. Paths are synthetic; nothing touches disk.
@@ -1695,4 +1697,54 @@ void test("WL-mount-reexposure-fixtures scan snapshots both local tables and res
   assert.equal(view.match?.("/ck/wt").uncertain, "/ck/wt");
   assert.equal(view.match("/ck/wt2").exposed, false);
   assert.deepEqual(calls, ["nfs", "smb"]);
+});
+
+void test("WL-mount-reexposure-fixtures local export ancestor of nested bind mount keeps at matcher and gate levels", async () => {
+  const table = parseMounts(
+    [
+      "1 0 8:1 / / rw - ext4 disk rw",
+      "2 1 8:2 / /work rw - ext4 data rw",
+      "3 1 8:2 / /srv/share/projects rw - ext4 data rw",
+    ].join("\n"),
+  );
+  const target = "/work/wt";
+  const cases = [
+    ["smb ancestor export", "smb", "[share]\npath = /srv/share\n", true],
+    ["nfs crossmnt ancestor export", "nfs", "/srv/share *(rw,crossmnt)\n", true],
+    ["smb direct bind export", "smb", "[share]\npath = /srv/share/projects\n", true],
+    ["nfs direct bind export", "nfs", "/srv/share/projects *(rw)\n", true],
+    ["smb sibling control", "smb", "[share]\npath = /srv/share2\n", false],
+    ["nfs sibling control", "nfs", "/srv/share2 *(rw,crossmnt)\n", false],
+  ] as const;
+
+  for (const [desc, kind, tableText, shouldKeep] of cases) {
+    const matcher = mountMatcher([table], new Set(), lexical, {
+      readTable: (k) => (k === kind ? tableText : ""),
+    });
+    const m = matcher(target);
+    assert.equal(m.active, false, desc);
+    assert.equal(m.exposed, true, desc);
+    assert.equal(m.uncertain !== undefined, shouldKeep, desc);
+
+    const decision = await checkoutProcessGate.check(
+      {
+        entry: { path: target },
+        target,
+        options: {},
+        processes: () =>
+          Promise.resolve({
+            paths: [],
+            complete: true,
+            partial: false,
+            match: (path: string) => matcher(path),
+          }),
+      } as never,
+      { candidates: [{ target } as never] },
+    );
+    if (shouldKeep) {
+      assert.equal(decision?.reason, "unknown-checkout-process", desc);
+    } else {
+      assert.equal(decision, undefined, desc);
+    }
+  }
 });

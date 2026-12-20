@@ -78,7 +78,17 @@ export function privacyFixture(
       dev: 1n,
       ino: 1n,
     }));
-    t.mock.method(fs, "openSync", () => 4242);
+    t.mock.method(fs, "openSync", (file: string) => {
+      if (
+        file === "/etc/exports" ||
+        file === "/etc/exports.d" ||
+        file === "/var/lib/nfs/etab" ||
+        file === "/etc/samba/smb.conf"
+      )
+        return errno("ENOENT");
+      return 4242;
+    });
+    t.mock.method(fs, "opendirSync", () => errno("ENOENT"));
     t.mock.method(fs, "closeSync", () => undefined);
     t.mock.method(childProcess, "spawnSync", () => ({
       status: settings.aclStatus,
