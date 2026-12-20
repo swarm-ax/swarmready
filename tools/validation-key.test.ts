@@ -55,6 +55,7 @@ const nowWithinFreshnessMs = artifactCreatedMs + 10 * 60 * 1000;
 
 const cleanCompare: CompareResult = {
   status: "ahead",
+  behind_by: 0,
   files: [{ filename: "packages/swarmready/src/index.ts", status: "modified" }],
 };
 
@@ -278,6 +279,16 @@ void test("computeValidationKey is deterministic and changes on every input fiel
 void test("rejectRun accepts complete fresh verified pull_request and merge_group runs", () => {
   assert.equal(
     rejectRun(makeRun(), makeJobs("pull_request"), baseExpected, makeArtifact(), cleanCompare),
+    undefined,
+  );
+
+  // Identical compare with behind_by === 0 is also accepted.
+  assert.equal(
+    rejectRun(makeRun(), makeJobs("pull_request"), baseExpected, makeArtifact(), {
+      status: "identical",
+      behind_by: 0,
+      files: [],
+    }),
     undefined,
   );
 
@@ -602,23 +613,24 @@ void test("rejectRun rejects pull_request candidates that touch trusted producer
   const producerMutations: readonly [string, CompareResult, RegExp][] = [
     [
       "modified validate.yml",
-      { status: "ahead", files: [{ filename: ".github/workflows/validate.yml" }] },
+      { status: "ahead", behind_by: 0, files: [{ filename: ".github/workflows/validate.yml" }] },
       /modified trusted producer file \.github\/workflows\/validate\.yml/u,
     ],
     [
       "modified tools/validation-key.ts",
-      { status: "ahead", files: [{ filename: "tools/validation-key.ts" }] },
+      { status: "ahead", behind_by: 0, files: [{ filename: "tools/validation-key.ts" }] },
       /modified trusted producer file tools\/validation-key\.ts/u,
     ],
     [
       "modified transitive import tools/git.ts",
-      { status: "ahead", files: [{ filename: "tools/git.ts" }] },
+      { status: "ahead", behind_by: 0, files: [{ filename: "tools/git.ts" }] },
       /modified trusted producer file tools\/git\.ts/u,
     ],
     [
       "renamed trusted producer file",
       {
         status: "ahead",
+        behind_by: 0,
         files: [{ filename: "tools/other.ts", previous_filename: "tools/validation-key.ts" }],
       },
       /modified trusted producer file tools\/validation-key\.ts/u,
@@ -627,11 +639,36 @@ void test("rejectRun rejects pull_request candidates that touch trusted producer
       "truncated compare (>=300 files)",
       {
         status: "ahead",
+        behind_by: 0,
         files: Array.from({ length: 300 }, (_, index) => ({ filename: `docs/f-${index}.md` })),
       },
       /may be truncated/u,
     ],
-    ["unexpected compare status", { status: "behind", files: [] }, /compare status is behind/u],
+    [
+      "diverged branch",
+      { status: "diverged", behind_by: 1, files: [{ filename: "docs/a.md" }] },
+      /compare status is diverged/u,
+    ],
+    [
+      "diverged branch even with behind_by 0",
+      { status: "diverged", behind_by: 0, files: [{ filename: "docs/a.md" }] },
+      /compare status is diverged/u,
+    ],
+    [
+      "ahead with behind_by > 0",
+      { status: "ahead", behind_by: 2, files: [{ filename: "docs/a.md" }] },
+      /compare behind_by is 2/u,
+    ],
+    [
+      "ahead with missing behind_by",
+      { status: "ahead", files: [{ filename: "docs/a.md" }] },
+      /compare behind_by is undefined/u,
+    ],
+    [
+      "unexpected compare status",
+      { status: "behind", behind_by: 1, files: [] },
+      /compare status is behind/u,
+    ],
   ];
 
   for (const [label, compare, pattern] of producerMutations) {
@@ -688,7 +725,11 @@ void test("findReusableRun skips fork artifacts and rejects pull_request candida
       calls.push(`compare:${count}`);
       if (count === 0) {
         // First same-repo candidate (run 101) modified validate.yml -> rejected!
-        return { status: "ahead", files: [{ filename: ".github/workflows/validate.yml" }] };
+        return {
+          status: "ahead",
+          behind_by: 0,
+          files: [{ filename: ".github/workflows/validate.yml" }],
+        };
       }
       return cleanCompare;
     },
@@ -820,4 +861,40 @@ void test("findReusableRun on push rejects missing or expired markers even when 
   );
   assert.deepEqual(verified, { reuse: true, runId: 200, sourceEvent: "merge_group" });
   assert.equal(polls, 2);
+});
+
+void test("findReusableRun rejects diverged or behind pull_request candidates", async () => {
+  const makeCompareApi = (compare: CompareResult): GitHubApi => ({
+    async listArtifacts() {
+      return [makeArtifact()];
+    },
+    async getRun() {
+      return makeRun();
+    },
+    async listRunJobs() {
+      return makeJobs("pull_request");
+    },
+    async listMergeGroupRuns() {
+      return [];
+    },
+    async compareCommits() {
+      return compare;
+    },
+  });
+
+  const diverged = await findReusableRun(
+    makeCompareApi({ status: "diverged", behind_by: 1, files: [] }),
+    "owner/repo",
+    baseExpected,
+  );
+  assert.equal(diverged.reuse, false);
+  assert.match(diverged.reason, /compare status is diverged/u);
+
+  const behind = await findReusableRun(
+    makeCompareApi({ status: "ahead", behind_by: 1, files: [] }),
+    "owner/repo",
+    baseExpected,
+  );
+  assert.equal(behind.reuse, false);
+  assert.match(behind.reason, /compare behind_by is 1/u);
 });

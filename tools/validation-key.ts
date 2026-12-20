@@ -89,11 +89,7 @@ export const knownJobs: ReadonlySet<string> = new Set<string>([
 ]);
 
 const trustedProducerFileSet: ReadonlySet<string> = new Set<string>(trustedProducerFiles);
-const allowedCompareStatuses: ReadonlySet<string> = new Set<string>([
-  "ahead",
-  "diverged",
-  "identical",
-]);
+const allowedCompareStatuses: ReadonlySet<string> = new Set<string>(["ahead", "identical"]);
 const sha1Pattern = /^[0-9a-f]{40}$/u;
 const sha256Pattern = /^[0-9a-f]{64}$/u;
 const repositoryPattern = /^[\w.-]+\/[\w.-]+$/u;
@@ -170,6 +166,7 @@ export interface CompareFile {
 
 export interface CompareResult {
   status: string;
+  behind_by?: number;
   files?: readonly CompareFile[];
 }
 
@@ -343,6 +340,9 @@ export function rejectPullRequestProducerDiff(
   if (compare === undefined) return `pull_request ${runId} is missing producer diff verification`;
   if (!allowedCompareStatuses.has(compare.status)) {
     return `pull_request ${runId} compare status is ${compare.status}`;
+  }
+  if (compare.behind_by !== 0) {
+    return `pull_request ${runId} compare behind_by is ${String(compare.behind_by)}`;
   }
   const files: readonly CompareFile[] | undefined = Array.isArray(compare.files)
     ? compare.files
