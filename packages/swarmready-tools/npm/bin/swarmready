@@ -51,6 +51,28 @@ for arg do
     1:*) break ;;
   esac
 done
+# printf keeps literal \n intact; neutralize raw CR/LF so diagnostics stay one line.
+one_line() {
+  _s=$1
+  while :; do
+    case $_s in
+      *"$_lf"*) _s="${_s%%"$_lf"*} ${_s#*"$_lf"}" ;;
+      *"$_cr"*) _s="${_s%%"$_cr"*} ${_s#*"$_cr"}" ;;
+      *) break ;;
+    esac
+  done
+}
+need_node() {
+  _lf='
+'
+  _cr=$(printf '\r')
+  one_line "${found:-no node}"
+  _found=$_s
+  one_line "$root"
+  printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found %s. Run %s/dist/cli.js with it.\n' \
+    "$node_cmd" "$_found" "$_s" >&2
+  exit 127
+}
 if [ -n "$node_cmd" ]; then
   # The same predicate as supportedRuntime(): Node.js 22.17.0 or later, not
   # the native build, Bun or Deno. Only real JavaScript prints the sentinel;
@@ -79,8 +101,7 @@ if [ -n "$node_cmd" ]; then
     esac
   fi
   if [ "$node_cmd" != retire ]; then
-    echo "swarmready: worktree $node_cmd needs Node.js 22.17.0 or later on PATH; found ${found:-no node}. Run $root/dist/cli.js with it." >&2
-    exit 127
+    need_node
   fi
   # Never fall back to Bun. For retire, the native build reports
   # runtime-unsupported (or platform-unsupported on macOS) with this package
@@ -129,8 +150,7 @@ for base in "$root/node_modules/@swarm-ax" "$root/.."; do
   done
 done
 if [ -n "$node_cmd" ]; then
-  echo "swarmready: worktree $node_cmd needs Node.js 22.17.0 or later on PATH; found ${found:-no node}. Run $root/dist/cli.js with it." >&2
-  exit 127
+  need_node
 fi
 for runtime in node bun; do
   if command -v "$runtime" >/dev/null 2>&1; then

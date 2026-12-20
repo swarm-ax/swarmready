@@ -403,4 +403,52 @@ for runner in dash busybox bash; do
     test ! -s "$tmp/out"
     grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found no node" "$tmp/err"
   done
+  # Diagnostics stay a single exact line when root or node paths contain literal
+  # \n or raw CR/LF bytes (dash echo interprets \n; raw CR/LF splits lines).
+  nl_root="$base/line\\name/@swarm-ax/swarmready-tools"
+  package "$nl_root"
+  for cmd in setup retire; do
+    rc=0
+    PATH=$tmp/empty "${shell[@]}" "$nl_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found no node. Run %s/dist/cli.js with it.\n' \
+      "$cmd" "$nl_root" | cmp - "$tmp/err"
+  done
+  nl_node="$base/node\\line"
+  mkdir -p "$nl_node"
+  printf '#!/bin/sh\nexit 0\n' > "$nl_node/node"
+  chmod +x "$nl_node/node"
+  for cmd in setup retire; do
+    rc=0
+    PATH=$nl_node "${shell[@]}" "$nl_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found an unrecognized runtime at %s/node. Run %s/dist/cli.js with it.\n' \
+      "$cmd" "$nl_node" "$nl_root" | cmp - "$tmp/err"
+  done
+  for raw_sep in $'\n' $'\r'; do
+    raw_root="$base/raw${raw_sep}name/@swarm-ax/swarmready-tools"
+    if mkdir -p "$raw_root/bin" "$raw_root/dist" 2>/dev/null; then
+      package "$raw_root"
+      raw_node="$base/node${raw_sep}dir"
+      mkdir -p "$raw_node"
+      printf '#!/bin/sh\nexit 0\n' > "$raw_node/node"
+      chmod +x "$raw_node/node"
+      for cmd in setup retire; do
+        rc=0
+        PATH=$tmp/empty "${shell[@]}" "$raw_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+        test "$rc" = 127
+        test ! -s "$tmp/out"
+        printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found no node. Run %s/raw name/@swarm-ax/swarmready-tools/dist/cli.js with it.\n' \
+          "$cmd" "$base" | cmp - "$tmp/err"
+        rc=0
+        PATH=$raw_node "${shell[@]}" "$raw_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+        test "$rc" = 127
+        test ! -s "$tmp/out"
+        printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found an unrecognized runtime at %s/node dir/node. Run %s/raw name/@swarm-ax/swarmready-tools/dist/cli.js with it.\n' \
+          "$cmd" "$base" "$base" | cmp - "$tmp/err"
+      done
+    fi
+  done
 done
