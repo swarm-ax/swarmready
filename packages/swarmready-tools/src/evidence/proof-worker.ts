@@ -1,11 +1,11 @@
-import { closeSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { closeSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 
 import { safeText } from "../shared/evidence-set.ts";
 import { loadEvidenceConfigResult } from "./config.ts";
-import { createEvidenceStore } from "./create.ts";
 import { explicitKey } from "./layout.ts";
 import { resolveStoreRoot } from "./root.ts";
+import { openRepoReadOnly } from "./store.ts";
 import type { EvidenceRef, RefFilter, VerifyRunOptions } from "./types.ts";
 
 export const evidenceProofFlag = "--worktree-evidence-proof";
@@ -213,19 +213,8 @@ export async function writeEvidenceProof(args: string[]): Promise<void> {
       process.stdout.write(JSON.stringify({ ok: false }));
       return;
     }
-    const rootStat = lstatSync(resolvedRoot, { throwIfNoEntry: false });
-    if (!rootStat || !rootStat.isDirectory()) {
-      process.stdout.write(JSON.stringify({ ok: false }));
-      return;
-    }
     const canonicalRepo = explicitKey(req.repo, loaded.config.defaultHost);
-    const marker = join(resolvedRoot, "v2", ...canonicalRepo.split("/"), ".repo.json");
-    if (!lstatSync(marker, { throwIfNoEntry: false })) {
-      process.stdout.write(JSON.stringify({ ok: false }));
-      return;
-    }
-    const store = createEvidenceStore({ root: resolvedRoot });
-    const repoStore = store.openRepo(canonicalRepo);
+    const repoStore = openRepoReadOnly(loaded.config, canonicalRepo, loaded.rootFromConfig);
     if (req.op === "findRefs") {
       const result = await repoStore.findRefs(req.filter);
       process.stdout.write(JSON.stringify({ ok: true, result }));

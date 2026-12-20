@@ -2223,7 +2223,11 @@ function evidenceRetireFixture(t: TestContext, evidenceConfig?: Record<string, u
   writeFileSync(join(fx.configDir, "worktree.json"), JSON.stringify({ containers: "none" }), {
     mode: 0o600,
   });
-  const runRetireCli = (extraFlags: readonly string[], extraEnv: NodeJS.ProcessEnv = {}) =>
+  const runRetireCli = (
+    extraFlags: readonly string[],
+    extraEnv: NodeJS.ProcessEnv = {},
+    cwdOverride?: string,
+  ) =>
     spawnSync(
       process.execPath,
       [
@@ -2242,7 +2246,7 @@ function evidenceRetireFixture(t: TestContext, evidenceConfig?: Record<string, u
         ]),
         "--json",
       ],
-      { cwd: repo, env: { ...cliEnv, ...extraEnv }, encoding: "utf8" },
+      { cwd: cwdOverride ?? repo, env: { ...cliEnv, ...extraEnv }, encoding: "utf8" },
     );
 
   return { root, repo, target, admin, storeRoot, configPath, repoStore, runRetireCli };
@@ -2478,7 +2482,7 @@ void test("WL-stalled-fuse retire CLI kills stalled evidence-proof helper within
     `
     import { writeFileSync } from "node:fs";
     if (process.argv.some((a) => String(a).includes('"op":"verifyRun"'))) {
-      writeFileSync(${JSON.stringify(startedMarker)}, "1");
+      writeFileSync(${JSON.stringify(startedMarker)}, String(process.pid));
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
       writeFileSync(${JSON.stringify(survivedMarker)}, "1");
     }
@@ -2489,6 +2493,30 @@ void test("WL-stalled-fuse retire CLI kills stalled evidence-proof helper within
     { NODE_OPTIONS: "--import " + stallHook },
   );
   assert.equal(existsSync(startedMarker), true, "stalled evidence-proof helper must have launched");
+  const stalledPid = Number(readFileSync(startedMarker, "utf8").trim());
+  assert.ok(Number.isInteger(stalledPid) && stalledPid > 1, "must record stalled helper PID");
+  t.after(() => {
+    try {
+      process.kill(stalledPid, "SIGKILL");
+    } catch {
+      // Already terminated.
+    }
+  });
+  const reapDeadline = Date.now() + 2000;
+  let dead = false;
+  while (Date.now() < reapDeadline) {
+    try {
+      process.kill(stalledPid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        dead = true;
+        break;
+      }
+      throw error;
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+  }
+  assert.equal(dead, true, `stalled evidence-proof helper PID ${stalledPid} must terminate`);
   assert.equal(
     existsSync(survivedMarker),
     false,
@@ -2501,6 +2529,257 @@ void test("WL-stalled-fuse retire CLI kills stalled evidence-proof helper within
   assert.equal(row.verdict, "keep");
   assert.equal(row.reason, "ignored-inspection-failed");
   assert.equal(existsSync(f.target), true);
+});
+
+void test("WL-evidence-export-proof retire CLI anchors relative AGENT_EVIDENCE_ROOT_WITHIN against caller cwd", async (t) => {
+  const f = evidenceRetireFixture(t);
+  const proofFlags = [
+    "--evidence-proof",
+    "set",
+    "--evidence-root",
+    f.storeRoot,
+    "--evidence-repo",
+    f.repoStore.repo,
+  ];
+  const { runId } = await f.repoStore.putFiles({ producer: "e2e" }, [
+    "evidence/a.txt",
+    "evidence/b.txt",
+  ]);
+  await f.repoStore.pin({ runIds: [runId], ref: "pr-726", reason: "durable proof", days: null });
+
+  // Caller cwd is f.repo; f.storeRoot lives outside f.repo (sibling under f.root).
+  // Relative "." must stay anchored to f.repo and MUST NOT widen to "/" in the helper.
+  const dotOutside = f.runRetireCli(proofFlags, { AGENT_EVIDENCE_ROOT_WITHIN: "." });
+  assert.equal(dotOutside.status, 0, dotOutside.stdout + dotOutside.stderr);
+  const dotOutsideRow = first(
+    (JSON.parse(dotOutside.stdout) as { data: { verdict: string; reason: string }[] }).data,
+  );
+  assert.equal(dotOutsideRow.verdict, "keep");
+  assert.equal(dotOutsideRow.reason, "evidence-export-proof");
+  assert.equal(existsSync(f.target), true);
+
+  // Empty boundary must remain fail-closed rather than resolving to cwd.
+  const emptyBoundary = f.runRetireCli(proofFlags, { AGENT_EVIDENCE_ROOT_WITHIN: "" }, f.root);
+  assert.equal(emptyBoundary.status, 0, emptyBoundary.stdout + emptyBoundary.stderr);
+  const emptyRow = first(
+    (JSON.parse(emptyBoundary.stdout) as { data: { verdict: string; reason: string }[] }).data,
+  );
+  assert.equal(emptyRow.verdict, "keep");
+  assert.equal(emptyRow.reason, "evidence-export-proof");
+  assert.equal(existsSync(f.target), true);
+
+  // Symlink + ".." must keep physical kernel resolution instead of lexical collapse to f.root.
+  const otherDir = join(f.root, "other-boundary");
+  const otherChild = join(otherDir, "child");
+  mkdirSync(otherChild, { recursive: true, mode: 0o700 });
+  symlinkSync(otherChild, join(f.root, "escape"));
+  const symlinkEscape = f.runRetireCli(
+    proofFlags,
+    { AGENT_EVIDENCE_ROOT_WITHIN: "escape/.." },
+    f.root,
+  );
+  assert.equal(symlinkEscape.status, 0, symlinkEscape.stdout + symlinkEscape.stderr);
+  const symlinkRow = first(
+    (JSON.parse(symlinkEscape.stdout) as { data: { verdict: string; reason: string }[] }).data,
+  );
+  assert.equal(symlinkRow.verdict, "keep");
+  assert.equal(symlinkRow.reason, "evidence-export-proof");
+  assert.equal(existsSync(f.target), true);
+
+  // When caller cwd is f.root (which contains f.storeRoot), relative "." allows the store and retires.
+  const dotInside = f.runRetireCli(proofFlags, { AGENT_EVIDENCE_ROOT_WITHIN: "." }, f.root);
+  assert.equal(dotInside.status, 0, dotInside.stdout + dotInside.stderr);
+  const dotInsideRow = first(
+    (JSON.parse(dotInside.stdout) as { data: { verdict: string; reason: string }[] }).data,
+  );
+  assert.equal(dotInsideRow.verdict, "retired");
+  assert.equal(existsSync(f.target), false);
+});
+
+void test("WL-evidence-export-proof read-only proof helper creates no repo directories or markers on mismatch or missing marker", async (t) => {
+  const f = evidenceRetireFixture(t);
+  const snapshot = (dir: string) =>
+    readdirSync(dir, { recursive: true, encoding: "utf8" }).sort((a, b) => a.localeCompare(b));
+
+  // Create a store containing ONLY repo A's marker; f.target belongs to repo B (f.repoStore.repo).
+  const readonlyStore = join(f.root, "readonly-store");
+  const repoAKey = "github.com/example/repo-a";
+  assert.notEqual(repoAKey, f.repoStore.repo);
+  const storeA = createEvidenceStore({
+    root: readonlyStore,
+    quotas: { diskHeadroomBytes: 0 },
+  }).openRepo(repoAKey);
+  const { runId, manifest } = await storeA.withDurableRun({ producer: "e2e" }, async ({ dir }) => {
+    writeFileSync(join(dir, "a.txt"), "alpha\n");
+  });
+  const fileA = first(manifest.files);
+  const beforeMismatch = snapshot(readonlyStore);
+
+  // CLI retire with repo A against checkout belonging to repo B fails closed with zero store writes.
+  const cliRes = f.runRetireCli([
+    "--evidence-proof",
+    "set",
+    "--evidence-root",
+    readonlyStore,
+    "--evidence-repo",
+    repoAKey,
+  ]);
+  assert.equal(cliRes.status, 0, cliRes.stdout + cliRes.stderr);
+  const cliRow = first(
+    (JSON.parse(cliRes.stdout) as { data: { verdict: string; reason: string }[] }).data,
+  );
+  assert.equal(cliRow.verdict, "keep");
+  assert.equal(cliRow.reason, "evidence-export-proof");
+  assert.equal(existsSync(f.target), true);
+  assert.deepEqual(snapshot(readonlyStore), beforeMismatch);
+  assert.equal(existsSync(join(readonlyStore, "v2", ...f.repoStore.repo.split("/"))), false);
+
+  const callWorker = (payload: Record<string, unknown>) =>
+    spawnSync(process.execPath, [cliPath, "--worktree-evidence-proof", JSON.stringify(payload)], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_EVIDENCE_ROOT_WITHIN: f.root },
+    });
+
+  // Direct worker findRefs with mismatched repo creates zero directories or markers.
+  const mismatchWorker = callWorker({
+    op: "findRefs",
+    root: readonlyStore,
+    repo: repoAKey,
+    filter: { worktree: f.target, path: "evidence/a.txt" },
+  });
+  assert.equal(mismatchWorker.status, 0, mismatchWorker.stderr);
+  assert.deepEqual(JSON.parse(mismatchWorker.stdout), { ok: false });
+  assert.deepEqual(snapshot(readonlyStore), beforeMismatch);
+
+  // Remove repo A's .repo.json marker; worker must fail closed without recreating it.
+  const repoAMarker = join(readonlyStore, "v2", ...repoAKey.split("/"), ".repo.json");
+  rmSync(repoAMarker);
+  const withoutMarker = snapshot(readonlyStore);
+  for (const payload of [
+    {
+      op: "findRefs",
+      root: readonlyStore,
+      repo: repoAKey,
+      filter: { worktree: f.target, path: "evidence/a.txt" },
+    },
+    {
+      op: "verifyRef",
+      root: readonlyStore,
+      repo: repoAKey,
+      ref: {
+        version: 1,
+        repo: repoAKey,
+        runId,
+        path: fileA.path,
+        sha256: fileA.sha256,
+      },
+    },
+    {
+      op: "verifyRun",
+      root: readonlyStore,
+      repo: repoAKey,
+      runId,
+    },
+  ]) {
+    const res = callWorker(payload);
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout), { ok: false });
+  }
+  assert.equal(existsSync(repoAMarker), false);
+  assert.deepEqual(snapshot(readonlyStore), withoutMarker);
+
+  // Missing store root must not be created by the worker.
+  const missingStoreRoot = join(f.root, "missing-readonly-store");
+  const missingRes = callWorker({
+    op: "verifyRun",
+    root: missingStoreRoot,
+    repo: repoAKey,
+    runId,
+  });
+  assert.equal(missingRes.status, 0, missingRes.stderr);
+  assert.deepEqual(JSON.parse(missingRes.stdout), { ok: false });
+  assert.equal(existsSync(missingStoreRoot), false);
+});
+
+void test("WL-evidence-export-proof retire CLI fails closed on helper oversized output, invalid JSON, and non-zero exit", async (t) => {
+  const f = evidenceRetireFixture(t, {
+    verify: "set-v2",
+    timeoutSeconds: 10,
+    maxMiB: 16,
+  });
+  const { runId } = await f.repoStore.putFiles({ producer: "e2e" }, [
+    "evidence/a.txt",
+    "evidence/b.txt",
+  ]);
+  await f.repoStore.pin({ runIds: [runId], ref: "pr-726", reason: "durable proof", days: null });
+
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    [
+      "oversized",
+      `
+      const chunk = Buffer.alloc(1024 * 1024, 0x78);
+      process.stdout.on("error", () => process.exit(0));
+      for (let i = 0; i < 17; i++) {
+        if (!process.stdout.write(chunk)) {
+          await new Promise((r) => process.stdout.once("drain", r));
+        }
+      }
+      process.exit(0);
+      `,
+    ],
+    [
+      "invalid-json",
+      `
+      writeSync(1, "{not-valid-json");
+      process.exit(0);
+      `,
+    ],
+    [
+      "nonzero-exit",
+      `
+      process.exit(17);
+      `,
+    ],
+  ];
+
+  for (const [label, body] of cases) {
+    const hookPath = join(f.root, `helper-error-${label}.mjs`);
+    const markerPath = join(f.root, `helper-error-${label}.marker`);
+    writeFileSync(
+      hookPath,
+      `
+      import { writeFileSync, writeSync } from "node:fs";
+      if (process.argv.some((a) => String(a).includes('"op":"verifyRun"'))) {
+        writeFileSync(${JSON.stringify(markerPath)}, ${JSON.stringify(label)});
+        ${body}
+      }
+      `,
+    );
+    const res = f.runRetireCli(
+      ["--evidence-root", f.storeRoot, "--evidence-repo", f.repoStore.repo],
+      { NODE_OPTIONS: "--import " + hookPath },
+    );
+    assert.equal(existsSync(markerPath), true, `${label}: hook must have intercepted helper`);
+    assert.equal(res.status, 0, label + ": " + res.stdout + res.stderr);
+    const row = first(
+      (JSON.parse(res.stdout) as { data: { verdict: string; reason: string }[] }).data,
+    );
+    assert.equal(row.verdict, "keep", label);
+    assert.equal(row.reason, "evidence-export-proof", label);
+    assert.equal(existsSync(f.target), true, label);
+  }
+
+  // Without injected helper errors, the same valid checkout retires cleanly.
+  const okRes = f.runRetireCli([
+    "--evidence-root",
+    f.storeRoot,
+    "--evidence-repo",
+    f.repoStore.repo,
+  ]);
+  assert.equal(okRes.status, 0, okRes.stdout + okRes.stderr);
+  const okRow = first((JSON.parse(okRes.stdout) as { data: { verdict: string }[] }).data);
+  assert.equal(okRow.verdict, "retired");
+  assert.equal(existsSync(f.target), false);
 });
 
 void test("internal --worktree-evidence-proof rejects malformed payloads and headSha", () => {

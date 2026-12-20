@@ -66,6 +66,7 @@ import type {
   PinRecord,
   Producer,
   PutOptions,
+  RepoEvidenceStore,
   StoreConfig,
 } from "./types.ts";
 
@@ -216,6 +217,34 @@ interface State {
   defaults: StoreConfig;
   hooks: Hooks;
   binding: Binding;
+}
+
+export function openRepoReadOnly(
+  config: StoreConfig,
+  selector: string,
+  rootFromConfig = false,
+): Pick<RepoEvidenceStore, "repo" | "findRefs" | "verifyRef" | "verifyRun"> {
+  requirePlatform();
+  if ((config as Partial<StoreConfig> | undefined)?.policy == null)
+    refuse(
+      "EVIDENCE_CONFIG",
+      "Missing sensitivity policy.",
+      "Pass a SensitivityPolicy as policy to createEvidenceStore.",
+    );
+  threshold(config);
+  policy(config);
+  const root = storeRoot(config, {}, rootFromConfig, true);
+  const settings = Object.assign({}, config);
+  const binding = bindRepo(selector, settings);
+  const repoConfig = effective(settings, binding.repo);
+  policy(repoConfig);
+  const ops = reader(root, repoConfig, binding, {}, true);
+  return {
+    repo: binding.repo,
+    findRefs: ops.findRefs,
+    verifyRef: ops.verifyRef,
+    verifyRun: ops.verifyRun,
+  };
 }
 
 export function makeStore(

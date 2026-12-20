@@ -702,6 +702,17 @@ const evidenceProofWorker =
   'const file = new URL(url.endsWith(".ts") ? "../evidence/proof-worker.ts" : "../evidence/proof-worker.js", url);' +
   "import(file).then(({ writeEvidenceProof }) => writeEvidenceProof([payload]));";
 
+function anchorRelativeBoundary(boundary: string): string {
+  if (boundary === "" || isAbsolute(boundary)) return boundary;
+  try {
+    const cwd = process.cwd();
+    return cwd === "/" ? "/" + boundary : cwd + "/" + boundary;
+  } catch {
+    // Fail closed if the parent cwd cannot be resolved instead of widening to "/".
+    return "";
+  }
+}
+
 export async function evidenceProofQuery(
   requestJson: string,
   root: string,
@@ -720,6 +731,8 @@ export async function evidenceProofQuery(
     GIT_OPTIONAL_LOCKS: "0",
     AGENT_EVIDENCE_ROOT: root,
   };
+  if (env.AGENT_EVIDENCE_ROOT_WITHIN !== undefined)
+    env.AGENT_EVIDENCE_ROOT_WITHIN = anchorRelativeBoundary(env.AGENT_EVIDENCE_ROOT_WITHIN);
   const deadline = performance.now() + bounded;
   let bytes: Buffer;
   try {
