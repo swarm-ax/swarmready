@@ -33,8 +33,10 @@ import { closeOnExec, currentUid, type DirectoryCheckOptions } from "./lock-dir.
 import type { AdmissionHold } from "./platform.ts";
 import {
   computeClosePlanSha256,
+  defaultRunReleaseHookCommand,
   executeReleaseHook,
   mergeStepReceipts,
+  releaseHookMaxDetailLength,
   serializeClosePlan,
   type ClosePlan,
   type ReleaseHookCommandRunner,
@@ -42,10 +44,16 @@ import {
   type StepReceipt,
   type StepReceiptStatus,
 } from "./release-hook.ts";
-import type {
-  CheckoutIdentity,
-  ResolvedCheckoutIdentity,
-  ResourceOwnerRecord,
+import {
+  computeCheckoutId,
+  isRecordOwnedByCheckout,
+  isValidAbsolutePath,
+  normalizeAbsolutePath,
+  resolveCheckoutIdentity,
+  validateResourceOwnerRecord,
+  type CheckoutIdentity,
+  type ResolvedCheckoutIdentity,
+  type ResourceOwnerRecord,
 } from "./resource-registry.ts";
 import type { ReleaseHookConfig, SetupCommands } from "./setup-config.ts";
 import { readUserRetireConfig } from "./user-config.ts";
@@ -63,6 +71,18 @@ export {
 export const defaultReleaseBudgetMs = 30_000;
 const receiptMaxBytes = 1 << 20;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const receiptControlChars = /[\p{Cc}]/u;
+const receiptIsoTimestampPattern =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+const receiptForbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
+const allowedReceiptRootKeys = new Set([
+  "schema",
+  "attemptId",
+  "targetHash",
+  "planSha256",
+  "steps",
+]);
+const allowedReceiptStepKeys = new Set(["id", "status", "updatedAt", "detail"]);
 
 export interface ValidationChildPlan {
   readonly target: string;
@@ -283,6 +303,146 @@ function readExistingReceipts(
     return steps;
   } catch {
     return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function isPlainReceiptObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (receiptForbiddenKeys.has(key)) return false;
+  }
+  return true;
+}
+
+function receiptOwnProp(obj: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function readExistingReceiptsStrict(
+  receiptPath: string,
+  expectedTargetHash: string,
+  expectedPlanSha256: string,
+  expectedAttemptId: string,
+  knownStepIds: ReadonlySet<string>,
+):
+  | { readonly ok: true; readonly existed: boolean; readonly steps: StepReceipt[] }
+  | { readonly ok: false } {
+  let listed: ReturnType<typeof lstatSync>;
+  try {
+    listed = lstatSync(receiptPath, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { ok: true, existed: false, steps: [] };
+    }
+    return { ok: false };
+  }
+  const rawUid = currentUid();
+  if (rawUid === undefined) return { ok: false };
+  const uid = BigInt(rawUid);
+  if (
+    !listed.isFile() ||
+    listed.isSymbolicLink() ||
+    listed.uid !== uid ||
+    (listed.mode & 0o177n) !== 0n ||
+    listed.size > BigInt(receiptMaxBytes)
+  ) {
+    return { ok: false };
+  }
+  let fd: number;
+  try {
+    fd = openSync(
+      receiptPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec,
+    );
+  } catch {
+    return { ok: false };
+  }
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (
+      !opened.isFile() ||
+      opened.dev !== listed.dev ||
+      opened.ino !== listed.ino ||
+      opened.uid !== uid ||
+      opened.nlink !== 1n
+    ) {
+      return { ok: false };
+    }
+    const buf = Buffer.alloc(receiptMaxBytes + 1);
+    let len = 0;
+    for (;;) {
+      const n = readSync(fd, buf, len, buf.length - len, null);
+      if (n === 0) break;
+      len += n;
+      if (len > receiptMaxBytes) return { ok: false };
+    }
+    const parsed: unknown = JSON.parse(utf8.decode(buf.subarray(0, len)));
+    if (!isPlainReceiptObject(parsed)) return { ok: false };
+    for (const key of Object.getOwnPropertyNames(parsed)) {
+      if (!allowedReceiptRootKeys.has(key)) return { ok: false };
+    }
+    if (
+      receiptOwnProp(parsed, "schema") !== 1 ||
+      receiptOwnProp(parsed, "attemptId") !== expectedAttemptId ||
+      receiptOwnProp(parsed, "targetHash") !== expectedTargetHash ||
+      receiptOwnProp(parsed, "planSha256") !== expectedPlanSha256
+    ) {
+      return { ok: false };
+    }
+    const rawSteps = receiptOwnProp(parsed, "steps");
+    if (!Array.isArray(rawSteps)) return { ok: false };
+    const seenIds = new Set<string>();
+    const steps: StepReceipt[] = [];
+    for (const rawItem of rawSteps) {
+      if (!isPlainReceiptObject(rawItem)) return { ok: false };
+      for (const key of Object.getOwnPropertyNames(rawItem)) {
+        if (!allowedReceiptStepKeys.has(key)) return { ok: false };
+      }
+      const id = receiptOwnProp(rawItem, "id");
+      if (
+        typeof id !== "string" ||
+        id === "" ||
+        receiptControlChars.test(id) ||
+        !knownStepIds.has(id) ||
+        seenIds.has(id)
+      ) {
+        return { ok: false };
+      }
+      seenIds.add(id);
+      const status = receiptOwnProp(rawItem, "status");
+      if (status !== "completed" && status !== "blocked" && status !== "preserved by policy") {
+        return { ok: false };
+      }
+      const updatedAt = receiptOwnProp(rawItem, "updatedAt");
+      if (
+        typeof updatedAt !== "string" ||
+        !receiptIsoTimestampPattern.test(updatedAt) ||
+        Number.isNaN(Date.parse(updatedAt))
+      ) {
+        return { ok: false };
+      }
+      if (Object.hasOwn(rawItem, "detail")) {
+        const rawDetail = rawItem.detail;
+        if (
+          typeof rawDetail !== "string" ||
+          rawDetail === "" ||
+          receiptControlChars.test(rawDetail) ||
+          rawDetail.length > releaseHookMaxDetailLength
+        ) {
+          return { ok: false };
+        }
+        steps.push({ id, status, updatedAt, detail: rawDetail });
+      } else {
+        steps.push({ id, status, updatedAt });
+      }
+    }
+    return { ok: true, existed: true, steps };
+  } catch {
+    return { ok: false };
   } finally {
     closeSync(fd);
   }
@@ -910,9 +1070,6 @@ export async function executeResourceReleaseWithHook(
   const now = options.now ?? Date.now;
   const releaseBudgetMs = options.releaseBudgetMs ?? defaultReleaseBudgetMs;
   const deadlineMs = monotonic() + releaseBudgetMs;
-  const commonBytes = utf8PathBytes(options.common);
-  const targetBytes = utf8PathBytes(options.target);
-  const targetHash = hashPathBytes(targetBytes);
 
   // Pre-release rechecks (user pref + global auto switch + held admission).
   const pref = await readUserRetireConfig({
@@ -1004,7 +1161,32 @@ export async function executeResourceReleaseWithHook(
     }
   }
 
-  // Verify ClosePlan SHA-256 digest and target alignment before any journal write or hook launch.
+  // Validate admission context paths before creating journal or launching hooks.
+  if (
+    !isValidAbsolutePath(options.common) ||
+    !isValidAbsolutePath(options.target) ||
+    !isValidAbsolutePath(options.admin)
+  ) {
+    return {
+      ok: false,
+      status: "error",
+      reason: "resource-ownership-unknown",
+      next: options.commands.inspectResource,
+      retainOwnerRecord: true,
+      mutated: false,
+      detail: "admission context paths (common, target, admin) must be valid absolute paths",
+      receipts: [],
+      remainingStepIds: [],
+    };
+  }
+  const expectedCommon = normalizeAbsolutePath(options.common);
+  const expectedTarget = normalizeAbsolutePath(options.target);
+  const expectedAdmin = normalizeAbsolutePath(options.admin);
+  const commonBytes = utf8PathBytes(expectedCommon);
+  const targetBytes = utf8PathBytes(expectedTarget);
+  const targetHash = hashPathBytes(targetBytes);
+
+  // Verify ClosePlan SHA-256 digest, target alignment, and step definitions before any journal write or hook launch.
   let actualPlanSha: string;
   try {
     actualPlanSha = computeClosePlanSha256(options.plan);
@@ -1021,7 +1203,12 @@ export async function executeResourceReleaseWithHook(
       remainingStepIds: [],
     };
   }
-  if (options.expectedPlanSha256 !== actualPlanSha || options.plan.ownerTarget !== options.target) {
+  if (
+    options.expectedPlanSha256 !== actualPlanSha ||
+    !isValidAbsolutePath(options.plan.ownerTarget) ||
+    options.plan.ownerTarget !== options.target ||
+    normalizeAbsolutePath(options.plan.ownerTarget) !== expectedTarget
+  ) {
     return {
       ok: false,
       status: "error",
@@ -1035,8 +1222,148 @@ export async function executeResourceReleaseWithHook(
       remainingStepIds: [],
     };
   }
+  const knownStepIds = new Set<string>();
+  for (const step of options.plan.steps) {
+    if (typeof step.id !== "string" || step.id === "" || receiptControlChars.test(step.id)) {
+      return {
+        ok: false,
+        status: "error",
+        reason: "release-plan-invalid",
+        next: options.commands.inspectResource,
+        planSha256: actualPlanSha,
+        retainOwnerRecord: true,
+        mutated: false,
+        detail: "close-plan contains an invalid step id",
+        receipts: [],
+        remainingStepIds: [],
+      };
+    }
+    if (knownStepIds.has(step.id)) {
+      return {
+        ok: false,
+        status: "error",
+        reason: "release-plan-invalid",
+        next: options.commands.inspectResource,
+        planSha256: actualPlanSha,
+        retainOwnerRecord: true,
+        mutated: false,
+        detail: "close-plan contains duplicate step id " + step.id,
+        receipts: [],
+        remainingStepIds: [],
+      };
+    }
+    if (step.ownerTarget !== undefined) {
+      if (step.ownerTarget === "") {
+        return {
+          ok: false,
+          status: "error",
+          reason: "resource-ownership-unknown",
+          next: options.commands.inspectResource,
+          planSha256: actualPlanSha,
+          retainOwnerRecord: true,
+          mutated: false,
+          detail: "close-plan step " + step.id + " is missing ownerTarget",
+          receipts: [],
+          remainingStepIds: [],
+        };
+      }
+      if (
+        !isValidAbsolutePath(step.ownerTarget) ||
+        normalizeAbsolutePath(step.ownerTarget) !== expectedTarget
+      ) {
+        return {
+          ok: false,
+          status: "error",
+          reason: "release-plan-invalid",
+          next: options.commands.inspectResource,
+          planSha256: actualPlanSha,
+          retainOwnerRecord: true,
+          mutated: false,
+          detail: "close-plan step " + step.id + " targets a foreign checkout",
+          receipts: [],
+          remainingStepIds: [],
+        };
+      }
+    }
+    knownStepIds.add(step.id);
+  }
 
-  // Validate durable journal directory and load prior persisted receipts for this attempt.
+  // Resolve checkout identity and cross-check both identity and durable ownerRecord
+  // against the admitted checkout context (common, target, admin) before creating the journal.
+  const resolvedIdentity = resolveCheckoutIdentity(options.identity);
+  if (!resolvedIdentity.ok) {
+    return {
+      ok: false,
+      status: "error",
+      reason: "resource-ownership-unknown",
+      next: options.commands.inspectResource,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: false,
+      detail: resolvedIdentity.detail,
+      receipts: [],
+      remainingStepIds: [],
+    };
+  }
+  const identity = resolvedIdentity.identity;
+  if (
+    identity.checkoutId !== computeCheckoutId(identity.canonicalTarget, identity.repoCommon) ||
+    identity.repoCommon !== expectedCommon ||
+    identity.canonicalTarget !== expectedTarget ||
+    identity.adminDir !== expectedAdmin
+  ) {
+    return {
+      ok: false,
+      status: "error",
+      reason: "resource-ownership-unknown",
+      next: options.commands.inspectResource,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: false,
+      detail: "checkout identity does not match admission context (common, target, admin)",
+      receipts: [],
+      remainingStepIds: [],
+    };
+  }
+  if (options.ownerRecord === undefined) {
+    return {
+      ok: false,
+      status: "error",
+      reason: "resource-ownership-unknown",
+      next: options.commands.inspectResource,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: false,
+      detail: "missing durable resource owner record for checkout",
+      receipts: [],
+      remainingStepIds: [],
+    };
+  }
+  const recordValid = validateResourceOwnerRecord(options.ownerRecord);
+  if (
+    !recordValid.ok ||
+    recordValid.record.checkoutId !==
+      computeCheckoutId(recordValid.record.canonicalTarget, recordValid.record.repoCommon) ||
+    !isRecordOwnedByCheckout(recordValid.record, identity) ||
+    normalizeAbsolutePath(recordValid.record.repoCommon) !== expectedCommon ||
+    normalizeAbsolutePath(recordValid.record.canonicalTarget) !== expectedTarget ||
+    normalizeAbsolutePath(recordValid.record.adminDir) !== expectedAdmin
+  ) {
+    return {
+      ok: false,
+      status: "error",
+      reason: "resource-ownership-unknown",
+      next: options.commands.inspectResource,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: false,
+      detail: "resource owner record does not match checkout identity and admission context",
+      receipts: [],
+      remainingStepIds: [],
+    };
+  }
+
+  // Validate durable journal directory and strictly load prior persisted receipts for this attempt.
   const journalBase = options.journalDir ?? defaultJournalDir();
   if (journalBase === undefined) {
     return {
@@ -1075,8 +1402,14 @@ export async function executeResourceReleaseWithHook(
     repoJournalDir.canonical,
     "release-" + targetHash + "-" + attemptId + ".json",
   );
-  const prior = readExistingReceipts(receiptPath, actualPlanSha, attemptId);
-  if (prior === undefined) {
+  const priorResult = readExistingReceiptsStrict(
+    receiptPath,
+    targetHash,
+    actualPlanSha,
+    attemptId,
+    knownStepIds,
+  );
+  if (!priorResult.ok) {
     return {
       ok: false,
       status: "error",
@@ -1092,33 +1425,22 @@ export async function executeResourceReleaseWithHook(
       remainingStepIds: [],
     };
   }
-
-  if (
-    !writeReceiptAtomic(repoJournalDir.canonical, receiptPath, {
-      schema: 1,
-      attemptId,
-      targetHash,
-      planSha256: actualPlanSha,
-      steps: prior,
-    })
-  ) {
-    return {
-      ok: false,
-      status: "error",
-      reason: "record-failed",
-      next: options.recoveryCommand,
-      planSha256: actualPlanSha,
-      retainOwnerRecord: true,
-      mutated: false,
-      batchHalted: true,
-      detail: "failed to persist initial release receipt",
-      receiptPath,
-      receipts: prior,
-      remainingStepIds: [],
-    };
+  const prior = priorResult.steps;
+  const priorExisted = priorResult.existed;
+  const priorById = new Map<string, StepReceipt>();
+  for (const item of prior) {
+    priorById.set(item.id, item);
+  }
+  const pendingStepIds: string[] = [];
+  for (const step of options.plan.steps) {
+    if (step.preserveByPolicy === true) continue;
+    const prevStatus = priorById.get(step.id)?.status;
+    if (prevStatus === "completed") continue;
+    if (options.preserveVolumes && prevStatus === "preserved by policy") continue;
+    pendingStepIds.push(step.id);
   }
 
-  // Recheck held admission and remaining D_release budget immediately before hook execution.
+  // Recheck held admission and remaining D_release budget before entering ownership check / hook execution.
   if (!(await options.admission.verifyHeld(options.hold))) {
     return {
       ok: false,
@@ -1133,8 +1455,7 @@ export async function executeResourceReleaseWithHook(
       remainingStepIds: [],
     };
   }
-  const remainingMs = Math.floor(deadlineMs - monotonic());
-  if (remainingMs <= 0) {
+  if (!(deadlineMs - monotonic() > 0)) {
     return {
       ok: false,
       status: "retryable-failure",
@@ -1146,17 +1467,73 @@ export async function executeResourceReleaseWithHook(
       detail: "D_release deadline exceeded",
       receiptPath,
       receipts: prior,
-      remainingStepIds: options.plan.steps.map((step) => step.id),
+      remainingStepIds: pendingStepIds,
     };
   }
 
-  const boundedHook: ReleaseHookConfig = {
-    ...options.hook,
-    timeoutMs: Math.min(options.hook.timeoutMs, remainingMs),
+  const launchState = {
+    admissionLostBeforeLaunch: false,
+    budgetExhaustedBeforeLaunch: false,
+    initialRecordFailed: false,
+    hookLaunched: false,
+  };
+
+  const wrappedHasLiveOwnership =
+    options.hasLiveOwnership === undefined
+      ? undefined
+      : async (
+          record: ResourceOwnerRecord,
+          resolvedCheckout: ResolvedCheckoutIdentity,
+        ): Promise<boolean> => {
+          const live = (await options.hasLiveOwnership?.(record, resolvedCheckout)) === true;
+          if (!live) return false;
+          if (!(await options.admission.verifyHeld(options.hold))) {
+            launchState.admissionLostBeforeLaunch = true;
+            return false;
+          }
+          return true;
+        };
+
+  const baseRunCommand = options.runCommand ?? defaultRunReleaseHookCommand;
+  const wrappedRunCommand: ReleaseHookCommandRunner = async (ctx) => {
+    if (!(await options.admission.verifyHeld(options.hold))) {
+      launchState.admissionLostBeforeLaunch = true;
+      return { ok: false, detail: "admission lost before hook launch" };
+    }
+    const remainingBeforeLaunch = deadlineMs - monotonic();
+    if (!(remainingBeforeLaunch > 0)) {
+      launchState.budgetExhaustedBeforeLaunch = true;
+      return {
+        ok: false,
+        timedOut: true,
+        detail: "D_release deadline exceeded before hook launch",
+      };
+    }
+    const launchTimeoutMs = Math.min(ctx.timeoutMs, Math.max(1, Math.floor(remainingBeforeLaunch)));
+    if (!priorExisted) {
+      if (
+        !writeReceiptAtomic(repoJournalDir.canonical, receiptPath, {
+          schema: 1,
+          attemptId,
+          targetHash,
+          planSha256: actualPlanSha,
+          steps: prior,
+        })
+      ) {
+        launchState.initialRecordFailed = true;
+        return { ok: false, detail: "failed to persist initial release receipt" };
+      }
+    }
+    launchState.hookLaunched = true;
+    return baseRunCommand({
+      ...ctx,
+      timeoutMs: launchTimeoutMs,
+      deadlineMs,
+    });
   };
 
   const hookResult = await executeReleaseHook({
-    hook: boundedHook,
+    hook: options.hook,
     plan: options.plan,
     expectedPlanSha256: actualPlanSha,
     identity: options.identity,
@@ -1166,17 +1543,78 @@ export async function executeResourceReleaseWithHook(
       ? {}
       : { outstandingStepIds: options.outstandingStepIds }),
     ownerRecord: options.ownerRecord,
-    ...(options.hasLiveOwnership === undefined
-      ? {}
-      : { hasLiveOwnership: options.hasLiveOwnership }),
+    ...(wrappedHasLiveOwnership === undefined ? {} : { hasLiveOwnership: wrappedHasLiveOwnership }),
     commands: options.commands,
-    ...(options.runCommand === undefined ? {} : { runCommand: options.runCommand }),
+    runCommand: wrappedRunCommand,
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     ...(options.env === undefined ? {} : { env: options.env }),
+    deadlineMs,
     monotonic,
     now: () => new Date(now()),
     ...(options.readMountinfo === undefined ? {} : { readMountinfo: options.readMountinfo }),
   });
+
+  if (launchState.admissionLostBeforeLaunch) {
+    return {
+      ok: false,
+      status: "error",
+      reason: "admission-lost",
+      next: options.retryCommand,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: false,
+      receiptPath,
+      receipts: prior,
+      remainingStepIds: pendingStepIds,
+    };
+  }
+  if (launchState.budgetExhaustedBeforeLaunch) {
+    return {
+      ok: false,
+      status: "retryable-failure",
+      reason: "release-failed",
+      next: options.commands.releaseRetry,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: false,
+      detail: "D_release deadline exceeded",
+      receiptPath,
+      receipts: prior,
+      remainingStepIds: [...hookResult.remainingStepIds],
+    };
+  }
+  if (launchState.initialRecordFailed) {
+    return {
+      ok: false,
+      status: "error",
+      reason: "record-failed",
+      next: options.recoveryCommand,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: false,
+      batchHalted: true,
+      detail: "failed to persist initial release receipt",
+      receiptPath,
+      receipts: prior,
+      remainingStepIds: [...hookResult.remainingStepIds],
+    };
+  }
+
+  // Verify admission is still held before persisting ANY outcome (including partial failures).
+  if (!(await options.admission.verifyHeld(options.hold))) {
+    return {
+      ok: false,
+      status: "error",
+      reason: "admission-lost",
+      next: options.retryCommand,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: hookResult.mutated,
+      receiptPath,
+      receipts: prior,
+      remainingStepIds: [...hookResult.remainingStepIds],
+    };
+  }
 
   // Persist merged non-regressing step receipts durably before returning.
   const protectedPreservedStepIds = new Set<string>();
@@ -1195,32 +1633,36 @@ export async function executeResourceReleaseWithHook(
     protectedPreservedStepIds,
   });
 
-  if (
-    !writeReceiptAtomic(repoJournalDir.canonical, receiptPath, {
-      schema: 1,
-      attemptId,
-      targetHash,
-      planSha256: actualPlanSha,
-      steps: [...persistedReceipts],
-    })
-  ) {
-    return {
-      ok: false,
-      status: "error",
-      reason: "record-failed",
-      next: options.recoveryCommand,
-      planSha256: actualPlanSha,
-      retainOwnerRecord: true,
-      mutated: hookResult.mutated,
-      batchHalted: true,
-      detail: "failed to persist release step receipts",
-      receiptPath,
-      receipts: persistedReceipts,
-      remainingStepIds: [...hookResult.remainingStepIds],
-    };
+  const shouldPersist =
+    hookResult.ok || (launchState.hookLaunched && hookResult.status === "retryable-failure");
+  if (shouldPersist) {
+    if (
+      !writeReceiptAtomic(repoJournalDir.canonical, receiptPath, {
+        schema: 1,
+        attemptId,
+        targetHash,
+        planSha256: actualPlanSha,
+        steps: [...persistedReceipts],
+      })
+    ) {
+      return {
+        ok: false,
+        status: "error",
+        reason: "record-failed",
+        next: options.recoveryCommand,
+        planSha256: actualPlanSha,
+        retainOwnerRecord: true,
+        mutated: hookResult.mutated,
+        batchHalted: true,
+        detail: "failed to persist release step receipts",
+        receiptPath,
+        receipts: persistedReceipts,
+        remainingStepIds: [...hookResult.remainingStepIds],
+      };
+    }
   }
 
-  // Verify admission is still held before allowing owner record release or preserved completion.
+  // Final admission verification after persistence before authorizing owner record release or preserved completion.
   if (hookResult.ok && !(await options.admission.verifyHeld(options.hold))) {
     return {
       ok: false,

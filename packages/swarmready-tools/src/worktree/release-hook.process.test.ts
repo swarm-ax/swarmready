@@ -14,6 +14,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { runInNewContext } from "node:vm";
 
 import { childProcess } from "../test/worktree-process.ts";
 import {
@@ -23,6 +24,7 @@ import {
   parseAndValidateReleaseHookOutput,
   releaseHookMaxDetailLength,
   releaseHookMaxOutputBytes,
+  releaseHookPeerCleanupSource,
   type ReleaseHookRequest,
 } from "./release-hook.ts";
 import { computeClosePlanSha256, type ClosePlan, type StepReceipt } from "./release.ts";
@@ -32,6 +34,7 @@ import {
   type ResourceOwnerRecord,
 } from "./resource-registry.ts";
 import type { ReleaseHookConfig, SetupCommands } from "./setup-config.ts";
+import { superviseProcess } from "./supervise-process.ts";
 
 function makeScratchDir(t: TestContext, prefix = "w7-4a-hook-"): string {
   const base =
@@ -2052,7 +2055,9 @@ void test("#676 N1+N2+N3+N5+N6: timeout clamp, stacked /dev/shm rejection, nativ
   };
   const requestJson = JSON.stringify(request) + "\n";
 
-  // N1: timeoutMs === 2147483647 must clamp superviseTimeoutMs to 2147483647 instead of overflowing.
+  // N1: fixed monotonic clock keeps remaining === 2147483647 through resolution so
+  // Math.ceil(remaining) + 1 would overflow to 2147483648 without the clamp.
+  let observedSuperviseTimeoutMs: number | undefined;
   const n1Res = await defaultRunReleaseHookCommand({
     command: [
       process.execPath,
@@ -2064,8 +2069,13 @@ void test("#676 N1+N2+N3+N5+N6: timeout clamp, stacked /dev/shm rejection, nativ
     request,
     requestJson,
     env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
-    monotonic: () => performance.now(),
+    monotonic: () => 1000,
+    supervise: (executable, args, timeout, native, opts) => {
+      observedSuperviseTimeoutMs = timeout;
+      return superviseProcess(executable, args, timeout, native, opts);
+    },
   });
+  assert.equal(observedSuperviseTimeoutMs, 2147483647);
   assert.equal(n1Res.ok, true, n1Res.ok ? "" : n1Res.detail);
 
   // N2: stacked /dev/shm mountinfo is rejected by requireTmpfs when falling back to /dev/shm.
@@ -2119,18 +2129,88 @@ void test("#676 N1+N2+N3+N5+N6: timeout clamp, stacked /dev/shm rejection, nativ
   assert.equal(n3Res.ok, false);
   assert.deepEqual(readdirSync(tempBase), []);
 
-  // N5: overflow exit skips zombie peers (state === "Z") cleanly and returns overflow sentinel promptly.
-  const zombieFloodScript = [
-    'const cp = require("node:child_process");',
-    'const fs = require("node:fs");',
-    'fs.readFileSync(0, "utf8");',
-    'const z = cp.spawn(process.execPath, ["-e", "process.exit(0);"], { stdio: "ignore" });',
-    'z.on("exit", () => {',
-    '  process.stdout.write("B".repeat(70000));',
-    "});",
-  ].join("\n");
+  // N5: deterministically verify the launcher's exact killGroupPeers implementation
+  // against controlled /proc data: skips zombie (state === "Z"), pid <= 1, self, ppid,
+  // other pgrps, and guards selfStat.pgrp <= 1, signaling ONLY live same-group peers.
+  const runKillGroupPeers = (
+    procStats: Record<string, string>,
+    selfPid = 200,
+    selfPpid = 100,
+  ): { readonly found: boolean; readonly killed: readonly [number, string][] } => {
+    const killed: [number, string][] = [];
+    const fakeFs = {
+      readdirSync(dir: string): string[] {
+        assert.equal(dir, "/proc");
+        return [...Object.keys(procStats), "meminfo"];
+      },
+      readFileSync(path: string): string {
+        const match = /^\/proc\/([^/]+)\/stat$/u.exec(path);
+        const key = match?.[1];
+        if (key === undefined || !Object.hasOwn(procStats, key)) {
+          throw new Error("ENOENT");
+        }
+        const statLine = procStats[key];
+        if (statLine === undefined) {
+          throw new Error("ENOENT");
+        }
+        return statLine;
+      },
+    };
+    const fakeProcess = {
+      platform: "linux",
+      pid: selfPid,
+      ppid: selfPpid,
+      kill(pid: number, signal: string): void {
+        killed.push([pid, signal]);
+      },
+    };
+    const found = runInNewContext(`${releaseHookPeerCleanupSource}\nkillGroupPeers();`, {
+      fs: fakeFs,
+      process: fakeProcess,
+    }) as boolean;
+    return { found, killed };
+  };
+
+  // Same-group live peer (302) is signaled; zombie peer (301, with parens/spaces in comm),
+  // pid <= 1 (0, 1), ppid (100), self (200), and other-pgrp live peer (303) are skipped.
+  const n5Mixed = runKillGroupPeers({
+    self: "200 (node) S 100 500 500 0 -1 0",
+    "0": "0 (swapper) S 0 500 500 0 -1 0",
+    "1": "1 (init) S 0 500 500 0 -1 0",
+    "100": "100 (parent) S 1 500 500 0 -1 0",
+    "200": "200 (node) S 100 500 500 0 -1 0",
+    "301": "301 (zombie (peer)) Z 200 500 500 0 -1 0",
+    "302": "302 (live-peer) S 200 500 500 0 -1 0",
+    "303": "303 (other-group) S 1 600 600 0 -1 0",
+  });
+  assert.equal(n5Mixed.found, true);
+  assert.deepEqual(n5Mixed.killed, [[302, "SIGKILL"]]);
+
+  // Once only the zombie peer remains in the same group, killGroupPeers returns false with zero signals.
+  const n5ZombieOnly = runKillGroupPeers({
+    self: "200 (node) S 100 500 500 0 -1 0",
+    "301": "301 (zombie (peer)) Z 200 500 500 0 -1 0",
+  });
+  assert.equal(n5ZombieOnly.found, false);
+  assert.deepEqual(n5ZombieOnly.killed, []);
+
+  // selfStat.pgrp <= 1 guard refuses to signal any peers when pgrp is 1 or 0.
+  for (const unsafePgrp of [0, 1] as const) {
+    const n5Guard = runKillGroupPeers({
+      self: `200 (node) S 100 ${String(unsafePgrp)} ${String(unsafePgrp)} 0 -1 0`,
+      "302": `302 (live-peer) S 200 ${String(unsafePgrp)} ${String(unsafePgrp)} 0 -1 0`,
+    });
+    assert.equal(n5Guard.found, false, `pgrp=${String(unsafePgrp)} must bail out`);
+    assert.deepEqual(n5Guard.killed, [], `pgrp=${String(unsafePgrp)} must kill nothing`);
+  }
+
+  // End-to-end overflow sentinel check with a real subprocess.
   const n5Res = await defaultRunReleaseHookCommand({
-    command: [process.execPath, "-e", zombieFloodScript],
+    command: [
+      process.execPath,
+      "-e",
+      'const fs = require("node:fs"); fs.readFileSync(0, "utf8"); process.stdout.write("B".repeat(70000));',
+    ],
     cwd: fixture.targetDir,
     timeoutMs: 5000,
     request,

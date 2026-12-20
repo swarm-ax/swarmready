@@ -119,6 +119,49 @@ const validStepStatuses = new Set<StepReceiptStatus>([
   "preserved by policy",
 ]);
 
+// Shared between releaseHookCommandLauncher and deterministic N5 tests so any
+// regression in peer selection breaks the test directly.
+export const releaseHookPeerCleanupSource = [
+  "const readProcStat = (pid) => {",
+  "  try {",
+  '    const raw = fs.readFileSync("/proc/" + pid + "/stat", "latin1");',
+  '    const end = raw.lastIndexOf(")");',
+  "    if (end < 0) return null;",
+  '    const fields = raw.slice(end + 2).split(" ");',
+  "    const state = fields[0];",
+  "    const pgrp = Number(fields[2]);",
+  '    return typeof state === "string" && state.length === 1 && Number.isInteger(pgrp) ? { state, pgrp } : null;',
+  "  } catch {",
+  "    return null;",
+  "  }",
+  "};",
+  "const killGroupPeers = () => {",
+  '  if (process.platform !== "linux") return false;',
+  '  const selfStat = readProcStat("self");',
+  "  if (selfStat === null || selfStat.pgrp <= 1) return false;",
+  "  const myPgrp = selfStat.pgrp;",
+  "  let found = false;",
+  "  let entries;",
+  "  try {",
+  '    entries = fs.readdirSync("/proc");',
+  "  } catch {",
+  "    return false;",
+  "  }",
+  "  for (const name of entries) {",
+  "    if (!/^[0-9]+$/u.test(name)) continue;",
+  "    const pid = Number(name);",
+  "    if (pid <= 1 || pid === process.pid || pid === process.ppid) continue;",
+  "    const peer = readProcStat(name);",
+  '    if (peer === null || peer.state === "Z" || peer.pgrp !== myPgrp) continue;',
+  "    found = true;",
+  "    try {",
+  '      process.kill(pid, "SIGKILL");',
+  "    } catch {}",
+  "  }",
+  "  return found;",
+  "};",
+].join("\n");
+
 // Constant Node.js launcher that enforces umask 077, verifies /proc/self/fd and
 // /proc/self/fdinfo are backed by procfs on Linux, closes all inherited
 // non-CLOEXEC FDs >= 3 (preserving SWARMREADY_WITNESS_LOCK if active) while
@@ -280,44 +323,7 @@ const releaseHookCommandLauncher = [
   "  if (signal !== null) return 128 + (os.constants.signals[signal] || 1);",
   "  return code ?? 1;",
   "};",
-  "const readProcStat = (pid) => {",
-  "  try {",
-  '    const raw = fs.readFileSync("/proc/" + pid + "/stat", "latin1");',
-  '    const end = raw.lastIndexOf(")");',
-  "    if (end < 0) return null;",
-  '    const fields = raw.slice(end + 2).split(" ");',
-  "    const state = fields[0];",
-  "    const pgrp = Number(fields[2]);",
-  '    return typeof state === "string" && state.length === 1 && Number.isInteger(pgrp) ? { state, pgrp } : null;',
-  "  } catch {",
-  "    return null;",
-  "  }",
-  "};",
-  "const killGroupPeers = () => {",
-  '  if (process.platform !== "linux") return false;',
-  '  const selfStat = readProcStat("self");',
-  "  if (selfStat === null || selfStat.pgrp <= 1) return false;",
-  "  const myPgrp = selfStat.pgrp;",
-  "  let found = false;",
-  "  let entries;",
-  "  try {",
-  '    entries = fs.readdirSync("/proc");',
-  "  } catch {",
-  "    return false;",
-  "  }",
-  "  for (const name of entries) {",
-  "    if (!/^[0-9]+$/u.test(name)) continue;",
-  "    const pid = Number(name);",
-  "    if (pid <= 1 || pid === process.pid || pid === process.ppid) continue;",
-  "    const peer = readProcStat(name);",
-  '    if (peer === null || peer.state === "Z" || peer.pgrp !== myPgrp) continue;',
-  "    found = true;",
-  "    try {",
-  '      process.kill(pid, "SIGKILL");',
-  "    } catch {}",
-  "  }",
-  "  return found;",
-  "};",
+  releaseHookPeerCleanupSource,
   "let exitingOverflow = false;",
   "const finishOverflowExit = (statusCode) => {",
   "  if (exitingOverflow) return;",
@@ -447,6 +453,7 @@ export interface ReleaseHookCommandContext {
   readonly command: readonly [string, ...string[]];
   readonly cwd: string;
   readonly timeoutMs: number;
+  readonly deadlineMs?: number;
   readonly request: ReleaseHookRequest;
   readonly requestJson: string;
   readonly env: Readonly<Record<string, string>>;
@@ -455,6 +462,7 @@ export interface ReleaseHookCommandContext {
   readonly nativeRuntime?: boolean;
   readonly requestTempBaseDir?: string;
   readonly resolveLauncher?: () => Promise<ResolvedProgram | undefined>;
+  readonly supervise?: typeof superviseProcess;
 }
 
 export type ReleaseHookCommandRunner = (
@@ -481,6 +489,7 @@ export interface ExecuteReleaseHookOptions {
   readonly runCommand?: ReleaseHookCommandRunner;
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly deadlineMs?: number;
   readonly monotonic?: () => number;
   readonly now?: () => Date;
   readonly readMountinfo?: () => string;
@@ -1173,9 +1182,14 @@ export async function defaultRunReleaseHookCommand(
   | { readonly ok: false; readonly detail?: string; readonly timedOut?: boolean }
 > {
   const start = ctx.monotonic();
-  const deadline = start + ctx.timeoutMs;
+  const relativeDeadline = start + ctx.timeoutMs;
+  const deadline =
+    ctx.deadlineMs === undefined ? relativeDeadline : Math.min(relativeDeadline, ctx.deadlineMs);
   if (!(ctx.timeoutMs > 0) || !Number.isFinite(deadline)) {
     return { ok: false, detail: "release hook timeout must be positive" };
+  }
+  if (deadline - start <= 0) {
+    return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
   }
   if (!isValidAbsolutePath(ctx.cwd)) {
     return { ok: false, detail: "release hook cwd must be a valid absolute path" };
@@ -1354,15 +1368,16 @@ export async function defaultRunReleaseHookCommand(
   ];
 
   const superviseTimeoutMs = Math.min(2147483647, Math.ceil(remaining) + 1);
+  const runSupervise = ctx.supervise ?? superviseProcess;
   let output: Buffer | undefined;
   try {
     if (isNative) {
-      output = await superviseProcess(launcherProg, argv, superviseTimeoutMs, true, {
+      output = await runSupervise(launcherProg, argv, superviseTimeoutMs, true, {
         keepLockEnv: true,
       });
     } else {
       const inputBuffer = Buffer.from(ctx.requestJson, "utf8");
-      output = await superviseProcess(launcherProg, argv, superviseTimeoutMs, false, {
+      output = await runSupervise(launcherProg, argv, superviseTimeoutMs, false, {
         input: inputBuffer,
         keepLockEnv: true,
       });
@@ -1637,6 +1652,7 @@ export async function executeReleaseHook(
     remaining: readonly string[],
     stepReceipts: readonly StepReceipt[],
     mutated: boolean,
+    reasonPrefix?: string,
   ): ExecuteReleaseHookResult => {
     let remainingSummary =
       remaining.length > maxDisplayedRemainingSteps
@@ -1648,6 +1664,13 @@ export async function executeReleaseHook(
     if (remainingSummary.length > releaseHookMaxDetailLength) {
       remainingSummary = remainingSummary.slice(0, releaseHookMaxDetailLength - 3) + "...";
     }
+    const prefix =
+      reasonPrefix ??
+      "Release hook did not complete " +
+        String(remaining.length) +
+        " step(s) (" +
+        remainingSummary +
+        ")";
     return {
       ok: false,
       status: "retryable-failure",
@@ -1658,14 +1681,7 @@ export async function executeReleaseHook(
       remainingStepIds: Object.freeze([...remaining]),
       mutated,
       retryCommand,
-      diagnostic: sanitizeDiagnostic(
-        "Release hook did not complete " +
-          String(remaining.length) +
-          " step(s) (" +
-          remainingSummary +
-          "); retry with: " +
-          retryCommand,
-      ),
+      diagnostic: sanitizeDiagnostic(prefix + "; retry with: " + retryCommand),
     };
   };
 
@@ -1817,12 +1833,31 @@ export async function executeReleaseHook(
     PATH: sourceEnv.PATH !== undefined && sourceEnv.PATH !== "" ? sourceEnv.PATH : inspectionPath,
   };
 
+  let effectiveTimeoutMs = options.hook.timeoutMs;
+  if (options.deadlineMs !== undefined) {
+    const remainingBeforeLaunch = options.deadlineMs - monotonic();
+    if (!(remainingBeforeLaunch > 0)) {
+      return buildRetryableFailure(
+        actualPlanSha256,
+        requiredOutstanding,
+        priorReceipts,
+        false,
+        "Release budget exceeded before hook launch",
+      );
+    }
+    effectiveTimeoutMs = Math.min(
+      options.hook.timeoutMs,
+      Math.max(1, Math.floor(remainingBeforeLaunch)),
+    );
+  }
+
   let cmdResult: Awaited<ReturnType<ReleaseHookCommandRunner>>;
   try {
     cmdResult = await runCommand({
       command: options.hook.command,
       cwd,
-      timeoutMs: options.hook.timeoutMs,
+      timeoutMs: effectiveTimeoutMs,
+      ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
       request,
       requestJson,
       env: Object.freeze(hookEnv),
@@ -1845,6 +1880,15 @@ export async function executeReleaseHook(
         : cmdResult.detail !== undefined && cmdResult.detail !== ""
           ? cmdResult.detail
           : "Release hook failed";
+    if (cmdResult.timedOut === true && options.deadlineMs !== undefined) {
+      return buildRetryableFailure(
+        actualPlanSha256,
+        requiredOutstanding,
+        priorReceipts,
+        false,
+        safeMsg,
+      );
+    }
     return failError("release-failed", safeMsg, actualPlanSha256, requiredOutstanding);
   }
 

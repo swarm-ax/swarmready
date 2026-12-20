@@ -808,3 +808,893 @@ void test("WL-resource-orphan and WL-prunable-registration: inventoryWithResourc
   assert.equal(git(primary, "worktree", "list", "--porcelain"), beforePorcelain);
   assert.equal(existsSync(movedAsideDest), true);
 });
+
+void test("rev683-r1 F1 (concurrency): losing admission during hasLiveOwnership or hook execution fails closed with admission-lost, zero hook execution, and no receipt overwrite", async (t) => {
+  const { root, stateHome, configHome, lockDir, journalDir, primary, common, git } =
+    initTempGitRepo(t, "w7-4b-r1-f1-");
+  const wt = join(root, "wt-f1");
+  git(primary, "worktree", "add", "-b", "feat/f1", wt);
+  const canonicalTarget = realpathSync(wt);
+  const adminDir = realpathSync(git(wt, "rev-parse", "--path-format=absolute", "--git-dir"));
+  const userConfigPath = join(configHome, "retire.json");
+  writeFileSync(userConfigPath, JSON.stringify({ enabled: true }) + "\n", { mode: 0o600 });
+
+  const checkoutId = computeCheckoutId(canonicalTarget, common);
+  const identity: CheckoutIdentity = {
+    projectId: "sample-app",
+    checkoutId,
+    repoCommon: common,
+    canonicalTarget,
+    adminDir,
+  };
+  const ownerRecord: ResourceOwnerRecord = {
+    version: 1,
+    projectId: "sample-app",
+    checkoutId,
+    repoCommon: common,
+    canonicalTarget,
+    adminDir,
+    slot: 1,
+    ports: { api: 4201, web: 5201 },
+    configDigest: "a".repeat(64),
+    status: "active",
+    createdAt: "2026-12-19T10:00:00.000Z",
+    updatedAt: "2026-12-19T10:00:00.000Z",
+    allocatedBy: "worktree-resource",
+  };
+  assert.equal(writeResourceRecord({ stateRoot: stateHome, record: ownerRecord }).ok, true);
+
+  const plan: ClosePlan = {
+    ownerTarget: canonicalTarget,
+    steps: [
+      { id: "stop-container", ownerTarget: canonicalTarget },
+      { id: "remove-volume", ownerTarget: canonicalTarget },
+      { id: "release-ports", ownerTarget: canonicalTarget },
+    ],
+  };
+  const planSha256 = computeClosePlanSha256(plan);
+  const hookMarker = join(root, "hook-ran.log");
+  const hook = makeNodeHook(`
+    const fs = require("node:fs");
+    const req = JSON.parse(fs.readFileSync(0, "utf8"));
+    fs.appendFileSync(${JSON.stringify(hookMarker)}, req.outstandingStepIds.join(",") + "\\n");
+    const steps = req.outstandingStepIds.map((id) => ({ id, status: "completed", detail: "done" }));
+    process.stdout.write(JSON.stringify({
+      schema: 1,
+      planSha256: req.planSha256,
+      status: "released",
+      steps,
+      remainingStepIds: [],
+    }) + "\\n");
+  `);
+  const commands = {
+    releaseRetry: "swarmready worktree retire --config sample.json --retry-release",
+    inspectResource: "swarmready worktree resource inspect --config sample.json",
+  };
+  const provider = createLinuxAdmissionProvider({ lockDir });
+  const commonBytes = utf8PathBytes(common);
+  const acquireHold = async () => {
+    const h = await provider.acquire(
+      [pathAdmissionKey(commonBytes, canonicalTarget), adminAdmissionKey(commonBytes, adminDir)],
+      "exclusive",
+      performance.now() + 5000,
+    );
+    assert.ok(h !== undefined);
+    return h;
+  };
+
+  // 1a. Releasing hold inside hasLiveOwnership must NOT launch hook and must NOT write receipt file.
+  const hold1 = await acquireHold();
+  try {
+    const res = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold: hold1,
+      journalDir,
+      userConfigPath,
+      attemptId: "f1-drop-in-live-check",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      hasLiveOwnership: async () => {
+        await provider.release(hold1);
+        return true;
+      },
+      commands,
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "admission-lost");
+    assert.equal(res.retainOwnerRecord, true);
+    assert.equal(res.mutated, false);
+    assert.equal(existsSync(hookMarker), false, "hook must not execute after admission loss");
+    assert.equal(
+      res.receiptPath !== undefined && existsSync(res.receiptPath),
+      false,
+      "receipt file must not be created after admission loss in hasLiveOwnership",
+    );
+  } finally {
+    await provider.release(hold1);
+  }
+
+  // 1b. Seed a valid partial receipt, then lose admission during hook execution on a partial failure:
+  // the last valid receipt file must NOT be overwritten.
+  const hold2 = await acquireHold();
+  let priorReceiptPath: string;
+  let priorReceiptBytes: Buffer;
+  try {
+    const partialSeed = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold: hold2,
+      journalDir,
+      userConfigPath,
+      attemptId: "f1-partial-loss",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      hasLiveOwnership: () => true,
+      commands,
+      runCommand: () =>
+        Promise.resolve({
+          ok: true as const,
+          stdout: JSON.stringify({
+            schema: 1,
+            planSha256,
+            status: "retryable-failure",
+            retryable: true,
+            steps: [
+              { id: "stop-container", status: "completed", detail: "stopped" },
+              { id: "remove-volume", status: "blocked", detail: "busy" },
+              { id: "release-ports", status: "blocked", detail: "waiting" },
+            ],
+            remainingStepIds: ["remove-volume", "release-ports"],
+          }),
+        }),
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(partialSeed.ok, false);
+    assert.equal(partialSeed.status, "retryable-failure");
+    assert.ok(partialSeed.receiptPath !== undefined);
+    priorReceiptPath = partialSeed.receiptPath;
+    priorReceiptBytes = readFileSync(priorReceiptPath);
+
+    // Now drop hold during the hook's partial failure execution.
+    const lostOnPartial = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold: hold2,
+      journalDir,
+      userConfigPath,
+      attemptId: "f1-partial-loss",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      hasLiveOwnership: () => true,
+      commands,
+      runCommand: async () => {
+        await provider.release(hold2);
+        return {
+          ok: true as const,
+          stdout: JSON.stringify({
+            schema: 1,
+            planSha256,
+            status: "retryable-failure",
+            retryable: true,
+            steps: [
+              { id: "remove-volume", status: "completed", detail: "removed without lock" },
+              { id: "release-ports", status: "blocked", detail: "still busy" },
+            ],
+            remainingStepIds: ["release-ports"],
+          }),
+        };
+      },
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(lostOnPartial.ok, false);
+    assert.equal(lostOnPartial.reason, "admission-lost");
+    assert.equal(lostOnPartial.retainOwnerRecord, true);
+    assert.deepEqual(
+      readFileSync(priorReceiptPath),
+      priorReceiptBytes,
+      "prior valid receipt file must remain untouched when admission is lost before persisting partial failure",
+    );
+  } finally {
+    await provider.release(hold2);
+  }
+
+  // 1c. Also check losing admission in hasLiveOwnership when a valid prior receipt exists:
+  // zero hook execution and prior receipt untouched.
+  const hold3 = await acquireHold();
+  try {
+    const lostRetry = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold: hold3,
+      journalDir,
+      userConfigPath,
+      attemptId: "f1-partial-loss",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      hasLiveOwnership: async () => {
+        await provider.release(hold3);
+        return true;
+      },
+      commands,
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(lostRetry.ok, false);
+    assert.equal(lostRetry.reason, "admission-lost");
+    assert.equal(lostRetry.retainOwnerRecord, true);
+    assert.equal(lostRetry.mutated, false);
+    assert.equal(existsSync(hookMarker), false);
+    assert.deepEqual(readFileSync(priorReceiptPath), priorReceiptBytes);
+  } finally {
+    await provider.release(hold3);
+  }
+
+  // 1d. Losing admission right before hook launch when hasLiveOwnership is omitted
+  // must fail closed with zero hook execution and zero receipt writes.
+  const hold4 = await acquireHold();
+  try {
+    let verifyCount = 0;
+    const dropBeforeLaunchProvider = {
+      ...provider,
+      async verifyHeld(h: typeof hold4): Promise<boolean> {
+        verifyCount += 1;
+        // Call 1: pre-release check, Call 2: pre-hook check, Call 3: immediately before command launch.
+        if (verifyCount === 3) {
+          await provider.release(h);
+        }
+        return provider.verifyHeld(h);
+      },
+    };
+    const lostAtLaunch = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: dropBeforeLaunchProvider,
+      hold: hold4,
+      journalDir,
+      userConfigPath,
+      attemptId: "f1-drop-at-launch",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      commands,
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(lostAtLaunch.ok, false);
+    assert.equal(lostAtLaunch.reason, "admission-lost");
+    assert.equal(lostAtLaunch.retainOwnerRecord, true);
+    assert.equal(lostAtLaunch.mutated, false);
+    assert.equal(existsSync(hookMarker), false);
+    assert.equal(
+      lostAtLaunch.receiptPath !== undefined && existsSync(lostAtLaunch.receiptPath),
+      false,
+    );
+  } finally {
+    await provider.release(hold4);
+  }
+
+  // 1e. Losing admission after persisting receipts (final check before authorizing release)
+  // must still refuse release and retain the owner record.
+  const hold5 = await acquireHold();
+  try {
+    let verifyCount = 0;
+    const dropAfterWriteProvider = {
+      ...provider,
+      async verifyHeld(h: typeof hold5): Promise<boolean> {
+        verifyCount += 1;
+        // Call 1: pre-release, Call 2: pre-hook, Call 3: before launch, Call 4: before persist, Call 5: final post-write gate.
+        if (verifyCount === 5) {
+          await provider.release(h);
+        }
+        return provider.verifyHeld(h);
+      },
+    };
+    const lostFinal = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: dropAfterWriteProvider,
+      hold: hold5,
+      journalDir,
+      userConfigPath,
+      attemptId: "f1-drop-final",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      commands,
+      runCommand: () =>
+        Promise.resolve({
+          ok: true as const,
+          stdout: JSON.stringify({
+            schema: 1,
+            planSha256,
+            status: "released",
+            steps: plan.steps.map((s) => ({ id: s.id, status: "completed" })),
+            remainingStepIds: [],
+          }),
+        }),
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(lostFinal.ok, false);
+    assert.equal(lostFinal.reason, "admission-lost");
+    assert.equal(lostFinal.retainOwnerRecord, true);
+  } finally {
+    await provider.release(hold5);
+  }
+});
+
+void test("rev683-r1 F2 (integrity): corrupt prior receipt file fails closed with record-failed, retainOwnerRecord, zero hook execution, and preserves file untouched", async (t) => {
+  const { root, stateHome, configHome, lockDir, journalDir, primary, common, git } =
+    initTempGitRepo(t, "w7-4b-r1-f2-");
+  const wt = join(root, "wt-f2");
+  git(primary, "worktree", "add", "-b", "feat/f2", wt);
+  const canonicalTarget = realpathSync(wt);
+  const adminDir = realpathSync(git(wt, "rev-parse", "--path-format=absolute", "--git-dir"));
+  const userConfigPath = join(configHome, "retire.json");
+  writeFileSync(userConfigPath, JSON.stringify({ enabled: true }) + "\n", { mode: 0o600 });
+
+  const checkoutId = computeCheckoutId(canonicalTarget, common);
+  const identity: CheckoutIdentity = {
+    projectId: "sample-app",
+    checkoutId,
+    repoCommon: common,
+    canonicalTarget,
+    adminDir,
+  };
+  const ownerRecord: ResourceOwnerRecord = {
+    version: 1,
+    projectId: "sample-app",
+    checkoutId,
+    repoCommon: common,
+    canonicalTarget,
+    adminDir,
+    slot: 1,
+    ports: { api: 4211, web: 5211 },
+    configDigest: "a".repeat(64),
+    status: "active",
+    createdAt: "2026-12-19T10:00:00.000Z",
+    updatedAt: "2026-12-19T10:00:00.000Z",
+    allocatedBy: "worktree-resource",
+  };
+  assert.equal(writeResourceRecord({ stateRoot: stateHome, record: ownerRecord }).ok, true);
+
+  const plan: ClosePlan = {
+    ownerTarget: canonicalTarget,
+    steps: [
+      { id: "stop-container", ownerTarget: canonicalTarget },
+      { id: "remove-volume", ownerTarget: canonicalTarget },
+    ],
+  };
+  const planSha256 = computeClosePlanSha256(plan);
+  const hookMarker = join(root, "hook-f2.log");
+  const hook = makeNodeHook(`
+    const fs = require("node:fs");
+    const req = JSON.parse(fs.readFileSync(0, "utf8"));
+    fs.appendFileSync(${JSON.stringify(hookMarker)}, req.outstandingStepIds.join(",") + "\\n");
+    const steps = req.outstandingStepIds.map((id) => ({ id, status: "completed", detail: "done" }));
+    process.stdout.write(JSON.stringify({
+      schema: 1,
+      planSha256: req.planSha256,
+      status: "released",
+      steps,
+      remainingStepIds: [],
+    }) + "\\n");
+  `);
+  const commands = {
+    releaseRetry: "swarmready worktree retire --config sample.json --retry-release",
+    inspectResource: "swarmready worktree resource inspect --config sample.json",
+  };
+
+  const provider = createLinuxAdmissionProvider({ lockDir });
+  const commonBytes = utf8PathBytes(common);
+  const hold = await provider.acquire(
+    [pathAdmissionKey(commonBytes, canonicalTarget), adminAdmissionKey(commonBytes, adminDir)],
+    "exclusive",
+    performance.now() + 5000,
+  );
+  assert.ok(hold !== undefined);
+
+  try {
+    // Seed a valid completed receipt file.
+    const initial = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold,
+      journalDir,
+      userConfigPath,
+      attemptId: "f2-attempt",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      hasLiveOwnership: () => true,
+      commands,
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(initial.ok, true);
+    const validPayload = JSON.parse(readFileSync(initial.receiptPath, "utf8")) as {
+      schema: number;
+      attemptId: string;
+      targetHash: string;
+      planSha256: string;
+      steps: Record<string, unknown>[];
+    };
+    rmSync(hookMarker, { force: true });
+
+    const corruptCases: readonly {
+      readonly name: string;
+      readonly mutate: (doc: Record<string, unknown>) => Record<string, unknown>;
+    }[] = [
+      {
+        name: "corrupt step status",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            { ...(doc.steps as Record<string, unknown>[])[0], status: "broken" },
+            (doc.steps as Record<string, unknown>[])[1],
+          ],
+        }),
+      },
+      {
+        name: "mismatched targetHash",
+        mutate: (doc) => ({ ...doc, targetHash: "0".repeat(64) }),
+      },
+      {
+        name: "unknown root key",
+        mutate: (doc) => ({ ...doc, extraRootField: true }),
+      },
+      {
+        name: "unknown step key",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            { ...(doc.steps as Record<string, unknown>[])[0], rogue: 1 },
+            (doc.steps as Record<string, unknown>[])[1],
+          ],
+        }),
+      },
+      {
+        name: "duplicate step id",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            (doc.steps as Record<string, unknown>[])[0],
+            (doc.steps as Record<string, unknown>[])[0],
+          ],
+        }),
+      },
+      {
+        name: "step id not in close-plan",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            ...(doc.steps as Record<string, unknown>[]),
+            {
+              id: "not-in-plan",
+              status: "completed",
+              updatedAt: "2026-12-19T10:00:00.000Z",
+            },
+          ],
+        }),
+      },
+      {
+        name: "invalid updatedAt timestamp",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            { ...(doc.steps as Record<string, unknown>[])[0], updatedAt: "not-a-timestamp" },
+            (doc.steps as Record<string, unknown>[])[1],
+          ],
+        }),
+      },
+      {
+        name: "non-string step detail",
+        mutate: (doc) => ({
+          ...doc,
+          steps: [
+            { ...(doc.steps as Record<string, unknown>[])[0], detail: 42 },
+            (doc.steps as Record<string, unknown>[])[1],
+          ],
+        }),
+      },
+    ];
+
+    for (const tc of corruptCases) {
+      const corrupted = JSON.stringify(tc.mutate(structuredClone(validPayload))) + "\n";
+      writeFileSync(initial.receiptPath, corrupted, { mode: 0o600 });
+      const res = await executeResourceReleaseWithHook({
+        common,
+        target: canonicalTarget,
+        admin: adminDir,
+        admission: provider,
+        hold,
+        journalDir,
+        userConfigPath,
+        attemptId: "f2-attempt",
+        plan,
+        expectedPlanSha256: planSha256,
+        hook,
+        identity,
+        preserveVolumes: false,
+        ownerRecord,
+        hasLiveOwnership: () => true,
+        commands,
+        retryCommand: commands.releaseRetry,
+        recoveryCommand: commands.inspectResource,
+      });
+      assert.equal(res.ok, false, tc.name);
+      assert.equal(res.reason, "record-failed", tc.name);
+      assert.equal(res.retainOwnerRecord, true, tc.name);
+      assert.equal(res.mutated, false, tc.name);
+      assert.equal(existsSync(hookMarker), false, `${tc.name}: hook must not execute`);
+      assert.equal(
+        readFileSync(initial.receiptPath, "utf8"),
+        corrupted,
+        `${tc.name}: corrupt receipt file must not be overwritten`,
+      );
+    }
+  } finally {
+    await provider.release(hold);
+  }
+});
+
+void test("rev683-r1 F3 (identity): identity or ownerRecord mismatching admission context fails closed with resource-ownership-unknown before journal creation or hook launch", async (t) => {
+  const { root, stateHome, configHome, lockDir, primary, common, git } = initTempGitRepo(
+    t,
+    "w7-4b-r1-f3-",
+  );
+  const wt = join(root, "wt-f3");
+  git(primary, "worktree", "add", "-b", "feat/f3", wt);
+  const canonicalTarget = realpathSync(wt);
+  const adminDir = realpathSync(git(wt, "rev-parse", "--path-format=absolute", "--git-dir"));
+  const userConfigPath = join(configHome, "retire.json");
+  writeFileSync(userConfigPath, JSON.stringify({ enabled: true }) + "\n", { mode: 0o600 });
+
+  const plan: ClosePlan = {
+    ownerTarget: canonicalTarget,
+    steps: [{ id: "stop-container", ownerTarget: canonicalTarget }],
+  };
+  const planSha256 = computeClosePlanSha256(plan);
+  const hookMarker = join(root, "hook-f3.log");
+  const hook = makeNodeHook(`
+    const fs = require("node:fs");
+    fs.writeFileSync(${JSON.stringify(hookMarker)}, "RAN\\n");
+    process.stdout.write(JSON.stringify({
+      schema: 1,
+      planSha256: ${JSON.stringify(planSha256)},
+      status: "released",
+      steps: [{ id: "stop-container", status: "completed" }],
+      remainingStepIds: [],
+    }) + "\\n");
+  `);
+  const commands = {
+    releaseRetry: "swarmready worktree retire --config sample.json --retry-release",
+    inspectResource: "swarmready worktree resource inspect --config sample.json",
+  };
+
+  const provider = createLinuxAdmissionProvider({ lockDir });
+  const commonBytes = utf8PathBytes(common);
+  const hold = await provider.acquire(
+    [pathAdmissionKey(commonBytes, canonicalTarget), adminAdmissionKey(commonBytes, adminDir)],
+    "exclusive",
+    performance.now() + 5000,
+  );
+  assert.ok(hold !== undefined);
+
+  const makeIdentityAndRecord = (
+    repoCommon: string,
+    target: string,
+    admin: string,
+    recordAdmin = admin,
+  ): { identity: CheckoutIdentity; ownerRecord: ResourceOwnerRecord } => {
+    const checkoutId = computeCheckoutId(target, repoCommon);
+    return {
+      identity: {
+        projectId: "sample-app",
+        checkoutId,
+        repoCommon,
+        canonicalTarget: target,
+        adminDir: admin,
+      },
+      ownerRecord: {
+        version: 1,
+        projectId: "sample-app",
+        checkoutId,
+        repoCommon,
+        canonicalTarget: target,
+        adminDir: recordAdmin,
+        slot: 1,
+        ports: { api: 4221, web: 5221 },
+        configDigest: "a".repeat(64),
+        status: "active",
+        createdAt: "2026-12-19T10:00:00.000Z",
+        updatedAt: "2026-12-19T10:00:00.000Z",
+        allocatedBy: "worktree-resource",
+      },
+    };
+  };
+
+  const cases = [
+    {
+      name: "identity & ownerRecord use common as adminDir instead of options.admin",
+      ...makeIdentityAndRecord(common, canonicalTarget, common),
+    },
+    {
+      name: "identity & ownerRecord use different repoCommon than options.common",
+      ...makeIdentityAndRecord(join(root, "other-common"), canonicalTarget, adminDir),
+    },
+    {
+      name: "identity & ownerRecord use different canonicalTarget than options.target",
+      ...makeIdentityAndRecord(common, join(root, "other-wt"), adminDir),
+    },
+    {
+      name: "ownerRecord adminDir differs from options.admin",
+      ...makeIdentityAndRecord(common, canonicalTarget, adminDir, common),
+    },
+  ];
+  assert.equal(
+    writeResourceRecord({
+      stateRoot: stateHome,
+      record: makeIdentityAndRecord(common, canonicalTarget, adminDir).ownerRecord,
+    }).ok,
+    true,
+  );
+
+  try {
+    for (const [i, tc] of cases.entries()) {
+      const freshJournal = join(root, "journal-f3-" + String(i));
+      mkdirSync(freshJournal, { recursive: true, mode: 0o700 });
+      let liveCheckCalled = false;
+      const res = await executeResourceReleaseWithHook({
+        common,
+        target: canonicalTarget,
+        admin: adminDir,
+        admission: provider,
+        hold,
+        journalDir: freshJournal,
+        userConfigPath,
+        attemptId: "f3-case-" + String(i),
+        plan,
+        expectedPlanSha256: planSha256,
+        hook,
+        identity: tc.identity,
+        preserveVolumes: false,
+        ownerRecord: tc.ownerRecord,
+        hasLiveOwnership: () => {
+          liveCheckCalled = true;
+          return true;
+        },
+        commands,
+        retryCommand: commands.releaseRetry,
+        recoveryCommand: commands.inspectResource,
+      });
+      assert.equal(res.ok, false, tc.name);
+      assert.equal(res.reason, "resource-ownership-unknown", tc.name);
+      assert.equal(res.retainOwnerRecord, true, tc.name);
+      assert.equal(res.mutated, false, tc.name);
+      assert.equal(liveCheckCalled, false, `${tc.name}: hasLiveOwnership must not run`);
+      assert.equal(existsSync(hookMarker), false, `${tc.name}: hook must not execute`);
+      assert.deepEqual(
+        readdirSync(freshJournal),
+        [],
+        `${tc.name}: journal must not be created on identity mismatch`,
+      );
+    }
+  } finally {
+    await provider.release(hold);
+  }
+});
+
+void test("rev683-r1 F4 (budget): exhausting releaseBudgetMs in hasLiveOwnership returns retryable-failure without launching hook, and partial consumption clamps hook timeoutMs", async (t) => {
+  const { root, stateHome, configHome, lockDir, journalDir, primary, common, git } =
+    initTempGitRepo(t, "w7-4b-r1-f4-");
+  const wt = join(root, "wt-f4");
+  git(primary, "worktree", "add", "-b", "feat/f4", wt);
+  const canonicalTarget = realpathSync(wt);
+  const adminDir = realpathSync(git(wt, "rev-parse", "--path-format=absolute", "--git-dir"));
+  const userConfigPath = join(configHome, "retire.json");
+  writeFileSync(userConfigPath, JSON.stringify({ enabled: true }) + "\n", { mode: 0o600 });
+
+  const checkoutId = computeCheckoutId(canonicalTarget, common);
+  const identity: CheckoutIdentity = {
+    projectId: "sample-app",
+    checkoutId,
+    repoCommon: common,
+    canonicalTarget,
+    adminDir,
+  };
+  const ownerRecord: ResourceOwnerRecord = {
+    version: 1,
+    projectId: "sample-app",
+    checkoutId,
+    repoCommon: common,
+    canonicalTarget,
+    adminDir,
+    slot: 1,
+    ports: { api: 4231, web: 5231 },
+    configDigest: "a".repeat(64),
+    status: "active",
+    createdAt: "2026-12-19T10:00:00.000Z",
+    updatedAt: "2026-12-19T10:00:00.000Z",
+    allocatedBy: "worktree-resource",
+  };
+  assert.equal(writeResourceRecord({ stateRoot: stateHome, record: ownerRecord }).ok, true);
+
+  const plan: ClosePlan = {
+    ownerTarget: canonicalTarget,
+    steps: [
+      { id: "stop-container", ownerTarget: canonicalTarget },
+      { id: "release-ports", ownerTarget: canonicalTarget },
+    ],
+  };
+  const planSha256 = computeClosePlanSha256(plan);
+  const hookMarker = join(root, "hook-f4.log");
+  const hook = makeNodeHook(
+    `
+    const fs = require("node:fs");
+    fs.writeFileSync(${JSON.stringify(hookMarker)}, "RAN\\n");
+    const req = JSON.parse(fs.readFileSync(0, "utf8"));
+    process.stdout.write(JSON.stringify({
+      schema: 1,
+      planSha256: req.planSha256,
+      status: "released",
+      steps: req.outstandingStepIds.map((id) => ({ id, status: "completed" })),
+      remainingStepIds: [],
+    }) + "\\n");
+  `,
+    5000,
+  );
+  const commands = {
+    releaseRetry: "swarmready worktree retire --config sample.json --retry-release",
+    inspectResource: "swarmready worktree resource inspect --config sample.json",
+  };
+
+  const provider = createLinuxAdmissionProvider({ lockDir });
+  const commonBytes = utf8PathBytes(common);
+  const hold = await provider.acquire(
+    [pathAdmissionKey(commonBytes, canonicalTarget), adminAdmissionKey(commonBytes, adminDir)],
+    "exclusive",
+    performance.now() + 5000,
+  );
+  assert.ok(hold !== undefined);
+
+  try {
+    // 4a. Exhausting releaseBudgetMs (5000) by advancing clock 0 -> 6000 during hasLiveOwnership
+    // must fail closed with retryable-failure without invoking the hook.
+    let clock = 0;
+    const exhausted = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold,
+      journalDir,
+      userConfigPath,
+      attemptId: "f4-exhausted",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      releaseBudgetMs: 5000,
+      monotonic: () => clock,
+      hasLiveOwnership: () => {
+        clock = 6000;
+        return true;
+      },
+      commands,
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(exhausted.ok, false);
+    assert.equal(exhausted.status, "retryable-failure");
+    assert.equal(exhausted.reason, "release-failed");
+    assert.equal(exhausted.next, commands.releaseRetry);
+    assert.equal(exhausted.retainOwnerRecord, true);
+    assert.equal(exhausted.mutated, false);
+    assert.deepEqual(exhausted.remainingStepIds, ["stop-container", "release-ports"]);
+    assert.equal(existsSync(hookMarker), false, "hook must not execute once budget is exhausted");
+    assert.equal(
+      exhausted.receiptPath !== undefined && existsSync(exhausted.receiptPath),
+      false,
+      "receipt file must not be created when budget expires before launch",
+    );
+
+    // 4b. Advancing clock 0 -> 3500 during hasLiveOwnership must clamp launch timeoutMs to 1500
+    // and pass the absolute deadlineMs (5000) to the command runner.
+    let clock2 = 0;
+    let observedTimeoutMs: number | undefined;
+    let observedDeadlineMs: number | undefined;
+    const clamped = await executeResourceReleaseWithHook({
+      common,
+      target: canonicalTarget,
+      admin: adminDir,
+      admission: provider,
+      hold,
+      journalDir,
+      userConfigPath,
+      attemptId: "f4-clamped",
+      plan,
+      expectedPlanSha256: planSha256,
+      hook,
+      identity,
+      preserveVolumes: false,
+      ownerRecord,
+      releaseBudgetMs: 5000,
+      monotonic: () => clock2,
+      hasLiveOwnership: () => {
+        clock2 = 3500;
+        return true;
+      },
+      runCommand: (ctx) => {
+        observedTimeoutMs = ctx.timeoutMs;
+        observedDeadlineMs = ctx.deadlineMs;
+        return Promise.resolve({
+          ok: true as const,
+          stdout: JSON.stringify({
+            schema: 1,
+            planSha256,
+            status: "released",
+            steps: ctx.request.outstandingStepIds.map((id) => ({ id, status: "completed" })),
+            remainingStepIds: [],
+          }),
+        });
+      },
+      commands,
+      retryCommand: commands.releaseRetry,
+      recoveryCommand: commands.inspectResource,
+    });
+    assert.equal(clamped.ok, true, clamped.ok ? "" : (clamped.diagnostic ?? clamped.reason));
+    assert.equal(
+      observedTimeoutMs,
+      1500,
+      "hook timeoutMs must be clamped to remaining release budget after hasLiveOwnership",
+    );
+    assert.equal(observedDeadlineMs, 5000);
+  } finally {
+    await provider.release(hold);
+  }
+});
