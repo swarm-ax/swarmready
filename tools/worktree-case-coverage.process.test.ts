@@ -87,3 +87,21 @@ void test("reports unknown case IDs at the test name", (t) => {
   assert.equal(result.stdout, "");
   assert.equal(result.stderr, "unknown WL-unknown tests/sub/cases.test.ts:4\n");
 });
+
+void test("requires runnable tests to cover cases", (t) => {
+  const result = fixture(
+    t,
+    "### WL-a\n### WL-b\n### WL-c\n### WL-nested-skip\n### WL-enabled\n",
+    [
+      'test("WL-a", { skip: true }, () => {});',
+      'it("WL-b", { todo: "later" }, () => {});',
+      'test("WL-c");',
+      'test("WL-enabled", { skip: false, todo: false }, function (t) {',
+      '  void t.test("WL-nested-skip", { ["skip"]: flag }, () => {});',
+      "});",
+    ].join("\n"),
+  );
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, "missing WL-a\nmissing WL-b\nmissing WL-c\nmissing WL-nested-skip\n");
+});

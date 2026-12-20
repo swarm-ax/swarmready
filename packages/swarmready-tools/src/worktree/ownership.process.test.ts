@@ -1082,7 +1082,7 @@ void test("WL-process-other-mount-namespace translates process references", asyn
   const mount = bindSub;
   for (const fixture of [
     { cwd: "/app" },
-    { root: sub, cwd: sub },
+    { root: sub },
     { exe: "/app/bin" },
     { fds: ["/app/file"] },
     { maps: "7f0-7ff r-xp 00000000 08:01 100   /app/lib.so\n" },

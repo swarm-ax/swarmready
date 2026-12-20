@@ -37,6 +37,7 @@ import {
   writeDispatchRecord,
 } from "./journal.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
+import { alias, extendedAcl, privacyFixture } from "./process-privacy.test.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { retire, type RetireEnvironment, type RetireRuntimeOverrides } from "./retire.ts";
 import { StalledWitnessError } from "./stall-witness.ts";
@@ -498,6 +499,68 @@ void test("WL-process-container-revalidation keeps a checkout when a runtime rep
   assert.equal(row.reason, "container-mount");
   assert.equal(listRequests, 2);
   assert.ok(existsSync(target));
+});
+
+void test("WL-process-privacy-revalidation keeps a checkout when privacy is lost after release", async (t) => {
+  const changes = [
+    { name: "directory mode", settings: () => ({ mode: 0o755 }) },
+    { name: "directory owner", settings: (owner: number) => ({ owner: owner + 1 }) },
+    { name: "extended ACL", settings: () => ({ acl: extendedAcl }) },
+    {
+      name: "overlapping bind mount",
+      settings: (_owner: number, target: string) => ({ mounts: alias(target) }),
+    },
+    { name: "failed ACL inspection", settings: () => ({ aclStatus: 1 }) },
+  ];
+  for (const change of changes) {
+    await t.test(change.name, async (subtest) => {
+      const fx = makeFixture(subtest);
+      const { target } = fx.addDetached("wt-privacy-revalidation");
+      const idle = idleProcessMount();
+      let scans = 0;
+      let privacyChecks = 0;
+      let settings: Partial<ReturnType<typeof privacyFixture>["settings"]> = {};
+      const result = await retire(
+        fx.baseFlags(["--path", target]),
+        true,
+        fx.env,
+        fx.baseOverrides({
+          processMount: {
+            ...idle,
+            async scanBatchWithSnapshot(candidates, allowlist) {
+              scans++;
+              const privacy = privacyFixture(subtest, target);
+              Object.assign(privacy.settings, settings);
+              const scan = await idle.scanBatchWithSnapshot(candidates, allowlist);
+              return {
+                ...scan,
+                view: {
+                  ...scan.view,
+                  match(path, allow, admin) {
+                    assert.equal(path, target);
+                    privacyChecks++;
+                    return privacy.check(allow, admin);
+                  },
+                },
+              };
+            },
+          },
+          onAfterRelease() {
+            assert.equal(scans, 1);
+            assert.equal(privacyChecks, 1);
+            settings = change.settings(process.getuid?.() ?? 1000, target);
+          },
+        }),
+      );
+      const row = first(result.rows);
+      assert.equal(scans, 2);
+      assert.equal(privacyChecks, 2);
+      assert.equal(row.verdict, "keep");
+      assert.equal(row.reason, "unknown-checkout-process");
+      if (change.name !== "failed ACL inspection") assert.ok(row.next.endsWith(' # "worker"'));
+      assert.ok(existsSync(target));
+    });
+  }
 });
 
 // =========================================================================

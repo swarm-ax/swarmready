@@ -40,6 +40,25 @@ function nameText(expression: Node | undefined, constants: ReadonlyMap<string, s
   return "\0";
 }
 
+function disabledTest(options: Node | undefined): boolean {
+  return (
+    options?.type === "ObjectExpression" &&
+    options.properties.some((property) => {
+      if (property.type !== "Property") return false;
+      const { key, value, computed } = property;
+      const name =
+        key.type === "Identifier" && !computed
+          ? key.name
+          : key.type === "Literal"
+            ? key.value
+            : undefined;
+      return (
+        (name === "skip" || name === "todo") && !(value.type === "Literal" && value.value === false)
+      );
+    })
+  );
+}
+
 function testNames(file: string, source: string) {
   const { program, errors } = parseSync(file, source);
   if (errors[0] !== undefined) throw new Error(`${file}: ${errors[0].message}`);
@@ -71,16 +90,19 @@ function testNames(file: string, source: string) {
         );
       if (!isTest && !isSubtest) return;
       const first = args[0];
-      if (first !== undefined) {
-        const namesAtCall =
-          first.type === "ConditionalExpression" ? [first.consequent, first.alternate] : [first];
-        const line = source.slice(0, first.start).split("\n").length;
-        for (const expression of namesAtCall)
-          names.push({ name: nameText(expression, constants), line });
-      }
       const callback = args.at(-1);
-      if (callback?.type !== "ArrowFunctionExpression" && callback?.type !== "FunctionExpression")
+      if (
+        first === undefined ||
+        first === callback ||
+        (callback?.type !== "ArrowFunctionExpression" && callback?.type !== "FunctionExpression") ||
+        disabledTest(args[1])
+      )
         return;
+      const namesAtCall =
+        first.type === "ConditionalExpression" ? [first.consequent, first.alternate] : [first];
+      const line = source.slice(0, first.start).split("\n").length;
+      for (const expression of namesAtCall)
+        names.push({ name: nameText(expression, constants), line });
       const param = callback.params[0];
       if (param?.type === "Identifier")
         contexts.push({ name: param.name, start: callback.start, end: callback.end });
