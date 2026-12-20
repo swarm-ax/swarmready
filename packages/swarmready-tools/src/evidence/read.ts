@@ -28,9 +28,9 @@ export async function boundary<T>(work: () => T | Promise<T>): Promise<T> {
     );
   }
 }
-function context(root: string, config: StoreConfig, binding: Binding): Context {
+function context(root: string, config: StoreConfig, binding: Binding, readOnly = false): Context {
   checkDir(root);
-  return { ...binding, root, config, base: repoDir(root, binding.repo) };
+  return { ...binding, root, config, base: repoDir(root, binding.repo, readOnly) };
 }
 function invalidRun(e: unknown) {
   if (e instanceof InvalidManifest || (e instanceof ToolError && e.code === "EVIDENCE_INVALID_RUN"))
@@ -43,9 +43,10 @@ export function findRefs(
   config: StoreConfig,
   f: RefFilter,
   expected?: string,
+  readOnly = false,
 ): EvidenceRef[] {
   const binding = bindRepo({ worktree: f.worktree }, config);
-  const { repo, worktree, base } = context(root, config, binding);
+  const { repo, worktree } = binding;
   if (
     worktree === null ||
     (expected !== undefined && repo !== expected) ||
@@ -56,6 +57,7 @@ export function findRefs(
       "Invalid evidence lookup.",
       "Pass a checkout for this repository, a worktree-relative path and optional SHA-256.",
     );
+  const { base } = context(root, config, binding, readOnly);
   const refs: EvidenceRef[] = [];
   for (const { runId } of select(
     base,
@@ -118,12 +120,13 @@ export function reader(
   config: StoreConfig,
   binding: Binding,
   hooks: Hooks,
+  readOnly = false,
 ): Omit<
   RepoEvidenceStore,
   "prune" | "reconcile" | "repo" | "withDurableRun" | "putFiles" | "import"
 > {
   const run = <T>(work: (ctx: Context) => T | Promise<T>) =>
-    boundary(() => work(context(root, config, binding)));
+    boundary(() => work(context(root, config, binding, readOnly)));
   function branch(value: string) {
     if (value !== "HEAD") return value;
     return (
@@ -157,7 +160,7 @@ export function reader(
     pin: (o) => run((ctx) => pin(ctx, o)),
     unpin: (id, o) => run((ctx) => unpin(ctx, id, o?.idempotencyKey)),
     size: (o) => run((ctx) => size(ctx, o)),
-    findRefs: (f) => boundary(() => findRefs(root, config, f, binding.repo)),
+    findRefs: (f) => boundary(() => findRefs(root, config, f, binding.repo, readOnly)),
     verifyRef: (ref) => run((ctx) => verifyRef(ctx, ref)),
     findImports: (digests) => run(({ base }) => findImports(base, digests)),
   };

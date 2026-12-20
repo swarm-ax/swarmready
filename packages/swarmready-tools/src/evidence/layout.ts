@@ -145,6 +145,7 @@ export function storeRoot(
   config: StoreConfig,
   probes: Probes = {},
   rootFromConfig = false,
+  readOnly = false,
 ): string {
   const root = resolveStoreRoot(config.root, rootFromConfig);
   let ancestor = root;
@@ -158,7 +159,7 @@ export function storeRoot(
       );
     if (path === dirname(path)) break;
   }
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (!readOnly) mkdirSync(root, { recursive: true, mode: 0o700 });
   checkDir(root);
   filesystem(root, probes);
   return realpathSync(root);
@@ -256,7 +257,7 @@ export function bindRepo(selector: string | { worktree: string }, config: StoreC
 }
 
 /** Create or validate the repo marker, refusing keys nested in another repo. */
-export function repoDir(root: string, repo: string): string {
+export function repoDir(root: string, repo: string, readOnly = false): string {
   const segments = repo.split("/");
   for (let i = 1; i < segments.length; i++)
     if (present(join(root, "v2", ...segments.slice(0, i), ".repo.json")))
@@ -265,9 +266,24 @@ export function repoDir(root: string, repo: string): string {
         "Repository key " + repo + " lies inside another repository directory.",
         "Open the enclosing repository key instead.",
       );
-  const base = subdir(root, "v2", ...segments);
+  let base: string;
+  if (readOnly) {
+    base = root;
+    for (const name of ["v2", ...segments]) {
+      if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\0"))
+        refuse(
+          "EVIDENCE_UNSAFE_ROOT",
+          "Invalid evidence path component.",
+          "Use a single nonempty path segment.",
+        );
+      base = join(base, name);
+      checkDir(base);
+    }
+  } else {
+    base = subdir(root, "v2", ...segments);
+  }
   const marker = join(base, ".repo.json");
-  if (!present(marker)) {
+  if (!readOnly && !present(marker)) {
     if (readdirSync(base).some((name) => !name.startsWith(".")) && !present(marker))
       refuse(
         "EVIDENCE_UNSAFE_ROOT",

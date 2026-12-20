@@ -85,6 +85,14 @@ export async function inspectIgnored(
   const deadline =
     options.deadlineMs === undefined ? localDeadline : Math.min(localDeadline, options.deadlineMs);
   const expired = () => clock() >= deadline;
+  const proofDeadline =
+    options.proof?.timeoutMs === undefined
+      ? deadline
+      : options.deadlineMs === undefined
+        ? clock() + options.proof.timeoutMs
+        : Math.min(options.deadlineMs, clock() + options.proof.timeoutMs);
+  const proofExpired = () => clock() >= proofDeadline;
+  const proofRemaining = () => proofDeadline - clock();
   const evidenceFiles: NonNullable<Context["evidenceFiles"]> = [];
   const ignoredEntries: NonNullable<Context["ignoredEntries"]> = [];
   const prunedDisposable: NonNullable<Context["prunedDisposable"]> = [];
@@ -153,9 +161,22 @@ export async function inspectIgnored(
         pending.push({ relPath: path, size: stat.size, pin: statPin(pin) });
         return undefined;
       }
+      const proofTimeout = { hit: false };
       const verified =
-        stat.isFile() && (await exported(options.proof, root, path, stat.size, admin, expired));
-      if (expired()) return failure;
+        stat.isFile() &&
+        (await exported(
+          options.proof,
+          root,
+          path,
+          stat.size,
+          admin,
+          proofExpired,
+          proofRemaining,
+          () => {
+            proofTimeout.hit = true;
+          },
+        ));
+      if (proofTimeout.hit || proofExpired()) return failure;
       if (!verified)
         return {
           reason: "evidence-export-proof",
@@ -211,8 +232,15 @@ export async function inspectIgnored(
     return failure;
   }
   if (pending.length) {
-    const result = await exportedSet(options.proof, root, pending, admin, expired);
-    if (result.timedOut === true || expired()) return failure;
+    const result = await exportedSet(
+      options.proof,
+      root,
+      pending,
+      admin,
+      proofExpired,
+      proofRemaining,
+    );
+    if (result.timedOut === true || proofExpired()) return failure;
     if (!result.ok || !result.members || result.setDigest === undefined || !result.runs)
       return refused;
     for (const { path, bytes: size, sha256 } of result.members) {

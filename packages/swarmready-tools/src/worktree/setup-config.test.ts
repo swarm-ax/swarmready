@@ -628,3 +628,90 @@ void test("W8-1: commands.repair is optional and validated identically to comman
     assert.equal(res.reason, "setup-config-invalid");
   }
 });
+
+void test("retire.evidence accepts sha256 and set-v2 with optional bounds and rejects invalid values", () => {
+  // Backwards-compatible sha256 stays valid.
+  const sha = parseSetupConfig(siblingAConfig());
+  assert.equal(sha.ok, true);
+  assert.deepEqual(sha.config.retire?.evidence, {
+    verify: "sha256",
+    timeoutSeconds: 60,
+    maxMiB: 256,
+  });
+
+  // Minimal set-v2 is valid with opt-in fields omitted (fail-closed defaults).
+  const setMinimal = siblingAConfig();
+  (setMinimal.retire as Record<string, unknown>).evidence = {
+    verify: "set-v2",
+    timeoutSeconds: 30,
+    maxMiB: 128,
+  };
+  const parsedMin = parseSetupConfig(setMinimal);
+  assert.equal(parsedMin.ok, true);
+  assert.deepEqual(parsedMin.config.retire?.evidence, {
+    verify: "set-v2",
+    timeoutSeconds: 30,
+    maxMiB: 128,
+  });
+
+  // Full set-v2 with explicit opt-in flags and maxEntries.
+  const setFull = siblingAConfig();
+  (setFull.retire as Record<string, unknown>).evidence = {
+    verify: "set-v2",
+    timeoutSeconds: 45,
+    maxMiB: 512,
+    allowMultipleRuns: true,
+    maxEntries: 500,
+    allowSensitivityOverride: false,
+    requireChangeRequestLink: true,
+  };
+  const parsedFull = parseSetupConfig(setFull);
+  assert.equal(parsedFull.ok, true);
+  assert.deepEqual(parsedFull.config.retire?.evidence, {
+    verify: "set-v2",
+    timeoutSeconds: 45,
+    maxMiB: 512,
+    allowMultipleRuns: true,
+    maxEntries: 500,
+    allowSensitivityOverride: false,
+    requireChangeRequestLink: true,
+  });
+
+  // Reject unknown verify values, unknown keys, bad bounds, and set-v2-only fields on sha256.
+  for (const [label, evidence] of [
+    ["unknown verify", { verify: "set-v1", timeoutSeconds: 60, maxMiB: 256 }],
+    ["empty verify", { verify: "", timeoutSeconds: 60, maxMiB: 256 }],
+    ["numeric verify", { verify: 2, timeoutSeconds: 60, maxMiB: 256 }],
+    ["unknown key", { verify: "set-v2", timeoutSeconds: 60, maxMiB: 256, extra: true }],
+    ["zero timeout", { verify: "set-v2", timeoutSeconds: 0, maxMiB: 256 }],
+    ["zero maxMiB", { verify: "set-v2", timeoutSeconds: 60, maxMiB: 0 }],
+    ["overflow maxMiB", { verify: "set-v2", timeoutSeconds: 60, maxMiB: 1e12 }],
+    ["zero maxEntries", { verify: "set-v2", timeoutSeconds: 60, maxMiB: 256, maxEntries: 0 }],
+    [
+      "non-bool allowMultipleRuns",
+      { verify: "set-v2", timeoutSeconds: 60, maxMiB: 256, allowMultipleRuns: "yes" },
+    ],
+    [
+      "non-bool allowSensitivityOverride",
+      { verify: "set-v2", timeoutSeconds: 60, maxMiB: 256, allowSensitivityOverride: 1 },
+    ],
+    [
+      "non-bool requireChangeRequestLink",
+      { verify: "set-v2", timeoutSeconds: 60, maxMiB: 256, requireChangeRequestLink: "true" },
+    ],
+    [
+      "set-only field on sha256",
+      { verify: "sha256", timeoutSeconds: 60, maxMiB: 256, requireChangeRequestLink: true },
+    ],
+    [
+      "maxEntries on sha256",
+      { verify: "sha256", timeoutSeconds: 60, maxMiB: 256, maxEntries: 100 },
+    ],
+  ] as const) {
+    const cfg = siblingAConfig();
+    (cfg.retire as Record<string, unknown>).evidence = evidence;
+    const res = parseSetupConfig(cfg);
+    assert.equal(res.ok, false, label);
+    assert.equal(res.code, "WORKTREE_CONFIG");
+  }
+});

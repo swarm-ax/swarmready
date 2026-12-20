@@ -23,7 +23,7 @@ import { promisify } from "node:util";
 import { currentOwner, fingerprint } from "../shared/index.ts";
 import { isolateEvidenceConfig } from "../test/evidence-env.ts";
 import { createEvidenceStore, runEvidenceCli, type EvidenceRef } from "./index.ts";
-import { makeStore } from "./store.ts";
+import { makeStore, openRepoReadOnly } from "./store.ts";
 
 isolateEvidenceConfig();
 function fixture(t: TestContext) {
@@ -679,4 +679,77 @@ void test("full verification validates manifest mode, link targets and override 
   const result = await cli();
   assert.equal(result.exitCode, 0);
   assert.deepEqual(result.envelope.data, await repo.verifyRun(runId));
+});
+
+void test("openRepoReadOnly and findRefs reject mismatched checkouts and absent markers without writes", async (t) => {
+  const { temp, root, config, host } = fixture(t);
+  const snapshot = (dir: string) =>
+    readdirSync(dir, { recursive: true, encoding: "utf8" }).sort((a, b) => a.localeCompare(b));
+  const initCheckout = (name: string, remote: string) => {
+    const dir = join(temp, name);
+    mkdirSync(dir, { recursive: true });
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: dir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test",
+        },
+        stdio: "ignore",
+      });
+    git("init", "-q");
+    git("remote", "add", "origin", remote);
+    writeFileSync(join(dir, "a.txt"), "alpha\n");
+    git("add", "a.txt");
+    git("commit", "-q", "-m", "init");
+    return realpathSync(dir);
+  };
+
+  const repoADir = initCheckout("repo-a", "https://github.com/example/repo-a.git");
+  const repoBDir = initCheckout("repo-b", "https://github.com/example/repo-b.git");
+  const repoA = host.openRepo({ worktree: repoADir });
+  const { runId, manifest } = await repoA.putFiles({ producer: "test" }, ["a.txt"]);
+  const file = manifest.files[0];
+  assert.ok(file);
+
+  const beforeMismatch = snapshot(root);
+  await assert.rejects(() => repoA.findRefs({ worktree: repoBDir, path: "a.txt" }), {
+    code: "EVIDENCE_USAGE",
+  });
+  assert.deepEqual(snapshot(root), beforeMismatch);
+
+  const roA = openRepoReadOnly(config, repoA.repo);
+  await assert.rejects(() => roA.findRefs({ worktree: repoBDir, path: "a.txt" }), {
+    code: "EVIDENCE_USAGE",
+  });
+  assert.deepEqual(snapshot(root), beforeMismatch);
+
+  // Removing .repo.json must never cause read-only operations to recreate it.
+  const marker = join(root, "v2", ...repoA.repo.split("/"), ".repo.json");
+  unlinkSync(marker);
+  const withoutMarker = snapshot(root);
+  await assert.rejects(() => roA.findRefs({ worktree: repoADir, path: "a.txt" }), {
+    code: "EVIDENCE_UNSAFE_ROOT",
+  });
+  await assert.rejects(
+    () =>
+      roA.verifyRef({
+        version: 1,
+        repo: repoA.repo,
+        runId,
+        path: file.path,
+        sha256: file.sha256,
+      }),
+    { code: "EVIDENCE_UNSAFE_ROOT" },
+  );
+  await assert.rejects(() => roA.verifyRun(runId), { code: "EVIDENCE_UNSAFE_ROOT" });
+  assert.deepEqual(snapshot(root), withoutMarker);
+
+  // Missing store root must never be created by openRepoReadOnly.
+  const missingRoot = join(temp, "missing-store");
+  assert.throws(() => openRepoReadOnly({ ...config, root: missingRoot }, repoA.repo));
+  assert.equal(readdirSync(temp).includes("missing-store"), false);
 });

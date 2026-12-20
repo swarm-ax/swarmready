@@ -10,7 +10,13 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-import type { RepoEvidenceStore, VerifyRunOptions } from "../evidence/types.ts";
+import type {
+  EvidenceRef,
+  RefFilter,
+  RefResult,
+  RunVerificationResult,
+  VerifyRunOptions,
+} from "../evidence/types.ts";
 import {
   compareUtf8,
   computeSetDigest,
@@ -18,14 +24,20 @@ import {
   type EvidenceSetMember,
 } from "../shared/evidence-set.ts";
 import { isTimestamp } from "../shared/files.ts";
-import { outside } from "./git.ts";
+import { EvidenceProofTimeoutError, outside } from "./git.ts";
 import { closeOnExec } from "./lock-dir.ts";
 
-export type EvidenceAdapter = Pick<RepoEvidenceStore, "findRefs" | "verifyRef"> & {
-  verifyRun?: RepoEvidenceStore["verifyRun"];
+export type EvidenceAdapter = {
+  findRefs: (filter: RefFilter, timeoutMs?: number) => Promise<EvidenceRef[]>;
+  verifyRef: (ref: EvidenceRef, timeoutMs?: number) => Promise<RefResult>;
+  verifyRun?: (
+    runId: string,
+    options?: VerifyRunOptions,
+    timeoutMs?: number,
+  ) => Promise<RunVerificationResult>;
 };
 
-export const missingStore: Required<EvidenceAdapter> = {
+export const missingStore: EvidenceAdapter = {
   findRefs: () => Promise.resolve([]),
   verifyRef: (ref) => Promise.resolve({ ok: false, ref, reason: "run-not-found" }),
   verifyRun: (runId) =>
@@ -71,6 +83,10 @@ export interface ProofPolicy {
   mode?: ProofMode;
   /** Options applied when mode === "set". */
   set?: SetProofOptions;
+  /** Optional timeout bound in milliseconds for supervised proof checks. */
+  timeoutMs?: number;
+  /** Optional max file byte cap for file-mode proof checks. */
+  maxBytes?: number;
 }
 
 export interface CheckoutEvidenceCandidate {
@@ -132,6 +148,15 @@ function relativeObject(path: string) {
   return path.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
+function callTimeout(proof: ProofPolicy, remainingMs?: () => number): number | undefined {
+  if (remainingMs !== undefined) {
+    const remaining = Math.floor(remainingMs());
+    if (remaining <= 0) return 0;
+    return proof.timeoutMs === undefined ? remaining : Math.min(remaining, proof.timeoutMs);
+  }
+  return proof.timeoutMs;
+}
+
 export async function exported(
   proof: ProofPolicy | undefined,
   worktree: string,
@@ -139,16 +164,29 @@ export async function exported(
   size: number,
   admin: string | undefined,
   expired: () => boolean = () => false,
+  remainingMs?: () => number,
+  onTimeout?: () => void,
 ): Promise<boolean> {
   try {
     if (!proof || admin === undefined || proof.store === missingStore || expired()) return false;
+    if (proof.maxBytes !== undefined && size > proof.maxBytes) return false;
     const { store } = proof;
     const sha256 = digest(join(worktree, path), size, expired);
     if (sha256 === undefined || expired()) return false;
+    const findCap = callTimeout(proof, remainingMs);
+    if (findCap !== undefined && findCap <= 0) {
+      onTimeout?.();
+      return false;
+    }
     // Passing headSha would switch to the commit index shared by other checkouts.
-    const refs = await store.findRefs({ worktree, path, sha256 });
+    const refs = await store.findRefs({ worktree, path, sha256 }, findCap);
     if (!refs.length || expired()) return false;
-    const root = await outside("real", proof.root);
+    const rootCap = callTimeout(proof, remainingMs);
+    if (rootCap !== undefined && rootCap <= 0) {
+      onTimeout?.();
+      return false;
+    }
+    const root = await outside("real", proof.root, "", rootCap);
     if (root === worktree || root.startsWith(worktree + "/")) return false;
     if (root === admin || root.startsWith(admin + "/")) return false;
     for (const ref of refs) {
@@ -164,7 +202,12 @@ export async function exported(
       )
         continue;
       const { repo, runId, path: storedPath, headSha: storedHead } = ref;
-      const result = await store.verifyRef(ref);
+      const verifyCap = callTimeout(proof, remainingMs);
+      if (verifyCap !== undefined && verifyCap <= 0) {
+        onTimeout?.();
+        return false;
+      }
+      const result = await store.verifyRef(ref, verifyCap);
       if (!result.ok || result.bytes !== size) continue;
       const actual = result.ref;
       if (
@@ -190,7 +233,8 @@ export async function exported(
       )
         return true;
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof EvidenceProofTimeoutError) onTimeout?.();
     // A store failure must not leak an error payload or grant clearance.
   }
   return false;
@@ -272,6 +316,7 @@ async function cover(
   members: EvidenceSetMember[],
   limit: number,
   expired: () => boolean,
+  remainingMs?: () => number,
 ): Promise<ExportedSetResult> {
   const setDigest = computeSetDigest(members);
   if (setDigest === undefined) return { ok: false };
@@ -292,11 +337,16 @@ async function cover(
   };
   while (uncovered.size) {
     const anchor = uncovered.values().next().value;
-    if (!anchor || expired()) return { ok: false };
-    const refs = await store.findRefs({ worktree, path: anchor.path, sha256: anchor.sha256 });
+    if (!anchor || expired()) return { ok: false, ...(expired() ? { timedOut: true } : {}) };
+    const findCap = callTimeout(proof, remainingMs);
+    if (findCap !== undefined && findCap <= 0) return { ok: false, timedOut: true };
+    const refs = await store.findRefs(
+      { worktree, path: anchor.path, sha256: anchor.sha256 },
+      findCap,
+    );
     let count = 0;
     for (const ref of refs) {
-      if (expired()) return { ok: false };
+      if (expired()) return { ok: false, timedOut: true };
       const { runId } = ref;
       if (
         !Object.is(ref.version, 1) ||
@@ -310,10 +360,15 @@ async function cover(
         continue;
       if (++count > limit) break;
       tried.add(runId);
-      const res = await store.verifyRun?.(runId, verifyOptions);
+      const verifyCap = callTimeout(proof, remainingMs);
+      if (verifyCap !== undefined && verifyCap <= 0) {
+        controller.abort();
+        return { ok: false, timedOut: true };
+      }
+      const res = await store.verifyRun?.(runId, verifyOptions, verifyCap);
       if (expired()) {
         controller.abort();
-        return { ok: false };
+        return { ok: false, timedOut: true };
       }
       if (
         res?.ok !== true ||
@@ -386,6 +441,7 @@ async function prove(
   hashed: boolean,
   admin: string | undefined,
   expired: () => boolean,
+  remainingMs?: () => number,
 ): Promise<ExportedSetResult> {
   const failed: ExportedSetResult = { ok: false };
   let timedOut = false;
@@ -433,7 +489,9 @@ async function prove(
         return failed;
       sorted.set(path, item);
     }
-    const root = await outside("real", proof.root);
+    const rootCap = callTimeout(proof, remainingMs);
+    if (rootCap !== undefined && rootCap <= 0) return { ok: false, timedOut: true };
+    const root = await outside("real", proof.root, "", rootCap);
     if ([worktree, admin].some((p) => root === p || root.startsWith(p + "/"))) return failed;
     const parents = new Map<string, NonNullable<CheckoutEvidenceCandidate["pin"]>>();
     for (const item of input) {
@@ -472,11 +530,12 @@ async function prove(
       return true;
     };
     if (!stable()) return stop() ? { ok: false, timedOut: true } : { ok: false, treeChanged: true };
-    const result = await cover(proof, worktree, members, maxCandidateRuns, stop);
-    if (stop()) return { ok: false, timedOut: true };
+    const result = await cover(proof, worktree, members, maxCandidateRuns, stop, remainingMs);
+    if (result.timedOut === true || stop()) return { ok: false, timedOut: true };
     if (!stable()) return stop() ? { ok: false, timedOut: true } : { ok: false, treeChanged: true };
     return result;
-  } catch {
+  } catch (error) {
+    if (error instanceof EvidenceProofTimeoutError) return { ok: false, timedOut: true };
     return stop() ? { ok: false, timedOut: true } : failed;
   }
 }
@@ -486,8 +545,9 @@ export function exportedSet(
   candidates: readonly CheckoutEvidenceCandidate[],
   admin: string | undefined,
   expired = () => false,
+  remainingMs?: () => number,
 ): Promise<ExportedSetResult> {
-  return prove(proof, worktree, candidates, false, admin, expired);
+  return prove(proof, worktree, candidates, false, admin, expired, remainingMs);
 }
 export function exportedHashedSet(
   proof: ProofPolicy | undefined,
@@ -495,8 +555,9 @@ export function exportedHashedSet(
   members: readonly EvidenceSetMember[],
   admin: string | undefined,
   expired = () => false,
+  remainingMs?: () => number,
 ): Promise<ExportedSetResult> {
   const candidates: CheckoutEvidenceCandidate[] = [];
   for (const m of members) candidates.push({ relPath: m.path, size: m.bytes, sha256: m.sha256 });
-  return prove(proof, worktree, candidates, true, admin, expired);
+  return prove(proof, worktree, candidates, true, admin, expired, remainingMs);
 }

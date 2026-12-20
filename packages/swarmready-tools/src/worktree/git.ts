@@ -347,7 +347,7 @@ async function run(
   timeout: number,
   env: NodeJS.ProcessEnv,
   cwd = "/",
-  options?: { input?: Buffer; rejectStderr?: boolean },
+  options?: { input?: Buffer; rejectStderr?: boolean; keepLockEnv?: boolean },
   native = process.argv[0] === "scriptc",
 ) {
   const path = programPath(program);
@@ -688,6 +688,63 @@ export async function outside(
   const value: unknown = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes));
   if (typeof value !== "string") throw new Error("Invalid inspection result");
   return value;
+}
+
+export class EvidenceProofTimeoutError extends Error {
+  constructor(message = "Evidence proof inspection exceeded its deadline") {
+    super(message);
+    this.name = "EvidenceProofTimeoutError";
+  }
+}
+
+const evidenceProofWorker =
+  "const [url, payload] = process.argv.slice(1);" +
+  'const file = new URL(url.endsWith(".ts") ? "../evidence/proof-worker.ts" : "../evidence/proof-worker.js", url);' +
+  "import(file).then(({ writeEvidenceProof }) => writeEvidenceProof([payload]));";
+
+function anchorRelativeBoundary(boundary: string): string {
+  if (boundary === "" || isAbsolute(boundary)) return boundary;
+  try {
+    const cwd = process.cwd();
+    return cwd === "/" ? "/" + boundary : cwd + "/" + boundary;
+  } catch {
+    // Fail closed if the parent cwd cannot be resolved instead of widening to "/".
+    return "";
+  }
+}
+
+export async function evidenceProofQuery(
+  requestJson: string,
+  root: string,
+  timeoutMs = inspectionTimeout,
+): Promise<unknown> {
+  if (!(timeoutMs > 0) || !Number.isFinite(timeoutMs)) throw new EvidenceProofTimeoutError();
+  const bounded = Math.min(Math.floor(timeoutMs), 2147483647);
+  if (bounded < 1) throw new EvidenceProofTimeoutError();
+  const args =
+    process.argv[0] === "scriptc"
+      ? ["--worktree-evidence-proof", requestJson]
+      : ["-e", evidenceProofWorker, "--", import.meta.url, requestJson];
+  const env: NodeJS.ProcessEnv = {
+    ...callerEnvironment(),
+    LC_ALL: "C",
+    GIT_OPTIONAL_LOCKS: "0",
+    AGENT_EVIDENCE_ROOT: root,
+  };
+  if (env.AGENT_EVIDENCE_ROOT_WITHIN !== undefined)
+    env.AGENT_EVIDENCE_ROOT_WITHIN = anchorRelativeBoundary(env.AGENT_EVIDENCE_ROOT_WITHIN);
+  const deadline = performance.now() + bounded;
+  let bytes: Buffer;
+  try {
+    bytes = await run(runtimeProgram(), args, bounded, env, "/", { keepLockEnv: true });
+  } catch (error) {
+    if (performance.now() >= deadline - 25) throw new EvidenceProofTimeoutError();
+    throw error;
+  }
+  const parsed: unknown = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    throw new Error("Invalid evidence proof response");
+  return parsed;
 }
 
 export async function outsideBatch(

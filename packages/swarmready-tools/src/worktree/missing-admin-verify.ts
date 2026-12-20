@@ -595,18 +595,19 @@ async function verifyTree(
               requireProof(
                 await exported(
                   {
-                    repo: policy.repo,
-                    now: policy.now,
+                    ...withNeededUntil(policy, now() + defaultCommitBudgetMs),
                     root: storeRoot,
-                    neededUntil: Math.max(policy.neededUntil, now() + defaultCommitBudgetMs),
                     store: {
-                      findRefs: (filter) =>
-                        policy.store.findRefs({
-                          worktree: target,
-                          path: rel,
-                          ...(filter.sha256 === undefined ? {} : { sha256: filter.sha256 }),
-                        }),
-                      verifyRef: (ref) => policy.store.verifyRef(ref),
+                      findRefs: (filter, timeoutMs) =>
+                        policy.store.findRefs(
+                          {
+                            worktree: target,
+                            path: rel,
+                            ...(filter.sha256 === undefined ? {} : { sha256: filter.sha256 }),
+                          },
+                          timeoutMs,
+                        ),
+                      verifyRef: (ref, timeoutMs) => policy.store.verifyRef(ref, timeoutMs),
                     },
                   },
                   fdPath(fd),
@@ -614,6 +615,7 @@ async function verifyTree(
                   item.size,
                   admin,
                   () => clock() >= deadline,
+                  () => deadline - clock(),
                 ),
               );
             }
@@ -657,6 +659,7 @@ async function verifyTree(
       members,
       admin,
       () => clock() >= deadline,
+      () => deadline - clock(),
     );
     requireProof(
       result.ok && clock() < deadline && [...expected].every((d) => d === result.setDigest),

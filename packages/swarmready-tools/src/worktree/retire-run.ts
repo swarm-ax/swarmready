@@ -22,6 +22,14 @@ import {
   type CandidateEligibility,
   type EligibilityOptions,
 } from "./eligibility.ts";
+import {
+  evidenceProofRetry,
+  hasEvidenceProofCli,
+  parseEvidenceProofFlag,
+  resolveEvidenceProofPolicy,
+  validateEvidenceProofCli,
+  type EvidenceProofCliSpec,
+} from "./evidence-proof-cli.ts";
 import { github } from "./forge.ts";
 import { createOptions, emptyOptions, type Context, type Options } from "./gate.ts";
 import { gitProgram, requireProgram, withGitSelection } from "./git-program.ts";
@@ -236,6 +244,7 @@ function usage(): never {
 // returns discard-rejected -> E per WL-evidence-discard.
 export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRetireArgs {
   const options: Options = emptyOptions(cwd, cwd);
+  const evidenceProof: EvidenceProofCliSpec = {};
   const paths: string[] = [];
   const discardEvidence: DiscardConfirmation[] = [];
   let apply = false;
@@ -378,6 +387,8 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
         usage();
       walkBudgetSeen = true;
       options.walkBudgetMs = Number(value);
+    } else if (parseEvidenceProofFlag(evidenceProof, flag, value, cwd)) {
+      // Handled by parseEvidenceProofFlag.
     } else if (!ignoredOption((options.ignored ??= emptyIgnoredPolicy()), flag, value)) {
       usage();
     }
@@ -395,10 +406,11 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
     options.forge = github(repository, options.lookupTimeoutMs ?? 15000, maxAge);
 
   if (preserveVolumes && configPath === undefined) usage();
+  const project = configPath === undefined ? undefined : loadRetireProject(configPath);
+  if (hasEvidenceProofCli(evidenceProof)) options.evidenceProofCli = evidenceProof;
+  validateEvidenceProofCli(options.evidenceProofCli, project?.config.retire?.evidence);
   return {
-    ...(configPath === undefined
-      ? {}
-      : { project: loadRetireProject(configPath), preserveVolumes }),
+    ...(project === undefined ? {} : { project, preserveVolumes }),
     options,
     paths,
     apply,
@@ -425,6 +437,7 @@ function safetyFlagArgs(
   if (options.walkBudgetMs !== undefined)
     parts.push("--walk-budget-ms", String(options.walkBudgetMs));
   parts.push(...ignoredRetry(options.ignored));
+  parts.push(...evidenceProofRetry(options.evidenceProofCli));
   for (const [name, url] of options.trustedRemotes ?? new Map<string, string>())
     parts.push("--trusted-remote", shellQuote(name + "=" + url));
   if (options.forge !== undefined)
@@ -591,6 +604,11 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const finalBudgetMs = overrides.finalBudgetMs ?? defaultFinalBudgetMs;
   const releaseBudgetMs = overrides.releaseBudgetMs ?? defaultReleaseBudgetMs;
   const admitBudgetMs = overrides.admitBudgetMs ?? defaultAdmitBudgetMs;
+  options.proof ??= resolveEvidenceProofPolicy(
+    options.evidenceProofCli,
+    parsed.project?.config.retire?.evidence,
+    { now, neededHorizonMs: sealBudgetMs + commitBudgetMs },
+  );
 
   const listCmd = listNext(options.repo);
   const exportCmd = safeNext(options.ignored?.exportCommand ?? "swarmready help worktree");
@@ -970,6 +988,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   ): Parameters<typeof revalidateCandidates>[0] => ({
     ignored: options.ignored,
     proof: options.proof,
+    evidenceProofCli: options.evidenceProofCli,
     ownership: options.ownership,
     processAllowlist: options.processAllowlist,
     now: options.now,
@@ -1018,6 +1037,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   ): EligibilityOptions => ({
     ignored: options.ignored,
     proof: options.proof,
+    evidenceProofCli: options.evidenceProofCli,
     ownership: options.ownership,
     processAllowlist: options.processAllowlist,
     now: options.now,

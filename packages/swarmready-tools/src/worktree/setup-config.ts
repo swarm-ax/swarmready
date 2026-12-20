@@ -93,9 +93,13 @@ export interface ProfileConfig {
 }
 
 export interface EvidenceVerifySpec {
-  readonly verify: "sha256";
+  readonly verify: "sha256" | "set-v2";
   readonly timeoutSeconds: number;
   readonly maxMiB: number;
+  readonly allowMultipleRuns?: boolean;
+  readonly maxEntries?: number;
+  readonly allowSensitivityOverride?: boolean;
+  readonly requireChangeRequestLink?: boolean;
 }
 
 export interface ReleaseHookConfig {
@@ -210,7 +214,15 @@ const retireKeys = new Set([
   "removeCheckoutAfter",
   "reconciliationGraceSeconds",
 ]);
-const evidenceKeys = new Set(["verify", "timeoutSeconds", "maxMiB"]);
+const evidenceKeys = new Set([
+  "verify",
+  "timeoutSeconds",
+  "maxMiB",
+  "allowMultipleRuns",
+  "maxEntries",
+  "allowSensitivityOverride",
+  "requireChangeRequestLink",
+]);
 const releaseHookKeys = new Set(["command", "outputFormat", "timeoutMs"]);
 const commandLabels = [
   "setup",
@@ -739,14 +751,50 @@ function parseRetire(value: unknown, where: string): RetireConfig {
     const eWhere = where + ".evidence";
     const eObj = checkPlainObject(rawEvidence, eWhere);
     checkAllowedKeys(eObj, evidenceKeys, eWhere);
-    if (ownProp(eObj, "verify") !== "sha256")
-      throw new ValidationError(eWhere + '.verify must be "sha256".');
+    const verify = ownProp(eObj, "verify");
+    if (verify !== "sha256" && verify !== "set-v2")
+      throw new ValidationError(eWhere + '.verify must be "sha256" or "set-v2".');
     const timeoutSeconds = requirePositiveInt(
       ownProp(eObj, "timeoutSeconds"),
       eWhere + ".timeoutSeconds",
     );
     const maxMiB = requirePositiveInt(ownProp(eObj, "maxMiB"), eWhere + ".maxMiB");
-    evidence = { verify: "sha256", timeoutSeconds, maxMiB };
+    if (!Number.isSafeInteger(maxMiB * 1024 * 1024))
+      throw new ValidationError(eWhere + ".maxMiB exceeds the maximum safe byte size.");
+    const rawAllowMultiple = ownProp(eObj, "allowMultipleRuns");
+    const rawMaxEntries = ownProp(eObj, "maxEntries");
+    const rawAllowOverride = ownProp(eObj, "allowSensitivityOverride");
+    const rawRequireCr = ownProp(eObj, "requireChangeRequestLink");
+    if (verify !== "set-v2") {
+      for (const [key, val] of [
+        ["allowMultipleRuns", rawAllowMultiple],
+        ["maxEntries", rawMaxEntries],
+        ["allowSensitivityOverride", rawAllowOverride],
+        ["requireChangeRequestLink", rawRequireCr],
+      ] as const) {
+        if (val !== undefined)
+          throw new ValidationError(eWhere + "." + key + ' requires verify: "set-v2".');
+      }
+    }
+    if (rawAllowMultiple !== undefined && typeof rawAllowMultiple !== "boolean")
+      throw new ValidationError(eWhere + ".allowMultipleRuns must be a boolean.");
+    const maxEntries =
+      rawMaxEntries === undefined
+        ? undefined
+        : requirePositiveInt(rawMaxEntries, eWhere + ".maxEntries");
+    if (rawAllowOverride !== undefined && typeof rawAllowOverride !== "boolean")
+      throw new ValidationError(eWhere + ".allowSensitivityOverride must be a boolean.");
+    if (rawRequireCr !== undefined && typeof rawRequireCr !== "boolean")
+      throw new ValidationError(eWhere + ".requireChangeRequestLink must be a boolean.");
+    evidence = {
+      verify,
+      timeoutSeconds,
+      maxMiB,
+      ...(rawAllowMultiple !== undefined ? { allowMultipleRuns: rawAllowMultiple } : {}),
+      ...(maxEntries !== undefined ? { maxEntries } : {}),
+      ...(rawAllowOverride !== undefined ? { allowSensitivityOverride: rawAllowOverride } : {}),
+      ...(rawRequireCr !== undefined ? { requireChangeRequestLink: rawRequireCr } : {}),
+    };
   }
   let releaseHook: ReleaseHookConfig | undefined;
   const rawHook = ownProp(obj, "releaseHook");

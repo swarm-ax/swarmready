@@ -49,6 +49,7 @@ export async function revalidateCandidates(
   const evalOptions: EligibilityOptions = {
     ignored: options.ignored,
     proof,
+    evidenceProofCli: options.evidenceProofCli,
     ownership: options.ownership,
     processAllowlist: options.processAllowlist,
     now: options.now,

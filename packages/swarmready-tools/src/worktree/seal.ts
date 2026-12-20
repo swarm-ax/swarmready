@@ -1785,14 +1785,19 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     const candidates: CheckoutEvidenceCandidate[] = [];
     for (const ev of evidence)
       candidates.push({ relPath: ev.relPath, size: ev.size, sha256: ev.sha256 ?? "" });
+    const proofDeadlineMs =
+      policy.timeoutMs === undefined
+        ? deadlineMs
+        : Math.min(deadlineMs, monotonic() + policy.timeoutMs);
     const result = await exportedSet(
       withNeededUntil(policy, now() + commitBudgetMs),
       target,
       candidates,
       admin,
-      () => monotonic() >= deadlineMs,
+      () => monotonic() >= proofDeadlineMs,
+      () => proofDeadlineMs - monotonic(),
     );
-    if (result.timedOut === true || monotonic() >= deadlineMs)
+    if (result.timedOut === true || monotonic() >= proofDeadlineMs)
       return {
         ok: false,
         reason: "inspection-timeout",
@@ -1848,14 +1853,31 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       }
       const proof = ctx.options.proof;
       if (proof !== undefined) {
+        const proofDeadlineMs =
+          proof.timeoutMs === undefined
+            ? deadlineMs
+            : Math.min(deadlineMs, monotonic() + proof.timeoutMs);
+        const proofTimeout = { hit: false };
         const stillValid = await exported(
           withNeededUntil(proof, now() + commitBudgetMs),
           target,
           ev.relPath,
           ev.size,
           admin,
-          () => monotonic() >= deadlineMs,
+          () => monotonic() >= proofDeadlineMs,
+          () => proofDeadlineMs - monotonic(),
+          () => {
+            proofTimeout.hit = true;
+          },
         );
+        if (proofTimeout.hit || monotonic() >= proofDeadlineMs) {
+          return {
+            ok: false,
+            reason: "inspection-timeout",
+            next: options.retryCommand,
+            detail: "D_seal expired checking evidence at 6.4: " + ev.relPath,
+          };
+        }
         if (!stillValid) {
           return {
             ok: false,

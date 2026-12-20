@@ -2,6 +2,13 @@ import { resolve } from "node:path";
 
 import { ToolError, ToolResult } from "../shared/output.ts";
 import { actionRequired, contract, rowsError, type ExitRow } from "../worktree/contract.ts";
+import {
+  evidenceProofFlags,
+  hasEvidenceProofCli,
+  parseEvidenceProofFlag,
+  resolveEvidenceProofPolicy,
+  type EvidenceProofCliSpec,
+} from "../worktree/evidence-proof-cli.ts";
 import { github } from "../worktree/forge.ts";
 import { emptyOptions, type Options, type ProcessMountSnapshotter } from "../worktree/gate.ts";
 import { protectTransports } from "../worktree/git.ts";
@@ -11,6 +18,7 @@ import { recover } from "../worktree/missing-admin-release.ts";
 import { hasUserinfo } from "../worktree/remote-url.ts";
 import { parseResourceArgs, runWorktreeResource } from "../worktree/resource-cli.ts";
 import { retire } from "../worktree/retire.ts";
+import { defaultCommitBudgetMs, defaultSealBudgetMs } from "../worktree/revalidation.ts";
 import { sanitizeDiagnostic } from "../worktree/setup-config.ts";
 import { parseSetupArgs, runWorktreeSetup } from "../worktree/setup.ts";
 import { closeInherited } from "../worktree/supervise-process.ts";
@@ -18,7 +26,7 @@ import { closeInherited } from "../worktree/supervise-process.ts";
 export const schema = {
   name: "worktree",
   description:
-    "Worktree inventory, guarded retire, and setup. Use --path DIR with inventory or retire. Missing policy keeps; --config FILE for setup or retire release hooks.",
+    "Worktree inventory, retire, setup. Use --path DIR with inventory or retire; --config FILE for setup/retire.",
   commands: ["inventory", "contract", "retire", "setup", "resource", "recover"],
   flags: [
     "--help",
@@ -32,14 +40,15 @@ export const schema = {
     "--discard-evidence REL=SHA256",
     "--commit-timeout-ms N",
     "--ownership none|CONFIG",
-    "--process-allowlist NAME[,NAME...]",
+    "--process-allowlist LIST",
     "--min-idle-hours N",
     "--walk-budget-ms N",
     "--default-branch NAME",
     "--protected-ref REF",
     "--protected-pattern GLOB",
     ...ignoredFlags,
-    "--github-repo OWNER/REPO",
+    ...evidenceProofFlags,
+    "--github-repo REPO",
     "--forge-max-age-ms N",
     "--trusted-remote NAME=URL",
     "--lookup-timeout-ms N",
@@ -63,6 +72,7 @@ function usage(): never {
 export function parseOptions(args: string[]): Options {
   const cwd = process.cwd();
   const options: Options = emptyOptions(cwd, cwd);
+  const evidenceProof: EvidenceProofCliSpec = {};
   let repository: string | undefined;
   let maxAge = 60000;
   for (let i = 0; i < args.length; i += 2) {
@@ -126,12 +136,19 @@ export function parseOptions(args: string[]): Options {
       if (!/^\d+(?:\.\d+)?$/u.test(value) || !Number.isFinite(Number(value))) usage();
       if (flag === "--min-idle-hours") options.minIdleHours = Number(value);
       else options.walkBudgetMs = Number(value);
+    } else if (flag !== undefined && parseEvidenceProofFlag(evidenceProof, flag, value, cwd)) {
+      // Handled by parseEvidenceProofFlag.
     } else if (
       flag === undefined ||
       !ignoredOption((options.ignored ??= emptyIgnoredPolicy()), flag, value)
     )
       usage();
   }
+  if (hasEvidenceProofCli(evidenceProof)) options.evidenceProofCli = evidenceProof;
+  options.proof = resolveEvidenceProofPolicy(options.evidenceProofCli, undefined, {
+    now: () => Date.now(),
+    neededHorizonMs: defaultSealBudgetMs + defaultCommitBudgetMs,
+  });
   if (repository !== undefined)
     options.forge = github(repository, options.lookupTimeoutMs ?? 15000, maxAge);
   return options;

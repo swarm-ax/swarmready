@@ -1,3 +1,4 @@
+import type { EvidenceProofCliSpec } from "./evidence-proof-cli.ts";
 import type { ProofPolicy, VerifiedSetRun } from "./export-proof.ts";
 import type { Forge } from "./forge.ts";
 import type { GitProgram } from "./git-program.ts";
@@ -30,6 +31,7 @@ export interface ProcessMountSnapshotter {
 export interface Options {
   ignored?: IgnoredPolicy | undefined;
   proof?: ProofPolicy | undefined;
+  evidenceProofCli?: EvidenceProofCliSpec | undefined;
   ownership?: string | undefined;
   processAllowlist?: string[] | undefined;
   now?: (() => number) | undefined;
@@ -79,6 +81,7 @@ export function emptyOptions(repo: string, cwd: string): Options {
   return {
     ignored: undefined,
     proof: undefined,
+    evidenceProofCli: undefined,
     ownership: undefined,
     processAllowlist: undefined,
     now: undefined,
@@ -122,6 +125,7 @@ export function createOptions(base: Options): Options {
   return {
     ignored: base.ignored,
     proof: base.proof,
+    evidenceProofCli: base.evidenceProofCli,
     ownership: base.ownership,
     processAllowlist: base.processAllowlist,
     now: base.now,

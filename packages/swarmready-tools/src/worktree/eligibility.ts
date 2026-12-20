@@ -242,6 +242,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     const effective: Options = emptyOptions(options.repo, cwd);
     effective.ignored = options.ignored;
     effective.proof = options.proof;
+    effective.evidenceProofCli = options.evidenceProofCli;
     effective.ownership = options.ownership;
     effective.processAllowlist = options.processAllowlist;
     effective.now = options.now;
