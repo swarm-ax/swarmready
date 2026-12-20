@@ -27,18 +27,19 @@ if [ -z "$root" ]; then
   exit 127
 fi
 
-# worktree retire runs only under Node.js (see src/worktree/runtime.ts). Mirror
-# main.ts: drop every --json, serve help natively, and route only when the
-# first two arguments are worktree retire and no argument is exactly --help.
-# worktree marks any other worktree command without --help, for macOS below.
-retire=
+# worktree retire, setup, resource, and recover run only under Node.js (see
+# src/worktree/runtime.ts). Mirror main.ts: drop every --json, serve help
+# natively, and route only when the first two arguments match and no argument
+# is exactly --help. worktree marks any other worktree command without --help,
+# for macOS below.
+node_cmd=
 worktree=
 n=0
 for arg do
   case $arg in
     --json) continue ;;
     --help)
-      retire=
+      node_cmd=
       worktree=
       break
       ;;
@@ -46,11 +47,64 @@ for arg do
   n=$((n + 1))
   case $n:$arg in
     1:worktree) worktree=1 ;;
-    2:retire) retire=1 ;;
+    2:retire | 2:setup | 2:resource | 2:recover) node_cmd=$arg ;;
     1:*) break ;;
   esac
 done
-if [ -n "$retire" ]; then
+# Use printf when available (builtin in dash/busybox/bash, or on PATH).
+# Otherwise use ksh/mksh's print builtin (mksh -o posix with PATH='' has no
+# printf builtin) so literal \n stays intact and raw CR/LF are neutralized.
+one_line() {
+  _s=$1
+  while :; do
+    case $_s in
+      *"$_lf"*) _s="${_s%%"$_lf"*} ${_s#*"$_lf"}" ;;
+      *) break ;;
+    esac
+  done
+  if [ -n "$_cr" ]; then
+    while :; do
+      case $_s in
+        *"$_cr"*) _s="${_s%%"$_cr"*} ${_s#*"$_cr"}" ;;
+        *) break ;;
+      esac
+    done
+  fi
+}
+need_node() {
+  _lf='
+'
+  _cr=
+  _out='echo'
+  if command -v printf >/dev/null 2>&1; then
+    _out='printf'
+    _cr=$(printf '\r')
+  else
+    case $(command -v print 2>/dev/null || true) in
+      print)
+        _out='print'
+        _cr=$(print -n '\r')
+        ;;
+    esac
+  fi
+  one_line "${found:-no node}"
+  _found=$_s
+  one_line "$root"
+  case $_out in
+    printf)
+      printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found %s. Run %s/dist/cli.js with it.\n' \
+        "$node_cmd" "$_found" "$_s" >&2
+      ;;
+    print)
+      print -r -- "swarmready: worktree $node_cmd needs Node.js 22.17.0 or later on PATH; found $_found. Run $_s/dist/cli.js with it." >&2
+      ;;
+    *)
+      echo "swarmready: worktree $node_cmd needs Node.js 22.17.0 or later on PATH; found $_found. Run $_s/dist/cli.js with it." >&2
+      ;;
+  esac
+  exit 127
+}
+if [ -n "$node_cmd" ]; then
   # The same predicate as supportedRuntime(): Node.js 22.17.0 or later, not
   # the native build, Bun or Deno. Only real JavaScript prints the sentinel;
   # anything else fails closed. On failure it prints the runtime it rejects.
@@ -77,8 +131,12 @@ if [ -n "$retire" ]; then
         ;;
     esac
   fi
-  # Never fall back to Bun. The native build reports runtime-unsupported
-  # with this package root in its next command.
+  if [ "$node_cmd" != retire ]; then
+    need_node
+  fi
+  # Never fall back to Bun. For retire, the native build reports
+  # runtime-unsupported (or platform-unsupported on macOS) with this package
+  # root in its next command.
   export SWARMREADY_PACKAGE_ROOT="$root" SWARMREADY_LAUNCHER_NODE="$found"
 fi
 
@@ -109,8 +167,9 @@ for base in "$root/node_modules/@swarm-ax" "$root/.."; do
     if [ -x "$exe" ]; then
       # The native build runs worktree only on Linux: its process supervisor
       # needs /proc and /dev/shm (#614). On macOS every other worktree command
-      # runs dist/cli.js with Node only, silently. Retire keeps its route above.
-      case $target:$worktree:$retire in
+      # runs dist/cli.js with Node only, silently. Node-routed commands keep
+      # their route above.
+      case $target:$worktree:$node_cmd in
         darwin-*:1:)
           if command -v node >/dev/null 2>&1; then exec node "$root/dist/cli.js" "$@"; fi
           echo 'swarmready: worktree on macOS runs on Node; install Node' >&2
@@ -121,9 +180,8 @@ for base in "$root/node_modules/@swarm-ax" "$root/.."; do
     fi
   done
 done
-if [ -n "$retire" ]; then
-  echo "swarmready: worktree retire needs Node.js 22.17.0 or later on PATH; found ${found:-no node}. Run $root/dist/cli.js with it." >&2
-  exit 127
+if [ -n "$node_cmd" ]; then
+  need_node
 fi
 for runtime in node bun; do
   if command -v "$runtime" >/dev/null 2>&1; then

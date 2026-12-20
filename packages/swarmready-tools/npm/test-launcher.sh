@@ -73,6 +73,28 @@ retire_cases=(
   'native worktree -- retire'
   'native retire worktree'
   'native evidence worktree retire'
+  'node worktree setup'
+  'node worktree resource'
+  'node worktree recover'
+  'node --json worktree --json setup --json'
+  'node --json worktree --json resource --json'
+  'node --json worktree --json recover --json'
+  'node worktree setup --config /tmp/a:--help'
+  'node worktree resource --target /tmp/a:--help'
+  'node worktree recover --target /tmp/a:--help'
+  'native worktree inventory --branch setup'
+  'native worktree inventory --branch resource'
+  'native worktree inventory --branch recover'
+  'native help worktree setup'
+  'native --help worktree resource'
+  'native worktree --help recover'
+  'native worktree setup --help'
+  'native worktree resource --help'
+  'native worktree recover --help'
+  'native worktree setup -- --help'
+  'native worktree -- setup'
+  'native setup worktree'
+  'native evidence worktree setup'
 )
 args=(evidence 'a b' $'a\nb' -- '' '*' 'back\slash')
 for runner in dash busybox bash; do
@@ -136,6 +158,28 @@ for runner in dash busybox bash; do
   for dir in bun empty; do
     PATH=$tmp/$dir "${shell[@]}" "$dbin" worktree retire > "$tmp/out"
     printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
+  done
+  # setup, resource, and recover require verified Node.js on macOS too and exit 127 otherwise.
+  for cmd in setup resource recover; do
+    PATH=$tmp/node "${shell[@]}" "$dbin" worktree "$cmd" --json > "$tmp/out" 2>"$tmp/err"
+    test ! -s "$tmp/err"
+    printf '%s\0' node "$droot/dist/cli.js" worktree "$cmd" --json | cmp - "$tmp/out"
+    for runtime in bun old; do
+      rc=0
+      FAKE_RUNTIME=$runtime PATH=$tmp/node "${shell[@]}" "$dbin" worktree "$cmd" > "$tmp/out" 2>"$tmp/err" || rc=$?
+      test "$rc" = 127
+      test ! -s "$tmp/out"
+      expected_rt='Bun 1.4.3'
+      if [[ $runtime == old ]]; then expected_rt='Node.js 20.11.0'; fi
+      grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found $expected_rt at $tmp/node/node" "$tmp/err"
+    done
+    for dir in bun empty; do
+      rc=0
+      PATH=$tmp/$dir "${shell[@]}" "$dbin" worktree "$cmd" > "$tmp/out" 2>"$tmp/err" || rc=$?
+      test "$rc" = 127
+      test ! -s "$tmp/out"
+      grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found no node" "$tmp/err"
+    done
   done
   # Without Node, the other worktree commands never run Bun or the native build.
   for dir in bun empty; do
@@ -224,6 +268,40 @@ for runner in dash busybox bash; do
   # No node on PATH: the native build hears that none was found.
   PATH=$tmp/empty "${shell[@]}" "$bin" worktree retire > "$tmp/out"
   test "$(cat "$ENV_FILE")" = "$root|"
+  # setup, resource, and recover run via verified Node.js on Linux and exit 127
+  # (never Bun or scriptc) when Node.js is missing, too old, or unrecognized.
+  for cmd in setup resource recover; do
+    route worktree "$cmd" --json 'a b' > /dev/null
+    printf '%s\0' node "$root/dist/cli.js" worktree "$cmd" --json 'a b' | cmp - "$tmp/out"
+    PATH=$tmp/nodejs "${shell[@]}" "$bin" worktree "$cmd" > "$tmp/out" 2> "$tmp/err"
+    test ! -s "$tmp/err"
+    printf '%s\0' node "$root/dist/cli.js" worktree "$cmd" | cmp - "$tmp/out"
+    PATH=$tmp/node "${shell[@]}" "$bin-evidence" worktree "$cmd" > "$tmp/out"
+    printf '%s\0' swarmready evidence worktree "$cmd" | cmp - "$tmp/out"
+    for runtime in bun old; do
+      rc=0
+      FAKE_RUNTIME=$runtime PATH=$tmp/node "${shell[@]}" "$bin" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+      test "$rc" = 127
+      test ! -s "$tmp/out"
+      expected_rt='Bun 1.4.3'
+      if [[ $runtime == old ]]; then expected_rt='Node.js 20.11.0'; fi
+      grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found $expected_rt at $tmp/node/node" "$tmp/err"
+    done
+    printf '#!/bin/sh\nexit 0\n' > "$tmp/shim/node"
+    chmod +x "$tmp/shim/node"
+    rc=0
+    PATH=$tmp/shim "${shell[@]}" "$bin" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found an unrecognized runtime at $tmp/shim/node" "$tmp/err"
+    for dir in bun empty; do
+      rc=0
+      PATH=$tmp/$dir "${shell[@]}" "$bin" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+      test "$rc" = 127
+      test ! -s "$tmp/out"
+      grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found no node" "$tmp/err"
+    done
+  done
   # An exported bash function 'node' must not make the probe and exec diverge (#609).
   if [[ $runner == bash ]]; then
     func='() { printf swarmready-node-374; }'
@@ -253,6 +331,13 @@ for runner in dash busybox bash; do
     env "BASH_FUNC_node%%=$func" PATH=$tmp/node "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' node "$root/dist/cli.js" worktree retire | cmp - "$tmp/out"
+    for cmd in setup resource recover; do
+      rc=0
+      env "BASH_FUNC_node%%=$func" PATH=$tmp/empty "${shell[@]}" "$bin" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+      test "$rc" = 127
+      test ! -s "$tmp/out"
+      grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found no node" "$tmp/err"
+    done
     # Exported bun function must not break fallback runtime lookup (no native package).
     bun_func='() { printf swarmready-bun-fn; }'
     mv "$native" "$native.bak"
@@ -278,6 +363,11 @@ for runner in dash busybox bash; do
     test ! -s "$tmp/err"
     printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
     test "$(cat "$ENV_FILE")" = "$root|a node with no path"
+    rc=0
+    (cd "$tmp/cwdnode" && PATH=: "${shell[@]}" "$bin" worktree setup > "$tmp/out" 2> "$tmp/err") || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    grep -q "worktree setup needs Node.js 22.17.0 or later on PATH; found a node with no path" "$tmp/err"
   fi
   # Other commands never get the retire variables.
   PATH=$tmp/node "${shell[@]}" "$bin" worktree inventory > "$tmp/out"
@@ -297,17 +387,139 @@ for runner in dash busybox bash; do
   PATH=$tmp/empty "${shell[@]}" "$bin" x 2>"$tmp/err" || rc=$?
   test "$rc" = 127
   grep -q 'install optional dependencies' "$tmp/err"
-  # Without the native build, retire never falls back to Bun or a failing node.
-  for runtime in bun old; do
+  # Without the native build, retire, setup, resource, and recover never fall
+  # back to Bun or a failing node.
+  for cmd in retire setup resource recover; do
+    for runtime in bun old; do
+      rc=0
+      FAKE_RUNTIME=$runtime PATH=$tmp/node "${shell[@]}" "$bin" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+      test "$rc" = 127
+      test ! -s "$tmp/out"
+      grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found .* at $tmp/node/node" "$tmp/err"
+    done
     rc=0
-    FAKE_RUNTIME=$runtime PATH=$tmp/node "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err" || rc=$?
+    PATH=$tmp/bun "${shell[@]}" "$bin" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
     test "$rc" = 127
     test ! -s "$tmp/out"
-    grep -q "worktree retire needs Node.js 22.17.0 or later on PATH; found .* at $tmp/node/node" "$tmp/err"
+    grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found no node" "$tmp/err"
   done
-  rc=0
-  PATH=$tmp/bun "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err" || rc=$?
-  test "$rc" = 127
-  test ! -s "$tmp/out"
-  grep -q 'found no node' "$tmp/err"
+  # Diagnostics stay a single exact line when root or node paths contain literal
+  # \n, %s, \c, leading dashes, or raw CR/LF bytes, even with PATH=''.
+  nl_root="$base/line\\name/@swarm-ax/swarmready-tools"
+  package "$nl_root"
+  for cmd in setup resource recover retire; do
+    rc=0
+    PATH='' "${shell[@]}" "$nl_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found no node. Run %s/dist/cli.js with it.\n' \
+      "$cmd" "$nl_root" | cmp - "$tmp/err"
+  done
+  special_root="$base/-n/%s/a\\cb/line\\name/@swarm-ax/swarmready-tools"
+  package "$special_root"
+  special_node="$base/-n/%s/a\\cb/node\\line"
+  mkdir -p "$special_node"
+  printf '#!/bin/sh\nexit 0\n' > "$special_node/node"
+  chmod +x "$special_node/node"
+  for cmd in setup retire; do
+    rc=0
+    PATH='' "${shell[@]}" "$special_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found no node. Run %s/dist/cli.js with it.\n' \
+      "$cmd" "$special_root" | cmp - "$tmp/err"
+    rc=0
+    PATH=$special_node "${shell[@]}" "$special_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found an unrecognized runtime at %s/node. Run %s/dist/cli.js with it.\n' \
+      "$cmd" "$special_node" "$special_root" | cmp - "$tmp/err"
+  done
+  nl_node="$base/node\\line"
+  mkdir -p "$nl_node"
+  printf '#!/bin/sh\nexit 0\n' > "$nl_node/node"
+  chmod +x "$nl_node/node"
+  for cmd in setup retire; do
+    rc=0
+    PATH=$nl_node "${shell[@]}" "$nl_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found an unrecognized runtime at %s/node. Run %s/dist/cli.js with it.\n' \
+      "$cmd" "$nl_node" "$nl_root" | cmp - "$tmp/err"
+  done
+  for raw_sep in $'\n' $'\r'; do
+    raw_root="$base/raw${raw_sep}name/@swarm-ax/swarmready-tools"
+    if mkdir -p "$raw_root/bin" "$raw_root/dist" 2>/dev/null; then
+      package "$raw_root"
+      raw_node="$base/node${raw_sep}dir"
+      mkdir -p "$raw_node"
+      printf '#!/bin/sh\nexit 0\n' > "$raw_node/node"
+      chmod +x "$raw_node/node"
+      for cmd in setup retire; do
+        rc=0
+        PATH='' "${shell[@]}" "$raw_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+        test "$rc" = 127
+        test ! -s "$tmp/out"
+        printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found no node. Run %s/raw name/@swarm-ax/swarmready-tools/dist/cli.js with it.\n' \
+          "$cmd" "$base" | cmp - "$tmp/err"
+        rc=0
+        PATH=$raw_node "${shell[@]}" "$raw_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+        test "$rc" = 127
+        test ! -s "$tmp/out"
+        printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found an unrecognized runtime at %s/node dir/node. Run %s/raw name/@swarm-ax/swarmready-tools/dist/cli.js with it.\n' \
+          "$cmd" "$base" "$base" | cmp - "$tmp/err"
+      done
+    fi
+  done
 done
+
+# mksh has no printf builtin, so mksh -o posix with PATH='' (or a PATH without
+# printf) must fall back without printing "printf: inaccessible or not found".
+if command -v mksh >/dev/null 2>&1; then
+  shell=("$(command -v mksh)" -o posix)
+  base=$tmp/mksh
+  mksh_root="$base/-n/%s/a\\cb/line\\name/@swarm-ax/swarmready-tools"
+  package "$mksh_root"
+  mksh_node="$base/-n/%s/a\\cb/node\\line"
+  mkdir -p "$mksh_node"
+  printf '#!/bin/sh\nexit 0\n' > "$mksh_node/node"
+  chmod +x "$mksh_node/node"
+  for cmd in setup resource recover retire; do
+    rc=0
+    PATH='' "${shell[@]}" "$mksh_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found no node. Run %s/dist/cli.js with it.\n' \
+      "$cmd" "$mksh_root" | cmp - "$tmp/err"
+    rc=0
+    PATH=$mksh_node "${shell[@]}" "$mksh_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found an unrecognized runtime at %s/node. Run %s/dist/cli.js with it.\n' \
+      "$cmd" "$mksh_node" "$mksh_root" | cmp - "$tmp/err"
+  done
+  for raw_sep in $'\n' $'\r'; do
+    raw_root="$base/raw${raw_sep}name/@swarm-ax/swarmready-tools"
+    if mkdir -p "$raw_root/bin" "$raw_root/dist" 2>/dev/null; then
+      package "$raw_root"
+      raw_node="$base/node${raw_sep}dir"
+      mkdir -p "$raw_node"
+      printf '#!/bin/sh\nexit 0\n' > "$raw_node/node"
+      chmod +x "$raw_node/node"
+      for cmd in setup resource recover retire; do
+        rc=0
+        PATH='' "${shell[@]}" "$raw_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+        test "$rc" = 127
+        test ! -s "$tmp/out"
+        printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found no node. Run %s/raw name/@swarm-ax/swarmready-tools/dist/cli.js with it.\n' \
+          "$cmd" "$base" | cmp - "$tmp/err"
+        rc=0
+        PATH=$raw_node "${shell[@]}" "$raw_root/bin/swarmready" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
+        test "$rc" = 127
+        test ! -s "$tmp/out"
+        printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found an unrecognized runtime at %s/node dir/node. Run %s/raw name/@swarm-ax/swarmready-tools/dist/cli.js with it.\n' \
+          "$cmd" "$base" "$base" | cmp - "$tmp/err"
+      done
+    fi
+  done
+fi
