@@ -106,7 +106,6 @@ export interface SetupResult {
   readonly canonicalPrimary?: string;
   readonly canonicalTarget?: string;
   readonly sourceMode?: "explicit" | "common-dir";
-  readonly ownerReceiptPath?: string;
   readonly completed: readonly SetupStepOutcome[];
   readonly failed?: SetupStepOutcome;
   readonly pending: readonly string[];
@@ -1543,125 +1542,145 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
     completed.push(stepRes.outcome);
   }
 
-  const explicitJournalRoot = options.journalRoot !== undefined;
   const effectiveJournalRoot =
     options.journalRoot ??
     (options.stateHome !== undefined && options.stateHome !== ""
       ? join(normalizeDirPath(options.stateHome), "swarmready", "journal")
       : defaultJournalDir(baseEnv));
 
-  let ownerReceiptPath: string | undefined;
-  if (
-    effectiveJournalRoot !== undefined &&
-    (explicitJournalRoot || !isTmpPath(effectiveJournalRoot))
-  ) {
-    const meta = await inspectLinkedWorktreeGitMeta(canonicalTarget, options);
-    if (!meta.found) {
-      if (explicitJournalRoot) {
-        return {
-          ok: false,
-          mode: "setup",
-          reason: "setup-target-invalid",
-          projectId: config.projectId,
-          canonicalPrimary,
-          canonicalTarget,
-          sourceMode,
-          completed,
-          pending: [],
-          detail: sanitizeDiagnostic(
-            "Cannot record setup owner receipt: target checkout lacks a readable linked Git .git pointer and admin directory.",
-          ),
-          next: repair,
-        };
+  if (effectiveJournalRoot === undefined) {
+    return {
+      ok: false,
+      mode: "setup",
+      reason: "setup-install-failed",
+      projectId: config.projectId,
+      canonicalPrimary,
+      canonicalTarget,
+      sourceMode,
+      completed,
+      pending: [],
+      detail: sanitizeDiagnostic(
+        "Failed to persist setup owner receipt: cannot determine journal root without journalRoot, stateHome, XDG_STATE_HOME, or HOME.",
+      ),
+      next: repair,
+    };
+  }
+  if (isTmpPath(effectiveJournalRoot)) {
+    return {
+      ok: false,
+      mode: "setup",
+      reason: "setup-install-failed",
+      projectId: config.projectId,
+      canonicalPrimary,
+      canonicalTarget,
+      sourceMode,
+      completed,
+      pending: [],
+      detail: sanitizeDiagnostic(
+        "Failed to persist setup owner receipt: Journal directory must not be under /tmp.",
+      ),
+      next: repair,
+    };
+  }
+
+  const meta = await inspectLinkedWorktreeGitMeta(canonicalTarget, options);
+  if (!meta.found) {
+    return {
+      ok: false,
+      mode: "setup",
+      reason: "setup-target-invalid",
+      projectId: config.projectId,
+      canonicalPrimary,
+      canonicalTarget,
+      sourceMode,
+      completed,
+      pending: [],
+      detail: sanitizeDiagnostic(
+        "Cannot record setup owner receipt: target checkout lacks a readable linked Git .git pointer and admin directory.",
+      ),
+      next: repair,
+    };
+  }
+
+  const targetPinResult = captureTargetPin(canonicalTarget, {
+    allowTmpfsForTest: options.allowTmpfsForTest === true || options.allowTmpTarget === true,
+    ...procFsSeams(options),
+  });
+  if (!targetPinResult.ok) {
+    return {
+      ok: false,
+      mode: "setup",
+      reason:
+        targetPinResult.problem === "symlink" ? "setup-symlink-escape" : "setup-target-invalid",
+      projectId: config.projectId,
+      canonicalPrimary,
+      canonicalTarget,
+      sourceMode,
+      completed,
+      pending: [],
+      detail: sanitizeDiagnostic(
+        "Cannot capture target directory identity pin: " + targetPinResult.detail,
+      ),
+      next: repair,
+    };
+  }
+  const created = createSetupOwnerReceipt({
+    projectId: config.projectId,
+    repoCommon: meta.repoCommon,
+    canonicalTarget,
+    canonicalAdmin: meta.canonicalAdmin,
+    targetPin: targetPinResult.pin,
+    gitFilePin: meta.gitFilePin,
+  });
+  if (!created.ok) {
+    return {
+      ok: false,
+      mode: "setup",
+      reason: "setup-install-failed",
+      projectId: config.projectId,
+      canonicalPrimary,
+      canonicalTarget,
+      sourceMode,
+      completed,
+      pending: [],
+      detail: sanitizeDiagnostic("Cannot construct setup owner receipt: " + created.detail),
+      next: repair,
+    };
+  }
+  const hasDirCheck =
+    options.readMountinfo !== undefined ||
+    options.readFdinfo !== undefined ||
+    options.readFdPath !== undefined;
+  const dirCheck: DirectoryCheckOptions | undefined = hasDirCheck
+    ? {
+        ...(options.readMountinfo !== undefined ? { readMountinfo: options.readMountinfo } : {}),
+        ...(options.readFdinfo !== undefined ? { readFdinfo: options.readFdinfo } : {}),
+        ...(options.readFdPath !== undefined ? { readFdPath: options.readFdPath } : {}),
       }
-    } else {
-      const targetPinResult = captureTargetPin(canonicalTarget, {
-        allowTmpfsForTest: options.allowTmpfsForTest === true || options.allowTmpTarget === true,
-        ...procFsSeams(options),
-      });
-      if (!targetPinResult.ok) {
-        return {
-          ok: false,
-          mode: "setup",
-          reason:
-            targetPinResult.problem === "symlink" ? "setup-symlink-escape" : "setup-target-invalid",
-          projectId: config.projectId,
-          canonicalPrimary,
-          canonicalTarget,
-          sourceMode,
-          completed,
-          pending: [],
-          detail: sanitizeDiagnostic(
-            "Cannot capture target directory identity pin: " + targetPinResult.detail,
-          ),
-          next: repair,
-        };
-      }
-      const created = createSetupOwnerReceipt({
-        projectId: config.projectId,
-        repoCommon: meta.repoCommon,
-        canonicalTarget,
-        canonicalAdmin: meta.canonicalAdmin,
-        targetPin: targetPinResult.pin,
-        gitFilePin: meta.gitFilePin,
-      });
-      if (!created.ok) {
-        return {
-          ok: false,
-          mode: "setup",
-          reason: "setup-install-failed",
-          projectId: config.projectId,
-          canonicalPrimary,
-          canonicalTarget,
-          sourceMode,
-          completed,
-          pending: [],
-          detail: sanitizeDiagnostic("Cannot construct setup owner receipt: " + created.detail),
-          next: repair,
-        };
-      }
-      const hasDirCheck =
-        options.readMountinfo !== undefined ||
-        options.readFdinfo !== undefined ||
-        options.readFdPath !== undefined;
-      const dirCheck: DirectoryCheckOptions | undefined = hasDirCheck
-        ? {
-            ...(options.readMountinfo !== undefined
-              ? { readMountinfo: options.readMountinfo }
-              : {}),
-            ...(options.readFdinfo !== undefined ? { readFdinfo: options.readFdinfo } : {}),
-            ...(options.readFdPath !== undefined ? { readFdPath: options.readFdPath } : {}),
-          }
-        : undefined;
-      const written = writeSetupOwnerReceipt({
-        receipt: created.receipt,
-        journalRoot: effectiveJournalRoot,
-        ...(options.expectedUid !== undefined ? { expectedUid: options.expectedUid } : {}),
-        ...(options.allowTmpfsForTest !== undefined
-          ? { allowTmpfsForTest: options.allowTmpfsForTest }
-          : {}),
-        ...(dirCheck !== undefined ? { dirCheck } : {}),
-      });
-      if (!written.ok) {
-        if (explicitJournalRoot || written.reason === "owner-conflict") {
-          return {
-            ok: false,
-            mode: "setup",
-            reason: "setup-install-failed",
-            projectId: config.projectId,
-            canonicalPrimary,
-            canonicalTarget,
-            sourceMode,
-            completed,
-            pending: [],
-            detail: sanitizeDiagnostic("Failed to persist setup owner receipt: " + written.detail),
-            next: repair,
-          };
-        }
-      } else {
-        ownerReceiptPath = written.path;
-      }
-    }
+    : undefined;
+  const written = writeSetupOwnerReceipt({
+    receipt: created.receipt,
+    journalRoot: effectiveJournalRoot,
+    ...(options.expectedUid !== undefined ? { expectedUid: options.expectedUid } : {}),
+    ...(options.allowTmpfsForTest !== undefined
+      ? { allowTmpfsForTest: options.allowTmpfsForTest }
+      : {}),
+    ...(dirCheck !== undefined ? { dirCheck } : {}),
+  });
+  if (!written.ok) {
+    return {
+      ok: false,
+      mode: "setup",
+      reason: "setup-install-failed",
+      projectId: config.projectId,
+      canonicalPrimary,
+      canonicalTarget,
+      sourceMode,
+      completed,
+      pending: [],
+      detail: sanitizeDiagnostic("Failed to persist setup owner receipt: " + written.detail),
+      next: repair,
+    };
   }
 
   return {
@@ -1671,7 +1690,6 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
     canonicalPrimary,
     canonicalTarget,
     sourceMode,
-    ...(ownerReceiptPath !== undefined ? { ownerReceiptPath } : {}),
     completed,
     pending: [],
   };

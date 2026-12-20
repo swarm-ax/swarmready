@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -13,7 +17,9 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 
+import { childProcess } from "../test/worktree-process.ts";
 import { hashPathBytes, utf8PathBytes } from "./journal.ts";
 import { currentUid } from "./lock-dir.ts";
 import {
@@ -419,4 +425,454 @@ void test("writeSetupOwnerReceipt refuses journal inside target/admin and refuse
     allowOverwriteDifferentOwner: true,
   });
   assert.equal(allowedWrite.ok, true);
+});
+
+void test("writeSetupOwnerReceipt serializes concurrent two-process writers with exclusive lock and yields one success and one owner-conflict", async (t) => {
+  const scratch = makeScratchDir(t, "w8-1-race-");
+  const { repoCommon, canonicalTarget, canonicalAdmin, journalRoot } = makeFixturePaths(scratch);
+  const pin = captureTargetPin(canonicalTarget);
+  assert.equal(pin.ok, true);
+
+  const ownerReceiptUrl = pathToFileURL(join(import.meta.dirname, "owner-receipt.ts")).href;
+  const createdA = createSetupOwnerReceipt({
+    projectId: "project-alpha",
+    repoCommon,
+    canonicalTarget,
+    canonicalAdmin,
+    targetPin: pin.pin,
+    recordedAt: "2026-12-19T12:00:00.000Z",
+  });
+  const createdB = createSetupOwnerReceipt({
+    projectId: "project-beta",
+    repoCommon,
+    canonicalTarget,
+    canonicalAdmin,
+    targetPin: pin.pin,
+    recordedAt: "2026-12-19T12:00:01.000Z",
+  });
+  assert.equal(createdA.ok, true);
+  assert.equal(createdB.ok, true);
+
+  const workerScript = `
+    import { writeSetupOwnerReceipt } from ${JSON.stringify(ownerReceiptUrl)};
+    const payload = JSON.parse(process.argv[1]);
+    process.stdout.write("READY\\n");
+    await new Promise((resolve) => {
+      process.stdin.resume();
+      process.stdin.once("data", () => resolve(undefined));
+    });
+    const startedAt = Date.now();
+    const res = writeSetupOwnerReceipt(payload);
+    const finishedAt = Date.now();
+    process.stdout.write("RESULT:" + JSON.stringify({ startedAt, finishedAt, res }) + "\\n");
+  `;
+
+  type WorkerOutcome = {
+    startedAt: number;
+    finishedAt: number;
+    res: { ok: boolean; reason?: string; receipt?: SetupOwnerReceipt; detail?: string };
+  };
+
+  function launchWorker(payload: Record<string, unknown>) {
+    const child = childProcess.spawn(
+      process.execPath,
+      ["--input-type=module", "-e", workerScript, JSON.stringify(payload)],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore already exited child.
+        }
+      }
+    });
+    let out = "";
+    let err = "";
+    const ready = new Promise<void>((resolve, reject) => {
+      child.stdout.on("data", (chunk: Buffer) => {
+        out += chunk.toString();
+        if (out.includes("READY\n")) resolve();
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        err += chunk.toString();
+      });
+      child.once("exit", (code) => {
+        if (!out.includes("READY\n")) {
+          reject(new Error("Worker failed before READY (exit " + String(code) + "): " + err));
+        }
+      });
+    });
+    const done = new Promise<WorkerOutcome>((resolve, reject) => {
+      child.once("exit", (code) => {
+        if (code !== 0) {
+          reject(new Error("Worker exited with " + String(code) + ": " + err + "\n" + out));
+          return;
+        }
+        const line = out.split("\n").find((entry) => entry.startsWith("RESULT:"));
+        if (line === undefined) {
+          reject(new Error("Worker missing RESULT line: " + out + "\n" + err));
+          return;
+        }
+        resolve(JSON.parse(line.slice("RESULT:".length)) as WorkerOutcome);
+      });
+    });
+    const go = () => {
+      child.stdin.write("go\n");
+      child.stdin.end();
+    };
+    return { ready, go, done };
+  }
+
+  // 1. Deterministic lock serialization: holder A holds the per-(repo,target) exclusive lock,
+  // waits until process B starts writing, then publishes receipt A and releases the lock.
+  // B MUST wait for A's lock, re-read A's winning receipt, and fail closed with owner-conflict.
+  const repoHash = hashPathBytes(utf8PathBytes(repoCommon));
+  const targetHash = hashPathBytes(utf8PathBytes(canonicalTarget));
+  const repoDir = join(journalRoot, repoHash);
+  mkdirSync(repoDir, { recursive: true, mode: 0o700 });
+  const lockPath = join(repoDir, ".owner-" + targetHash + ".lock");
+  const lfd = openSync(
+    lockPath,
+    constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
+  closeSync(lfd);
+
+  const receiptFilePath = ownerReceiptPath(
+    journalRoot,
+    utf8PathBytes(repoCommon),
+    utf8PathBytes(canonicalTarget),
+  );
+  const holderScript = `
+    import fs from "node:fs";
+    import { DatabaseSync } from "node:sqlite";
+    const [lockPath, receiptPath, receiptJson] = process.argv.slice(1);
+    const db = new DatabaseSync(lockPath);
+    db.exec("PRAGMA busy_timeout = 5000");
+    db.exec("BEGIN IMMEDIATE");
+    process.stdout.write("LOCKED\\n");
+    await new Promise((resolve) => {
+      process.stdin.resume();
+      process.stdin.once("data", () => resolve(undefined));
+      process.stdin.once("end", () => resolve(undefined));
+    });
+    if (receiptPath !== "" && receiptJson !== "") {
+      fs.writeFileSync(receiptPath, receiptJson + "\\n", { mode: 0o600 });
+    }
+    const releasedAt = Date.now();
+    db.exec("ROLLBACK");
+    db.close();
+    process.stdout.write("RELEASED:" + String(releasedAt) + "\\n");
+  `;
+
+  function spawnLockHolder(
+    targetLockPath: string,
+    writePath = "",
+    writeJson = "",
+  ): {
+    ready: Promise<void>;
+    release: () => void;
+    done: Promise<number>;
+  } {
+    const proc = childProcess.spawn(
+      process.execPath,
+      ["--input-type=module", "-e", holderScript, targetLockPath, writePath, writeJson],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    t.after(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Ignore already exited child.
+        }
+      }
+    });
+    let hOut = "";
+    let hErr = "";
+    const ready = new Promise<void>((resolve, reject) => {
+      proc.stdout.on("data", (chunk: Buffer) => {
+        hOut += chunk.toString();
+        if (hOut.includes("LOCKED\n")) resolve();
+      });
+      proc.stderr.on("data", (chunk: Buffer) => {
+        hErr += chunk.toString();
+      });
+      proc.once("exit", (code) => {
+        if (!hOut.includes("LOCKED\n")) {
+          reject(new Error("Holder exited early (" + String(code) + "): " + hErr));
+        }
+      });
+    });
+    const done = new Promise<number>((resolve, reject) => {
+      proc.once("exit", (code) => {
+        if (code !== 0) {
+          reject(new Error("Holder failed (" + String(code) + "): " + hErr + "\n" + hOut));
+          return;
+        }
+        const releasedLine = hOut.split("\n").find((line) => line.startsWith("RELEASED:"));
+        if (releasedLine === undefined) {
+          reject(new Error("Holder missing RELEASED line: " + hOut));
+          return;
+        }
+        resolve(Number(releasedLine.slice("RELEASED:".length)));
+      });
+    });
+    const release = () => {
+      try {
+        proc.stdin.write("release\n");
+        proc.stdin.end();
+      } catch {
+        // Ignore already closed stdin.
+      }
+    };
+    return { ready, release, done };
+  }
+
+  const holder = spawnLockHolder(
+    lockPath,
+    receiptFilePath,
+    JSON.stringify(createdA.receipt, null, 2),
+  );
+  await holder.ready;
+
+  const workerB = launchWorker({ receipt: createdB.receipt, journalRoot });
+  await workerB.ready;
+  workerB.go();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  holder.release();
+
+  const [outcomeB, releasedAt] = await Promise.all([workerB.done, holder.done]);
+  assert.equal(outcomeB.res.ok, false);
+  assert.equal(outcomeB.res.reason, "owner-conflict");
+  assert.ok(
+    outcomeB.finishedAt >= releasedAt - 5,
+    "writer B must not finish before lock holder releases",
+  );
+  const afterHeld = readSetupOwnerReceipt({
+    journalRoot,
+    repoCommon,
+    canonicalTarget,
+    canonicalAdmin,
+  });
+  assert.equal(afterHeld.status, "ok");
+  assert.equal(afterHeld.receipt.projectId, "project-alpha");
+
+  // 2. allowOverwriteDifferentOwner: true MUST also serialize under the same exclusive lock.
+  const holder2 = spawnLockHolder(
+    lockPath,
+    receiptFilePath,
+    JSON.stringify(createdA.receipt, null, 2),
+  );
+  await holder2.ready;
+
+  const overwriteWorker = launchWorker({
+    receipt: createdB.receipt,
+    journalRoot,
+    allowOverwriteDifferentOwner: true,
+  });
+  await overwriteWorker.ready;
+  overwriteWorker.go();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  holder2.release();
+
+  const [overwriteOutcome, released2At] = await Promise.all([overwriteWorker.done, holder2.done]);
+  assert.equal(overwriteOutcome.res.ok, true);
+  assert.ok(
+    overwriteOutcome.finishedAt >= released2At - 5,
+    "allowOverwriteDifferentOwner writer must wait for the exclusive lock",
+  );
+  const afterOverwrite = readSetupOwnerReceipt({
+    journalRoot,
+    repoCommon,
+    canonicalTarget,
+    canonicalAdmin,
+  });
+  assert.equal(afterOverwrite.status, "ok");
+  assert.equal(afterOverwrite.receipt.projectId, "project-beta");
+
+  // 3. Unstaged two-process barrier race on empty destinations:
+  // exactly one writer succeeds and the other fails closed with owner-conflict.
+  for (let round = 0; round < 5; round++) {
+    const roundPaths = makeFixturePaths(scratch, "wt-race-" + String(round));
+    const roundPin = captureTargetPin(roundPaths.canonicalTarget);
+    assert.equal(roundPin.ok, true);
+    const recA = createSetupOwnerReceipt({
+      projectId: "race-a",
+      repoCommon: roundPaths.repoCommon,
+      canonicalTarget: roundPaths.canonicalTarget,
+      canonicalAdmin: roundPaths.canonicalAdmin,
+      targetPin: roundPin.pin,
+      recordedAt: "2026-12-19T12:00:00.000Z",
+    });
+    const recB = createSetupOwnerReceipt({
+      projectId: "race-b",
+      repoCommon: roundPaths.repoCommon,
+      canonicalTarget: roundPaths.canonicalTarget,
+      canonicalAdmin: roundPaths.canonicalAdmin,
+      targetPin: roundPin.pin,
+      recordedAt: "2026-12-19T12:00:01.000Z",
+    });
+    assert.equal(recA.ok, true);
+    assert.equal(recB.ok, true);
+
+    const wA = launchWorker({ receipt: recA.receipt, journalRoot: roundPaths.journalRoot });
+    const wB = launchWorker({ receipt: recB.receipt, journalRoot: roundPaths.journalRoot });
+    await Promise.all([wA.ready, wB.ready]);
+    wA.go();
+    wB.go();
+    const [outA, outB] = await Promise.all([wA.done, wB.done]);
+
+    const outcomes = [outA.res, outB.res];
+    const wins = outcomes.filter((r) => r.ok);
+    const conflicts = outcomes.filter((r) => !r.ok && r.reason === "owner-conflict");
+    assert.equal(
+      wins.length,
+      1,
+      "round " + String(round) + ": expected 1 win, got " + JSON.stringify(outcomes),
+    );
+    assert.equal(
+      conflicts.length,
+      1,
+      "round " + String(round) + ": expected 1 owner-conflict, got " + JSON.stringify(outcomes),
+    );
+
+    const expectedWinner = outA.res.ok ? "race-a" : "race-b";
+    const disk = readSetupOwnerReceipt({
+      journalRoot: roundPaths.journalRoot,
+      repoCommon: roundPaths.repoCommon,
+      canonicalTarget: roundPaths.canonicalTarget,
+      canonicalAdmin: roundPaths.canonicalAdmin,
+    });
+    assert.equal(disk.status, "ok");
+    assert.equal(disk.receipt.projectId, expectedWinner);
+    const diskStat = lstatSync(disk.path, { bigint: true });
+    assert.equal(diskStat.nlink, 1n);
+    assert.equal(diskStat.mode & 0o777n, 0o600n);
+  }
+
+  // 4. Unsafe lock file (symlink or bad mode 0644) fails closed with unsafe-directory.
+  const unsafePaths = makeFixturePaths(scratch, "wt-unsafe-lock");
+  const unsafePin = captureTargetPin(unsafePaths.canonicalTarget);
+  assert.equal(unsafePin.ok, true);
+  const unsafeRec = createSetupOwnerReceipt({
+    projectId: "unsafe-lock-test",
+    repoCommon: unsafePaths.repoCommon,
+    canonicalTarget: unsafePaths.canonicalTarget,
+    canonicalAdmin: unsafePaths.canonicalAdmin,
+    targetPin: unsafePin.pin,
+  });
+  assert.equal(unsafeRec.ok, true);
+  const unsafeRepoDir = join(
+    unsafePaths.journalRoot,
+    hashPathBytes(utf8PathBytes(unsafePaths.repoCommon)),
+  );
+  mkdirSync(unsafeRepoDir, { recursive: true, mode: 0o700 });
+  const unsafeLock = join(
+    unsafeRepoDir,
+    ".owner-" + hashPathBytes(utf8PathBytes(unsafePaths.canonicalTarget)) + ".lock",
+  );
+  writeFileSync(unsafeLock, "", { mode: 0o644 });
+  chmodSync(unsafeLock, 0o644);
+  const badLockMode = writeSetupOwnerReceipt({
+    receipt: unsafeRec.receipt,
+    journalRoot: unsafePaths.journalRoot,
+  });
+  assert.equal(badLockMode.ok, false);
+  assert.equal(badLockMode.reason, "unsafe-directory");
+
+  rmSync(unsafeLock, { force: true });
+  const decoy = join(scratch, "decoy-lock");
+  writeFileSync(decoy, "", { mode: 0o600 });
+  symlinkSync(decoy, unsafeLock);
+  const symLock = writeSetupOwnerReceipt({
+    receipt: unsafeRec.receipt,
+    journalRoot: unsafePaths.journalRoot,
+  });
+  assert.equal(symLock.ok, false);
+  assert.equal(symLock.reason, "unsafe-directory");
+
+  rmSync(unsafeLock, { force: true });
+  linkSync(decoy, unsafeLock);
+  const hardlinkLock = writeSetupOwnerReceipt({
+    receipt: unsafeRec.receipt,
+    journalRoot: unsafePaths.journalRoot,
+  });
+  assert.equal(hardlinkLock.ok, false);
+  assert.equal(hardlinkLock.reason, "unsafe-directory");
+  rmSync(unsafeLock, { force: true });
+
+  // Lock timeout fails closed with write-failed when exclusive lock stays contended past lockTimeoutMs.
+  const timeoutPaths = makeFixturePaths(scratch, "wt-lock-timeout");
+  const timeoutPin = captureTargetPin(timeoutPaths.canonicalTarget);
+  assert.equal(timeoutPin.ok, true);
+  const timeoutRec = createSetupOwnerReceipt({
+    projectId: "timeout-lock-test",
+    repoCommon: timeoutPaths.repoCommon,
+    canonicalTarget: timeoutPaths.canonicalTarget,
+    canonicalAdmin: timeoutPaths.canonicalAdmin,
+    targetPin: timeoutPin.pin,
+  });
+  assert.equal(timeoutRec.ok, true);
+  const timeoutRepoDir = join(
+    timeoutPaths.journalRoot,
+    hashPathBytes(utf8PathBytes(timeoutPaths.repoCommon)),
+  );
+  mkdirSync(timeoutRepoDir, { recursive: true, mode: 0o700 });
+  const timeoutLock = join(
+    timeoutRepoDir,
+    ".owner-" + hashPathBytes(utf8PathBytes(timeoutPaths.canonicalTarget)) + ".lock",
+  );
+  const tfd = openSync(
+    timeoutLock,
+    constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600,
+  );
+  closeSync(tfd);
+  const busyHolder = spawnLockHolder(timeoutLock);
+  await busyHolder.ready;
+  try {
+    const timedOutWrite = writeSetupOwnerReceipt({
+      receipt: timeoutRec.receipt,
+      journalRoot: timeoutPaths.journalRoot,
+      lockTimeoutMs: 50,
+    });
+    assert.equal(timedOutWrite.ok, false);
+    assert.equal(timedOutWrite.reason, "write-failed");
+    assert.match(timedOutWrite.detail, /lock/iu);
+  } finally {
+    busyHolder.release();
+  }
+  await busyHolder.done;
+
+  // 5. No FD leaks across repeated writeSetupOwnerReceipt calls.
+  if (process.platform === "linux") {
+    const fdPaths = makeFixturePaths(scratch, "wt-fd-check");
+    const fdPin = captureTargetPin(fdPaths.canonicalTarget);
+    assert.equal(fdPin.ok, true);
+    const fdRec = createSetupOwnerReceipt({
+      projectId: "fd-check",
+      repoCommon: fdPaths.repoCommon,
+      canonicalTarget: fdPaths.canonicalTarget,
+      canonicalAdmin: fdPaths.canonicalAdmin,
+      targetPin: fdPin.pin,
+    });
+    assert.equal(fdRec.ok, true);
+    assert.equal(
+      writeSetupOwnerReceipt({ receipt: fdRec.receipt, journalRoot: fdPaths.journalRoot }).ok,
+      true,
+    );
+    const fdsBefore = readdirSync("/proc/self/fd").length;
+    for (let i = 0; i < 30; i++) {
+      const res = writeSetupOwnerReceipt({
+        receipt: fdRec.receipt,
+        journalRoot: fdPaths.journalRoot,
+      });
+      assert.equal(res.ok, true);
+    }
+    const fdsAfter = readdirSync("/proc/self/fd").length;
+    assert.equal(fdsAfter, fdsBefore);
+  }
 });

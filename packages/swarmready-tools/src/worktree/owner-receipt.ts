@@ -5,6 +5,7 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -17,6 +18,7 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import {
   defaultJournalDir,
@@ -92,6 +94,7 @@ const allowedReceiptKeys = new Set([
 const isoTimestampPattern =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
 const tempFilePrefix = ".tmp-owner-";
+const defaultReceiptLockTimeoutMs = 5000;
 const ignorableDirFsyncCodes = new Set(["EINVAL", "EBADF", "EROFS"]);
 const localFlockFilesystems = new Set([
   "ext2",
@@ -190,6 +193,7 @@ export type ReadSetupOwnerReceiptResult =
 export interface WriteSetupOwnerReceiptOptions extends OwnerReceiptStoreOptions {
   readonly receipt: SetupOwnerReceipt;
   readonly allowOverwriteDifferentOwner?: boolean;
+  readonly lockTimeoutMs?: number;
 }
 
 export type WriteSetupOwnerReceiptResult =
@@ -309,6 +313,21 @@ function decodeCanonicalPathHex(
 
 export function ownerReceiptFilename(canonicalTargetBytes: Buffer): string {
   return "owner-" + hashPathBytes(canonicalTargetBytes) + ".json";
+}
+
+function ownerReceiptLockFilename(canonicalTargetBytes: Buffer): string {
+  return ".owner-" + hashPathBytes(canonicalTargetBytes) + ".lock";
+}
+
+function receiptOwnershipMatches(
+  existing: SetupOwnerReceipt,
+  candidate: SetupOwnerReceipt,
+): boolean {
+  return (
+    existing.ownerId === candidate.ownerId &&
+    existing.projectId === candidate.projectId &&
+    verifyTargetPinMatches(existing.targetPin, candidate.targetPin)
+  );
 }
 
 export function ownerReceiptPath(
@@ -1408,6 +1427,108 @@ export function readSetupOwnerReceipt(
   }
 }
 
+function ensureLockFileForWrite(
+  lockPath: string,
+  uid: number,
+):
+  | { readonly ok: true; readonly stat: BigIntStats }
+  | {
+      readonly ok: false;
+      readonly reason: "unsafe-directory" | "write-failed";
+      readonly detail: string;
+    } {
+  const expectedUid = BigInt(uid);
+  const createFlags =
+    constants.O_RDWR |
+    constants.O_CREAT |
+    constants.O_EXCL |
+    constants.O_NOFOLLOW |
+    linuxCloseOnExec;
+  const openFlags = constants.O_RDWR | constants.O_NOFOLLOW | linuxCloseOnExec;
+
+  let fd: number | undefined;
+  try {
+    let created = false;
+    try {
+      fd = openSync(lockPath, createFlags, 0o600);
+      created = true;
+    } catch (error) {
+      const code = errCode(error);
+      if (code === "ELOOP") {
+        return {
+          ok: false,
+          reason: "unsafe-directory",
+          detail: "Setup owner receipt lock file must not be a symlink.",
+        };
+      }
+      if (code !== "EEXIST") {
+        return {
+          ok: false,
+          reason: "write-failed",
+          detail: "Cannot create setup owner receipt lock file (" + code + ").",
+        };
+      }
+      try {
+        fd = openSync(lockPath, openFlags);
+      } catch (openError) {
+        const openCode = errCode(openError);
+        if (openCode === "ELOOP" || openCode === "EISDIR") {
+          return {
+            ok: false,
+            reason: "unsafe-directory",
+            detail: "Setup owner receipt lock file must be a regular file.",
+          };
+        }
+        return {
+          ok: false,
+          reason: "write-failed",
+          detail: "Cannot open setup owner receipt lock file (" + openCode + ").",
+        };
+      }
+    }
+
+    if (created) {
+      fchmodSync(fd, 0o600);
+    }
+    const opened = fstatSync(fd, { bigint: true });
+    const listed = lstatSync(lockPath, { bigint: true });
+    if (
+      !opened.isFile() ||
+      listed.isSymbolicLink() ||
+      !listed.isFile() ||
+      opened.dev !== listed.dev ||
+      opened.ino !== listed.ino ||
+      opened.uid !== expectedUid ||
+      (opened.mode & 0o7777n) !== 0o600n ||
+      opened.nlink !== 1n
+    ) {
+      return {
+        ok: false,
+        reason: "unsafe-directory",
+        detail: "Setup owner receipt lock file failed 0600 ownership verification.",
+      };
+    }
+    return { ok: true, stat: opened };
+  } catch (error) {
+    const code = errCode(error);
+    if (code === "ELOOP") {
+      return {
+        ok: false,
+        reason: "unsafe-directory",
+        detail: "Setup owner receipt lock file must not be a symlink.",
+      };
+    }
+    return {
+      ok: false,
+      reason: "write-failed",
+      detail: "Cannot inspect setup owner receipt lock file (" + code + ").",
+    };
+  } finally {
+    // Always close before DatabaseSync acquires POSIX fcntl locks on this inode.
+    safeClose(fd);
+  }
+}
+
 export function writeSetupOwnerReceipt(
   options: WriteSetupOwnerReceiptOptions,
 ): WriteSetupOwnerReceiptResult {
@@ -1421,6 +1542,15 @@ export function writeSetupOwnerReceipt(
   const targetBytes = utf8PathBytes(canonicalTarget);
   const commonHash = hashPathBytes(commonBytes);
   const targetHash = hashPathBytes(targetBytes);
+
+  const lockTimeoutMs = options.lockTimeoutMs ?? defaultReceiptLockTimeoutMs;
+  if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 0 || lockTimeoutMs > 2147483647) {
+    return {
+      ok: false,
+      reason: "write-failed",
+      detail: "lockTimeoutMs must be a non-negative 32-bit safe integer.",
+    };
+  }
 
   const root = resolveJournalRoot(options);
   if (root === undefined) {
@@ -1458,20 +1588,71 @@ export function writeSetupOwnerReceipt(
 
   const dirFd = ensured.dirFd;
   const fileName = ownerReceiptFilename(targetBytes);
+  const lockFileName = ownerReceiptLockFilename(targetBytes);
   const finalLogicalPath = join(ensured.canonical, fileName);
   const tempName = tempFilePrefix + String(process.pid) + "-" + randomUUID();
   let tempFd: number | undefined;
   let tempPath: string | undefined;
   let tempNeedsUnlink = false;
+  let lockDb: DatabaseSync | undefined;
+  let lockHeld = false;
 
   try {
     const useProcFd = process.platform === "linux";
+    const lockPath = useProcFd
+      ? "/proc/self/fd/" + String(dirFd) + "/" + lockFileName
+      : join(ensured.canonical, lockFileName);
     tempPath = useProcFd
       ? "/proc/self/fd/" + String(dirFd) + "/" + tempName
       : join(ensured.canonical, tempName);
     const targetPath = useProcFd
       ? "/proc/self/fd/" + String(dirFd) + "/" + fileName
       : finalLogicalPath;
+
+    const lockFile = ensureLockFileForWrite(lockPath, uid);
+    if (!lockFile.ok) {
+      return lockFile;
+    }
+
+    lockDb = new DatabaseSync(lockPath);
+    try {
+      lockDb.exec("PRAGMA busy_timeout = " + String(lockTimeoutMs));
+      lockDb.exec("BEGIN IMMEDIATE");
+      lockHeld = true;
+    } catch (error) {
+      const failure = error as { errcode?: number; code?: string };
+      if (failure.errcode === 5 || failure.code === "SQLITE_BUSY") {
+        return {
+          ok: false,
+          reason: "write-failed",
+          detail: "Timed out waiting for exclusive setup owner receipt lock.",
+        };
+      }
+      return {
+        ok: false,
+        reason: "write-failed",
+        detail: "Failed acquiring exclusive setup owner receipt lock (" + errCode(error) + ").",
+      };
+    }
+
+    // Re-verify the lock path via lstatSync (does not open/close an fd) to confirm
+    // the locked inode still matches the verified 0600 regular file.
+    const lockCheck = lstatSync(lockPath, { bigint: true });
+    if (
+      lockCheck.isSymbolicLink() ||
+      !lockCheck.isFile() ||
+      lockCheck.dev !== lockFile.stat.dev ||
+      lockCheck.ino !== lockFile.stat.ino ||
+      lockCheck.uid !== BigInt(uid) ||
+      (lockCheck.mode & 0o7777n) !== 0o600n ||
+      lockCheck.nlink !== 1n
+    ) {
+      return {
+        ok: false,
+        reason: "unsafe-directory",
+        detail: "Setup owner receipt lock file changed during acquisition.",
+      };
+    }
 
     let existingExists = false;
     try {
@@ -1510,18 +1691,16 @@ export function writeSetupOwnerReceipt(
           detail: "Refusing to overwrite invalid existing setup owner receipt: " + existing.detail,
         };
       }
-      if (
-        existing.status === "ok" &&
-        (existing.receipt.ownerId !== receipt.ownerId ||
-          existing.receipt.projectId !== receipt.projectId ||
-          !verifyTargetPinMatches(existing.receipt.targetPin, receipt.targetPin))
-      ) {
+      if (existing.status === "ok" && !receiptOwnershipMatches(existing.receipt, receipt)) {
         return {
           ok: false,
           reason: "owner-conflict",
           detail:
             "Refusing to overwrite setup owner receipt belonging to a different owner or target directory identity.",
         };
+      }
+      if (existing.status === "missing") {
+        existingExists = false;
       }
     }
 
@@ -1547,6 +1726,72 @@ export function writeSetupOwnerReceipt(
     closeSync(tempFd);
     tempFd = undefined;
 
+    if (!existingExists) {
+      let linkExisted = false;
+      try {
+        linkSync(tempPath, targetPath);
+      } catch (error) {
+        if (errCode(error) === "EEXIST") {
+          linkExisted = true;
+        } else {
+          throw error;
+        }
+      }
+      if (!linkExisted) {
+        unlinkSync(tempPath);
+        tempNeedsUnlink = false;
+        bestEffortFsyncDir(dirFd);
+        return { ok: true, path: finalLogicalPath, receipt };
+      }
+
+      if (options.allowOverwriteDifferentOwner === true) {
+        let racedStat: BigIntStats;
+        try {
+          racedStat = lstatSync(targetPath, { bigint: true });
+        } catch (error) {
+          return {
+            ok: false,
+            reason: "write-failed",
+            detail: "Cannot inspect raced setup owner receipt (" + errCode(error) + ").",
+          };
+        }
+        if (!racedStat.isFile()) {
+          return {
+            ok: false,
+            reason: "unsafe-directory",
+            detail: "Refusing to overwrite non-regular setup owner receipt entry.",
+          };
+        }
+        renameSync(tempPath, targetPath);
+        tempNeedsUnlink = false;
+        bestEffortFsyncDir(dirFd);
+        return { ok: true, path: finalLogicalPath, receipt };
+      }
+
+      safeUnlink(tempPath);
+      tempNeedsUnlink = false;
+      const winner = readReceiptFileAt(
+        dirFd,
+        fileName,
+        finalLogicalPath,
+        commonHash,
+        targetHash,
+        BigInt(uid),
+      );
+      if (winner.status === "ok" && receiptOwnershipMatches(winner.receipt, receipt)) {
+        bestEffortFsyncDir(dirFd);
+        return { ok: true, path: finalLogicalPath, receipt: winner.receipt };
+      }
+      return {
+        ok: false,
+        reason: "owner-conflict",
+        detail:
+          winner.status === "invalid"
+            ? "Refusing to overwrite invalid existing setup owner receipt: " + winner.detail
+            : "Refusing to overwrite setup owner receipt belonging to a different owner or target directory identity.",
+      };
+    }
+
     renameSync(tempPath, targetPath);
     tempNeedsUnlink = false;
     bestEffortFsyncDir(dirFd);
@@ -1562,6 +1807,20 @@ export function writeSetupOwnerReceipt(
     safeClose(tempFd);
     if (tempNeedsUnlink && tempPath !== undefined) {
       safeUnlink(tempPath);
+    }
+    if (lockHeld && lockDb !== undefined) {
+      try {
+        lockDb.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback errors during cleanup.
+      }
+    }
+    if (lockDb !== undefined) {
+      try {
+        lockDb.close();
+      } catch {
+        // Ignore database close errors during cleanup.
+      }
     }
     safeClose(dirFd);
   }

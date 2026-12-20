@@ -856,6 +856,7 @@ void test("W8-1: acquire mints a unique per-acquisition holdId cleared on releas
   assert.equal(provider.holdId(hold1), id1);
 
   await provider.release(hold1);
+  assert.equal(hold1.holdId, undefined);
   assert.equal(holdId(hold1), undefined);
   assert.equal(provider.holdId(hold1), undefined);
 
@@ -868,6 +869,9 @@ void test("W8-1: acquire mints a unique per-acquisition holdId cleared on releas
   assert.equal(hold2.holdId, id2);
   assert.notEqual(id2, id1);
   await provider.release(hold2);
+  assert.equal(hold2.holdId, undefined);
+  assert.equal(holdId(hold2), undefined);
+  assert.equal(provider.holdId(hold2), undefined);
 
   // Forged hold objects never resolve to a live holdId.
   const forged = Object.freeze({ keys: [key], holdId: id1 });

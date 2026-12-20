@@ -373,11 +373,13 @@ export function createLinuxAdmissionProvider(
         const locks = await tryAcquireAll(flock, dir, sorted, mode);
         if (locks !== undefined) {
           const id = randomBytes(32).toString("hex");
+          const state: HoldState = { id, locks, released: false };
           const hold: AdmissionHold = Object.freeze<AdmissionHold>({
             keys: Object.freeze([...sorted]),
-            holdId: id,
+            get holdId(): string | undefined {
+              return holdId(hold);
+            },
           });
-          const state: HoldState = { id, locks, released: false };
           holds.set(hold, state);
           activeHoldStates.set(hold, state);
           return hold;
