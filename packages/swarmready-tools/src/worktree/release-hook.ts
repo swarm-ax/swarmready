@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -25,12 +25,6 @@ import { outside } from "./git.ts";
 import { closeOnExec, currentUid, isTmpPath } from "./lock-dir.ts";
 import { parseMounts, resolveMountForPath } from "./mounts.ts";
 import {
-  computeClosePlanSha256,
-  type ClosePlan,
-  type StepReceipt,
-  type StepReceiptStatus,
-} from "./release.ts";
-import {
   computeCheckoutId,
   isRecordOwnedByCheckout,
   isValidAbsolutePath,
@@ -42,7 +36,49 @@ import {
   type ResourceOwnerRecord,
 } from "./resource-registry.ts";
 import { sanitizeDiagnostic, type ReleaseHookConfig, type SetupCommands } from "./setup-config.ts";
-import { superviseProcess } from "./supervise-process.ts";
+import { requireTmpfs, superviseProcess } from "./supervise-process.ts";
+
+export interface ReleaseStep {
+  readonly id: string;
+  readonly ownerTarget?: string;
+  readonly poolKey?: string;
+  readonly preserveByPolicy?: boolean;
+  readonly program?: ResolvedProgram;
+  readonly args?: readonly string[];
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly stepTimeoutMs?: number;
+}
+
+export interface ClosePlan {
+  readonly ownerTarget: string;
+  readonly steps: readonly ReleaseStep[];
+}
+
+export type StepReceiptStatus = "completed" | "blocked" | "preserved by policy";
+
+export interface StepReceipt {
+  readonly id: string;
+  readonly status: StepReceiptStatus;
+  readonly updatedAt: string;
+  readonly detail?: string;
+}
+
+// Bind each step's resolved program path (not the empty opaque brand `{}`) into
+// the close-plan hash so swapping `step.program` always invalidates the digest.
+export function serializeClosePlan(plan: ClosePlan): string {
+  return JSON.stringify({
+    ownerTarget: plan.ownerTarget,
+    steps: plan.steps.map((step) => ({
+      ...step,
+      ...(step.program === undefined ? {} : { program: programPath(step.program) }),
+    })),
+  });
+}
+
+export function computeClosePlanSha256(plan: ClosePlan): string {
+  return createHash("sha256").update(serializeClosePlan(plan)).digest("hex");
+}
 
 export const releaseHookSchemaVersion = 1 as const;
 export const releaseHookMaxOutputBytes = 65536;
@@ -223,8 +259,11 @@ const releaseHookCommandLauncher = [
   "const cmd = args[3 + count];",
   "const cmdArgs = args.slice(4 + count);",
   'const child = cp.spawn(cmd, cmdArgs, { stdio: [reqBuf === null ? "inherit" : "pipe", "pipe", "ignore"], env });',
+  "let stdinFailed = false;",
   "if (reqBuf !== null && child.stdin) {",
-  '  child.stdin.on("error", () => {});',
+  '  child.stdin.on("error", () => {',
+  "    stdinFailed = true;",
+  "  });",
   "  child.stdin.end(reqBuf);",
   "}",
   "const maxCapture = 65537;",
@@ -237,25 +276,28 @@ const releaseHookCommandLauncher = [
   "let killedByOverflow = false;",
   "let overflowTimer = null;",
   "const exitStatusFor = (code, signal) => {",
+  "  if (stdinFailed) return 1;",
   "  if (signal !== null) return 128 + (os.constants.signals[signal] || 1);",
   "  return code ?? 1;",
   "};",
-  "const readPgrp = (pid) => {",
+  "const readProcStat = (pid) => {",
   "  try {",
   '    const raw = fs.readFileSync("/proc/" + pid + "/stat", "latin1");',
   '    const end = raw.lastIndexOf(")");',
   "    if (end < 0) return null;",
   '    const fields = raw.slice(end + 2).split(" ");',
+  "    const state = fields[0];",
   "    const pgrp = Number(fields[2]);",
-  "    return Number.isInteger(pgrp) ? pgrp : null;",
+  '    return typeof state === "string" && state.length === 1 && Number.isInteger(pgrp) ? { state, pgrp } : null;',
   "  } catch {",
   "    return null;",
   "  }",
   "};",
   "const killGroupPeers = () => {",
   '  if (process.platform !== "linux") return false;',
-  '  const myPgrp = readPgrp("self");',
-  "  if (myPgrp === null) return false;",
+  '  const selfStat = readProcStat("self");',
+  "  if (selfStat === null || selfStat.pgrp <= 1) return false;",
+  "  const myPgrp = selfStat.pgrp;",
   "  let found = false;",
   "  let entries;",
   "  try {",
@@ -266,8 +308,9 @@ const releaseHookCommandLauncher = [
   "  for (const name of entries) {",
   "    if (!/^[0-9]+$/u.test(name)) continue;",
   "    const pid = Number(name);",
-  "    if (pid === process.pid || pid === process.ppid) continue;",
-  "    if (readPgrp(name) !== myPgrp) continue;",
+  "    if (pid <= 1 || pid === process.pid || pid === process.ppid) continue;",
+  "    const peer = readProcStat(name);",
+  '    if (peer === null || peer.state === "Z" || peer.pgrp !== myPgrp) continue;',
   "    found = true;",
   "    try {",
   '      process.kill(pid, "SIGKILL");',
@@ -293,7 +336,7 @@ const releaseHookCommandLauncher = [
   "const maybeExitOverflow = () => {",
   "  if (!overflow || !sentinelFlushed || !childExited) return;",
   "  if (overflowTimer !== null) clearTimeout(overflowTimer);",
-  "  if (!killedByOverflow && (childCode !== 0 || childSignal !== null)) {",
+  "  if (!killedByOverflow && (stdinFailed || childCode !== 0 || childSignal !== null)) {",
   "    finishOverflowExit(exitStatusFor(childCode, childSignal));",
   "    return;",
   "  }",
@@ -1042,10 +1085,8 @@ function createPrivateRequestFile(
     } else if (process.platform === "linux") {
       try {
         const raw = (readMountinfo ?? (() => readFileSync("/proc/self/mountinfo", "latin1")))();
-        const shm = resolveMountForPath(parseMounts(raw), "/dev/shm");
-        if (shm !== undefined && shm.type === "tmpfs") {
-          parent = "/dev/shm";
-        }
+        requireTmpfs(raw);
+        parent = "/dev/shm";
       } catch {
         // Fall through to fail-closed return.
       }
@@ -1159,6 +1200,11 @@ export async function defaultRunReleaseHookCommand(
     }
   }
 
+  const remainingBeforeLaunch = (): number | undefined => {
+    const rem = deadline - ctx.monotonic();
+    return rem <= 0 ? undefined : Math.max(1, Math.ceil(rem));
+  };
+
   let candidate: string;
   let realCwdForRelative: string | undefined;
   if (isAbsolute(cmd0)) {
@@ -1168,17 +1214,22 @@ export async function defaultRunReleaseHookCommand(
     if (!insideRoot(resolvedRel, ctx.cwd)) {
       return { ok: false, detail: "relative release hook command escapes working directory" };
     }
-    const realTimeout = Math.max(1, Math.ceil(deadline - ctx.monotonic()));
+    const realTimeout = remainingBeforeLaunch();
+    if (realTimeout === undefined) {
+      return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
+    }
     try {
       realCwdForRelative = normalizeAbsolutePath(await outside("real", ctx.cwd, "", realTimeout));
     } catch {
       return { ok: false, detail: "release hook cwd could not be resolved" };
     }
+    const relTimeout = remainingBeforeLaunch();
+    if (relTimeout === undefined) {
+      return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
+    }
     let realRel: string;
     try {
-      realRel = normalizeAbsolutePath(
-        await outside("real", resolvedRel, "", Math.max(1, Math.ceil(deadline - ctx.monotonic()))),
-      );
+      realRel = normalizeAbsolutePath(await outside("real", resolvedRel, "", relTimeout));
     } catch {
       return { ok: false, detail: "release hook executable not found" };
     }
@@ -1212,15 +1263,14 @@ export async function defaultRunReleaseHookCommand(
   if (basename(resolvedProgPath) === "git") {
     return { ok: false, detail: "release hook command must not invoke git directly" };
   }
+  const progTimeout = remainingBeforeLaunch();
+  if (progTimeout === undefined) {
+    return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
+  }
   let realResolvedProg: string;
   try {
     realResolvedProg = normalizeAbsolutePath(
-      await outside(
-        "real",
-        resolvedProgPath,
-        "",
-        Math.max(1, Math.ceil(deadline - ctx.monotonic())),
-      ),
+      await outside("real", resolvedProgPath, "", progTimeout),
     );
   } catch {
     return { ok: false, detail: "release hook executable could not be resolved" };
@@ -1303,7 +1353,7 @@ export async function defaultRunReleaseHookCommand(
     ...ctx.command.slice(1),
   ];
 
-  const superviseTimeoutMs = Math.ceil(remaining) + 1;
+  const superviseTimeoutMs = Math.min(2147483647, Math.ceil(remaining) + 1);
   let output: Buffer | undefined;
   try {
     if (isNative) {
@@ -1701,7 +1751,7 @@ export async function executeReleaseHook(
       const timestamp = now().toISOString();
       const policyReceipts: StepReceipt[] = [];
       for (const id of knownStepIds) {
-        if (policyPreservedStepIds.has(id) && priorById.get(id) === undefined) {
+        if (policyPreservedStepIds.has(id) && priorById.get(id)?.status !== "preserved by policy") {
           policyReceipts.push({
             id,
             status: "preserved by policy",

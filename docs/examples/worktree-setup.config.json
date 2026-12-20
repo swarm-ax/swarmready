@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "projectId": "sample-app",
+  "exclude": [".worktree/records", "*.secret"],
+  "steps": [
+    {
+      "kind": "command",
+      "id": "install-deps",
+      "command": ["node", "scripts/worktree-install.mjs", "--frozen-lockfile"],
+      "cwd": ".",
+      "timeoutMs": 120000,
+      "phase": "install",
+      "retry": {
+        "onTokens": ["ERR_LOCKFILE_OUTDATED", "ECONNRESET"],
+        "withoutArgs": ["--frozen-lockfile"],
+        "maxRetries": 1
+      },
+      "fingerprint": {
+        "inputs": ["package.json", "pnpm-lock.yaml"],
+        "toolchainCommands": [["node", "--version"]],
+        "installedPaths": ["node_modules/.installed"]
+      }
+    },
+    {
+      "kind": "copy",
+      "id": "copy-local-env",
+      "from": "primary",
+      "paths": [".env.local"],
+      "existing": "preserve",
+      "missing": "fail"
+    },
+    {
+      "kind": "copy",
+      "id": "copy-shared-config",
+      "from": "primary",
+      "paths": ["config/local-defaults.json"],
+      "existing": "overwrite",
+      "missing": "skip"
+    },
+    {
+      "kind": "merge",
+      "id": "merge-worktree-state",
+      "from": "primary",
+      "sourceDir": ".worktree",
+      "targetDir": ".worktree",
+      "missing": "skip",
+      "fileMode": 384,
+      "dirMode": 448,
+      "symlinks": "preserve",
+      "exclude": [".worktree/records"]
+    }
+  ],
+  "profile": {
+    "allocate": "on-demand",
+    "projectId": "sample-app",
+    "slotCount": 16,
+    "ports": [
+      { "name": "api", "base": 4100 },
+      { "name": "web", "base": 5100 }
+    ],
+    "sharedReservedSlots": [0],
+    "cachePath": ".worktree/profile.json",
+    "command": ["node", "scripts/worktree-profile.mjs"],
+    "timeoutMs": 30000
+  },
+  "retire": {
+    "requiresStoppedServices": true,
+    "evidence": {
+      "verify": "sha256",
+      "timeoutSeconds": 60,
+      "maxMiB": 256
+    },
+    "releaseHook": {
+      "command": ["node", "scripts/worktree-release-hook.mjs"],
+      "outputFormat": "json",
+      "timeoutMs": 30000
+    },
+    "preserveVolumesDefault": false,
+    "onFailure": "keep-worktree",
+    "removeCheckoutAfter": "recheck",
+    "reconciliationGraceSeconds": 86400
+  },
+  "commands": {
+    "setup": "swarmready worktree setup --config docs/examples/worktree-setup.config.json",
+    "allocateRetry": "swarmready worktree resource allocate --config docs/examples/worktree-setup.config.json",
+    "inspectResource": "swarmready worktree resource inspect --config docs/examples/worktree-setup.config.json",
+    "applyProfileAfterStop": "swarmready worktree resource apply --config docs/examples/worktree-setup.config.json",
+    "releaseRetry": "swarmready worktree retire --config docs/examples/worktree-setup.config.json --retry-release"
+  }
+}

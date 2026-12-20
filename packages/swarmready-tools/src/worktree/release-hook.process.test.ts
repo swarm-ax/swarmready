@@ -2037,3 +2037,149 @@ void test("R3-4: validation diagnostics never echo untrusted stdout keys or unkn
     assert.match(res.diagnostic, tc.expectedLocation, tc.name);
   }
 });
+
+void test("#676 N1+N2+N3+N5+N6: timeout clamp, stacked /dev/shm rejection, native stdin EPIPE parity, zombie peer skip, and pre-launch deadline fail-fast", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch, "wt-676");
+  const request: ReleaseHookRequest = {
+    schema: 1,
+    repoCommon: fixture.identity.repoCommon,
+    canonicalTarget: fixture.targetDir,
+    adminDir: fixture.identity.adminDir,
+    planSha256: fixture.planSha256,
+    preserveVolumes: false,
+    outstandingStepIds: ["stop-container"],
+  };
+  const requestJson = JSON.stringify(request) + "\n";
+
+  // N1: timeoutMs === 2147483647 must clamp superviseTimeoutMs to 2147483647 instead of overflowing.
+  const n1Res = await defaultRunReleaseHookCommand({
+    command: [
+      process.execPath,
+      "-e",
+      'const fs = require("node:fs"); fs.readFileSync(0, "utf8"); process.stdout.write("{\\"ok\\":true}\\n");',
+    ],
+    cwd: fixture.targetDir,
+    timeoutMs: 2147483647,
+    request,
+    requestJson,
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => performance.now(),
+  });
+  assert.equal(n1Res.ok, true, n1Res.ok ? "" : n1Res.detail);
+
+  // N2: stacked /dev/shm mountinfo is rejected by requireTmpfs when falling back to /dev/shm.
+  const prevXdg = process.env.XDG_STATE_HOME;
+  const prevHome = process.env.HOME;
+  const stackedMountinfo = [
+    "22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw",
+    "24 1 0:22 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw",
+    "25 24 0:23 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw",
+  ].join("\n");
+  try {
+    process.env.XDG_STATE_HOME = "/tmp/blocked";
+    process.env.HOME = "/tmp/blocked";
+    const n2Res = await defaultRunReleaseHookCommand({
+      command: [process.execPath, "-e", "process.exit(0);"],
+      cwd: fixture.targetDir,
+      timeoutMs: 5000,
+      request,
+      requestJson,
+      env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+      monotonic: () => performance.now(),
+      nativeRuntime: true,
+      readMountinfo: () => stackedMountinfo,
+    });
+    assert.equal(n2Res.ok, false);
+    assert.match(n2Res.detail ?? "", /private directory/iu);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+  }
+
+  // N3: native launcher propagates child.stdin write errors (EPIPE) when child closes stdin without reading large input.
+  const tempBase = join(scratch, "n3-tmp");
+  mkdirSync(tempBase, { recursive: true, mode: 0o700 });
+  const largePayload = JSON.stringify({ ...request, pad: "x".repeat(512 * 1024) }) + "\n";
+  const closeStdinScript =
+    'const fs = require("node:fs"); try { fs.closeSync(0); } catch {} process.stdout.write("{\\"early\\":true}\\n"); process.exit(0);';
+  const n3Res = await defaultRunReleaseHookCommand({
+    command: [process.execPath, "-e", closeStdinScript],
+    cwd: fixture.targetDir,
+    timeoutMs: 5000,
+    request,
+    requestJson: largePayload,
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => performance.now(),
+    nativeRuntime: true,
+    requestTempBaseDir: tempBase,
+  });
+  assert.equal(n3Res.ok, false);
+  assert.deepEqual(readdirSync(tempBase), []);
+
+  // N5: overflow exit skips zombie peers (state === "Z") cleanly and returns overflow sentinel promptly.
+  const zombieFloodScript = [
+    'const cp = require("node:child_process");',
+    'const fs = require("node:fs");',
+    'fs.readFileSync(0, "utf8");',
+    'const z = cp.spawn(process.execPath, ["-e", "process.exit(0);"], { stdio: "ignore" });',
+    'z.on("exit", () => {',
+    '  process.stdout.write("B".repeat(70000));',
+    "});",
+  ].join("\n");
+  const n5Res = await defaultRunReleaseHookCommand({
+    command: [process.execPath, "-e", zombieFloodScript],
+    cwd: fixture.targetDir,
+    timeoutMs: 5000,
+    request,
+    requestJson,
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => performance.now(),
+  });
+  assert.equal(n5Res.ok, true, n5Res.ok ? "" : n5Res.detail);
+  const n5Bytes = Buffer.isBuffer(n5Res.stdout)
+    ? n5Res.stdout.byteLength
+    : Buffer.byteLength(n5Res.stdout, "utf8");
+  assert.ok(n5Bytes > releaseHookMaxOutputBytes);
+
+  // N6: pre-launch deadline exhaustion fails fast with timedOut: true instead of outside("real", ..., 1).
+  // Relative executable path case:
+  const relScript = join(fixture.targetDir, "hook.sh");
+  writeFileSync(relScript, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  let ticks = 0;
+  const n6Rel = await defaultRunReleaseHookCommand({
+    command: ["./hook.sh"],
+    cwd: fixture.targetDir,
+    timeoutMs: 100,
+    request,
+    requestJson,
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => {
+      ticks += 1;
+      return ticks === 1 ? 1000 : 2000;
+    },
+  });
+  assert.equal(n6Rel.ok, false);
+  assert.equal(n6Rel.timedOut, true);
+  assert.equal(n6Rel.detail, "release hook timed out before launch");
+
+  // Absolute executable path case (deadline expires before realResolvedProg):
+  let absTicks = 0;
+  const n6Abs = await defaultRunReleaseHookCommand({
+    command: [process.execPath, "-e", "process.exit(0);"],
+    cwd: fixture.targetDir,
+    timeoutMs: 100,
+    request,
+    requestJson,
+    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+    monotonic: () => {
+      absTicks += 1;
+      return absTicks === 1 ? 1000 : 2000;
+    },
+  });
+  assert.equal(n6Abs.ok, false);
+  assert.equal(n6Abs.timedOut, true);
+  assert.equal(n6Abs.detail, "release hook timed out before launch");
+});

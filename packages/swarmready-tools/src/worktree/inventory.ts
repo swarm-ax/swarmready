@@ -22,6 +22,7 @@ import {
 } from "./git.ts";
 import { lookupIdentities, resolveIdentities } from "./identity-batch.ts";
 import { utf8PathBytes } from "./journal.ts";
+import type { DirectoryCheckOptions } from "./lock-dir.ts";
 import { parseMounts, type Table } from "./mounts.ts";
 import { processObservation } from "./observation.ts";
 import { ownershipPass } from "./ownership.ts";
@@ -29,6 +30,19 @@ import type { StallWitnessProvider } from "./platform.ts";
 import { displayIdForRecord, scanOrphanJournal } from "./recovery.ts";
 import { registrations, type Registration } from "./registrations.ts";
 import { hasUserinfo } from "./remote-url.ts";
+import {
+  reconcileProjectResources,
+  type ContainerEntry,
+  type EvidenceRefEntry,
+  type GitRegistrationEntry,
+  type ReconcileProjectResourcesResult,
+} from "./resource-reconcile.ts";
+import {
+  listProjectResources,
+  type InvalidRegistryEntry,
+  type ResourceOwnerRecord,
+} from "./resource-registry.ts";
+import { sanitizeDiagnostic, type SetupCommands } from "./setup-config.ts";
 import {
   discoverWitnessScope,
   inventoryStallWitness,
@@ -114,13 +128,49 @@ function scoped(git: GitInspection, path: string, target: string | undefined) {
     cwd === target || cwd === path ? git(cwd, args, checkoutCeiling(target)) : git(cwd, args);
 }
 
-type Verdict = Pick<Registration, "id" | "path" | "branch" | "head"> & {
+export type Verdict = Pick<Registration, "id" | "path" | "branch" | "head"> & {
   ownership: Context["ownership"]["mode"];
   verdict: "keep";
   reason: string;
   next: string;
   secondary?: Failure;
 };
+
+interface DiscoveredRegistration {
+  readonly path: string;
+  readonly adminDir: string | undefined;
+  readonly repoCommon: string;
+  readonly prunable: boolean;
+}
+
+interface DetailedInventory {
+  readonly rows: Verdict[];
+  readonly gitRegistrations: readonly DiscoveredRegistration[];
+}
+
+export interface InventoryResourceOptions {
+  readonly projectId: string;
+  readonly stateRoot?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly expectedUid?: number;
+  readonly dirCheck?: DirectoryCheckOptions;
+  readonly allowTmpfsForTest?: boolean;
+  readonly records?: readonly ResourceOwnerRecord[];
+  readonly invalidRecords?: readonly InvalidRegistryEntry[];
+  readonly containers?: readonly ContainerEntry[];
+  readonly evidenceRefs?: readonly EvidenceRefEntry[];
+  readonly missingAtByPath?: Readonly<Record<string, number>>;
+  readonly nowMs?: number;
+  readonly graceSeconds?: number;
+  readonly pathExists?: (path: string) => boolean;
+  readonly commands: Pick<SetupCommands, "inspectResource">;
+}
+
+export interface InventoryWithResourcesResult {
+  readonly verdicts: readonly Verdict[];
+  readonly reconciliation: ReconcileProjectResourcesResult;
+  readonly mutated: false;
+}
 
 // #584: when an incomplete process scan (with no nested-mount and no scan
 // failure) kept a checkout, also inspect the working-tree gates (60..89) so
@@ -175,10 +225,101 @@ async function secondaryWorkingTreeReasons(
 }
 
 export async function inventory(options: Options, runner?: GitInspection): Promise<Verdict[]> {
+  const detailed = await runDetailedInventory(options, runner);
+  return detailed.rows;
+}
+
+// Strictly report-only additive helper joining Git inventory verdicts with
+// project resource reconciliation (`mutated: false`, zero deletions or prunes).
+export async function inventoryWithResources(
+  options: Options,
+  resourceOptions: InventoryResourceOptions,
+  runner?: GitInspection,
+): Promise<InventoryWithResourcesResult> {
+  const detailed = await runDetailedInventory(options, runner);
+
+  const missingAtByPath = resourceOptions.missingAtByPath;
+  const gitRegistrations: GitRegistrationEntry[] = detailed.gitRegistrations.map(
+    (reg): GitRegistrationEntry => {
+      const missingAtMs =
+        missingAtByPath !== undefined && Object.hasOwn(missingAtByPath, reg.path)
+          ? missingAtByPath[reg.path]
+          : undefined;
+      return {
+        path: reg.path,
+        ...(reg.adminDir === undefined ? {} : { adminDir: reg.adminDir }),
+        repoCommon: reg.repoCommon,
+        prunable: reg.prunable,
+        ...(missingAtMs === undefined ? {} : { missingAtMs }),
+      };
+    },
+  );
+
+  let records: readonly ResourceOwnerRecord[];
+  let invalidRecords: readonly InvalidRegistryEntry[];
+  if (resourceOptions.records !== undefined) {
+    records = resourceOptions.records;
+    invalidRecords = resourceOptions.invalidRecords ?? [];
+  } else {
+    const listed = listProjectResources({
+      projectId: resourceOptions.projectId,
+      ...(resourceOptions.stateRoot === undefined ? {} : { stateRoot: resourceOptions.stateRoot }),
+      ...(resourceOptions.env === undefined ? {} : { env: resourceOptions.env }),
+      ...(resourceOptions.expectedUid === undefined
+        ? {}
+        : { expectedUid: resourceOptions.expectedUid }),
+      ...(resourceOptions.dirCheck === undefined ? {} : { dirCheck: resourceOptions.dirCheck }),
+      ...(resourceOptions.allowTmpfsForTest === undefined
+        ? {}
+        : { allowTmpfsForTest: resourceOptions.allowTmpfsForTest }),
+    });
+    if (!listed.ok) {
+      return {
+        verdicts: detailed.rows,
+        reconciliation: {
+          ok: false,
+          reason: "reconcile-config-invalid",
+          mutated: false,
+          inspectCommand: sanitizeDiagnostic(resourceOptions.commands.inspectResource),
+          diagnostic: sanitizeDiagnostic(listed.detail),
+        },
+        mutated: false,
+      };
+    }
+    records = listed.records;
+    invalidRecords = [...listed.invalidEntries, ...(resourceOptions.invalidRecords ?? [])];
+  }
+
+  const reconciliation = reconcileProjectResources({
+    projectId: resourceOptions.projectId,
+    registrations: gitRegistrations,
+    records,
+    invalidRecords,
+    containers: resourceOptions.containers ?? [],
+    evidenceRefs: resourceOptions.evidenceRefs ?? [],
+    nowMs: resourceOptions.nowMs ?? Date.now(),
+    ...(resourceOptions.graceSeconds === undefined
+      ? {}
+      : { graceSeconds: resourceOptions.graceSeconds }),
+    ...(resourceOptions.pathExists === undefined ? {} : { pathExists: resourceOptions.pathExists }),
+    commands: resourceOptions.commands,
+  });
+
+  return {
+    verdicts: detailed.rows,
+    reconciliation,
+    mutated: false,
+  };
+}
+
+async function runDetailedInventory(
+  options: Options,
+  runner: GitInspection | undefined,
+): Promise<DetailedInventory> {
   const witness = options.stallWitness ?? inventoryStallWitness();
   try {
     return await witness.wrapHelper(pathWitnessScope(process.env.PATH ?? ""), () =>
-      withGitSelection<Verdict[]>(() => inspectInventory(options, runner, witness)),
+      withGitSelection<DetailedInventory>(() => inspectInventory(options, runner, witness)),
     );
   } catch (error) {
     if (error instanceof StalledWitnessError)
@@ -195,7 +336,7 @@ async function inspectInventory(
   options: Options,
   runner: GitInspection | undefined,
   witness: StallWitnessProvider,
-): Promise<Verdict[]> {
+): Promise<DetailedInventory> {
   // pathWitnessScope(PATH) applies only to withGitSelection's git lookup.
   // Clear it immediately so discovery, ownership claim validation and repo
   // gates never inherit PATH scope (F14 per-repo isolation).
@@ -206,7 +347,7 @@ async function inspectInventoryBody(
   options: Options,
   runner: GitInspection | undefined,
   witness: StallWitnessProvider,
-): Promise<Verdict[]> {
+): Promise<DetailedInventory> {
   const program = gitProgram();
   const git: GitInspection =
     runner ?? ((cwd, args, ceiling) => inspectGit(requireProgram(program), cwd, args, ceiling));
@@ -444,20 +585,36 @@ async function inspectInventoryBody(
           next: safeNext,
         });
       }
-      return rows;
+      const gitRegistrations: DiscoveredRegistration[] = contexts.map(
+        (context): DiscoveredRegistration => ({
+          path: context.target ?? context.entry.path,
+          adminDir: context.candidate?.admin,
+          repoCommon: common,
+          prunable: context.entry.prunable,
+        }),
+      );
+      return { rows, gitRegistrations };
     });
   } catch (error) {
     if (error instanceof StalledWitnessError)
-      return entries.map(({ id, path, head, branch }): Verdict => ({
-        id,
-        path,
-        head,
-        branch,
-        ownership: ownership.mode,
-        verdict: "keep",
-        reason: "inspection-timeout",
-        next: safeRetry,
-      }));
+      return {
+        rows: entries.map(({ id, path, head, branch }): Verdict => ({
+          id,
+          path,
+          head,
+          branch,
+          ownership: ownership.mode,
+          verdict: "keep",
+          reason: "inspection-timeout",
+          next: safeRetry,
+        })),
+        gitRegistrations: entries.map((entry): DiscoveredRegistration => ({
+          path: entry.path,
+          adminDir: undefined,
+          repoCommon: common,
+          prunable: entry.prunable,
+        })),
+      };
     throw error;
   }
 }
