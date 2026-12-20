@@ -41,6 +41,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .nvmrc
+            tools/git.ts
             tools/tools-reuse.ts
           sparse-checkout-cone-mode: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

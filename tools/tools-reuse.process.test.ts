@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import path, { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { parseSync, Visitor } from "oxc-parser";
 import { parse } from "yaml";
 
 import { runCommand } from "./git.ts";
@@ -26,7 +27,14 @@ interface WorkflowJob {
   permissions?: Record<string, string>;
   outputs?: Record<string, string>;
   strategy?: { matrix: { os: string; node: string[] } };
-  steps?: { id?: string; name?: string; run?: string; env?: Record<string, string> }[];
+  steps?: {
+    id?: string;
+    name?: string;
+    uses?: string;
+    with?: Record<string, unknown>;
+    run?: string;
+    env?: Record<string, string>;
+  }[];
 }
 
 function readWorkflow(name: string) {
@@ -299,4 +307,92 @@ await test("main reads only Actions metadata and builds every target when reuse 
   assert.ok(step !== undefined);
   assert.equal(step.run, "node tools/tools-reuse.ts");
   assert.deepEqual(step.env, { GH_TOKEN: "${{ github.token }}" });
+});
+
+function localImports(root: string, entry: string): string[] {
+  const visited = new Set<string>();
+  const queue = [entry];
+  while (queue.length > 0) {
+    const file = queue.shift();
+    if (file === undefined || visited.has(file)) continue;
+    visited.add(file);
+    const source = readFileSync(join(root, file), "utf8");
+    const parsed = parseSync(file, source);
+    assert.deepEqual(parsed.errors, [], `parse errors in ${file}`);
+    const specifiers: string[] = [];
+    new Visitor({
+      ImportDeclaration({ source: module }) {
+        specifiers.push(module.value);
+      },
+      ExportAllDeclaration({ source: module }) {
+        specifiers.push(module.value);
+      },
+      ExportNamedDeclaration({ source: module }) {
+        if (module !== null) specifiers.push(module.value);
+      },
+      ImportExpression({ source: module }) {
+        assert.ok(
+          module.type === "Literal" && typeof module.value === "string",
+          `non-literal dynamic import in ${file}`,
+        );
+        specifiers.push(module.value);
+      },
+    }).visit(parsed.program);
+    for (const specifier of specifiers) {
+      if (specifier.startsWith("node:")) continue;
+      assert.ok(
+        specifier.startsWith("./") || specifier.startsWith("../"),
+        `non-relative import ${specifier} in ${file}`,
+      );
+      queue.push(path.posix.normalize(path.posix.join(path.posix.dirname(file), specifier)));
+    }
+  }
+  return [...visited].sort();
+}
+
+await test("the reuse sparse-checkout includes tools-reuse.ts and every local import", (t) => {
+  const main = readWorkflow("tools-main");
+  const checkout = main.jobs.reuse?.steps?.find(
+    (step) => step.uses?.startsWith("actions/checkout@") === true,
+  );
+  const raw = checkout?.with?.["sparse-checkout"];
+  assert.ok(typeof raw === "string");
+  assert.equal(checkout?.with?.["sparse-checkout-cone-mode"], false);
+  const entries = raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const closure = localImports(root, "tools/tools-reuse.ts");
+  assert.ok(closure.includes("tools/git.ts"));
+  for (const file of [".nvmrc", ...closure]) {
+    assert.ok(entries.includes(file), `missing ${file} in tools-main.yml sparse-checkout`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "tools-reuse-sparse-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const file of entries) {
+    const target = join(dir, file);
+    mkdirSync(path.dirname(target), { recursive: true });
+    copyFileSync(join(root, file), target);
+  }
+  const output = join(dir, "output");
+  const result = runCommand(
+    "env",
+    [
+      "-i",
+      `AGENT_EVIDENCE_ROOT_WITHIN=${dir}`,
+      `PATH=${dir}`,
+      `GITHUB_OUTPUT=${output}`,
+      "GITHUB_REPOSITORY=owner/repo",
+      `GITHUB_REPOSITORY_ID=${repositoryId}`,
+      `GITHUB_SHA=${sha}`,
+      process.execPath,
+      "tools/tools-reuse.ts",
+    ],
+    dir,
+  );
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(readFileSync(output, "utf8"), "linux=false\n");
+  assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/u);
 });
