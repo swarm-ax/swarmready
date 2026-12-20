@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { createEvidenceStore } from "../evidence/create.ts";
 import { childProcess, execFileSync, inspectGit, withTestGit } from "../test/worktree-process.ts";
 import { gates } from "./gates.generated.ts";
 import { gate as treeWalk } from "./gates/tree-walk.ts";
@@ -227,6 +228,9 @@ void test("help worktree documents --path for inventory and retire", () => {
   );
   const { data } = JSON.parse(output) as { data: { description: string; flags: string[] } };
   assert.ok(data.flags.includes("--path DIR"));
+  assert.ok(data.flags.includes("--evidence-proof off|file|set"));
+  assert.ok(data.flags.includes("--evidence-root DIR"));
+  assert.ok(data.flags.includes("--evidence-repo KEY"));
   assert.match(data.description, /--path DIR with inventory or retire/u);
 });
 
@@ -797,3 +801,240 @@ void test(
     assert.equal(check("/admin"), "/admin");
   },
 );
+
+void test("WL-evidence-export-proof inventory CLI validates proof flags and verifies complete sets via supervised helper", async (t) => {
+  const { root, repo, topic, git } = fixture(t);
+  git("-C", topic, "switch", "--detach");
+  writeFileSync(join(topic, ".gitignore"), "evidence/\n");
+  git("-C", topic, "add", ".gitignore");
+  git(
+    "-C",
+    topic,
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=fixture@localhost",
+    "commit",
+    "-m",
+    "Ignore evidence",
+  );
+  mkdirSync(join(topic, "evidence"), { recursive: true });
+  writeFileSync(join(topic, "evidence", "a.txt"), "alpha\n");
+  writeFileSync(join(topic, "evidence", "b.txt"), "beta\n");
+
+  const storeRoot = join(root, "evidence-store");
+  const missingRoot = join(root, "never-created-store");
+  const cliEnv = {
+    ...env,
+    XDG_STATE_HOME: join(root, "state"),
+    AGENT_EVIDENCE_ROOT_WITHIN: root,
+  };
+  const runInv = (extra: readonly string[]) =>
+    childProcess.spawnSync(
+      process.execPath,
+      [
+        "--import",
+        new URL("../test/idle-process.ts", import.meta.url).href,
+        join(import.meta.dirname, "../cli.ts"),
+        "worktree",
+        "inventory",
+        "--repo-dir",
+        repo,
+        "--path",
+        topic,
+        "--default-branch",
+        "main",
+        "--min-idle-hours",
+        "0",
+        "--ignored-evidence",
+        "evidence/*",
+        "--json",
+        ...extra,
+      ],
+      { cwd: root, env: cliEnv, encoding: "utf8" },
+    );
+
+  // Invalid CLI combinations exit 2 with WORKTREE_USAGE.
+  for (const bad of [
+    ["--evidence-proof", "set"],
+    ["--evidence-proof", "file"],
+    ["--evidence-proof", "set", "--evidence-root", storeRoot],
+    ["--evidence-proof", "set", "--evidence-repo", "owner/repo"],
+    ["--evidence-proof", "off", "--evidence-root", storeRoot],
+    ["--evidence-proof", "off", "--evidence-repo", "owner/repo"],
+    ["--evidence-root", storeRoot],
+    ["--evidence-repo", "owner/repo"],
+    ["--evidence-proof", "bogus"],
+    [
+      "--evidence-proof",
+      "set",
+      "--evidence-proof",
+      "set",
+      "--evidence-root",
+      storeRoot,
+      "--evidence-repo",
+      "owner/repo",
+    ],
+    [
+      "--evidence-proof",
+      "set",
+      "--evidence-root",
+      storeRoot,
+      "--evidence-root",
+      storeRoot,
+      "--evidence-repo",
+      "owner/repo",
+    ],
+    [
+      "--evidence-proof",
+      "set",
+      "--evidence-root",
+      storeRoot,
+      "--evidence-repo",
+      "owner/repo",
+      "--evidence-repo",
+      "owner/repo",
+    ],
+    ["--evidence-proof", "set", "--evidence-root", "-flag", "--evidence-repo", "owner/repo"],
+    ["--evidence-proof", "set", "--evidence-root", storeRoot, "--evidence-repo", "../evil"],
+    [
+      "--evidence-proof",
+      "set",
+      "--evidence-root",
+      "https://u:p@host/dir",
+      "--evidence-repo",
+      "owner/repo",
+    ],
+    [
+      "--evidence-proof",
+      "set",
+      "--evidence-root",
+      storeRoot + "\nbad",
+      "--evidence-repo",
+      "owner/repo",
+    ],
+  ]) {
+    const res = runInv(bad);
+    assert.equal(res.status, 2, JSON.stringify(bad) + ": " + res.stdout + res.stderr);
+    assert.match(res.stdout, /WORKTREE_USAGE/u);
+  }
+
+  // Nonexistent store stays read-only (never created) and keeps with evidence-export-proof.
+  const noStore = runInv([
+    "--evidence-proof",
+    "set",
+    "--evidence-root",
+    missingRoot,
+    "--evidence-repo",
+    "github.com/example/demo",
+  ]);
+  assert.equal(noStore.status, 0, noStore.stdout + noStore.stderr);
+  const noStoreRow = (JSON.parse(noStore.stdout) as { data: { reason: string }[] }).data[0];
+  assert.equal(noStoreRow?.reason, "evidence-export-proof");
+  assert.equal(existsSync(missingRoot), false, "inventory must not create missing evidence roots");
+
+  // Publish a complete pinned run for {a.txt, b.txt}.
+  const previousWithin = process.env.AGENT_EVIDENCE_ROOT_WITHIN;
+  process.env.AGENT_EVIDENCE_ROOT_WITHIN = root;
+  t.after(() => {
+    if (previousWithin === undefined) delete process.env.AGENT_EVIDENCE_ROOT_WITHIN;
+    else process.env.AGENT_EVIDENCE_ROOT_WITHIN = previousWithin;
+  });
+  const repoStore = createEvidenceStore({
+    root: storeRoot,
+    quotas: { diskHeadroomBytes: 0 },
+  }).openRepo({ worktree: topic });
+  const proofFlags = [
+    "--evidence-proof",
+    "set",
+    "--evidence-root",
+    storeRoot,
+    "--evidence-repo",
+    repoStore.repo,
+  ];
+
+  // Unpinned run keeps.
+  const unpinned = await repoStore.putFiles({ producer: "test-inv" }, [
+    "evidence/a.txt",
+    "evidence/b.txt",
+  ]);
+  const unpinnedRes = runInv(proofFlags);
+  assert.equal(unpinnedRes.status, 0, unpinnedRes.stdout + unpinnedRes.stderr);
+  assert.equal(
+    (JSON.parse(unpinnedRes.stdout) as { data: { reason: string }[] }).data[0]?.reason,
+    "evidence-export-proof",
+  );
+
+  // Pinning makes the complete set pass the ignored gate (advances to unknown-orchestration-owner).
+  await repoStore.pin({
+    runIds: [unpinned.runId],
+    ref: "pr-1",
+    reason: "keep durable proof",
+    days: null,
+  });
+  const okRes = runInv(proofFlags);
+  assert.equal(okRes.status, 0, okRes.stdout + okRes.stderr);
+  assert.equal(
+    (JSON.parse(okRes.stdout) as { data: { reason: string }[] }).data[0]?.reason,
+    "unknown-orchestration-owner",
+  );
+
+  // Retry command preserves evidence proof flags when policy is unverified.
+  const retryRes = childProcess.spawnSync(
+    process.execPath,
+    [
+      "--import",
+      new URL("../test/idle-process.ts", import.meta.url).href,
+      join(import.meta.dirname, "../cli.ts"),
+      "worktree",
+      "inventory",
+      "--repo-dir",
+      repo,
+      "--path",
+      topic,
+      ...proofFlags,
+      "--json",
+    ],
+    { cwd: root, env: cliEnv, encoding: "utf8" },
+  );
+  assert.equal(retryRes.status, 0, retryRes.stdout + retryRes.stderr);
+  const retryRow = (JSON.parse(retryRes.stdout) as { data: { reason: string; next: string }[] })
+    .data[0];
+  assert.ok(retryRow !== undefined);
+  assert.equal(retryRow.reason, "unverified-policy");
+  assert.match(retryRow.next, /--evidence-proof set --evidence-root .* --evidence-repo/u);
+
+  // Extra unexported checkout file fails set verification.
+  writeFileSync(join(topic, "evidence", "extra.txt"), "extra\n");
+  const extraRes = runInv(proofFlags);
+  assert.equal(
+    (JSON.parse(extraRes.stdout) as { data: { reason: string }[] }).data[0]?.reason,
+    "evidence-export-proof",
+  );
+  rmSync(join(topic, "evidence", "extra.txt"));
+
+  // Stray file inside runs/<runId>/files/ fails full-run verification.
+  const stray = join(unpinned.directory, "files", "stray.txt");
+  writeFileSync(stray, "stray\n", { mode: 0o400 });
+  const strayRes = runInv(proofFlags);
+  assert.equal(
+    (JSON.parse(strayRes.stdout) as { data: { reason: string }[] }).data[0]?.reason,
+    "evidence-export-proof",
+  );
+  rmSync(stray);
+
+  // Legacy file mode also works through the supervised helper.
+  const fileModeRes = runInv([
+    "--evidence-proof",
+    "file",
+    "--evidence-root",
+    storeRoot,
+    "--evidence-repo",
+    repoStore.repo,
+  ]);
+  assert.equal(fileModeRes.status, 0, fileModeRes.stdout + fileModeRes.stderr);
+  assert.equal(
+    (JSON.parse(fileModeRes.stdout) as { data: { reason: string }[] }).data[0]?.reason,
+    "unknown-orchestration-owner",
+  );
+});

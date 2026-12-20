@@ -1,4 +1,5 @@
 import { shellQuote } from "../../shared/output.ts";
+import { evidenceProofRetry } from "../evidence-proof-cli.ts";
 import type { Gate, Options, Context } from "../gate.ts";
 import { ignoredRetry } from "../ignored-policy.ts";
 import { matches } from "../pattern.ts";
@@ -57,6 +58,7 @@ export function policyRetry(options: Options): string {
       ? []
       : ["--walk-budget-ms", String(options.walkBudgetMs)]),
     ...ignoredRetry(options.ignored),
+    ...evidenceProofRetry(options.evidenceProofCli),
     ...remotes,
     ...(options.forge === undefined
       ? []

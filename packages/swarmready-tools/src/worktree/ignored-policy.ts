@@ -25,8 +25,8 @@ export const ignoredFlags = [
   "--ignored-disposable GLOB",
   "--ignored-copied-config GLOB",
   "--unknown-ignored-bytes N",
-  "--classify-command COMMAND",
-  "--export-command COMMAND",
+  "--classify-command CMD",
+  "--export-command CMD",
 ];
 
 // A disposable glob needs a literal directory. A root-level literal file is safe.

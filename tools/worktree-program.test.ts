@@ -827,3 +827,29 @@ for (const [name, source] of Object.entries({
     assert.ok(errors.length > 0, name + " unexpectedly passed");
   });
 }
+
+void test("worktree rejects direct import of evidence store modules that use blocking fs or shared/git", () => {
+  const createFiles = new Map([
+    [
+      probe,
+      'import { createEvidenceStore } from "../evidence/create.ts"; void createEvidenceStore;',
+    ],
+    [
+      "evidence/create.ts",
+      'import { realpathSync } from "node:fs"; export function createEvidenceStore() { return realpathSync("/"); }',
+    ],
+  ]);
+  assert.ok(checkProgramImports(createFiles).length > 0);
+
+  const workerFiles = new Map([
+    [
+      probe,
+      'import { writeEvidenceProof } from "../evidence/proof-worker.ts"; void writeEvidenceProof;',
+    ],
+    [
+      "evidence/proof-worker.ts",
+      'import { gitContext } from "../shared/git.ts"; export function writeEvidenceProof() { return gitContext("/"); }',
+    ],
+  ]);
+  assert.ok(checkProgramImports(workerFiles).length > 0);
+});
