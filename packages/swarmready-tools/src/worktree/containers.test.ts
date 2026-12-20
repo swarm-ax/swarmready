@@ -745,15 +745,17 @@ void test(
     symlinkSync(admin, adminAlias);
     let source = target;
     const sock = join(root, "docker.sock");
-    const server = createServer((req, res) =>
+    const requested: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.url !== undefined) requested.push(req.url);
       res.end(
         JSON.stringify(
           req.url === "/containers/json"
             ? [{ Id: "c1", Names: ["/exporter"], Image: "prom/node-exporter" }]
             : { Mounts: [{ Type: "bind", Source: source, Destination: "/host", RW: false }] },
         ),
-      ),
-    );
+      );
+    });
     t.after(() => {
       server.closeAllConnections();
       server.close();
@@ -779,9 +781,11 @@ void test(
       return JSON.parse(output.toString()) as {
         complete: boolean;
         partial?: boolean;
+        containerWarning?: string;
         matches: ({
           active: boolean;
           exposed: boolean;
+          nested?: string;
           container?: boolean;
           uncertain?: string;
         } | null)[];
@@ -815,13 +819,24 @@ void test(
     assert.equal(targetDecision?.reason, "container-mount");
 
     assert.match(targetDecision.next, /prom\/node-exporter.*host.*ro/u);
+    requested.length = 0;
     const scoped = await runScan(
       [sock],
       [{ source: target, destination: "/host", readOnly: true, name: "/exporter" }],
     );
+    assert.deepEqual(requested, ["/containers/json", "/containers/c1/json"]);
+    assert.equal(scoped.containerWarning, undefined);
     assert.ok(scoped.matches[0]);
+    assert.notEqual(scoped.matches[0].active, true);
+    assert.equal(scoped.matches[0].nested, undefined);
     assert.notEqual(scoped.matches[0].container, true);
-    assert.equal(scoped.matches[0].uncertain?.includes("runtime"), undefined);
+    // Host /proc scan may still set uncertain for an unrelated mount; assert no container-runtime failure.
+    assert.notEqual(scoped.matches[0].uncertain, "container runtime inspection failed");
+    assert.equal(scoped.matches[0].uncertain?.includes(sock) ?? false, false);
+    assert.equal(
+      scoped.matches[0].uncertain?.includes("container runtime socket ") ?? false,
+      false,
+    );
     // 2. Container bind on admin (via symlink) while target is elsewhere (F4).
     source = adminAlias;
     const adminScan = await runScan([sock]);
@@ -976,3 +991,113 @@ void test("WL-process-container-mount redacts URL credentials in mount evidence"
   assert.doesNotMatch(next, /token/u);
   assert.equal(next.split("[redacted]").length, 6);
 });
+
+void test(
+  "WL-process-container-mount scanBatch distinguishes allowlisted RO bind, HTTP 500, and non-matching rule",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { scanBatch } = await import("./observation.ts");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "sb-")));
+    const target = join(root, "worktree");
+    const admin = join(root, "repo-admin");
+    mkdirSync(target);
+    mkdirSync(admin);
+    const sock = join(root, "docker.sock");
+    let inspectStatus = 200;
+    const requested: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.url !== undefined) requested.push(req.url);
+      if (req.url === "/containers/c1/json" && inspectStatus !== 200) {
+        res.statusCode = inspectStatus;
+        res.end("internal error");
+        return;
+      }
+      res.end(
+        JSON.stringify(
+          req.url === "/containers/json"
+            ? [{ Id: "c1", Names: ["/exporter"], Image: "prom/node-exporter" }]
+            : { Mounts: [{ Type: "bind", Source: target, Destination: "/host", RW: false }] },
+        ),
+      );
+    });
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    server.listen(sock);
+    await once(server, "listening");
+
+    const inactiveHost = () => ({
+      paths: [],
+      complete: true,
+      partial: false,
+      match: () => ({ active: false, exposed: false }),
+    });
+    const matchingRule = {
+      source: target,
+      destination: "/host",
+      readOnly: true as const,
+      name: "/exporter",
+    };
+
+    // 1. Matching RO allowlist rule against HTTP 200 succeeds cleanly.
+    requested.length = 0;
+    inspectStatus = 200;
+    const allowed = await scanBatch(
+      [target],
+      undefined,
+      process.pid,
+      [admin],
+      [sock],
+      inactiveHost,
+      [matchingRule],
+    );
+    assert.deepEqual(requested, ["/containers/json", "/containers/c1/json"]);
+    assert.equal(allowed.complete, true);
+    assert.equal(allowed.partial, false);
+    assert.equal(allowed.containerWarning, undefined);
+    assert.ok(allowed.matches?.[0]);
+    assert.notEqual(allowed.matches[0].container, true);
+    assert.equal(allowed.matches[0].uncertain, undefined);
+
+    // 2. HTTP 500 on /containers/c1/json fails closed with partial scan and socket diagnostic.
+    requested.length = 0;
+    inspectStatus = 500;
+    const failed = await scanBatch(
+      [target],
+      undefined,
+      process.pid,
+      [admin],
+      [sock],
+      inactiveHost,
+      [matchingRule],
+    );
+    assert.deepEqual(requested, ["/containers/json", "/containers/c1/json"]);
+    assert.equal(failed.partial, true);
+    assert.equal(failed.complete, false);
+    assert.notEqual(failed.matches?.[0]?.uncertain, undefined);
+    assert.equal(
+      failed.matches?.[0]?.uncertain,
+      "container runtime socket " + sock + ": HTTP status 500",
+    );
+
+    // 3. Non-matching allowlist rule still flags the container mount.
+    requested.length = 0;
+    inspectStatus = 200;
+    const blocked = await scanBatch(
+      [target],
+      undefined,
+      process.pid,
+      [admin],
+      [sock],
+      inactiveHost,
+      [{ ...matchingRule, destination: "/other" }],
+    );
+    assert.deepEqual(requested, ["/containers/json", "/containers/c1/json"]);
+    assert.equal(blocked.complete, true);
+    assert.equal(blocked.partial, false);
+    assert.ok(blocked.matches?.[0]);
+    assert.equal(blocked.matches[0].container, true);
+  },
+);
