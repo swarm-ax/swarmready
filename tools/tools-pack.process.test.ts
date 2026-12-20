@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import { evidenceSmoke } from "../packages/swarmready-tools/evidence-smoke.ts";
 import { repositoryRoot, runCommand } from "./git.ts";
+import { reusePack, swarmreadyToolsPack } from "./pack-cache.ts";
 
 // pnpm installs bins as shell shims and npm as symlinks; the alias must work under both.
 const installers = {
@@ -24,13 +25,24 @@ void test(
       assert.equal(result.status, status, result.stdout + result.stderr);
       return result.stdout;
     }
-    run(
-      "pnpm",
-      ["--filter", "@swarm-ax/swarmready-tools", "pack", "--pack-destination", dir],
-      repositoryRoot(),
+    // Reuse a verified archive when no input byte changed; a miss runs the real `pnpm pack`.
+    const root = repositoryRoot();
+    const archive = await reusePack(
+      root,
+      dir,
+      async () => {
+        run(
+          "pnpm",
+          ["--filter", "@swarm-ax/swarmready-tools", "pack", "--pack-destination", dir],
+          root,
+        );
+        const archives = readdirSync(dir).filter((file) => file.endsWith(".tgz"));
+        assert.equal(archives.length, 1);
+        return archives[0] ?? "";
+      },
+      swarmreadyToolsPack,
     );
-    const archive = readdirSync(dir).find((file) => file.endsWith(".tgz"));
-    assert.ok(archive !== undefined);
+    assert.ok(archive.endsWith(".tgz") && existsSync(join(dir, archive)));
     for (const [installer, args] of Object.entries(installers)) {
       await t.test(installer, () => {
         const project = join(dir, installer);

@@ -146,7 +146,14 @@ jobs:
           key: actionlint-${{ hashFiles('tools/lint-checks/actionlint.ts') }}-${{ runner.os }}-${{ runner.arch }}
       - run: |
           node packages/swarmready-tools/registry.ts
-          pnpm exec node --import ./tools/test-isolation.ts --test --test-shard="$SHARD/4" "tools/**/*.test.ts" "packages/**/*.test.ts"
+          # The planner fails the job unless the four shards cover every test file exactly once.
+          plan=$(mktemp)
+          trap 'rm -f "$plan"' EXIT
+          node tools/test-shards.ts --null "$SHARD" 4 > "$plan"
+          mapfile -d '' -t files < "$plan"
+          rm -f "$plan"
+          trap - EXIT
+          pnpm exec node --import ./tools/test-isolation.ts --test "${files[@]}"
         env:
           SWARMREADY_ACTIONLINT_IT: "1"
           SHARD: ${{ matrix.shard }}

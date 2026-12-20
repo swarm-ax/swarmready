@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -7,52 +7,153 @@ import { test } from "node:test";
 import { parse } from "yaml";
 
 import { runCommand } from "./git.ts";
+import {
+  listTestFiles,
+  planShards,
+  readTestWeights,
+  shardLoads,
+  testPatterns,
+} from "./test-shards.ts";
 
-void test("validate runs every workspace test file in exactly one Node shard", (t) => {
+function shardJob() {
   const workflow = parse(readFileSync(".github/workflows/validate.yml", "utf8")) as {
     jobs: { test: { strategy: { matrix: { shard: number[] } }; steps: { run?: string }[] } };
   };
   const job = workflow.jobs.test;
-  const command = job.steps.find(({ run }) => run?.includes("--test-shard=") === true)?.run ?? "";
+  const command = job.steps.find(({ run }) => run?.includes("tools/test-shards.ts") === true)?.run;
+  assert.ok(command !== undefined, "Plan test shards with node tools/test-shards.ts.");
+  return { job, command };
+}
+
+function cli(
+  shard: number | string,
+  total: number | string,
+  cwd = process.cwd(),
+  nullSeparated = false,
+) {
+  const planner = join(process.cwd(), "tools/test-shards.ts");
+  const args = nullSeparated
+    ? [planner, "--null", String(shard), String(total)]
+    : [planner, String(shard), String(total)];
+  return runCommand(process.execPath, args, cwd);
+}
+
+void test("validate runs every workspace test file in exactly one weighted Node shard", () => {
+  const { job, command } = shardJob();
   assert.match(
     command,
-    /^pnpm exec node /mu,
+    /^pnpm exec node |\npnpm exec node /mu,
     "Use pnpm exec so test subprocesses can find workspace binaries.",
   );
-  const args = /--test-shard="\$SHARD\/(?<total>\d+)" "(?<tools>[^"]+)" "(?<packages>[^"]+)"/u.exec(
-    command,
-  )?.groups;
-  assert.ok(args !== undefined, "Use the Node test CLI with both workspace globs.");
-  const patterns = ["tools/**/*.test.ts", "packages/**/*.test.ts"];
-  assert.deepEqual([args["tools"], args["packages"]], patterns);
-  const files = globSync(patterns, { exclude: (name) => name === "node_modules" }).sort();
-  const scratch = mkdtempSync(join(tmpdir(), "test-shards-"));
-  t.after(() => rmSync(scratch, { recursive: true, force: true }));
-  for (const file of [...files, "packages/sample/node_modules/dependency/ignored.test.ts"]) {
-    const path = join(scratch, file);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, "console.log(" + JSON.stringify("shard-fixture " + file) + ");\n");
-  }
+  const planned = /node tools\/test-shards\.ts --null "\$SHARD" (?<total>\d+)/u.exec(command);
+  assert.ok(
+    planned?.groups !== undefined,
+    "Read the shard's NUL-delimited files from the planner.",
+  );
+  const total = Number(planned.groups["total"]);
+  assert.match(command, /mapfile -d '' -t files/u, "Split planner output on NUL bytes.");
+  assert.match(command, /--test "\$\{files\[@\]\}"/u, "Run exactly the planned files.");
+  assert.doesNotMatch(command, /--test-shard|\*\*\/\*\.test\.ts/u, "Do not re-glob in the job.");
+  assert.deepEqual(
+    job.strategy.matrix.shard,
+    Array.from({ length: total }, (_, index) => index + 1),
+  );
 
+  const files = listTestFiles();
+  assert.ok(files.length > 100, "Run from the repository root.");
   const shards = job.strategy.matrix.shard.map((shard) => {
-    const result = runCommand(
-      process.execPath,
-      [
-        "--test",
-        "--test-isolation=none",
-        "--test-shard=" + shard + "/" + args["total"],
-        ...patterns,
-      ],
-      scratch,
-    );
+    const result = cli(shard, total, process.cwd(), true);
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    return result.stdout.split("\n").flatMap((line) => {
-      const prefix = "shard-fixture ";
-      return line.startsWith(prefix) ? [line.slice(prefix.length)] : [];
-    });
+    return result.stdout.split("\0").filter(Boolean);
   });
-  assert.equal(shards.length, 4);
-  assert.deepEqual(shards.flat().sort(), files);
-  const counts = shards.map((shard) => shard.length);
-  assert.ok(Math.max(...counts) - Math.min(...counts) <= 1);
+  assert.deepEqual(shards.flat().sort(), files, "Each test file must run in exactly one shard.");
+
+  const weights = readTestWeights();
+  const loads = shardLoads(shards, weights);
+  assert.ok(
+    Math.max(...loads) / Math.min(...loads) <= 1.05,
+    `Rebalance tools/test-weights.json; shard loads are ${loads.join(", ")} seconds.`,
+  );
+  const weigh = (file: string) => weights.files[file] ?? weights.fallback;
+  for (const shard of shards)
+    assert.deepEqual(
+      shard.map(weigh),
+      shard.map(weigh).sort((a, b) => b - a),
+      "List the heaviest files first.",
+    );
+});
+
+void test("shard plan is deterministic and runs files that have no measured weight", () => {
+  const weights = readTestWeights();
+  const files = listTestFiles();
+  const plan = planShards(files, weights, 4);
+  assert.deepEqual(planShards([...files].reverse(), weights, 4), plan);
+  for (const added of ["tools/brand-new.test.ts", "packages/new/src/a.process.test.ts"]) {
+    const next = planShards([...files, added], weights, 4);
+    assert.equal(next.flat().filter((file) => file === added).length, 1);
+    assert.deepEqual(next.flat().sort(), [...files, added].sort());
+  }
+  // A single huge weight must not leave any shard empty or lose files.
+  const skewed = planShards(files, { fallback: 1, files: { [files[0] ?? ""]: 10_000 } }, 4);
+  assert.deepEqual(skewed.flat().sort(), files);
+  assert.equal(planShards([], weights, 3).flat().length, 0);
+});
+
+void test("shard planner fails closed on bad input", () => {
+  const weights = readTestWeights();
+  assert.throws(() => planShards(["a.test.ts", "a.test.ts"], weights, 2), /each test file once/u);
+  assert.throws(() => planShards(["a.test.ts"], weights, 0), /positive integer/u);
+  for (const [shard, total] of [
+    [0, 4],
+    [5, 4],
+    ["x", 4],
+    [1, "y"],
+  ] as const) {
+    const result = cli(shard, total);
+    assert.equal(result.status, 1, `${shard}/${total}`);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /Run node tools\/test-shards\.ts|Pass a shard from 1 to/u);
+  }
+  const scratch = mkdtempSync(join(tmpdir(), "test-shards-"));
+  try {
+    const empty = cli(1, 4, scratch);
+    assert.equal(empty.status, 1);
+    assert.match(empty.stderr, /no test files matched/u);
+    for (const file of ["tools/a.test.ts", "packages/b/c.test.ts"]) {
+      mkdirSync(dirname(join(scratch, file)), { recursive: true });
+      writeFileSync(join(scratch, file), "");
+    }
+    const starved = cli(3, 4, scratch);
+    assert.equal(starved.status, 1);
+    assert.match(starved.stderr, /Shard 3\/4 has no test files\. Lower the shard total\./u);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+void test("test file discovery matches the workspace globs and skips node_modules", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "test-shards-"));
+  try {
+    const expected = [
+      "packages/a/b.test.ts",
+      "tools/c.test.ts",
+      "tools/deep/d.process.test.ts",
+      "tools/line\nbreak.test.ts",
+    ];
+    for (const file of [
+      ...expected,
+      "packages/sample/node_modules/dependency/ignored.test.ts",
+      "tools/not-a-test.ts",
+    ]) {
+      mkdirSync(dirname(join(scratch, file)), { recursive: true });
+      writeFileSync(join(scratch, file), "");
+    }
+    assert.deepEqual(listTestFiles(scratch), [...expected].sort());
+    assert.deepEqual(testPatterns, ["tools/**/*.test.ts", "packages/**/*.test.ts"]);
+    const result = cli(1, 1, scratch, true);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.split("\0").filter(Boolean).sort(), [...expected].sort());
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
