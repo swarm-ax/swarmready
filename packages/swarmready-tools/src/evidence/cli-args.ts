@@ -11,7 +11,7 @@ const commands = new Map([
     "list",
     "repo cr branch worktree commit producer agent-run-id since pinned limit cursor source-digest",
   ],
-  ["verify", "repo"],
+  ["verify", "repo full"],
   ["extract", "repo"],
   ["pin", "repo ref reason created-by days no-expiry idempotency-key"],
   ["unpin", "repo idempotency-key"],
@@ -23,7 +23,7 @@ const commands = new Map([
   ["schema", ""],
 ]);
 const switches = new Set(
-  "no-expiry allow-sensitive pinned all by-producer by-agent refresh apply offline print-agents-md".split(
+  "full no-expiry allow-sensitive pinned all by-producer by-agent refresh apply offline print-agents-md".split(
     " ",
   ),
 );

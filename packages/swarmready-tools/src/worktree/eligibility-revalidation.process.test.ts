@@ -21,6 +21,7 @@ import { test, type TestContext } from "node:test";
 import { execFileSync, spawn, withTestGit } from "../test/worktree-process.ts";
 import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { evaluateEligibility } from "./eligibility.ts";
+import { missingStore } from "./export-proof.ts";
 import type { Forge } from "./forge.ts";
 import { inventory } from "./inventory.ts";
 import { utf8PathBytes } from "./journal.ts";
@@ -242,6 +243,18 @@ void test("Step 5: revalidation captures O9 peer .git baseline and catches targe
   await withTestGit(async () => {
     // 1. Unchanged pins pass and capture O9 peer .git baseline.
     const passRes = await revalidateCandidates({
+      now: () => nowMs,
+      sealBudgetMs: 5000,
+      commitBudgetMs: 300000,
+      proof: {
+        mode: "set",
+        store: missingStore,
+        root,
+        repo: "example/repo",
+        neededUntil: nowMs,
+        now: () => nowMs,
+        set: { allowMultipleRuns: true },
+      },
       repo,
       cwd: repo,
       defaultBranch: "main",
@@ -257,6 +270,10 @@ void test("Step 5: revalidation captures O9 peer .git baseline and catches targe
     });
     const passCand = passRes.candidates.find((c) => c.target === wt);
     assert.equal(passCand?.decision.verdict, "pass");
+    const proof = passCand.context.options.proof;
+    assert.equal(proof?.mode, "set");
+    assert.equal(proof.set?.allowMultipleRuns, true);
+    assert.equal(proof.neededUntil, nowMs + 305000);
     assert.ok(passRes.peerGitBaseline !== undefined);
     assert.ok(passRes.peerGitBaseline.entries.length >= 2);
 

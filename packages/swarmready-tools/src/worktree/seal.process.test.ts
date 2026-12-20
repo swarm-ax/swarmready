@@ -753,6 +753,7 @@ void test("Matrix (Step 6): sealCandidate fails closed on unusable journalDir, u
     const overlong = join(root, "a".repeat(300));
 
     for (const [name, dir] of [
+      ["missing-evidence-policy", journalDir],
       ["regular-file", regFile],
       ["file-ancestor", join(regFile, "child")],
       ["mode-000", mode000],
@@ -765,7 +766,18 @@ void test("Matrix (Step 6): sealCandidate fails closed on unusable journalDir, u
         candidateIndex: 0,
         repo,
         common,
-        candidate: cand,
+        candidate:
+          name === "missing-evidence-policy"
+            ? {
+                ...cand,
+                context: {
+                  ...cand.context,
+                  evidenceFiles: [
+                    { relPath: "tracked.txt", size: lstatSync(join(wt, "tracked.txt")).size },
+                  ],
+                },
+              }
+            : cand,
         pins: pinned.pins,
         baselineMountTable: baseTable,
         processScanObservedAt: reval.processScanObservedAt,
@@ -785,7 +797,11 @@ void test("Matrix (Step 6): sealCandidate fails closed on unusable journalDir, u
         exportCommand: "E",
       });
       assert.equal(res.ok, false, name + " must fail closed in seal");
-      assert.equal(res.reason, "record-failed", name);
+      assert.equal(
+        res.reason,
+        name === "missing-evidence-policy" ? "evidence-export-proof" : "record-failed",
+        name,
+      );
     }
 
     // 2. Unreadable / truncated mountinfo -> unknown-checkout-process

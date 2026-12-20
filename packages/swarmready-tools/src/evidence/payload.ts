@@ -48,6 +48,13 @@ export function manifest(base: string, repo: string, id: string): EvidenceManife
       "Run disappeared during lookup.",
       "Retry swarmready evidence list.",
     );
+  return validateManifest(m, repo, id);
+}
+export function validateManifest(
+  m: EvidenceManifestV2,
+  repo: string,
+  id: string,
+): EvidenceManifestV2 {
   const paths = new Set<string>();
   if (
     m.repo !== repo ||
@@ -123,7 +130,7 @@ function check(
   return digest === file.sha256 ? undefined : "digest";
 }
 
-function stored(base: string, id: string, file: Entry) {
+export function stored(base: string, id: string, file: Entry): string | undefined {
   const parts = file.path.split("/");
   const name = parts.pop() ?? "";
   const parent = directory(base, "runs", id, "files", ...parts);

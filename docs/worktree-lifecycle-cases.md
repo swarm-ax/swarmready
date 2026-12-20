@@ -480,6 +480,8 @@ Expect **Keep** with the timeout reason within one pass deadline, also with 20 r
 
 **Keep.** Write a classified ignored artifact smaller than the unknown-file threshold. Without discard confirmation, test missing, wrong-path, wrong-digest, expired, and checkout-local receipts. Repeat with matching durable export proof and expect **Retire**. **Differs.** Agent-orchestration can retire aged ignored-only checkouts regardless of evidence class ([WL-disposable-ignored](#wl-disposable-ignored)).
 
+The internal set policy requires one complete, pinned run from this checkout. Repeat with an extra checkout file, a missing member, a damaged sibling blob or a revoked pin and expect **Keep**. Only `allowMultipleRuns: true` permits complete, disjoint runs covering every member. Repeat verification under admission, at seal and during missing-admin recovery. The recorded `set:v1:<digest>:<runId>` binds each member to the checkout digest. Manual `--discard-evidence` removes one member and invalidates a proof covering it. Export the remaining set again or explicitly discard the remaining files.
+
 <a name="wl-unknown-ignored-limit"></a>
 
 ### WL-unknown-ignored-limit Unknown ignored files above the threshold

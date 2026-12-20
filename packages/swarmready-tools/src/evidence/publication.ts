@@ -23,7 +23,7 @@ function validatePin(value: unknown, id: string): void {
     );
 }
 
-function indexes(m: EvidenceManifestV2, recovering: boolean) {
+export function indexes(m: EvidenceManifestV2, recovering: boolean): [string, string][] {
   const { runId: id, producer, source } = m;
   const keys: [string, string][] = [];
   if (recovering) keys.push(["by-day", day(id)]);

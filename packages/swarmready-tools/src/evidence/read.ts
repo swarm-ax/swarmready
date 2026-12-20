@@ -10,6 +10,7 @@ import { InvalidManifest } from "./records.ts";
 import { RUN_ID } from "./reservation.ts";
 import { size } from "./size.ts";
 import type { EvidenceRef, RefResult, RefFilter, RepoEvidenceStore, StoreConfig } from "./types.ts";
+import { verifyRun } from "./verify-run.ts";
 
 export async function boundary<T>(work: () => T | Promise<T>): Promise<T> {
   try {
@@ -145,6 +146,7 @@ export function reader(
           nextCursor: all.length > limit ? (all[limit - 1]?.runId ?? null) : null,
         };
       }),
+    verifyRun: (id, options) => run((ctx) => verifyRun(ctx, id, options)),
     verify: (id) => run(({ base, repo }) => verify(base, manifest(base, repo, id))),
     extract: (id, dest) =>
       run(({ base, repo }) =>

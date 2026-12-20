@@ -16,7 +16,12 @@ import { shellQuote } from "../shared/output.ts";
 import { holdId, type LinuxAdmissionLockProvider } from "./admission.ts";
 import { containerNext } from "./containers.ts";
 import type { CandidateEligibility, PeerGitBaseline } from "./eligibility.ts";
-import { exported } from "./export-proof.ts";
+import {
+  exported,
+  exportedSet,
+  withNeededUntil,
+  type CheckoutEvidenceCandidate,
+} from "./export-proof.ts";
 import { checkRemovabilityRoot, unremovableNext } from "./gates/tree-walk.ts";
 import { gitBlobHash, parseGitIndex } from "./git-index.ts";
 import { gitProgram, requireProgram } from "./git-program.ts";
@@ -1760,58 +1765,107 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
           : "unreadable or unverified loose worktree refs at 6.4",
     };
   }
-  for (const ev of ctx.evidenceFiles ?? []) {
-    const evPath = join(target, ev.relPath);
-    const readEv = readRegularBounded(evPath, 256 * 1024 * 1024, monotonic, deadlineMs);
-    if (!readEv.ok) {
+  const policy = ctx.options.proof;
+  const evidence = ctx.evidenceFiles ?? [];
+  if (evidence.length && (!policy || (ctx.evidenceSetProof && policy.mode !== "set")))
+    return {
+      ok: false,
+      reason: "evidence-export-proof",
+      next: options.exportCommand,
+      detail: "Missing evidence policy at 6.4",
+    };
+  if (policy?.mode === "set" && evidence.length) {
+    if (!ctx.evidenceSetProof || evidence.some((ev) => ev.sha256 === undefined))
       return {
         ok: false,
-        reason: readEv.timedOut ? "inspection-timeout" : "tree-changed",
-        next: options.retryCommand,
-        detail: readEv.timedOut
-          ? "D_seal expired reading evidence file at 6.4: " + ev.relPath
-          : "evidence file changed before 6.4: " + ev.relPath,
+        reason: "evidence-export-proof",
+        next: options.exportCommand,
+        detail: "Missing evidence set proof or digest at 6.4",
       };
-    }
-    if (readEv.data.length !== ev.size) {
+    const candidates: CheckoutEvidenceCandidate[] = [];
+    for (const ev of evidence)
+      candidates.push({ relPath: ev.relPath, size: ev.size, sha256: ev.sha256 ?? "" });
+    const result = await exportedSet(
+      withNeededUntil(policy, now() + commitBudgetMs),
+      target,
+      candidates,
+      admin,
+      () => monotonic() >= deadlineMs,
+    );
+    if (result.timedOut === true || monotonic() >= deadlineMs)
+      return {
+        ok: false,
+        reason: "inspection-timeout",
+        next: options.retryCommand,
+        detail: "D_seal expired checking evidence at 6.4",
+      };
+    if (result.treeChanged === true)
       return {
         ok: false,
         reason: "tree-changed",
         next: options.retryCommand,
-        detail: "evidence file changed before 6.4: " + ev.relPath,
+        detail: "Evidence changed before 6.4",
       };
-    }
-    if (ev.sha256 !== undefined) {
-      const actualDigest = createHash("sha256").update(readEv.data).digest("hex");
-      if (actualDigest !== ev.sha256) {
+    if (!result.ok || result.setDigest !== ctx.evidenceSetProof.setDigest)
+      return {
+        ok: false,
+        reason: "evidence-export-proof",
+        next: options.exportCommand,
+        detail: "Evidence set failed verification at 6.4",
+      };
+  } else
+    for (const ev of evidence) {
+      const evPath = join(target, ev.relPath);
+      const readEv = readRegularBounded(evPath, 256 * 1024 * 1024, monotonic, deadlineMs);
+      if (!readEv.ok) {
+        return {
+          ok: false,
+          reason: readEv.timedOut ? "inspection-timeout" : "tree-changed",
+          next: options.retryCommand,
+          detail: readEv.timedOut
+            ? "D_seal expired reading evidence file at 6.4: " + ev.relPath
+            : "evidence file changed before 6.4: " + ev.relPath,
+        };
+      }
+      if (readEv.data.length !== ev.size) {
         return {
           ok: false,
           reason: "tree-changed",
           next: options.retryCommand,
-          detail: "evidence file digest changed before 6.4: " + ev.relPath,
+          detail: "evidence file changed before 6.4: " + ev.relPath,
         };
       }
-    }
-    const proof = ctx.options.proof;
-    if (proof !== undefined) {
-      const stillValid = await exported(
-        { ...proof, neededUntil: Math.max(proof.neededUntil, now() + commitBudgetMs) },
-        target,
-        ev.relPath,
-        ev.size,
-        admin,
-        () => monotonic() >= deadlineMs,
-      );
-      if (!stillValid) {
-        return {
-          ok: false,
-          reason: "evidence-export-proof",
-          next: options.exportCommand,
-          detail: "evidence export proof no longer valid at 6.4: " + ev.relPath,
-        };
+      if (ev.sha256 !== undefined) {
+        const actualDigest = createHash("sha256").update(readEv.data).digest("hex");
+        if (actualDigest !== ev.sha256) {
+          return {
+            ok: false,
+            reason: "tree-changed",
+            next: options.retryCommand,
+            detail: "evidence file digest changed before 6.4: " + ev.relPath,
+          };
+        }
+      }
+      const proof = ctx.options.proof;
+      if (proof !== undefined) {
+        const stillValid = await exported(
+          withNeededUntil(proof, now() + commitBudgetMs),
+          target,
+          ev.relPath,
+          ev.size,
+          admin,
+          () => monotonic() >= deadlineMs,
+        );
+        if (!stillValid) {
+          return {
+            ok: false,
+            reason: "evidence-export-proof",
+            next: options.exportCommand,
+            detail: "evidence export proof no longer valid at 6.4: " + ev.relPath,
+          };
+        }
       }
     }
-  }
 
   const ignoredEntryMeta: IgnoredEntryMeta[] = [];
   try {

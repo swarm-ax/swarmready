@@ -24,13 +24,15 @@ export function directory(base: string, ...parts: string[]): string | undefined 
   }
   return path;
 }
-export function entries(dir: string | undefined): string[] {
+export function entries(dir: string | undefined, visit?: () => void): string[] {
   const names: string[] = [];
   if (dir !== undefined) {
     const handle = opendirSync(dir);
     try {
-      for (let e = handle.readSync(); e; e = handle.readSync())
+      for (let e = handle.readSync(); e; e = handle.readSync()) {
+        visit?.();
         if (!e.name.startsWith(".")) names.push(e.name);
+      }
     } finally {
       handle.closeSync();
     }
@@ -41,9 +43,10 @@ export function pinRecords(
   base: string,
   onUnreadable?: (e: unknown) => void,
   preserved?: (path: string) => void,
+  visit?: () => void,
 ): { pin: PinRecord; path: string }[] {
   const records: { pin: PinRecord; path: string }[] = [];
-  for (const name of entries(directory(base, "pins"))) {
+  for (const name of entries(directory(base, "pins"), visit)) {
     const path = join(base, "pins", name);
     if (name.endsWith(".invalid")) preserved?.(path);
     if (!name.endsWith(".json")) continue;
@@ -59,9 +62,13 @@ export function pinRecords(
   }
   return records;
 }
-export function pins(base: string, onUnreadable?: (e: unknown) => void): PinRecord[] {
+export function pins(
+  base: string,
+  onUnreadable?: (e: unknown) => void,
+  visit?: () => void,
+): PinRecord[] {
   const now = new Date().toISOString();
-  return pinRecords(base, onUnreadable)
+  return pinRecords(base, onUnreadable, undefined, visit)
     .map(({ pin }) => pin)
     .filter((p) => p.expiresAt === null || p.expiresAt > now);
 }

@@ -383,6 +383,14 @@ Use fixed state and reason values and a bounded producer breakdown. Keep agent r
 | `metrics`               | `O(1)` per cached repo snapshot plus `O(p + d)` for outstanding usage markers and diagnostics fragments.                                                                                                                                               |
 | `prune`, `reconcile`    | Walk day buckets, repair indexes and account for work within the apply budget. Collect known orphan blobs after run deletion and scan all shards only for periodic sweep or explicit repair.                                                           |
 
+## Verify a complete run
+
+Run `swarmready evidence verify <run-id> --full` or call `repo.verifyRun(runId)` to check every manifest member, its companion blob, the absence of stray files, publication pointers, change-request links and current sensitivity rules. The result includes live retention. A successful integrity check alone does not guarantee retention. Pin the run through the end of the operation that depends on it. The existing `verify` and `verifyRef` checks keep their original scope.
+
+The API returns `ok: false` with a reason and a safe relative path when available. Restore the affected run from a trusted copy or export it again. The default limits are 256 MiB of payload reads (including independently stored companion blobs) and 10,000 manifest members or walked entries. Set `maxBytes`, `maxEntries` or an abort `signal` for a different budget. The API checks links, sensitivity and extra files unless the corresponding `checkLinks`, `checkSensitivity` or `checkExtraFiles` option is false. Set `requireChangeRequestLink: true` to require a link. Only `allowSensitivityOverride: true` accepts an approved single-file override with a valid reason.
+
+`setDigest` covers stored paths. `sourceSetDigest` covers checkout-relative paths, including the prefix omitted by a subdirectory base. It is null when a source path is missing, unsafe or repeated. Both use SHA-256 over `swarmready-evidence-set-v1\n` followed by one `<sha256> <bytes> <path-byte-length>:<path>\n` per file in UTF-8 byte order. Counts are decimal and each `\n` denotes a line feed. Empty sets cannot prove an export.
+
 ## TypeScript API
 
 Import these types and functions from `@swarm-ax/swarmready-tools/evidence`. `createEvidenceStore(config)` opens a host-scoped store. Use `store.openRepo(key)` to bind an explicit repo key, or `store.openRepo({ worktree })` to derive the key and capture worktree provenance. Use a bound handle for repo operations. Call `createEvidenceStore()` to load the configuration below. Pass `sensitivityPolicy` (or its alias `policy`) to add checks to the core guard. Host operations with `all: true` work outside a checkout.
@@ -734,6 +742,7 @@ export interface RepoEvidenceStore {
   unpin(pinId: string, options?: { idempotencyKey?: string }): Promise<UnpinResult>;
   query(filter: RunFilter): Promise<PagedRunSummaries>;
   verify(runId: string): Promise<VerifyResult>;
+  verifyRun(runId: string, options?: VerifyRunOptions): Promise<RunVerificationResult>;
   extract(runId: string, destDir: string): Promise<void>;
   size(options?: SizeOptions): Promise<StoreSizeReport>;
   prune(options: PruneOptions): Promise<PruneReport>;
@@ -799,7 +808,7 @@ import --root <dir> --entries <file> [--apply] [--max-bytes <n>]
 link --cr <id> [--state open|merged|closed] [--branch <branch|HEAD>] [--worktree <path>] [--run <id>...] [--idempotency-key <key>]
 list [--cr <id>] [--branch <branch>] [--worktree <path>] [--commit <sha>] [--producer <name>] [--agent-run-id <id>] [--since <duration|iso>] [--pinned] [--limit <n>] [--cursor <run-id>]
 list --source-digest <digest>[,<digest>...] [--source-digest <digest>...]
-verify <run-id>
+verify <run-id> [--full]
 extract <run-id> <dest>
 pin <run-id...> --ref <ref> --reason <text> [--created-by <actor>] [--days <n>|--no-expiry] [--idempotency-key <key>]
 unpin <pin-id> [--idempotency-key <key>]

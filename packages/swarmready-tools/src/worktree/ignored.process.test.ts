@@ -25,7 +25,13 @@ import { createEvidenceStore, type EvidenceRef, type Retention } from "../eviden
 import { isolateEvidenceConfig } from "../test/evidence-env.ts";
 import { execFileSync, inspectGit } from "../test/worktree-process.ts";
 import { run } from "../tools/worktree.ts";
-import { exported, missingStore } from "./export-proof.ts";
+import {
+  exported,
+  missingStore,
+  exportedSet,
+  withNeededUntil,
+  type ProofPolicy,
+} from "./export-proof.ts";
 import type { EvidenceAdapter } from "./export-proof.ts";
 import type { Options } from "./gate.ts";
 import { gate as processGate } from "./gates/checkout-process.ts";
@@ -599,3 +605,200 @@ for (const delay of [2000, 2001]) {
     }
   });
 }
+
+void test("WL-evidence-export-proof requires exact pinned runs, including subdirectory exports", async (t) => {
+  const { topic, repo, listing, file, options } = fixture(t);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "set-proof-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const admin = join(repo, ".git/worktrees/topic");
+  const cache = join(topic, "cache");
+  writeFileSync(file, "abc");
+  writeFileSync(join(cache, "b"), "def");
+  const store = createEvidenceStore({ root, quotas: { diskHeadroomBytes: 0 } }).openRepo({
+    worktree: topic,
+  });
+  const proof: ProofPolicy = {
+    mode: "set",
+    store,
+    root,
+    repo: store.repo,
+    now: () => 1000,
+    neededUntil: 3000,
+  };
+  options.proof = proof;
+  options.ignored = { evidence: ["cache/*"] };
+  const blocked = async () => assert.equal((await listing())?.reason, "evidence-export-proof");
+  async function save(paths: string[], base = cache) {
+    const { runId } = await store.putFiles({ base, producer: "proof" }, paths);
+    await store.pin({ runIds: [runId], ref: "proof", reason: "retain export", days: null });
+    return runId;
+  }
+  await save(["artifact"]);
+  proof.set = { allowMultipleRuns: true };
+  await blocked();
+  await save(["b"]);
+  proof.set = {};
+  await blocked();
+  proof.set = { allowMultipleRuns: true };
+  assert.equal(await listing(), undefined);
+  writeFileSync(join(cache, "c"), "ghi");
+  await save(["b", "c"]);
+  await save(["artifact", "b"]);
+  await blocked();
+  rmSync(join(cache, "c"));
+  proof.set = {};
+  assert.equal(await listing(), undefined);
+  const runId = await save(["cache/artifact", "cache/b"], topic);
+  assert.equal(await listing(), undefined);
+  const result = await store.verifyRun(runId);
+  assert.ok(result.ok);
+  assert.equal(result.sourceSetDigest, result.setDigest);
+  const keep = withNeededUntil(proof, 4000);
+  assert.equal(keep.neededUntil, 4000);
+  assert.equal(keep.mode, "set");
+  assert.equal(keep.set, proof.set);
+  for (const set of [
+    { maxEntries: 1 },
+    { maxBytes: 5 },
+    { maxCandidateRuns: 0 },
+    { requireChangeRequestLink: true },
+  ]) {
+    proof.set = set;
+    await blocked();
+  }
+  proof.set = { maxCandidateRuns: 1 };
+  const refs = await store.findRefs({ worktree: topic, path: "cache/artifact" });
+  const first = refs.find((r) => r.runId === runId);
+  assert.ok(first);
+  let queryHadHead = false;
+  for (const change of [
+    { setDigest: "0".repeat(64) },
+    { members: result.members.map((m) => ({ ...m, path: "x/" + m.path })) },
+    { members: result.members.map((m) => ({ ...m, sourcePath: "cache/artifact" })) },
+    { summary: { ...result.summary, logicalBytes: 1 } },
+    {
+      retention: {
+        ...result.retention,
+        pins: [{ pinId: "keep", expiresAt: new Date(3000).toISOString() }],
+      },
+    },
+    { source: { ...result.source, worktree: repo } },
+    { members: result.members.slice(1) },
+    { members: result.members.map((m) => ({ ...m, sha256: "0".repeat(64) })) },
+    { sourceSetDigest: "0".repeat(64) },
+    { linksVerified: false },
+    { sensitivityVerified: false },
+    { sensitivityOverrideApproved: true },
+    { retention: { ...result.retention, pins: [] } },
+  ]) {
+    proof.store = {
+      ...store,
+      findRefs: async (f) => {
+        queryHadHead ||= Object.hasOwn(f, "headSha");
+        return [first, ...refs];
+      },
+      verifyRun: async (id) => (id === runId ? { ...result, ...change } : store.verifyRun(id)),
+    };
+    await blocked();
+  }
+  assert.equal(queryHadHead, false);
+  proof.store = { findRefs: (f) => store.findRefs(f), verifyRef: (r) => store.verifyRef(r) };
+  await blocked();
+  proof.store = store;
+  const alias = join(repo, "alias");
+  symlinkSync(cache, alias);
+  const adminAlias = join(repo, "admin-alias");
+  symlinkSync(admin, adminAlias);
+  for (const path of [topic, cache, admin, alias, adminAlias, join(admin, "logs")]) {
+    proof.root = path;
+    await blocked();
+  }
+  proof.root = root;
+  rmSync(join(cache, "b"));
+  proof.store = {
+    ...store,
+    findRefs: async (f) => (await store.findRefs(f)).filter((r) => r.runId === runId),
+  };
+  await blocked();
+  fs.linkSync(file, join(repo, "alias-file"));
+  await blocked();
+});
+
+void test("set hashing rejects changed parents, hardlinks, symlinks and deadline expiry", async (t) => {
+  const { topic, repo, file, options, listing } = fixture(t);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "set-proof-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = createEvidenceStore({ root, quotas: { diskHeadroomBytes: 0 } }).openRepo({
+    worktree: topic,
+  });
+  const proof: ProofPolicy = {
+    mode: "set",
+    store,
+    root,
+    repo: store.repo,
+    now: () => 1,
+    neededUntil: 2,
+  };
+  const data = Buffer.alloc(131072, 65);
+  writeFileSync(file, data);
+  const check = (expired = () => false) =>
+    exportedSet(
+      proof,
+      topic,
+      [{ relPath: "cache/artifact", size: data.length }],
+      join(repo, ".git"),
+      expired,
+    );
+  const sibling = join(topic, "cache/new");
+  const opened = t.mock.method(fs, "openSync");
+  const fstats = t.mock.method(fs, "fstatSync");
+  const lstats = t.mock.method(fs, "lstatSync");
+  const original = fs.readSync;
+  let action = () => {};
+  let reads = 0;
+  t.mock.method(fs, "readSync", (...args: Parameters<typeof original>) => {
+    const n = original(...args);
+    if (n === 65536 && ++reads === 1) action();
+    return n;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  action = () => writeFileSync(sibling, "x");
+  assert.ok((await check()).treeChanged === true);
+  const leaf = opened.mock.calls.find((c) => c.arguments[0] === file);
+  assert.ok(leaf);
+  const flags = leaf.arguments[1];
+  assert.ok(fstats.mock.calls.filter((c) => c.arguments[0] === leaf.result).length >= 2);
+  assert.ok(lstats.mock.calls.filter((c) => c.arguments[0] === file).length >= 2);
+  assert.ok(
+    typeof flags === "number" &&
+      (flags & fs.constants.O_NOFOLLOW) !== 0 &&
+      (flags & fs.constants.O_NONBLOCK) !== 0,
+  );
+  reads = 0;
+  action = () => writeFileSync(file, data);
+  assert.ok((await check()).treeChanged === true);
+  reads = 0;
+  action = () => {};
+  assert.ok((await check(() => reads > 0)).timedOut === true);
+  assert.equal(reads, 1);
+  reads = 0;
+  options.proof = proof;
+  options.ignored = { evidence: ["cache/*"] };
+  options.monotonic = () => (reads === 0 ? 0 : 1e9);
+  assert.equal((await listing())?.reason, "ignored-inspection-failed");
+  assert.equal(reads, 1);
+  fs.linkSync(file, join(repo, "other"));
+  assert.ok((await check()).treeChanged === true);
+  rmSync(file);
+  assert.ok((await check()).treeChanged === true);
+  symlinkSync(sibling, file);
+  opened.mock.resetCalls();
+  assert.equal((await check()).ok, false);
+  assert.equal(opened.mock.calls.filter((c) => c.arguments[0] === file).length, 0);
+  rmSync(join(topic, "cache"), { recursive: true });
+  assert.ok((await check()).treeChanged === true);
+});

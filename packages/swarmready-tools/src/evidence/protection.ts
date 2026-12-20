@@ -37,6 +37,7 @@ import type {
   LinkOptions,
   PinOptions,
   Retention,
+  RunSummary,
   StoreConfig,
 } from "./types.ts";
 
@@ -298,24 +299,32 @@ export async function link(ctx: Context, o: LinkOptions): Promise<LinkResult> {
   }
 }
 
-export function retention(ctx: Context, m: EvidenceManifestV2): Retention {
+export function retention(
+  ctx: Context,
+  m: EvidenceManifestV2,
+  strict?: { visit: () => void; check: (cr: string, p: RunSummary) => void },
+): Retention {
   const { base, config } = ctx;
 
   const protection = { unreadable: false };
   function unreadable(e: unknown) {
+    if (strict) throw e;
     if (!(e instanceof ToolError && e.code === "EVIDENCE_IO")) throw e;
     protection.unreadable = true;
   }
-  const active = pins(base, unreadable)
+  const active = pins(base, unreadable, strict?.visit)
     .sort((a, b) => (a.pinId < b.pinId ? -1 : 1))
     .filter((p) => p.runIds.includes(m.runId))
     .map(({ pinId, expiresAt }) => ({ pinId, expiresAt }));
   const states: Cache[] = [];
-  for (const cr of entries(directory(base, "links", "change-request")).sort()) {
+  for (const cr of entries(directory(base, "links", "change-request"), strict?.visit).sort()) {
     const dir = directory(base, "links", "change-request", cr);
     if (dir === undefined) continue;
+    if (strict && changeRequestId({ changeRequest: cr }) !== cr) invalidRecord(dir, base);
     try {
-      if (!readPointer(join(dir, m.runId + ".json"), m.runId, true)) continue;
+      const pointer = readPointer(join(dir, m.runId + ".json"), m.runId, true);
+      if (!pointer) continue;
+      strict?.check(cr, pointer);
       const c = readCache(join(dir, ".cr-state.json"));
       states.push(c ?? { state: "unknown", checkedAt: m.createdAt });
     } catch (e) {
