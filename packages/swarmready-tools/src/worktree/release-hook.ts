@@ -479,6 +479,7 @@ export interface ExecuteReleaseHookOptions {
   readonly expectedPlanSha256?: string;
   readonly identity: CheckoutIdentity;
   readonly preserveVolumes: boolean;
+  readonly volumeStepIds?: readonly string[];
   readonly priorReceipts?: readonly StepReceipt[];
   readonly outstandingStepIds?: readonly string[];
   readonly ownerRecord: ResourceOwnerRecord | undefined;
@@ -1445,7 +1446,8 @@ export async function executeReleaseHook(
       typeof step.id === "string" &&
       step.id !== "" &&
       !controlChars.test(step.id) &&
-      step.preserveByPolicy === true
+      (step.preserveByPolicy === true ||
+        (options.preserveVolumes && options.volumeStepIds?.includes(step.id) === true))
     ) {
       rawProtectedPreservedStepIds.add(step.id);
     }
@@ -1659,7 +1661,10 @@ export async function executeReleaseHook(
     }
     knownSet.add(step.id);
     knownStepIds.push(step.id);
-    if (step.preserveByPolicy === true) {
+    if (
+      step.preserveByPolicy === true ||
+      (options.preserveVolumes && options.volumeStepIds?.includes(step.id) === true)
+    ) {
       policyPreservedStepIds.add(step.id);
     }
   }
@@ -1929,6 +1934,28 @@ export async function executeReleaseHook(
 
   // Reject any attempt by hook output to regress an already-completed step
   // or overwrite a protected preserved-by-policy step.
+  if (options.volumeStepIds !== undefined) {
+    if (
+      validated.output.status === "released" &&
+      options.preserveVolumes &&
+      options.volumeStepIds.length > 0
+    )
+      return failError(
+        "release-plan-invalid",
+        "Report preserved-by-policy for protected volumes.",
+        actualPlanSha256,
+        requiredOutstanding,
+      );
+    for (const step of validated.output.steps) {
+      if (step.status === "preserved by policy" && !protectedPreservedStepIds.has(step.id))
+        return failError(
+          "release-plan-invalid",
+          "Only report preservation for protected steps.",
+          actualPlanSha256,
+          requiredOutstanding,
+        );
+    }
+  }
   for (const step of validated.output.steps) {
     if (priorById.get(step.id)?.status === "completed" && step.status !== "completed") {
       return failError(

@@ -145,6 +145,7 @@ export type SetupConfigResult =
   | SetupConfigFailure;
 
 export interface LoadSetupConfigOptions {
+  readonly onRead?: (stat: BigIntStats, raw: Buffer) => void;
   readonly expectedUid?: number;
   readonly maxBytes?: number;
 }
@@ -949,6 +950,7 @@ export function loadSetupConfig(
       }
     }
     raw = buf.subarray(0, len);
+    options.onRead?.(opened, raw);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? "unknown";
     return fail("failed reading setup config (" + code + ").", configPath);

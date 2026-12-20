@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  linkSync,
+  symlinkSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -39,6 +41,7 @@ import {
   utf8PathBytes,
   writeDispatchRecord,
 } from "./journal.ts";
+import { loadRetireProject } from "./missing-admin-release.ts";
 import { ownerReceiptPath } from "./owner-receipt.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
 import { alias, extendedAcl, privacyFixture } from "./process-privacy.test.ts";
@@ -1872,9 +1875,12 @@ function hookFixture(t: TestContext, mode: string) {
     else if(mode==="invalid")console.log("bad");
     else {
       const blocked=mode==="retry";
+      const preserve=["flag","default","unexpected"].includes(mode);
+      const volume=preserve||mode==="completed";
+
       console.log(JSON.stringify({schema:1,planSha256:mode==="digest"?"0".repeat(64):req.planSha256,
-        status:blocked?"retryable-failure":"released",remainingStepIds:blocked?["service"]:[],
-        steps:[{id:"service",status:blocked?"blocked":"completed"}]}));
+        status:blocked?"retryable-failure":preserve?"preserved-by-policy":"released",remainingStepIds:blocked?["service"]:[],
+        steps:[{id:"service",status:blocked?"blocked":"completed"},...(volume?[{id:"volume",status:preserve?"preserved by policy":"completed"}]:[])]}));
     }
   `,
   );
@@ -1930,7 +1936,24 @@ function hookFixture(t: TestContext, mode: string) {
     assert.equal(r.status, 0, r.stdout + r.stderr);
   }
   rmSync(join(target, ".worktree"), { recursive: true, force: true });
-  mkdirSync(join(target, "records"));
+  if (mode === "link") {
+    mkdirSync(join(root, "external", "records"), { recursive: true });
+    // Insert the link after eligibility, before the allocation is read.
+    writeFileSync(
+      join(root, "link.mjs"),
+      `
+      import fs from "node:fs";
+      import {syncBuiltinESMExports} from "node:module";
+      const original=fs.lstatSync, link=${JSON.stringify(join(target, "a"))};
+      fs.lstatSync=(path,...args)=>{
+        if(String(path).includes("/close-") && !fs.existsSync(link))
+          fs.symlinkSync(${JSON.stringify(join(root, "external"))},link);
+        return original(path,...args);
+      };
+      syncBuiltinESMExports();
+    `,
+    );
+  } else mkdirSync(join(target, "records"));
   ageTree(target, admin);
   const checkoutId = computeCheckoutId(target, common);
   const owner = readResourceRecord({ projectId, checkoutId, env });
@@ -1939,8 +1962,16 @@ function hookFixture(t: TestContext, mode: string) {
   assert.ok(journalRoot !== undefined);
   const journal = dirname(ownerReceiptPath(journalRoot, Buffer.from(common), Buffer.from(target)));
   const plan = { ownerTarget: target, steps: [{ id: "service", ownerTarget: target }] };
+  const volume = ["flag", "default", "unexpected", "completed", "released"].includes(mode);
+  if (volume) plan.steps.push({ id: "volume", ownerTarget: target });
   const planSha256 = computeClosePlanSha256(plan);
-  const fields = { head, branch: null, recordDir: "records", volumeStepIds: [], planSha256 };
+  const fields = {
+    head,
+    branch: null,
+    recordDir: mode === "link" ? "a/records" : "records",
+    volumeStepIds: volume ? ["volume"] : [],
+    planSha256,
+  };
   const bindingSha256 = createHash("sha256")
     .update(JSON.stringify({ owner: owner.record, command, ...fields }))
     .digest("hex");
@@ -1956,7 +1987,22 @@ function hookFixture(t: TestContext, mode: string) {
     assert.ok(data.data?.[0], r.stdout + r.stderr);
     return data.data[0];
   }
-  return { common, admin, target, planSha256, request, check, journal, config, run, root };
+  return {
+    head,
+    journalRoot,
+    owner: owner.path,
+    baseFlags: (args: string[]) => fx.baseFlags(args),
+    common,
+    admin,
+    target,
+    planSha256,
+    request,
+    check,
+    journal,
+    config,
+    run,
+    root,
+  };
 }
 
 void test("configured retire previews without dispatch and commits the admitted release receipt", (t) => {
@@ -1979,6 +2025,10 @@ void test("configured retire previews without dispatch and commits the admitted 
       outstandingStepIds: ["service"],
     });
     assert.ok(!existsSync(f.target));
+    assert.equal(
+      (JSON.parse(readFileSync(f.owner, "utf8")) as { status: string }).status,
+      "preserved-by-policy",
+    );
     const receipt = first(readdirSync(f.journal).filter((name) => name.startsWith("release-")));
     assert.match(readFileSync(join(f.journal, receipt), "utf8"), /completed/u);
   }
@@ -2032,4 +2082,73 @@ void test("configured retire rejects unsafe configuration and malformed flags", 
     assert.match(r.stdout, args.length === 0 ? /WORKTREE_CONFIG/u : /WORKTREE_USAGE/u);
   }
   assert.ok(existsSync(f.target) && !existsSync(f.request));
+});
+
+void test("configured retire rejects inconsistent volume receipts and linked record paths", (t) => {
+  for (const mode of ["completed", "released", "unexpected", "link"]) {
+    const f = hookFixture(t, mode);
+    const result = f.check(
+      ["--apply", ...(mode === "unexpected" ? [] : ["--preserve-volumes"])],
+      mode === "link" ? ["--import", join(f.root, "link.mjs")] : [],
+    );
+    assert.equal(
+      result.reason,
+      mode === "link" ? "unsafe-record-entry" : "release-plan-invalid",
+      mode + JSON.stringify(result),
+    );
+    assert.ok(existsSync(f.target) && existsSync(f.owner));
+    if (mode === "link") assert.ok(!existsSync(f.request));
+  }
+});
+void test("configured preview resolves aliases, respects automatic policy and reports missing registrations", async (t) => {
+  const f = hookFixture(t, "preview");
+  const preview = (args: string[], status: number, reason: string) => {
+    const r = f.run(["retire", ...f.baseFlags(args)]);
+    assert.equal(r.status, status, r.stdout + r.stderr);
+    const rows = (JSON.parse(r.stdout) as { data: { reason: string; next: string }[] }).data;
+    assert.equal(rows.length, 1);
+    assert.equal(first(rows).reason, reason, r.stdout);
+    return first(rows);
+  };
+  const alias = join(f.root, "alias");
+  symlinkSync(f.target, alias);
+  preview(["--path", alias], 0, "eligible");
+  preview(["--branch", "feature"], 0, "unverified-policy");
+  const user = join(f.root, "preferences");
+  writeFileSync(user, JSON.stringify({ retire: "auto", autoRetireEnabled: false }), {
+    mode: 0o600,
+  });
+  preview(["--branch", "feature", "--user-config", user], 0, "automatic-retirement-opt-out");
+  preview(["--path", join(f.root, "unknown")], 1, "registration-missing");
+  const pins = await captureCheckoutPins(utf8PathBytes(f.target), utf8PathBytes(f.admin));
+  assert.equal(pins.ok, true);
+  const record = createDispatchRecord({
+    commonBytes: utf8PathBytes(f.common),
+    canonicalTargetBytes: utf8PathBytes(f.target),
+    rawTargetBytes: utf8PathBytes(f.target),
+    canonicalAdminBytes: utf8PathBytes(f.admin),
+    branch: null,
+    headOid: f.head,
+    pins: pins.pins,
+  });
+  rmSync(f.admin, { recursive: true });
+  assert.match(preview(["--path", f.target], 1, "registration-missing").next, /recover/u);
+  assert.ok(writeDispatchRecord(f.journalRoot, record).ok);
+  preview(["--path", alias], 1, "recovery-required");
+  assert.ok(!existsSync(f.request) && existsSync(f.target));
+});
+void test("retire rechecks raw project bytes, permissions and link count", (t) => {
+  const { config } = hookFixture(t, "preview");
+  const bytes = readFileSync(config, "utf8");
+  const original = loadRetireProject(config);
+  assert.ok(original.unchanged());
+  writeFileSync(config, bytes.replace('"inspect"', '"INSPECT"'));
+  assert.ok(!original.unchanged());
+  const edited = loadRetireProject(config);
+  chmodSync(config, 0o620);
+  assert.ok(!edited.unchanged());
+  chmodSync(config, 0o600);
+  const restored = loadRetireProject(config);
+  linkSync(config, config + ".link");
+  assert.ok(!restored.unchanged());
 });

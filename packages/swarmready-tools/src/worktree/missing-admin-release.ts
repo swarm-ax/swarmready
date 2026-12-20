@@ -304,6 +304,21 @@ function shortBranch(branch: unknown) {
   );
 }
 
+const recordDirHint =
+  "Check the resource record path for missing directories, links or non-directories.";
+function checkedRecordDir(target: string, relative: string): string | undefined {
+  try {
+    let dir = target;
+    for (const part of relative.split("/")) {
+      dir = join(dir, part);
+      if (!lstatSync(dir).isDirectory()) return;
+    }
+    return dir;
+  } catch {
+    return;
+  }
+}
+
 function allocationAt(
   path: string,
   owner: ResourceOwnerRecord,
@@ -673,18 +688,8 @@ export async function recover(
               Object.entries(available.ports).some(([name, port]) => record.ports[name] !== port)
             )
               return inspect("Check the recorded slot and ports for conflicts.");
-            let recordDir = target;
-            for (const part of allocation.recordDir.split("/")) {
-              recordDir = join(recordDir, part);
-              const entry = lstatSync(recordDir, { throwIfNoEntry: false });
-              if (!entry)
-                return keep("unsafe-record-entry", "The resource record directory is missing.");
-              if (!entry.isDirectory())
-                return keep(
-                  "unsafe-record-entry",
-                  "Check the resource record path for links or non-directories.",
-                );
-            }
+            const recordDir = checkedRecordDir(target, allocation.recordDir);
+            if (recordDir === undefined) return keep("unsafe-record-entry", recordDirHint);
             // Run the shared preference and recursive record-directory gates without
             // dispatching executable plan steps. Only the configured JSON hook may run.
             const barrier = await executeResourceRelease({
@@ -872,29 +877,30 @@ export function loadRetireProject(path: string): {
   config: ProjectWorktreeConfig;
   unchanged: () => boolean;
 } {
-  let before: BigIntStats;
-  try {
-    before = lstatSync(path, { bigint: true });
-  } catch {
-    throw new ToolError(
-      "WORKTREE_CONFIG",
-      "Cannot inspect the project configuration.",
-      "Pass a readable --config file.",
-    );
-  }
-  const loaded = loadSetupConfig(path);
+  const read = () => {
+    let fingerprint = "";
+    const loaded = loadSetupConfig(path, {
+      onRead: (stat, raw) => {
+        fingerprint = [
+          String(stat.dev),
+          String(stat.ino),
+          String(stat.uid),
+          String(stat.mode),
+          String(stat.nlink),
+          String(stat.size),
+          String(stat.mtimeNs),
+          String(stat.ctimeNs),
+          createHash("sha256").update(raw).digest("hex"),
+        ].join("/");
+      },
+    });
+    return { loaded, fingerprint };
+  };
+  const { loaded, fingerprint } = read();
   if (!loaded.ok) throw new ToolError(loaded.code, loaded.detail, loaded.next);
   const unchanged = () => {
-    try {
-      const current = lstatSync(path, { bigint: true });
-      return (
-        before.dev === current.dev &&
-        before.ino === current.ino &&
-        before.ctimeNs === current.ctimeNs
-      );
-    } catch {
-      return false;
-    }
+    const current = read();
+    return current.loaded.ok && current.fingerprint === fingerprint;
   };
   if (!unchanged())
     throw new ToolError(
@@ -907,6 +913,9 @@ export function loadRetireProject(path: string): {
 
 type RegisteredRelease = Pick<
   ExecuteResourceReleaseWithHookOptions,
+  | "journalDir"
+  | "journalDirCheck"
+  | "env"
   | "common"
   | "target"
   | "admin"
@@ -922,7 +931,7 @@ type RegisteredRelease = Pick<
   | "retryCommand"
   | "recoveryCommand"
   | "preserveVolumes"
->;
+> & { admitBudgetMs: number; monotonic: () => number; env: NodeJS.ProcessEnv };
 
 // Reuse the allocator's external binding for a live Git registration. Keep the
 // checkout admission while taking the project lock, as resource allocation does.
@@ -950,126 +959,168 @@ export async function releaseRegistered(
     receipts: [],
     remainingStepIds: [],
   });
-  if (!hook || profile?.projectId !== projectId || !project.unchanged())
-    return fail(
-      "release-plan-invalid",
-      "Verify the project profile and retry with a stable configuration.",
-    );
-  const dirCheck: DirectoryCheckOptions = { excluded: [target, admin] };
-  const lookup = { repoCommon: common, canonicalTarget: target, canonicalAdmin: admin, dirCheck };
-  const setup = readSetupOwnerReceipt(lookup);
-  if (setup.status !== "ok" || setup.receipt.projectId !== projectId)
-    return fail("resource-ownership-unknown", "Verify the setup owner receipt.");
-  const checkoutId = setup.receipt.ownerId;
-  const registry = { projectId, checkoutId, dirCheck };
-  const identity = {
-    repoCommon: common,
-    canonicalTarget: target,
-    adminDir: admin,
-    projectId,
-    checkoutId,
-  };
-  const pool = await withResourcePoolLock(
-    { poolId: projectId, provider: admission, commands },
-    async (poolHold) => {
-      const owner = readResourceRecord(registry);
-      if (
-        owner.status !== "found" ||
-        owner.record.status !== "active" ||
-        !owner.record.targetPin ||
-        !verifyTargetPinMatches(owner.record.targetPin, setup.receipt.targetPin) ||
-        owner.record.configDigest !== computeProfileConfigDigest(profile) ||
-        !isRecordOwnedByCheckout(owner.record, identity)
-      )
-        return fail("resource-ownership-unknown", "Verify the active resource owner and profile.");
-      const close = join(dirname(setup.path), "close-" + checkoutId + ".json");
-      const allocation = allocationAt(close, owner.record, hook.command);
-      if (!allocation || allocation.head !== entry.head || allocation.branch !== entry.branch)
-        return fail("release-plan-invalid", "Verify the allocation, branch and HEAD.");
-      const resourceDir = dirname(owner.path);
-      const resourcePin = pin(lstatSync(resourceDir, { bigint: true }));
-      const live = async () => {
-        if (!(await admission.verifyHeld(poolHold))) return false;
-        const current = readSetupOwnerReceipt(lookup);
-        const registered = readResourceRecord(registry);
-        return (
-          current.status === "ok" &&
-          digest(current.receipt) === digest(setup.receipt) &&
-          registered.status === "found" &&
-          digest(registered.record) === digest(owner.record) &&
-          pinned(target, admin, setup.receipt, true) &&
-          digest(privateJson(close) ?? null) === digest(allocation) &&
-          project.unchanged()
-        );
-      };
-      const result = await executeResourceReleaseWithHook({
-        ...options,
-        hook,
+  try {
+    if (!hook || profile?.projectId !== projectId || !project.unchanged())
+      return fail(
+        "release-plan-invalid",
+        "Verify the project profile and retry with a stable configuration.",
+      );
+    const dirCheck: DirectoryCheckOptions = {
+      ...options.journalDirCheck,
+      excluded: [...(options.journalDirCheck?.excluded ?? []), target, admin],
+    };
+    const lookup = {
+      env: options.env,
+      ...(options.journalDir === undefined ? {} : { journalRoot: options.journalDir }),
+      repoCommon: common,
+      canonicalTarget: target,
+      canonicalAdmin: admin,
+      dirCheck,
+    };
+    const setup = readSetupOwnerReceipt(lookup);
+    if (setup.status !== "ok" || setup.receipt.projectId !== projectId)
+      return fail("resource-ownership-unknown", "Verify the setup owner receipt.");
+    const checkoutId = setup.receipt.ownerId;
+    const registry = { env: options.env, projectId, checkoutId, dirCheck };
+    const identity = {
+      repoCommon: common,
+      canonicalTarget: target,
+      adminDir: admin,
+      projectId,
+      checkoutId,
+    };
+    const pool = await withResourcePoolLock(
+      {
+        poolId: projectId,
+        provider: admission,
         commands,
-        identity,
-        ownerRecord: owner.record,
-        plan: allocation.plan,
-        expectedPlanSha256: allocation.planSha256,
-        attemptId: digest(allocation),
-        recordDir: join(target, allocation.recordDir),
-        recordInspectCommand: commands.inspectResource,
-        hasLiveOwnership: live,
-        runCommand: (ctx) =>
-          defaultRunReleaseHookCommand({
-            ...ctx,
-            beforeSpawn: async () => {
-              const matches = (await list()).filter((row) => row.raw === entry.raw);
-              const current = matches[0];
-              return (
-                matches.length === 1 &&
-                current !== undefined &&
-                current.valid &&
-                !current.locked &&
-                !current.prunable &&
-                current.head === allocation.head &&
-                current.branch === allocation.branch &&
-                (await live()) &&
-                (await ctx.beforeSpawn?.()) === true &&
-                project.unchanged()
-              );
-            },
-          }),
-      });
-      if (!result.ok) return result;
-      try {
-        if (!(await live()) || !(await admission.verifyHeld(options.hold)))
+        admitBudgetMs: options.admitBudgetMs,
+        monotonic: options.monotonic,
+      },
+      async (poolHold) => {
+        const owner = readResourceRecord(registry);
+        if (
+          owner.status !== "found" ||
+          owner.record.status !== "active" ||
+          !owner.record.targetPin ||
+          !verifyTargetPinMatches(owner.record.targetPin, setup.receipt.targetPin) ||
+          owner.record.configDigest !== computeProfileConfigDigest(profile) ||
+          !isRecordOwnedByCheckout(owner.record, identity)
+        )
           return fail(
-            "admission-lost",
-            "Reconcile the release receipt and owner before retrying.",
-            true,
+            "resource-ownership-unknown",
+            "Verify the active resource owner and profile.",
           );
-        if (result.retainOwnerRecord) {
-          if (
-            !writeResourceRecord({
-              record: {
-                ...owner.record,
-                status: result.nextOwnerStatus,
-                updatedAt: new Date().toISOString(),
-              },
-              dirCheck,
-            }).ok
-          )
-            throw Error();
-        } else {
-          const fd = openSync(resourceDir, directoryFlags);
+        const close = join(dirname(setup.path), "close-" + checkoutId + ".json");
+        const allocation = allocationAt(close, owner.record, hook.command);
+        if (!allocation || allocation.head !== entry.head || allocation.branch !== entry.branch)
+          return fail("release-plan-invalid", "Verify the allocation, branch and HEAD.");
+        const recordDir = checkedRecordDir(target, allocation.recordDir);
+        if (recordDir === undefined) return fail("unsafe-record-entry", recordDirHint);
+        const resourceDir = dirname(owner.path);
+        const resourcePin = pin(lstatSync(resourceDir, { bigint: true }));
+        const live = async () => {
           try {
-            if (!sameDirectory(fd, resourceDir, resourcePin)) throw Error();
-            unlinkSync(anchored(fd, checkoutId + ".json"));
-            syncDirectory(fd);
-          } finally {
-            closeSync(fd);
+            if (!(await admission.verifyHeld(poolHold))) return false;
+            const current = readSetupOwnerReceipt(lookup);
+            const registered = readResourceRecord(registry);
+            return (
+              current.status === "ok" &&
+              digest(current.receipt) === digest(setup.receipt) &&
+              registered.status === "found" &&
+              digest(registered.record) === digest(owner.record) &&
+              pinned(target, admin, setup.receipt, true) &&
+              digest(privateJson(close) ?? null) === digest(allocation) &&
+              checkedRecordDir(target, allocation.recordDir) === recordDir &&
+              project.unchanged()
+            );
+          } catch {
+            return false;
           }
+        };
+        const result = await executeResourceReleaseWithHook({
+          ...options,
+          hook,
+          commands,
+          identity,
+          ownerRecord: owner.record,
+          plan: allocation.plan,
+          expectedPlanSha256: allocation.planSha256,
+          attemptId: digest(allocation),
+          recordDir,
+          volumeStepIds: allocation.volumeStepIds,
+          recordInspectCommand: commands.inspectResource,
+          hasLiveOwnership: live,
+          runCommand: (ctx) =>
+            defaultRunReleaseHookCommand({
+              ...ctx,
+              beforeSpawn: async () => {
+                const matches = (await list()).filter((row) => row.raw === entry.raw);
+                const current = matches[0];
+                return (
+                  matches.length === 1 &&
+                  current !== undefined &&
+                  current.valid &&
+                  !current.locked &&
+                  !current.prunable &&
+                  current.head === allocation.head &&
+                  current.branch === allocation.branch &&
+                  (await live()) &&
+                  (await ctx.beforeSpawn?.()) === true &&
+                  project.unchanged()
+                );
+              },
+            }),
+        });
+        if (!result.ok) return result;
+        try {
+          if (
+            !(await live()) ||
+            typeof admission.verifyHeldExclusive !== "function" ||
+            !(await admission.verifyHeldExclusive(options.hold, [
+              pathAdmissionKey(common, target),
+              adminAdmissionKey(common, admin),
+            ]))
+          )
+            return fail(
+              "admission-lost",
+              "Reconcile the release receipt and owner before retrying.",
+              true,
+            );
+          if (result.retainOwnerRecord) {
+            if (
+              !writeResourceRecord({
+                record: {
+                  ...owner.record,
+                  status: result.nextOwnerStatus,
+                  updatedAt: new Date().toISOString(),
+                },
+                dirCheck,
+                env: options.env,
+              }).ok
+            )
+              throw Error();
+          } else {
+            const fd = openSync(resourceDir, directoryFlags);
+            try {
+              if (!sameDirectory(fd, resourceDir, resourcePin)) throw Error();
+              unlinkSync(anchored(fd, checkoutId + ".json"));
+              syncDirectory(fd);
+            } finally {
+              closeSync(fd);
+            }
+          }
+          return result;
+        } catch {
+          return fail("record-failed", "Reconcile the release receipt and resource owner.", true);
         }
-        return result;
-      } catch {
-        return fail("record-failed", "Reconcile the release receipt and resource owner.", true);
-      }
-    },
-  );
-  return pool.ok ? pool.value : fail(pool.reason, pool.diagnostic);
+      },
+    );
+    return pool.ok ? pool.value : fail(pool.reason, pool.diagnostic);
+  } catch {
+    return fail(
+      "resource-ownership-unknown",
+      "Verify the release receipt and resource owner before retrying.",
+    );
+  }
 }
