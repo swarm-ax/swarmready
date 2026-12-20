@@ -824,6 +824,7 @@ function copyRemainingPaths(step: CopyStep, fromIndex: number): string[] {
 
 function fingerprintBaseOptions(
   projectId: string,
+  stepId: string,
   canonicalTarget: string,
   spec: NonNullable<CommandStep["fingerprint"]>,
   runToolchain: ToolchainRunner,
@@ -831,6 +832,7 @@ function fingerprintBaseOptions(
 ) {
   return {
     projectId,
+    stepId,
     canonicalTarget,
     spec,
     runToolchain,
@@ -1020,6 +1022,7 @@ async function runCommandStep(
     const fpCheck = await checkSetupFingerprint(
       fingerprintBaseOptions(
         config.projectId,
+        step.id,
         canonicalTarget,
         step.fingerprint,
         runToolchain,
@@ -1069,6 +1072,7 @@ async function runCommandStep(
     await writeStableSetupFingerprint({
       ...fingerprintBaseOptions(
         config.projectId,
+        step.id,
         canonicalTarget,
         step.fingerprint,
         runToolchain,
@@ -1155,6 +1159,7 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
         const fpCheck = await checkSetupFingerprint(
           fingerprintBaseOptions(
             config.projectId,
+            step.id,
             canonicalTarget,
             step.fingerprint,
             runToolchain,
@@ -1342,6 +1347,7 @@ export async function runWorktreeSetup(options: RunWorktreeSetupOptions): Promis
       const fpCheck = await checkSetupFingerprint(
         fingerprintBaseOptions(
           config.projectId,
+          step.id,
           canonicalTarget,
           step.fingerprint,
           runToolchain,

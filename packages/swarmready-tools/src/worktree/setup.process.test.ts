@@ -791,7 +791,7 @@ void test("WL-setup-fingerprint invalidates on lockfile/manifest/toolchain drift
   assert.equal(installRuns, 4);
 
   // Mid-install mutation skips fingerprint update so next run re-installs.
-  rmSync(fingerprintFilePath(wtCreate, stateHome));
+  rmSync(fingerprintFilePath(wtCreate, "install", stateHome));
   mutateDuringInstall = true;
   const rDrift = await runSetup({
     configPath: cfgPath,
@@ -802,7 +802,7 @@ void test("WL-setup-fingerprint invalidates on lockfile/manifest/toolchain drift
   });
   assert.equal(rDrift.ok, true);
   assert.equal(installRuns, 5);
-  assert.throws(() => lstatSync(fingerprintFilePath(wtCreate, stateHome)));
+  assert.throws(() => lstatSync(fingerprintFilePath(wtCreate, "install", stateHome)));
 
   // Next run re-runs and writes cleanly.
   mutateDuringInstall = false;
@@ -815,7 +815,195 @@ void test("WL-setup-fingerprint invalidates on lockfile/manifest/toolchain drift
   });
   assert.equal(rRecover.ok, true);
   assert.equal(installRuns, 6);
-  assert.ok(lstatSync(fingerprintFilePath(wtCreate, stateHome)).isFile());
+  assert.ok(lstatSync(fingerprintFilePath(wtCreate, "install", stateHome)).isFile());
+});
+
+void test("WL-setup-fingerprint keeps independent per-step fingerprints across multiple command steps (#723)", async (t) => {
+  const { stateHome, wtCreate, writeConfig, runSetup } = initRepo(t, "w7-2b-fp-multi-");
+  writeFileSync(join(wtCreate, "step-a.lock"), "a-v1\n");
+  writeFileSync(join(wtCreate, "step-b.lock"), "b-v1\n");
+
+  const cfgPath = writeConfig("fp-multi.json", {
+    version: 1,
+    projectId: "demo",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "install-deps",
+        command: ["mock-a"],
+        timeoutMs: 5000,
+        phase: "install",
+        fingerprint: {
+          inputs: ["step-a.lock"],
+          toolchainCommands: [["node", "-v"]],
+          installedPaths: ["out-a/.ok"],
+        },
+      },
+      {
+        kind: "command",
+        id: "install-tools",
+        command: ["mock-b"],
+        timeoutMs: 5000,
+        phase: "install",
+        fingerprint: {
+          inputs: ["step-b.lock"],
+          toolchainCommands: [["node", "-v"]],
+          installedPaths: ["out-b/.ok"],
+        },
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  const runs: string[] = [];
+  const runToolchain = async () => ({ ok: true, stdout: "v24.0.0\n" });
+  const runCmd = async (cmd: readonly [string, ...string[]], cwd: string) => {
+    runs.push(cmd[0]);
+    const dir = cmd[0] === "mock-a" ? "out-a" : "out-b";
+    mkdirSync(join(cwd, dir), { recursive: true, mode: 0o700 });
+    writeFileSync(join(cwd, dir, ".ok"), "installed\n");
+    return {
+      ok: true,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      groupSurvived: false,
+      stdout: "",
+      stderr: "",
+      truncated: false,
+    };
+  };
+
+  // Initial setup runs both steps and writes two distinct fingerprint files.
+  const s1 = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(s1.ok, true);
+  assert.deepEqual(runs, ["mock-a", "mock-b"]);
+  assert.deepEqual(
+    s1.completed.map((c) => [c.id, c.status]),
+    [
+      ["install-deps", "completed"],
+      ["install-tools", "completed"],
+    ],
+  );
+  assert.notEqual(
+    fingerprintFilePath(wtCreate, "install-deps", stateHome),
+    fingerprintFilePath(wtCreate, "install-tools", stateHome),
+  );
+
+  // Follow-up check reports BOTH steps fresh (neither overwrote the other).
+  const c1 = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    check: true,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(c1.ok, true);
+  assert.deepEqual(
+    c1.completed.map((c) => [c.id, c.status]),
+    [
+      ["install-deps", "fresh"],
+      ["install-tools", "fresh"],
+    ],
+  );
+
+  // Changing only the first step's input invalidates ONLY install-deps.
+  writeFileSync(join(wtCreate, "step-a.lock"), "a-v2\n");
+  const c2 = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    check: true,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(c2.ok, false);
+  assert.equal(c2.failed?.id, "install-deps");
+  assert.equal(c2.failed.status, "stale");
+  assert.deepEqual(
+    c2.completed.map((c) => [c.id, c.status]),
+    [["install-tools", "fresh"]],
+  );
+
+  runs.length = 0;
+  const s2 = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(s2.ok, true);
+  assert.deepEqual(runs, ["mock-a"]);
+  assert.deepEqual(
+    s2.completed.map((c) => [c.id, c.status]),
+    [
+      ["install-deps", "completed"],
+      ["install-tools", "fresh"],
+    ],
+  );
+
+  // Changing only the second step's input invalidates ONLY install-tools.
+  writeFileSync(join(wtCreate, "step-b.lock"), "b-v2\n");
+  const c3 = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    check: true,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(c3.ok, false);
+  assert.equal(c3.failed?.id, "install-tools");
+  assert.equal(c3.failed.status, "stale");
+  assert.deepEqual(
+    c3.completed.map((c) => [c.id, c.status]),
+    [["install-deps", "fresh"]],
+  );
+
+  runs.length = 0;
+  const s3 = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(s3.ok, true);
+  assert.deepEqual(runs, ["mock-b"]);
+  assert.deepEqual(
+    s3.completed.map((c) => [c.id, c.status]),
+    [
+      ["install-deps", "fresh"],
+      ["install-tools", "completed"],
+    ],
+  );
+
+  // Final check reports both fresh again.
+  const c4 = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    check: true,
+    runCommand: runCmd,
+    runToolchain,
+  });
+  assert.equal(c4.ok, true);
+  assert.deepEqual(
+    c4.completed.map((c) => [c.id, c.status]),
+    [
+      ["install-deps", "fresh"],
+      ["install-tools", "fresh"],
+    ],
+  );
 });
 
 void test("WL-setup-required-files stops with zero copies on missing source and reports completed/failed/pending without file contents", async (t) => {

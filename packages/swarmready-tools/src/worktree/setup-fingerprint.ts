@@ -25,7 +25,7 @@ import {
   type InstallFingerprintSpec,
 } from "./setup-config.ts";
 
-export const fingerprintSchemaVersion = 1 as const;
+export const fingerprintSchemaVersion = 2 as const;
 export const fingerprintMaxRecordBytes = 65536;
 export const fingerprintDefaultMaxInputBytes = 16 * 1024 * 1024;
 export const fingerprintDefaultMaxToolchainBytes = 65536;
@@ -46,13 +46,14 @@ const tempWriteFlags =
 const controlChars = /[\p{Cc}]/u;
 const sha256Pattern = /^[0-9a-f]{64}$/u;
 const forbiddenObjectKeys = new Set(["__proto__", "constructor", "prototype"]);
-const allowedRecordKeys = new Set(["version", "projectId", "canonicalTarget", "digest"]);
+const allowedRecordKeys = new Set(["version", "projectId", "stepId", "canonicalTarget", "digest"]);
 const ignorableDirFsyncCodes = new Set(["EINVAL", "EBADF", "EROFS"]);
 const readChunkBytes = 65536;
 
-export interface FingerprintRecordV1 {
-  readonly version: 1;
+export interface FingerprintRecordV2 {
+  readonly version: 2;
   readonly projectId: string;
+  readonly stepId: string;
   readonly canonicalTarget: string;
   readonly digest: string;
 }
@@ -68,6 +69,7 @@ export type ToolchainRunner = (
 
 export interface ComputeSetupFingerprintOptions {
   readonly projectId: string;
+  readonly stepId: string;
   readonly canonicalTarget: string;
   readonly spec: InstallFingerprintSpec;
   readonly runToolchain: ToolchainRunner;
@@ -225,13 +227,32 @@ function resolveStateHome(
     : undefined;
 }
 
-export function fingerprintFilePath(canonicalTarget: string, stateHome?: string): string {
+function isValidStepId(stepId: string): boolean {
+  return stepId !== "" && !controlChars.test(stepId);
+}
+
+export function fingerprintFilePath(
+  canonicalTarget: string,
+  stepId: string,
+  stateHome?: string,
+): string {
+  if (!isValidStepId(stepId)) {
+    throw new Error("Invalid stepId for worktree setup fingerprint.");
+  }
   const base = resolveStateHome(stateHome);
   if (base === undefined) {
     throw new Error("Cannot determine XDG state directory for worktree setup fingerprint.");
   }
-  const hash = createHash("sha256").update(normalizeDirPath(canonicalTarget), "utf8").digest("hex");
-  return join(base, "swarmready", "worktree-setup-fingerprints", hash + ".json");
+  const checkoutHash = createHash("sha256")
+    .update(normalizeDirPath(canonicalTarget), "utf8")
+    .digest("hex");
+  const stepHash = createHash("sha256").update(stepId, "utf8").digest("hex");
+  return join(
+    base,
+    "swarmready",
+    "worktree-setup-fingerprints",
+    checkoutHash + "-" + stepHash + ".json",
+  );
 }
 
 function resolveExpectedUid(expectedUid?: number): number | undefined {
@@ -688,12 +709,13 @@ export async function computeSetupFingerprint(
   if (
     options.projectId === "" ||
     controlChars.test(options.projectId) ||
+    !isValidStepId(options.stepId) ||
     !isValidAbsPath(options.canonicalTarget)
   ) {
     return {
       ok: false,
       reason: "invalid-options",
-      detail: "projectId and canonicalTarget must be valid non-empty values",
+      detail: "projectId, stepId, and canonicalTarget must be valid non-empty values",
     };
   }
   const maxInputBytes = options.maxInputBytes ?? fingerprintDefaultMaxInputBytes;
@@ -748,6 +770,7 @@ export async function computeSetupFingerprint(
     const overall = createHash("sha256");
     updateLengthPrefixed(overall, "version", Buffer.from(String(fingerprintSchemaVersion), "utf8"));
     updateLengthPrefixed(overall, "projectId", Buffer.from(options.projectId, "utf8"));
+    updateLengthPrefixed(overall, "stepId", Buffer.from(options.stepId, "utf8"));
     updateLengthPrefixed(overall, "canonicalTarget", Buffer.from(normTarget, "utf8"));
 
     const sortedInputs = [...new Set(options.spec.inputs)].sort((a, b) =>
@@ -814,14 +837,14 @@ export async function computeSetupFingerprint(
 }
 
 type ReadStoredResult =
-  | { readonly ok: true; readonly record: FingerprintRecordV1 }
+  | { readonly ok: true; readonly record: FingerprintRecordV2 }
   | {
       readonly ok: false;
       readonly reason: "fingerprint-missing" | "fingerprint-unsafe" | "fingerprint-corrupt";
       readonly detail: string;
     };
 
-function parseStoredRecord(rawText: string): FingerprintRecordV1 | undefined {
+function parseStoredRecord(rawText: string): FingerprintRecordV2 | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
@@ -840,12 +863,14 @@ function parseStoredRecord(rawText: string): FingerprintRecordV1 | undefined {
   if (rec.version !== fingerprintSchemaVersion) return undefined;
   if (typeof rec.projectId !== "string" || rec.projectId === "" || controlChars.test(rec.projectId))
     return undefined;
+  if (typeof rec.stepId !== "string" || !isValidStepId(rec.stepId)) return undefined;
   if (typeof rec.canonicalTarget !== "string" || !isValidAbsPath(rec.canonicalTarget))
     return undefined;
   if (typeof rec.digest !== "string" || !sha256Pattern.test(rec.digest)) return undefined;
   return {
-    version: 1,
+    version: 2,
     projectId: rec.projectId,
+    stepId: rec.stepId,
     canonicalTarget: rec.canonicalTarget,
     digest: rec.digest,
   };
@@ -854,6 +879,7 @@ function parseStoredRecord(rawText: string): FingerprintRecordV1 | undefined {
 function readStoredFingerprint(
   stateHome: string,
   canonicalTarget: string,
+  stepId: string,
   uid: bigint,
 ): ReadStoredResult {
   const dirResult = openFingerprintStorageDir(stateHome, uid, false);
@@ -864,7 +890,7 @@ function readStoredFingerprint(
       detail: dirResult.detail,
     };
   }
-  const filePath = fingerprintFilePath(canonicalTarget, stateHome);
+  const filePath = fingerprintFilePath(canonicalTarget, stepId, stateHome);
   let fd: number | undefined;
   try {
     let listed: BigIntStats;
@@ -938,7 +964,7 @@ function readStoredFingerprint(
       return {
         ok: false,
         reason: "fingerprint-corrupt",
-        detail: "stored fingerprint file failed strict v1 schema validation",
+        detail: "stored fingerprint file failed strict v2 schema validation",
       };
     }
     return { ok: true, record };
@@ -992,7 +1018,7 @@ export async function checkSetupFingerprint(
     };
   }
   const normTarget = normalizeDirPath(options.canonicalTarget);
-  const stored = readStoredFingerprint(stateHome, normTarget, BigInt(rawUid));
+  const stored = readStoredFingerprint(stateHome, normTarget, options.stepId, BigInt(rawUid));
   if (!stored.ok) {
     return {
       fresh: false,
@@ -1003,13 +1029,14 @@ export async function checkSetupFingerprint(
   }
   if (
     stored.record.projectId !== options.projectId ||
+    stored.record.stepId !== options.stepId ||
     stored.record.canonicalTarget !== normTarget ||
     stored.record.digest !== computed.digest
   ) {
     return {
       fresh: false,
       reason: "fingerprint-mismatch",
-      detail: "stored fingerprint does not match current project, checkout, or input digest",
+      detail: "stored fingerprint does not match current project, step, checkout, or input digest",
       digest: computed.digest,
     };
   }
@@ -1066,9 +1093,10 @@ export async function writeStableSetupFingerprint(
   }
   const uid = BigInt(rawUid);
   const normTarget = normalizeDirPath(options.canonicalTarget);
-  const record: FingerprintRecordV1 = {
-    version: 1,
+  const record: FingerprintRecordV2 = {
+    version: 2,
     projectId: options.projectId,
+    stepId: options.stepId,
     canonicalTarget: normTarget,
     digest: after.digest,
   };
@@ -1088,7 +1116,7 @@ export async function writeStableSetupFingerprint(
       detail: sanitizeDiagnostic(dirResult.detail),
     };
   }
-  const finalPath = fingerprintFilePath(normTarget, stateHome);
+  const finalPath = fingerprintFilePath(normTarget, options.stepId, stateHome);
   const tempPath = join(
     dirResult.dirPath,
     ".tmp-fingerprint-" + String(process.pid) + "-" + randomUUID() + ".json",
