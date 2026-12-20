@@ -283,12 +283,28 @@ type ValidateOwnerRecordResult =
 
 const maxSafeInspectDepth = 16;
 
+function encodeCodeUnits(value: string): string {
+  let out = "";
+  let chunkStart = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0x5c || (code >= 0xd800 && code <= 0xdfff)) {
+      if (i > chunkStart) out += value.slice(chunkStart, i);
+      out += code === 0x5c ? "\\\\" : "\\u" + code.toString(16).padStart(4, "0");
+      chunkStart = i + 1;
+    }
+  }
+  if (chunkStart === 0) return value;
+  return chunkStart < value.length ? out + value.slice(chunkStart) : out;
+}
+
 function stableDigest(payload: string): string {
-  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+  return createHash("sha256").update(encodeCodeUnits(payload)).digest("hex").slice(0, 16);
 }
 
 function encodeString(value: string): string {
-  return "s:" + String(value.length) + ":" + value;
+  const encoded = encodeCodeUnits(value);
+  return "s:" + String(encoded.length) + ":" + encoded;
 }
 
 function encodePrimitiveOrTag(value: unknown): string | undefined {
@@ -1306,9 +1322,9 @@ export function reconcileProjectResources(
   const rawOptions: unknown = options;
   const rawCommands = safeOwnDataProperty(rawOptions, "commands");
   const rawInspect = safeOwnDataProperty(rawCommands, "inspectResource");
-  const inspectCommand = isNonEmptySafe(rawInspect)
-    ? sanitizeDiagnostic(rawInspect)
-    : "swarmready help worktree";
+  const sanitizedInspect = isNonEmptySafe(rawInspect) ? sanitizeDiagnostic(rawInspect) : "";
+  const hasValidInspectCommand = sanitizedInspect.length > 0;
+  const inspectCommand = hasValidInspectCommand ? sanitizedInspect : "swarmready help worktree";
 
   if (typeof rawOptions !== "object" || rawOptions === null) {
     return {
@@ -1332,7 +1348,7 @@ export function reconcileProjectResources(
     };
   }
 
-  if (!isNonEmptySafe(rawInspect)) {
+  if (!hasValidInspectCommand) {
     return {
       ok: false,
       reason: "reconcile-config-invalid",
@@ -1376,7 +1392,9 @@ export function reconcileProjectResources(
     };
   }
 
-  const graceSeconds = options.graceSeconds ?? defaultReconciliationGraceSeconds;
+  const rawGraceSeconds: unknown = options.graceSeconds;
+  const graceSeconds =
+    rawGraceSeconds === undefined ? defaultReconciliationGraceSeconds : rawGraceSeconds;
   if (typeof graceSeconds !== "number" || !Number.isSafeInteger(graceSeconds) || graceSeconds < 0) {
     return {
       ok: false,

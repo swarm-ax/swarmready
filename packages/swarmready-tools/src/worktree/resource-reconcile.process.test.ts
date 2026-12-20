@@ -532,7 +532,7 @@ void test("reconcileProjectResources output ordering is deterministic and reject
   assert.deepEqual(forward.counts, reversed.counts);
 
   // Invalid graceSeconds values must be rejected cleanly with mutated: false.
-  for (const badGrace of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+  for (const badGrace of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5, null]) {
     const res = reconcileProjectResources({
       projectId: "demo-app",
       registrations: [],
@@ -540,7 +540,7 @@ void test("reconcileProjectResources output ordering is deterministic and reject
       containers: [],
       evidenceRefs: [],
       nowMs: fixedNowMs,
-      graceSeconds: badGrace,
+      graceSeconds: badGrace as unknown as number,
       commands,
     });
     assert.equal(res.ok, false);
@@ -2678,4 +2678,166 @@ void test("redesign #681: EvidenceRefEntry rejects non-boolean digestVerified an
   assert.equal(nonObjFwd.counts.ownershipUnknown, 8);
   assert.equal(nonObjFwd.counts.invalidRecords, 2);
   assert.equal(JSON.stringify(nonObjFwd), JSON.stringify(nonObjRev));
+});
+
+void test("PR #682 r1 F1: graceSeconds defaults only on undefined and rejects null or non-number values", () => {
+  const baseOptions = {
+    projectId: "demo-app",
+    registrations: [{ path: "/missing-review-682", prunable: true, missingAtMs: 0 }],
+    containers: [],
+    records: [],
+    evidenceRefs: [],
+    nowMs: 86_400_001,
+    pathExists: () => false,
+    commands: { inspectResource: "inspect" },
+  } as const;
+
+  // Control: omitted / undefined graceSeconds still defaults to 86400.
+  const defaultGrace = reconcileProjectResources({
+    ...baseOptions,
+    registrations: [...baseOptions.registrations],
+    containers: [],
+    records: [],
+    evidenceRefs: [],
+  });
+  assert.equal(defaultGrace.ok, true);
+  assert.equal(defaultGrace.mutated, false);
+  assert.equal(defaultGrace.graceSeconds, defaultReconciliationGraceSeconds);
+  assert.equal(defaultGrace.counts.prunableEligibleReview, 1);
+
+  // graceSeconds: null (and other non-number values) must fail closed with reconcile-config-invalid.
+  for (const badGrace of [null, "60", true, {}]) {
+    const label = JSON.stringify(badGrace);
+    const res = reconcileProjectResources({
+      ...baseOptions,
+      registrations: [...baseOptions.registrations],
+      containers: [],
+      records: [],
+      evidenceRefs: [],
+      graceSeconds: badGrace as unknown as number,
+    });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.reason, "reconcile-config-invalid", label);
+    assert.equal(res.mutated, false, label);
+    assert.equal(res.inspectCommand, "inspect", label);
+    assert.ok(res.diagnostic.includes("inspect"), label);
+  }
+});
+
+void test("PR #682 r1 F2: lone UTF-16 surrogates in container IDs hash distinctly and stay invariant under input reversal", () => {
+  const baseOptions = {
+    projectId: "demo-app",
+    registrations: [{ path: "/missing-review-682", prunable: true, missingAtMs: 0 }],
+    records: [],
+    evidenceRefs: [],
+    nowMs: 86_400_001,
+    pathExists: () => false,
+    commands: { inspectResource: "inspect" },
+  } as const;
+
+  const surrogateFwdContainers = JSON.parse(
+    '[{"id":"\\ud800","running":false},{"id":"\\ud801","running":false}]',
+  ) as ContainerEntry[];
+  const surrogateRevContainers = [...surrogateFwdContainers].reverse();
+  const surrogateFwd = reconcileProjectResources({
+    ...baseOptions,
+    registrations: [...baseOptions.registrations],
+    containers: surrogateFwdContainers,
+    records: [],
+    evidenceRefs: [],
+  });
+  const surrogateRev = reconcileProjectResources({
+    ...baseOptions,
+    registrations: [...baseOptions.registrations],
+    containers: surrogateRevContainers,
+    records: [],
+    evidenceRefs: [],
+  });
+  assert.equal(surrogateFwd.ok, true);
+  assert.equal(surrogateRev.ok, true);
+  assert.equal(surrogateFwd.mutated, false);
+  assert.deepEqual(surrogateFwd, surrogateRev);
+  assert.equal(JSON.stringify(surrogateFwd), JSON.stringify(surrogateRev));
+  const surrogateKeys = surrogateFwd.entries
+    .filter((e) => e.classification === "ownership-unknown")
+    .map((e) => e.key);
+  assert.equal(surrogateKeys.length, 2);
+  assert.equal(new Set(surrogateKeys).size, 2);
+  assert.equal(
+    surrogateKeys.some((k) => k.includes("#")),
+    false,
+  );
+
+  // Also ensure lone surrogates, U+FFFD, and literal escaped sequences never collide.
+  const distinctContainers = JSON.parse(
+    '[{"id":"\\ud800","running":false},{"id":"\\ud801","running":false},{"id":"\\ufffd","running":false},{"id":"\\\\ud800","running":false}]',
+  ) as ContainerEntry[];
+  const distinctFwd = reconcileProjectResources({
+    ...baseOptions,
+    registrations: [],
+    containers: distinctContainers,
+    records: [],
+    evidenceRefs: [],
+  });
+  const distinctRev = reconcileProjectResources({
+    ...baseOptions,
+    registrations: [],
+    containers: [...distinctContainers].reverse(),
+    records: [],
+    evidenceRefs: [],
+  });
+  assert.equal(distinctFwd.ok, true);
+  assert.equal(distinctRev.ok, true);
+  assert.deepEqual(distinctFwd, distinctRev);
+  const distinctKeys = distinctFwd.entries.map((e) => e.key);
+  assert.equal(new Set(distinctKeys).size, 4);
+  assert.equal(
+    distinctKeys.some((k) => k.includes("#")),
+    false,
+  );
+});
+
+void test("PR #682 r1 F3: commands.inspectResource must remain non-empty after sanitizeDiagnostic", () => {
+  const baseOptions = {
+    projectId: "demo-app",
+    registrations: [{ path: "/missing-review-682", prunable: true, missingAtMs: 0 }],
+    containers: [],
+    records: [],
+    evidenceRefs: [],
+    nowMs: 86_400_001,
+    pathExists: () => false,
+  } as const;
+
+  for (const badCmd of ["   ", "\u00a0\u2000", "", "inspect\nnext"]) {
+    const res = reconcileProjectResources({
+      ...baseOptions,
+      registrations: [...baseOptions.registrations],
+      containers: [],
+      records: [],
+      evidenceRefs: [],
+      commands: { inspectResource: badCmd },
+    });
+    assert.equal(res.ok, false, JSON.stringify(badCmd));
+    assert.equal(res.reason, "reconcile-config-invalid", JSON.stringify(badCmd));
+    assert.equal(res.mutated, false, JSON.stringify(badCmd));
+    assert.equal(res.inspectCommand, "swarmready help worktree", JSON.stringify(badCmd));
+    assert.ok(res.diagnostic.includes("swarmready help worktree"), JSON.stringify(badCmd));
+    assert.equal(res.diagnostic.endsWith("inspect with:"), false, JSON.stringify(badCmd));
+  }
+
+  // Earlier config failure with whitespace-only inspectResource must also fall back to the help command.
+  const badProjWithSpaces = reconcileProjectResources({
+    ...baseOptions,
+    projectId: "",
+    registrations: [],
+    containers: [],
+    records: [],
+    evidenceRefs: [],
+    commands: { inspectResource: "   " },
+  });
+  assert.equal(badProjWithSpaces.ok, false);
+  assert.equal(badProjWithSpaces.reason, "reconcile-config-invalid");
+  assert.equal(badProjWithSpaces.mutated, false);
+  assert.equal(badProjWithSpaces.inspectCommand, "swarmready help worktree");
+  assert.ok(badProjWithSpaces.diagnostic.includes("swarmready help worktree"));
 });
