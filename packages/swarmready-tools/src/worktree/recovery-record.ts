@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -13,6 +13,7 @@ import {
 import { join } from "node:path";
 
 import type { IgnoredEntrySummary, PrunedDisposableSummary } from "./gate.ts";
+import { emptyIgnoredPolicy, type IgnoredPolicy } from "./ignored-policy.ts";
 import {
   defaultJournalDir,
   ensureRepoJournalDirectory,
@@ -69,7 +70,53 @@ export interface RecoveryRecordSummaries {
   readonly containerInspection?: "skipped-by-config";
 }
 
-export interface CompactRecoveryRecord {
+export interface RecoveryChecksAttested {
+  readonly stagedAndHiddenClean: true;
+  readonly unlocked: true;
+  readonly noOperationMarkers: true;
+  readonly localOnlyRefsVerified: true;
+  readonly lfsStorageSafe: true;
+  readonly worktreeRefOids: readonly string[];
+}
+
+export interface IgnoredEntryMeta {
+  readonly relPath: string;
+  readonly kind: "file" | "symlink";
+  readonly size: number;
+  readonly mode: number;
+  readonly dev: string;
+  readonly ino: string;
+  readonly mtimeNs: string;
+  readonly ctimeNs: string;
+  readonly classification: "evidence" | "disposable" | "copied-config" | "unknown";
+  readonly proofRef?: string | undefined;
+}
+
+interface RecoveryProof {
+  readonly admissionHoldId?: string;
+  readonly checksAttested?: RecoveryChecksAttested;
+  readonly ignoredEntryMeta?: readonly IgnoredEntryMeta[];
+  readonly normalizedBlobs?: Readonly<Record<string, string>>;
+  readonly ignoredPolicyDigest?: string;
+}
+
+export function ignoredPolicyDigest(policy: IgnoredPolicy = emptyIgnoredPolicy()): string {
+  // Fixed lexicographic key order, independent of how CLI flags were supplied.
+  const fields: string[] = [];
+  function add(key: string, value: string | string[] | number | undefined) {
+    if (value !== undefined) fields.push(JSON.stringify(key) + ":" + JSON.stringify(value));
+  }
+  add("classifyCommand", policy.classifyCommand);
+  add("copiedConfig", policy.copiedConfig);
+  add("disposable", policy.disposable);
+  add("evidence", policy.evidence);
+  add("exportCommand", policy.exportCommand);
+  add("unknownBytes", policy.unknownBytes);
+  const canonical = "{" + fields.join(",") + "}";
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+export interface CompactRecoveryRecord extends RecoveryProof {
   readonly schema: 1;
   readonly generation?: string;
   readonly attemptId: string;
@@ -91,7 +138,7 @@ export interface CompactRecoveryRecord {
   readonly checkSummaries: RecoveryRecordSummaries;
 }
 
-export interface BuildRecoveryRecordInput {
+export interface BuildRecoveryRecordInput extends RecoveryProof {
   readonly generation?: string;
   readonly attemptId: string;
   readonly commonBytes: Buffer;
@@ -143,6 +190,28 @@ export function buildRecoveryRecord(input: BuildRecoveryRecordInput): BuildRecov
   };
   const record: CompactRecoveryRecord = {
     schema: 1,
+    ...(input.admissionHoldId === undefined ? {} : { admissionHoldId: input.admissionHoldId }),
+    ...(input.checksAttested === undefined ? {} : { checksAttested: input.checksAttested }),
+    ...(input.normalizedBlobs === undefined ? {} : { normalizedBlobs: input.normalizedBlobs }),
+    ...(input.ignoredPolicyDigest === undefined
+      ? {}
+      : { ignoredPolicyDigest: input.ignoredPolicyDigest }),
+    ...(input.ignoredEntryMeta === undefined
+      ? {}
+      : {
+          ignoredEntryMeta: input.ignoredEntryMeta.map((item) => ({
+            relPath: item.relPath,
+            kind: item.kind,
+            size: item.size,
+            mode: item.mode,
+            dev: item.dev,
+            ino: item.ino,
+            mtimeNs: item.mtimeNs,
+            ctimeNs: item.ctimeNs,
+            classification: item.classification,
+            proofRef: item.proofRef === undefined ? undefined : sanitizePointer(item.proofRef),
+          })),
+        }),
     ...(input.generation === undefined ? {} : { generation: input.generation }),
     attemptId: input.attemptId,
     commonHex: pathBytesToHex(input.commonBytes),
@@ -192,7 +261,12 @@ export function buildRecoveryRecord(input: BuildRecoveryRecordInput): BuildRecov
 }
 
 export type PersistRecoveryRecordResult =
-  | { readonly ok: true; readonly path: string; readonly record: CompactRecoveryRecord }
+  | {
+      readonly ok: true;
+      readonly path: string;
+      readonly record: CompactRecoveryRecord;
+      readonly digest: string;
+    }
   | {
       readonly ok: false;
       readonly reason: "inspection-incomplete";
@@ -298,7 +372,12 @@ export function persistRecoveryRecord(
     } finally {
       closeSync(dirFd);
     }
-    return { ok: true, path: finalPath, record: built.record };
+    return {
+      ok: true,
+      path: finalPath,
+      record: built.record,
+      digest: createHash("sha256").update(built.serialized).digest("hex"),
+    };
   } catch (error) {
     if (fd !== undefined) {
       try {
@@ -374,10 +453,79 @@ function isNonNegativeFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function digest(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+}
+
+function validMeta(value: unknown): value is IgnoredEntryMeta {
+  if (!isPlainRecord(value)) return false;
+  const { relPath, kind, size, mode, dev, ino, mtimeNs, ctimeNs, classification, proofRef } = value;
+  return (
+    isSafeRelativePath(relPath) &&
+    (kind === "file" || kind === "symlink") &&
+    typeof size === "number" &&
+    Number.isSafeInteger(size) &&
+    size >= 0 &&
+    typeof mode === "number" &&
+    Number.isInteger(mode) &&
+    mode >= 0 &&
+    mode <= 0o7777 &&
+    isDecimalIntString(dev) &&
+    isDecimalIntString(ino) &&
+    isDecimalIntString(mtimeNs) &&
+    isDecimalIntString(ctimeNs) &&
+    (classification === "disposable" ||
+      classification === "evidence" ||
+      classification === "copied-config" ||
+      classification === "unknown") &&
+    (proofRef === undefined ||
+      (isBoundedString(proofRef, maxStringFieldLength) && !hasUserinfo(proofRef)))
+  );
+}
+
+function validChecks(value: unknown): value is RecoveryChecksAttested {
+  return (
+    isPlainRecord(value) &&
+    value.stagedAndHiddenClean === true &&
+    value.unlocked === true &&
+    value.noOperationMarkers === true &&
+    value.localOnlyRefsVerified === true &&
+    value.lfsStorageSafe === true &&
+    Array.isArray(value.worktreeRefOids) &&
+    value.worktreeRefOids.every(
+      (oid: unknown) => typeof oid === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid),
+    )
+  );
+}
+
+function validBlobs(value: unknown): value is Record<string, string> {
+  return (
+    isPlainRecord(value) &&
+    Object.entries(value).every(([path, hash]) => isSafeRelativePath(path) && digest(hash))
+  );
+}
+
 export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResult {
   if (!isPlainRecord(raw)) return { ok: false, detail: "record is not an object" };
   if (raw.schema !== 1) return { ok: false, detail: "unsupported schema" };
 
+  const {
+    admissionHoldId,
+    checksAttested,
+    ignoredEntryMeta,
+    normalizedBlobs,
+    ignoredPolicyDigest,
+  } = raw;
+  if (
+    (admissionHoldId !== undefined && !digest(admissionHoldId)) ||
+    (checksAttested !== undefined && !validChecks(checksAttested)) ||
+    (ignoredEntryMeta !== undefined &&
+      (!Array.isArray(ignoredEntryMeta) || !ignoredEntryMeta.every(validMeta))) ||
+    (normalizedBlobs !== undefined && !validBlobs(normalizedBlobs)) ||
+    (ignoredPolicyDigest !== undefined && !digest(ignoredPolicyDigest))
+  ) {
+    return { ok: false, detail: "invalid missing-admin proof" };
+  }
   let generation: string | undefined;
   if (raw.generation !== undefined) {
     if (!isBoundedString(raw.generation, maxAttemptIdLength)) {
@@ -465,6 +613,9 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
   }
 
   if (!Array.isArray(raw.ignoredEntries)) return { ok: false, detail: "invalid ignoredEntries" };
+  if (ignoredEntryMeta !== undefined && ignoredEntryMeta.length !== raw.ignoredEntries.length)
+    return { ok: false, detail: "ignored metadata count mismatch" };
+  let metaIndex = 0;
   const ignoredEntries: (readonly [string, string, number, string, string?])[] = [];
   for (const entry of raw.ignoredEntries) {
     if (!Array.isArray(entry) || (entry.length !== 4 && entry.length !== 5)) {
@@ -480,6 +631,18 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
       !isBoundedString(classification, 128)
     ) {
       return { ok: false, detail: "invalid ignoredEntries fields" };
+    }
+    if (ignoredEntryMeta !== undefined) {
+      const meta = ignoredEntryMeta[metaIndex++];
+      if (
+        meta === undefined ||
+        meta.relPath !== relPath ||
+        meta.kind !== kind ||
+        meta.size !== size ||
+        meta.classification !== classification ||
+        meta.proofRef !== proofRef
+      )
+        return { ok: false, detail: "ignored metadata mismatch" };
     }
     if (entry.length === 5) {
       if (!isBoundedString(proofRef, maxStringFieldLength) || hasUserinfo(proofRef)) {
@@ -534,6 +697,11 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
     ok: true,
     record: {
       schema: 1,
+      ...(admissionHoldId === undefined ? {} : { admissionHoldId }),
+      ...(checksAttested === undefined ? {} : { checksAttested }),
+      ...(ignoredEntryMeta === undefined ? {} : { ignoredEntryMeta }),
+      ...(normalizedBlobs === undefined ? {} : { normalizedBlobs }),
+      ...(ignoredPolicyDigest === undefined ? {} : { ignoredPolicyDigest }),
       ...(generation === undefined ? {} : { generation }),
       attemptId: raw.attemptId,
       commonHex,
@@ -565,6 +733,7 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
 export interface ReadRecoveryRecordOptions {
   readonly path: string;
   readonly expectedAttemptId?: string;
+  readonly expectedDigest?: string;
   readonly expectedTargetBytes?: Buffer;
   readonly expectedCommonBytes?: Buffer;
   readonly maxBytes?: number;
@@ -614,6 +783,12 @@ export function readRecoveryRecord(options: ReadRecoveryRecordOptions): ReadReco
     if ((st.mode & 0o077) !== 0) {
       return { ok: false, reason: "invalid", detail: "recovery record permissions are too wide" };
     }
+    if (
+      options.expectedDigest !== undefined &&
+      (st.nlink !== 1 || (st.mode & 0o7777) !== 0o600 || euid === undefined)
+    ) {
+      return { ok: false, reason: "invalid", detail: "unsafe recovery proof file" };
+    }
     if (st.size > cap) {
       return { ok: false, reason: "invalid", detail: "recovery record exceeds size cap" };
     }
@@ -631,6 +806,12 @@ export function readRecoveryRecord(options: ReadRecoveryRecordOptions): ReadReco
       return { ok: false, reason: "invalid", detail: "recovery record exceeds size cap" };
     }
     const rawBytes = Buffer.concat(chunks, total);
+    if (
+      options.expectedDigest !== undefined &&
+      createHash("sha256").update(rawBytes).digest("hex") !== options.expectedDigest
+    ) {
+      return { ok: false, reason: "invalid", detail: "recovery proof changed after sealing" };
+    }
     let text: string;
     try {
       text = utf8Fatal.decode(rawBytes);

@@ -12,7 +12,7 @@ import {
 import { isAbsolute, join } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
-import type { LinuxAdmissionLockProvider } from "./admission.ts";
+import { holdId, type LinuxAdmissionLockProvider } from "./admission.ts";
 import type { CandidateEligibility, PeerGitBaseline } from "./eligibility.ts";
 import { exported } from "./export-proof.ts";
 import { checkRemovabilityRoot, unremovableNext } from "./gates/tree-walk.ts";
@@ -46,7 +46,11 @@ import { closeOnExec, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { nestedMountNext, type Table } from "./mounts.ts";
 import type { AdmissionHold } from "./platform.ts";
 import type { LinuxProcessMountProvider } from "./process-mount.ts";
-import { persistRecoveryRecord } from "./recovery-record.ts";
+import {
+  ignoredPolicyDigest,
+  persistRecoveryRecord,
+  type IgnoredEntryMeta,
+} from "./recovery-record.ts";
 import { registrations } from "./registrations.ts";
 import { defaultCommitBudgetMs, defaultSealBudgetMs } from "./revalidation.ts";
 import { StalledWitnessError } from "./stall-witness.ts";
@@ -105,6 +109,7 @@ export type SealCandidateResult =
       readonly payload: Step7LaunchPayload;
       readonly dispatchRecord: DispatchRecord;
       readonly recoveryRecordPath: string;
+      readonly recoveryRecordDigest: string;
       readonly dispatchPath: string;
       readonly finalMountTable: Table;
     }
@@ -116,7 +121,7 @@ export type SealCandidateResult =
       readonly batchHalted?: boolean;
     };
 
-function readRegularBounded(
+export function readRegularBounded(
   filePath: string,
   maxBytes: number,
   monotonic: () => number,
@@ -180,7 +185,7 @@ function normalizeGitMode(mode: number): number {
   return (mode & 0o111) !== 0 ? 0o100755 : 0o100644;
 }
 
-function parseLsTreeZ(raw: Buffer):
+export function parseLsTreeZ(raw: Buffer):
   | { readonly ok: true; readonly entries: Map<string, HeadTreeEntry> }
   | {
       readonly ok: false;
@@ -796,6 +801,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     }
     sparsePatterns = sparsePatternsRaw.split("\n").filter((line) => line.trim() !== "");
   }
+  const normalizedBlobs = new Map<string, string>();
   const skippedPaths: string[] = [];
   const includedPaths: string[] = [];
   const expectedSkipWorktree =
@@ -1047,6 +1053,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
               detail: "tracked file content mismatch at 6.2: " + idxEntry.path,
             };
           }
+          normalizedBlobs.set(idxEntry.path, createHash("sha256").update(content).digest("hex"));
         } catch (error) {
           if (
             error instanceof StalledWitnessError ||
@@ -1464,6 +1471,30 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   }
 
   // --- Step 6.4: mountinfo diff #4 -> Re-verify evidence proofs & persist compact recovery record ---
+  // Collect the per-worktree publication inputs while Git can still resolve them.
+  // Keep the last helper before the mount bracket for the in-process reads.
+  let worktreeRefOids: string[];
+  try {
+    const cap = remainingCap();
+    if (cap <= 0) throw new Error("seal expired");
+    const raw = await inspectGit(
+      requireProgram(program),
+      target,
+      [...overrides, "for-each-ref", "--format=%(objectname)", "refs/worktree/"],
+      checkoutCeiling(target),
+      cap,
+    );
+    worktreeRefOids = utf8.decode(raw).split("\n").filter(Boolean);
+    if (worktreeRefOids.some((oid) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid)))
+      throw new Error("invalid ref");
+  } catch {
+    return {
+      ok: false,
+      reason: monotonic() >= deadlineMs ? "inspection-timeout" : "inspection-incomplete",
+      next: options.retryCommand,
+      detail: "cannot record per-worktree refs at 6.4",
+    };
+  }
   const diff4 = runDiff("6.4");
   if (!diff4.ok) return diff4;
   if (monotonic() >= deadlineMs) {
@@ -1527,6 +1558,49 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     }
   }
 
+  const ignoredEntryMeta: IgnoredEntryMeta[] = [];
+  try {
+    for (const item of ctx.ignoredEntries ?? []) {
+      const { kind, classification } = item;
+      const st = lstatSync(join(target, item.path), { bigint: true });
+      if (
+        (kind !== "file" && kind !== "symlink") ||
+        !(kind === "file" ? st.isFile() : st.isSymbolicLink()) ||
+        st.size !== BigInt(item.size) ||
+        (classification !== "disposable" &&
+          classification !== "copied-config" &&
+          classification !== "evidence" &&
+          classification !== "unknown")
+      ) {
+        return {
+          ok: false,
+          reason: "tree-changed",
+          next: options.retryCommand,
+          detail: "ignored entry changed at 6.4",
+        };
+      }
+      ignoredEntryMeta.push({
+        relPath: item.path,
+        kind,
+        size: item.size,
+        mode: Number(st.mode & 0o7777n),
+        dev: String(st.dev),
+        ino: String(st.ino),
+        mtimeNs: String(st.mtimeNs),
+        ctimeNs: String(st.ctimeNs),
+        classification,
+        proofRef: item.proofRef,
+      });
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: "tree-changed",
+      next: options.retryCommand,
+      detail: "cannot stat ignored entries at 6.4",
+    };
+  }
+  const admissionHoldId = holdId(options.hold);
   const attemptId = options.attemptId ?? randomUUID();
   const commonBytes = utf8PathBytes(options.common);
   const canonicalTargetBytes = utf8PathBytes(target);
@@ -1537,6 +1611,18 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     {
       ...(options.generation === undefined ? {} : { generation: options.generation }),
       attemptId,
+      ...(admissionHoldId === undefined ? {} : { admissionHoldId }),
+      checksAttested: {
+        stagedAndHiddenClean: true,
+        unlocked: true,
+        noOperationMarkers: true,
+        localOnlyRefsVerified: true,
+        lfsStorageSafe: true,
+        worktreeRefOids,
+      },
+      ignoredEntryMeta,
+      ignoredPolicyDigest: ignoredPolicyDigest(ctx.options.ignored),
+      normalizedBlobs: Object.fromEntries(normalizedBlobs),
       commonBytes,
       canonicalTargetBytes,
       rawTargetBytes,
@@ -1684,6 +1770,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     payload,
     dispatchRecord,
     recoveryRecordPath: persisted.path,
+    recoveryRecordDigest: persisted.digest,
     dispatchPath: writtenDispatch.path,
     finalMountTable: diff5.table,
   };
