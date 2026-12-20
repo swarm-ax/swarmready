@@ -38,6 +38,7 @@ import { ownershipPass } from "./ownership.ts";
 import { matches } from "./pattern.ts";
 import {
   ignoredPolicyDigest,
+  isWellFormedUtf16,
   readRecoveryRecord,
   type CompactRecoveryRecord,
   type IgnoredEntryMeta,
@@ -138,7 +139,7 @@ function readProof({ sealed, candidate }: MissingAdminInput): Proof {
 }
 
 function safeRepairCommand(command: string): string {
-  if (!command.isWellFormed() || hasUserinfo(command)) return "swarmready help worktree";
+  if (!isWellFormedUtf16(command) || hasUserinfo(command)) return "swarmready help worktree";
   if (hasUserinfo(stripVTControlCharacters(command))) return "swarmready help worktree";
   const cleaned = sanitizeDiagnostic(command);
   return cleaned !== "" && !hasUserinfo(cleaned) ? cleaned : "swarmready help worktree";
