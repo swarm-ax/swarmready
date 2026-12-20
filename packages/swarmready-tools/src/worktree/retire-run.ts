@@ -50,6 +50,7 @@ import {
   defaultWitnessDir,
   type DirectoryCheckOptions,
 } from "./lock-dir.ts";
+import { loadRetireProject, releaseRegistered } from "./missing-admin-release.ts";
 import { recoveryHint, removeSealedCandidate } from "./missing-admin-retire.ts";
 import type { AdmissionHold, AdmissionKey, StallWitnessProvider } from "./platform.ts";
 import {
@@ -140,6 +141,8 @@ export interface ParsedRetireArgs {
   readonly options: Options;
   readonly paths: readonly string[];
   readonly apply: boolean;
+  readonly project?: ReturnType<typeof loadRetireProject>;
+  readonly preserveVolumes?: boolean;
   readonly branch: string | undefined;
   readonly mode: "advise" | "auto";
   readonly userConfigPath: string | undefined;
@@ -236,6 +239,8 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
   const paths: string[] = [];
   const discardEvidence: DiscardConfirmation[] = [];
   let apply = false;
+  let configPath: string | undefined;
+  let preserveVolumes = false;
   let branch: string | undefined;
   let mode: "advise" | "auto" = "advise";
   let modeSeen = false;
@@ -254,6 +259,12 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
   for (let i = 0; i < args.length;) {
     const flag = args[i];
     if (flag === undefined || !flag.startsWith("--") || flag === "--") usage();
+    if (flag === "--preserve-volumes") {
+      if (preserveVolumes) usage();
+      preserveVolumes = true;
+      i++;
+      continue;
+    }
     if (flag === "--apply") {
       if (apply) usage();
       apply = true;
@@ -270,7 +281,16 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
     if (flag !== "--trusted-remote" && hasUserinfo(value)) usage();
     i += 2;
 
-    if (flag === "--repo-dir") {
+    if (flag === "--config") {
+      if (
+        configPath !== undefined ||
+        value.startsWith("-") ||
+        !value.trim() ||
+        /[\p{Cc}\p{Cs}]/u.test(value)
+      )
+        usage();
+      configPath = resolve(cwd, value);
+    } else if (flag === "--repo-dir") {
       if (repoSeen) usage();
       repoSeen = true;
       options.repo = resolve(cwd, value);
@@ -374,7 +394,11 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
   if (repository !== undefined)
     options.forge = github(repository, options.lookupTimeoutMs ?? 15000, maxAge);
 
+  if (preserveVolumes && configPath === undefined) usage();
   return {
+    ...(configPath === undefined
+      ? {}
+      : { project: loadRetireProject(configPath), preserveVolumes }),
     options,
     paths,
     apply,
@@ -424,9 +448,20 @@ function safetyFlagArgs(
   return parts;
 }
 
+function projectArgs(parsed: ParsedRetireArgs): string[] {
+  return parsed.project === undefined
+    ? []
+    : [
+        "--config",
+        shellQuote(parsed.project.path),
+        ...(parsed.preserveVolumes === true ? ["--preserve-volumes"] : []),
+      ];
+}
+
 // Command shorthand R: explicit single-path retry with zero placeholders,
 // no --mode auto, no --branch, no --discard-evidence, no --apply.
 function buildSinglePathRetry(
+  parsed: ParsedRetireArgs,
   options: Options,
   targetPath: string,
   userConfigPath: string | undefined,
@@ -437,6 +472,7 @@ function buildSinglePathRetry(
     shellQuote(options.repo),
     "--path",
     shellQuote(targetPath),
+    ...projectArgs(parsed),
     ...safetyFlagArgs(options, userConfigPath, commitTimeoutMs),
     "--json",
   ].join(" ");
@@ -445,6 +481,7 @@ function buildSinglePathRetry(
 
 // WL-bulk-preview: exact scoped --apply command for previewed eligible targets.
 function buildBulkApplyCommand(
+  parsed: ParsedRetireArgs,
   options: Options,
   eligibleTargets: readonly string[],
   userConfigPath: string | undefined,
@@ -455,6 +492,7 @@ function buildBulkApplyCommand(
     shellQuote(options.repo),
     "--apply",
     ...eligibleTargets.flatMap((p) => ["--path", shellQuote(p)]),
+    ...projectArgs(parsed),
     ...safetyFlagArgs(options, userConfigPath, commitTimeoutMs),
     "--json",
   ].join(" ");
@@ -559,7 +597,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const prefCmd = safeNext(overrides.preferenceCommand ?? "swarmready help worktree");
   const resourceRetryCmd = safeNext(overrides.resourceRetryCommand ?? "swarmready help worktree");
   const singlePathRetry = (targetPath: string) =>
-    buildSinglePathRetry(options, targetPath, parsed.userConfigPath, commitBudgetMs);
+    buildSinglePathRetry(parsed, options, targetPath, parsed.userConfigPath, commitBudgetMs);
 
   // Step 1.2: Automatic trigger switch (non-downgradeable by repo config or env).
   const isAutomatic = parsed.mode === "auto" || parsed.branch !== undefined;
@@ -1040,8 +1078,104 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     }
   };
 
+  const canonicalPath = async (reqPath: string) => {
+    const reqBytes = utf8PathBytes(reqPath);
+    let canonicalReq = reqPath;
+    try {
+      const canonRes = await outsideCanonicalTarget(reqBytes);
+      if (canonRes.ok) canonicalReq = canonRes.canonical.toString("utf8");
+    } catch {
+      // Keep lexical resolved path for matching/orphan check.
+    }
+    return canonicalReq;
+  };
+  const explicitOrphan = (reqPath: string) =>
+    checkExplicitOrphanJournal({
+      repo: options.repo,
+      commonBytes,
+      rawTargetBytes: utf8PathBytes(reqPath),
+      ...(options.journalDir === undefined ? {} : { journalDir: options.journalDir }),
+      ...(options.recoveryCommand === undefined ? {} : { configuredH: options.recoveryCommand }),
+      ...(options.journalDirCheck === undefined ? {} : { dirCheck: options.journalDirCheck }),
+      witness,
+    });
+
+  const orphanRow = (
+    canonicalReq: string,
+    orphan: Exclude<
+      Awaited<ReturnType<typeof explicitOrphan>>,
+      { outcome: "admit-for-reconciliation" }
+    >,
+  ): RetireRow => ({
+    path: canonicalReq,
+    verdict: orphan.verdict,
+    reason: orphan.reason,
+    ...("detail" in orphan ? { message: orphan.detail } : {}),
+    next: safeNext(
+      orphan.reason === "registration-missing"
+        ? (recoveryHint(common, canonicalReq, options.journalDir) ?? orphan.next)
+        : orphan.next,
+    ),
+  });
+
+  const lookup = (data: string[]) => lookupIdentities(data, program ?? null);
+  const resolveEntries = () =>
+    resolveIdentities(
+      entries,
+      common,
+      gitRepo,
+      program === undefined ? lookup : (options.identityLookup ?? lookup),
+    );
+
+  // Step 1.3b: Automatic mode global switch pre-check before admission/forge.
+  // If global switch is explicitly false or unset, keep matched candidates
+  // with zero forge calls, zero release calls, and zero removals.
+  if (isAutomatic && effectiveAutoEnabled !== true) {
+    const { targets } = await resolveEntries();
+    const paths = await Promise.all(parsed.paths.map(canonicalPath));
+    const matchedIndices = selectMatchedIndices(entries, targets, paths, parsed.branch, cwd);
+    const reason =
+      effectiveAutoEnabled === false ? "automatic-retirement-opt-out" : "unverified-policy";
+    const rows: RetireRow[] =
+      matchedIndices.length === 0
+        ? [
+            {
+              verdict: "keep",
+              reason,
+              next:
+                reason === "unverified-policy"
+                  ? "swarmready help worktree"
+                  : safeNext(
+                      "swarmready worktree retire --repo-dir " +
+                        shellQuote(options.repo) +
+                        " --json",
+                    ),
+            },
+          ]
+        : matchedIndices.map((idx): RetireRow => {
+            const entry = entries[idx] as Registration;
+            const target = targets[idx] ?? entry.path;
+            return {
+              id: entry.id,
+              path: target,
+              branch: entry.branch,
+              head: entry.head,
+              verdict: "keep",
+              reason,
+              next:
+                reason === "unverified-policy"
+                  ? "swarmready help worktree"
+                  : singlePathRetry(target),
+            };
+          });
+    return { rows, warnings };
+  }
+
   // --- WL-bulk-preview: unfiltered default run makes ZERO mutations ---
-  if (isBulkPreview) {
+  if (
+    isBulkPreview ||
+    (!parsed.apply && parsed.project?.config.retire?.releaseHook !== undefined)
+  ) {
     const step3 = await evaluateEligibility(buildEvalOptions(passBudgetMs, true));
 
     const rows: RetireRow[] = step3.candidates.map((c): RetireRow => {
@@ -1169,10 +1303,69 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       }
     }
 
+    const registrations = step3.candidates.map((c) => c.entry);
+    const targets = step3.candidates.map((c) => c.target);
+    const selected = new Set<number>();
+    if (parsed.paths.length === 0) {
+      for (const index of selectMatchedIndices(registrations, targets, [], parsed.branch, cwd))
+        selected.add(index);
+      if (parsed.branch !== undefined)
+        for (let index = registrations.length; index < rows.length; index++) {
+          if (rows[index]?.branch === parsed.branch) selected.add(index);
+        }
+    } else {
+      for (const reqPath of parsed.paths) {
+        const path = await canonicalPath(reqPath);
+        const indices = selectMatchedIndices(
+          registrations,
+          targets,
+          [path, reqPath],
+          undefined,
+          cwd,
+        );
+        if (indices.length) {
+          for (const index of indices) selected.add(index);
+          continue;
+        }
+        const orphan = await explicitOrphan(reqPath);
+        const existing = rows.findIndex(
+          (row, index) =>
+            index >= registrations.length && (row.path === path || row.path === reqPath),
+        );
+        if (existing >= 0) {
+          selected.add(existing);
+          continue;
+        }
+        selected.add(rows.length);
+        if (orphan.outcome === "admit-for-reconciliation") {
+          rows.push({
+            path,
+            verdict: "keep",
+            reason: "recovery-required",
+            next: safeNext(
+              builtInRecoveryCommand({
+                journalPath: orphan.journalPath,
+                branch: "branch4",
+                targetPath: path,
+                ...(options.recoveryCommand === undefined
+                  ? {}
+                  : { configuredH: options.recoveryCommand }),
+              }),
+            ),
+          });
+        } else {
+          rows.push(orphanRow(path, orphan));
+        }
+      }
+    }
     const eligibleTargets = step3.candidates
-      .filter((c, index) => rows[index]?.verdict === "retire" && c.target !== undefined)
+      .filter(
+        (c, index) =>
+          selected.has(index) && rows[index]?.verdict === "retire" && c.target !== undefined,
+      )
       .map((c) => c.target as string);
     const applyCmd = buildBulkApplyCommand(
+      parsed,
       options,
       eligibleTargets,
       parsed.userConfigPath,
@@ -1205,60 +1398,14 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         .map((c) => utf8PathBytes(c.target as string));
       publishAdvisoryIfUnfiltered(eligibleDetached);
     }
-    return { rows, warnings };
+    return {
+      rows: isUnfiltered ? rows : rows.filter((_, index) => selected.has(index)),
+      warnings,
+      configuredPreview: !isUnfiltered,
+    };
   }
 
-  // --- Active retirement path (--path, --apply --path, --branch, --mode auto) ---
-  const lookup = (data: string[]) => lookupIdentities(data, program ?? null);
-  const { targets, identities } = await resolveIdentities(
-    entries,
-    common,
-    gitRepo,
-    program === undefined ? lookup : (options.identityLookup ?? lookup),
-  );
-
-  // Step 1.3b: Automatic mode global switch pre-check before admission/forge.
-  // If global switch is explicitly false or unset, keep matched candidates
-  // with zero forge calls, zero release calls, and zero removals.
-  if (isAutomatic && effectiveAutoEnabled !== true) {
-    const matchedIndices = selectMatchedIndices(entries, targets, parsed.paths, parsed.branch, cwd);
-    const reason =
-      effectiveAutoEnabled === false ? "automatic-retirement-opt-out" : "unverified-policy";
-    const rows: RetireRow[] =
-      matchedIndices.length === 0
-        ? [
-            {
-              verdict: "keep",
-              reason,
-              next:
-                reason === "unverified-policy"
-                  ? "swarmready help worktree"
-                  : safeNext(
-                      "swarmready worktree retire --repo-dir " +
-                        shellQuote(options.repo) +
-                        " --json",
-                    ),
-            },
-          ]
-        : matchedIndices.map((idx): RetireRow => {
-            const entry = entries[idx] as Registration;
-            const target = targets[idx] ?? entry.path;
-            return {
-              id: entry.id,
-              path: target,
-              branch: entry.branch,
-              head: entry.head,
-              verdict: "keep",
-              reason,
-              next:
-                reason === "unverified-policy"
-                  ? "swarmready help worktree"
-                  : singlePathRetry(target),
-            };
-          });
-    return { rows, warnings };
-  }
-
+  const { targets, identities } = await resolveEntries();
   const finalRows: RetireRow[] = [];
   const admittedItems: CandidateItem[] = [];
   const directKeepIndices: number[] = [];
@@ -1268,14 +1415,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   if (parsed.paths.length > 0) {
     const seenIndices = new Set<number>();
     for (const reqPath of parsed.paths) {
-      const reqBytes = utf8PathBytes(reqPath);
-      let canonicalReq = reqPath;
-      try {
-        const canonRes = await outsideCanonicalTarget(reqBytes);
-        if (canonRes.ok) canonicalReq = canonRes.canonical.toString("utf8");
-      } catch {
-        // Keep lexical resolved path for matching/orphan check.
-      }
+      const canonicalReq = await canonicalPath(reqPath);
       const idx = entries.findIndex(
         (entry, i) =>
           targets[i] === canonicalReq ||
@@ -1284,17 +1424,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       );
       if (idx < 0) {
         // Step 1.5 B12: check orphan journal BEFORE returning registration-missing!
-        const orphan = await checkExplicitOrphanJournal({
-          repo: options.repo,
-          commonBytes,
-          rawTargetBytes: reqBytes,
-          ...(options.journalDir === undefined ? {} : { journalDir: options.journalDir }),
-          ...(options.recoveryCommand === undefined
-            ? {}
-            : { configuredH: options.recoveryCommand }),
-          ...(options.journalDirCheck === undefined ? {} : { dirCheck: options.journalDirCheck }),
-          witness,
-        });
+        const orphan = await explicitOrphan(reqPath);
         if (orphan.outcome === "admit-for-reconciliation") {
           admittedItems.push({
             id: displayIdForRecord(orphan.record),
@@ -1305,17 +1435,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
             children: [],
           });
         } else {
-          finalRows.push({
-            path: canonicalReq,
-            verdict: orphan.verdict,
-            reason: orphan.reason,
-            ...("detail" in orphan ? { message: orphan.detail } : {}),
-            next: safeNext(
-              orphan.reason === "registration-missing"
-                ? (recoveryHint(common, canonicalReq, options.journalDir) ?? orphan.next)
-                : orphan.next,
-            ),
-          });
+          finalRows.push(orphanRow(canonicalReq, orphan));
         }
         continue;
       }
@@ -1846,6 +1966,76 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           continue;
         }
 
+        const project = parsed.project;
+        if (project?.config.retire?.releaseHook !== undefined) {
+          const next = singlePathRetry(item.target);
+          const result =
+            parsed.apply &&
+            item.admin !== undefined &&
+            item.entry !== undefined &&
+            entry.children.length === 0
+              ? await releaseRegistered(
+                  project,
+                  {
+                    common,
+                    target: item.target,
+                    admin: item.admin,
+                    admission,
+                    hold,
+                    cwd: options.repo,
+                    automatic: isAutomatic,
+                    preferenceCommand: prefCmd,
+                    ...(effectiveUserConfigPath === undefined
+                      ? {}
+                      : { userConfigPath: effectiveUserConfigPath }),
+                    env: processEnv,
+                    admitBudgetMs,
+                    ...(options.journalDir === undefined ? {} : { journalDir: options.journalDir }),
+                    ...(options.journalDirCheck === undefined
+                      ? {}
+                      : { journalDirCheck: options.journalDirCheck }),
+                    releaseBudgetMs,
+                    monotonic,
+                    now,
+                    retryCommand: next,
+                    recoveryCommand: project.config.commands.inspectResource,
+                    preserveVolumes:
+                      parsed.preserveVolumes === true ||
+                      project.config.retire.preserveVolumesDefault === true,
+                  },
+                  item.entry,
+                  async () => registrations(await discover("registrations")),
+                )
+              : {
+                  ok: false as const,
+                  reason: "release-plan-invalid",
+                  next,
+                  mutated: false,
+                  detail: undefined,
+                  diagnostic: undefined,
+                };
+          entry.mutated ||= result.mutated;
+          if (!result.ok) {
+            await admission.release(hold);
+            finalRows.push({
+              id: item.id,
+              path: item.target,
+              branch: item.entry?.branch ?? null,
+              head: item.entry?.head ?? "",
+              ownership: step3.ownership.mode,
+              verdict: "keep",
+              reason: result.reason,
+              next: safeNext(result.next),
+              mutated: entry.mutated,
+              ...(result.detail !== undefined ? { message: result.detail } : {}),
+              ...(result.diagnostic !== undefined ? { diagnostic: result.diagnostic } : {}),
+            });
+            if ("batchHalted" in result && result.batchHalted) haltState.halted = true;
+            continue;
+          }
+          step5Candidates.push(entry);
+          continue;
+        }
         const releaseCfg = overrides.releaseByTarget?.get(item.target);
         const needsReleaseOrChildren =
           entry.children.length > 0 ||

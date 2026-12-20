@@ -29,6 +29,7 @@ export type {
 };
 
 export interface RetireResult {
+  readonly configuredPreview?: boolean;
   readonly rows: readonly RetireRow[];
   readonly warnings: readonly Warning[];
 }

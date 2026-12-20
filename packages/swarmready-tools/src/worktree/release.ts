@@ -1036,6 +1036,7 @@ export interface ExecuteResourceReleaseWithHookOptions {
   readonly hook: ReleaseHookConfig;
   readonly identity: CheckoutIdentity;
   readonly preserveVolumes: boolean;
+  readonly volumeStepIds?: readonly string[];
   readonly outstandingStepIds?: readonly string[];
   readonly ownerRecord: ResourceOwnerRecord | undefined;
   readonly hasLiveOwnership?: (
@@ -1412,7 +1413,7 @@ export async function executeResourceReleaseWithHook(
   }
 
   // Validate durable journal directory and strictly load prior persisted receipts for this attempt.
-  const journalBase = options.journalDir ?? defaultJournalDir();
+  const journalBase = options.journalDir ?? defaultJournalDir(options.env);
   if (journalBase === undefined) {
     return {
       ok: false,
@@ -1481,7 +1482,11 @@ export async function executeResourceReleaseWithHook(
   }
   const pendingStepIds: string[] = [];
   for (const step of options.plan.steps) {
-    if (step.preserveByPolicy === true) continue;
+    if (
+      step.preserveByPolicy === true ||
+      (options.preserveVolumes && options.volumeStepIds?.includes(step.id) === true)
+    )
+      continue;
     const prevStatus = priorById.get(step.id)?.status;
     if (prevStatus === "completed") continue;
     if (options.preserveVolumes && prevStatus === "preserved by policy") continue;
@@ -1609,6 +1614,7 @@ export async function executeResourceReleaseWithHook(
     expectedPlanSha256: actualPlanSha,
     identity: options.identity,
     preserveVolumes: options.preserveVolumes,
+    ...(options.volumeStepIds === undefined ? {} : { volumeStepIds: options.volumeStepIds }),
     priorReceipts: prior,
     ...(options.outstandingStepIds === undefined
       ? {}
@@ -1691,7 +1697,11 @@ export async function executeResourceReleaseWithHook(
   // Persist merged non-regressing step receipts durably before returning.
   const protectedPreservedStepIds = new Set<string>();
   for (const step of options.plan.steps) {
-    if (step.preserveByPolicy === true) protectedPreservedStepIds.add(step.id);
+    if (
+      step.preserveByPolicy === true ||
+      (options.preserveVolumes && options.volumeStepIds?.includes(step.id) === true)
+    )
+      protectedPreservedStepIds.add(step.id);
   }
   if (options.preserveVolumes) {
     for (const receipt of prior) {

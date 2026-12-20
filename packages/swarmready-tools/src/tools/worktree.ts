@@ -18,7 +18,7 @@ import { closeInherited } from "../worktree/supervise-process.ts";
 export const schema = {
   name: "worktree",
   description:
-    "Worktree inventory, guarded retire, and setup. Use --path DIR with inventory or retire to select a checkout. Missing policy keeps; --config FILE for setup.",
+    "Worktree inventory, guarded retire, and setup. Use --path DIR with inventory or retire. Missing policy keeps; --config FILE for setup or retire release hooks.",
   commands: ["inventory", "contract", "retire", "setup", "resource", "recover"],
   flags: [
     "--help",
@@ -148,14 +148,22 @@ export async function run(
     const cleanup = protectTransports();
     try {
       const result = await retire(args, json);
-      const error = rowsError(
-        result.rows.map((row): ExitRow => ({
-          reason: row.reason,
-          next: row.next,
-          ...(row.message === undefined ? {} : { message: row.message }),
-          ...(row.mutated === undefined ? {} : { mutated: row.mutated }),
-        })),
-      );
+      const missing =
+        result.configuredPreview === true
+          ? result.rows.find((row) => row.reason === "registration-missing")
+          : undefined;
+      const error =
+        rowsError(
+          result.rows.map((row): ExitRow => ({
+            reason: row.reason,
+            next: row.next,
+            ...(row.message === undefined ? {} : { message: row.message }),
+            ...(row.mutated === undefined ? {} : { mutated: row.mutated }),
+          })),
+        ) ??
+        (missing
+          ? new ToolError(actionRequired, "Action required: registration-missing.", missing.next)
+          : null);
       const human = result.rows
         .map((row) =>
           [
