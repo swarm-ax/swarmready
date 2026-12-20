@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 
 import { shellQuote, ToolError } from "../shared/output.ts";
+import { actionRequired } from "./contract.ts";
 import {
   createOptions,
   type Options,
@@ -17,6 +18,7 @@ import {
   discoverGit,
   inspectGit,
   outside,
+  outsideCanonicalTarget,
   type DiscoveryQuery,
   type GitInspection,
 } from "./git.ts";
@@ -426,6 +428,9 @@ async function inspectInventoryBody(
   effectiveOptions = effective;
   const retry = policyRetry(effective);
   const safeRetry = hasUserinfo(retry) ? "swarmready help worktree" : retry;
+  const listCommand = gitRepo + " worktree list --porcelain";
+  const requestedPath = options.inventoryPath;
+  let selectedIndex: number | undefined;
   try {
     return await witness.wrapHelper(repoScope, async () => {
       if (program === undefined || !(await validPolicy(effective, git)))
@@ -438,6 +443,29 @@ async function inspectInventoryBody(
         gitRepo,
         program === undefined ? lookup : (options.identityLookup ?? lookup),
       );
+      if (requestedPath !== undefined) {
+        const requestedBytes = utf8PathBytes(requestedPath);
+        const result = await outsideCanonicalTarget(requestedBytes);
+        const canonical = result.ok ? result.canonical : requestedBytes;
+        const canonicalRaw = canonical.toString("latin1");
+        const requestedRaw = requestedBytes.toString("latin1");
+        const index = entries.findIndex((entry, i) => {
+          const target = targets[i];
+          return (
+            entry.raw === canonicalRaw ||
+            entry.raw === requestedRaw ||
+            target === requestedPath ||
+            (target !== undefined && canonical.equals(utf8PathBytes(target)))
+          );
+        });
+        if (index < 0)
+          throw new ToolError(
+            actionRequired,
+            "registration-missing: --path must match a registered worktree in --repo-dir.",
+            hasUserinfo(listCommand) ? "swarmready help worktree" : listCommand,
+          );
+        selectedIndex = index;
+      }
       const registeredPaths = [
         ...entries.filter((e) => e.pathValid).map((e) => e.path),
         ...targets.filter((t) => t !== undefined),
@@ -471,10 +499,11 @@ async function inspectInventoryBody(
           sparseSkipWorktree: undefined,
         };
       });
-      activeContexts = contexts;
-      const decisions = await gateVerdicts(contexts);
-      const secondaryReasons = await secondaryWorkingTreeReasons(contexts, decisions);
-      const rows: Verdict[] = contexts.map((context): Verdict => {
+      activeContexts =
+        selectedIndex === undefined ? contexts : contexts.slice(selectedIndex, selectedIndex + 1);
+      const decisions = await gateVerdicts(activeContexts);
+      const secondaryReasons = await secondaryWorkingTreeReasons(activeContexts, decisions);
+      const rows: Verdict[] = activeContexts.map((context): Verdict => {
         const { id, path, head, branch } = context.entry;
         const decision = decisions.get(context);
         const failure = decision?.verdict === "keep" ? decision : undefined;
@@ -516,22 +545,26 @@ async function inspectInventoryBody(
         ...(options.journalLstat === undefined ? {} : { lstatBatch: options.journalLstat }),
       });
       for (const finding of journalScan.findings) {
+        const registeredIndex = "registeredIndex" in finding ? finding.registeredIndex : undefined;
+        if (selectedIndex !== undefined && registeredIndex !== selectedIndex) continue;
+        const rowIndex = selectedIndex === undefined ? registeredIndex : 0;
         const safeNext = hasUserinfo(finding.next) ? "swarmready help worktree" : finding.next;
         if (
           finding.kind === "branch-1-intact" ||
           finding.kind === "superseded" ||
           finding.kind === "admin-unverified"
         ) {
-          const existing = rows[finding.registeredIndex];
+          if (rowIndex === undefined) continue;
+          const existing = rows[rowIndex];
           if (existing !== undefined && existing.next === "swarmready worktree contract --json")
-            rows[finding.registeredIndex] = { ...existing, next: safeNext };
+            rows[rowIndex] = { ...existing, next: safeNext };
           continue;
         }
         if (finding.kind === "in-progress" || finding.kind === "stat-timeout") {
-          if (finding.registeredIndex !== undefined) {
-            const existing = rows[finding.registeredIndex];
+          if (rowIndex !== undefined) {
+            const existing = rows[rowIndex];
             if (existing !== undefined)
-              rows[finding.registeredIndex] = {
+              rows[rowIndex] = {
                 ...existing,
                 reason: finding.reason,
                 next: safeNext,
@@ -551,10 +584,10 @@ async function inspectInventoryBody(
           continue;
         }
         if (finding.kind === "recovery-required") {
-          if (finding.registeredIndex !== undefined) {
-            const existing = rows[finding.registeredIndex];
+          if (rowIndex !== undefined) {
+            const existing = rows[rowIndex];
             if (existing !== undefined)
-              rows[finding.registeredIndex] = {
+              rows[rowIndex] = {
                 ...existing,
                 reason: "recovery-required",
                 next: safeNext,
@@ -596,18 +629,30 @@ async function inspectInventoryBody(
       return { rows, gitRegistrations };
     });
   } catch (error) {
+    if (
+      error instanceof StalledWitnessError &&
+      requestedPath !== undefined &&
+      selectedIndex === undefined
+    )
+      throw new ToolError(
+        "WORKTREE_DISCOVERY",
+        "Could not match --path to a Git registration.",
+        safeRetry,
+      );
     if (error instanceof StalledWitnessError)
       return {
-        rows: entries.map(({ id, path, head, branch }): Verdict => ({
-          id,
-          path,
-          head,
-          branch,
-          ownership: ownership.mode,
-          verdict: "keep",
-          reason: "inspection-timeout",
-          next: safeRetry,
-        })),
+        rows: entries
+          .filter((_, index) => selectedIndex === undefined || index === selectedIndex)
+          .map(({ id, path, head, branch }): Verdict => ({
+            id,
+            path,
+            head,
+            branch,
+            ownership: ownership.mode,
+            verdict: "keep",
+            reason: "inspection-timeout",
+            next: safeRetry,
+          })),
         gitRegistrations: entries.map((entry): DiscoveredRegistration => ({
           path: entry.path,
           adminDir: undefined,

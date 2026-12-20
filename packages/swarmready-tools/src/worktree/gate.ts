@@ -42,6 +42,7 @@ export interface Options {
   processes?: (() => string[] | import("./observation.ts").View) | undefined;
   repo: string;
   cwd: string;
+  inventoryPath?: string | undefined;
   defaultBranch?: string | undefined;
   refs: string[];
   patterns: string[];
@@ -90,6 +91,7 @@ export function emptyOptions(repo: string, cwd: string): Options {
     processes: undefined,
     repo,
     cwd,
+    inventoryPath: undefined,
     defaultBranch: undefined,
     refs: [],
     patterns: [],
@@ -132,6 +134,7 @@ export function createOptions(base: Options): Options {
     processes: base.processes,
     repo: base.repo,
     cwd: base.cwd,
+    inventoryPath: base.inventoryPath,
     defaultBranch: base.defaultBranch,
     refs: base.refs,
     patterns: base.patterns,

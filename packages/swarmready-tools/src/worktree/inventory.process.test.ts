@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { execFileSync, inspectGit, withTestGit } from "../test/worktree-process.ts";
+import { childProcess, execFileSync, inspectGit, withTestGit } from "../test/worktree-process.ts";
 import { gates } from "./gates.generated.ts";
 import { gate as treeWalk } from "./gates/tree-walk.ts";
 import { outside } from "./git.ts";
@@ -67,7 +67,8 @@ function fixture(t: TestContext) {
     );
   const list = (cwd = repo, ...args: string[]) => {
     const output = cli(cwd, "inventory", "--repo-dir", repo, "--json", ...args);
-    const { data, ok, command } = JSON.parse(output) as {
+    const { data, ok, command, schema } = JSON.parse(output) as {
+      schema: number;
       ok: boolean;
       command: string;
       data: {
@@ -80,6 +81,7 @@ function fixture(t: TestContext) {
         next: string;
       }[];
     };
+    assert.equal(schema, 1);
     assert.equal(ok, true);
     assert.equal(command, "swarmready worktree inventory");
     for (const row of data) {
@@ -93,6 +95,71 @@ function fixture(t: TestContext) {
     rows(cwd, ...args).find((row) => row.path === topic)?.reason;
   return { repo, root, topic, git, cli, list, rows, reason };
 }
+
+void test("inventory --path selects the registered checkout by canonical path", (t) => {
+  const { repo, root, topic, git, rows } = fixture(t);
+  symlinkSync(topic, join(root, "alias"));
+  const registrations = git("worktree", "list", "--porcelain");
+  const all = rows(root);
+  assert.deepEqual(
+    all.map((row) => row.path),
+    [repo, topic],
+  );
+  for (const path of [topic, "alias"]) {
+    assert.deepEqual(rows(root, "--path", path), [all[1]]);
+  }
+  assert.equal(git("worktree", "list", "--porcelain"), registrations);
+});
+
+void test("inventory --path rejects unregistered paths and invalid values", (t) => {
+  const { repo, root, topic } = fixture(t);
+  mkdirSync(join(root, "unregistered"));
+  for (const [args, status, code] of [
+    [["--path", "missing"], 1, "WORKTREE_ACTION_REQUIRED"],
+    [["--path", "unregistered"], 1, "WORKTREE_ACTION_REQUIRED"],
+    [["--path", topic, "--path", topic], 2, "WORKTREE_USAGE"],
+    [["--path", ""], 2, "WORKTREE_USAGE"],
+    [["--path", "--repo-dir"], 2, "WORKTREE_USAGE"],
+    [["--path", "https://user:secret@localhost/checkout"], 2, "WORKTREE_USAGE"],
+  ] as const) {
+    const result = childProcess.spawnSync(
+      process.execPath,
+      [
+        join(import.meta.dirname, "../cli.ts"),
+        "worktree",
+        "inventory",
+        "--repo-dir",
+        repo,
+        "--json",
+        ...args,
+      ],
+      { cwd: root, env, encoding: "utf8" },
+    );
+    const output = JSON.parse(result.stdout) as {
+      schema: number;
+      ok: boolean;
+      data: unknown;
+      error: { code: string; message: string };
+    };
+    assert.equal(result.status, status);
+    assert.equal(output.schema, 1);
+    assert.equal(output.ok, false);
+    assert.equal(output.data, null);
+    assert.equal(output.error.code, code);
+    if (status === 1) assert.match(output.error.message, /registration-missing.*--path/u);
+  }
+});
+
+void test("help worktree documents --path for inventory and retire", () => {
+  const output = execFileSync(
+    process.execPath,
+    [join(import.meta.dirname, "../cli.ts"), "help", "worktree", "--json"],
+    { env, encoding: "utf8" },
+  );
+  const { data } = JSON.parse(output) as { data: { description: string; flags: string[] } };
+  assert.ok(data.flags.includes("--path DIR"));
+  assert.match(data.description, /--path DIR with inventory or retire/u);
+});
 
 void test("WL-unregistered-directory", (t) => {
   const { root, repo, topic, rows } = fixture(t);
