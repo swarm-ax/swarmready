@@ -557,7 +557,7 @@ void test("loadSetupConfig rejects symlink, directory, oversize, writable, hardl
   assert.equal(rBig.ok, false);
   assert.match(rBig.detail, /exceeds 1024 bytes/iu);
 
-  // Group-writable (0664, as Git checks out tracked files under umask 0002)
+  // Group-writable (0664, as Git checks out regular non-executable files under a umask such as 0002)
   const groupWritablePath = join(dir, "group-writable.json");
   writeFileSync(groupWritablePath, JSON.stringify(siblingAConfig()), { mode: 0o600 });
   chmodSync(groupWritablePath, 0o664);
@@ -567,7 +567,7 @@ void test("loadSetupConfig rejects symlink, directory, oversize, writable, hardl
   assert.equal(rGroupWritable.reason, "setup-config-invalid");
   assert.match(
     rGroupWritable.detail,
-    /^setup config must not be group-writable or world-writable \(mode 0664; Git under umask 0002 checks out tracked files as 0664\)\. Run chmod 0600 .+ or chmod go-w .+\.$/u,
+    /^setup config must not be group-writable or world-writable \(mode 0664; under a umask such as 0002, Git checks out regular non-executable files as 0664\)\. Run chmod 0600 .+ or chmod go-w .+\.$/u,
   );
   assert.match(rGroupWritable.detail, /chmod 0600 /u);
   assert.match(rGroupWritable.detail, /chmod go-w /u);
@@ -582,6 +582,66 @@ void test("loadSetupConfig rejects symlink, directory, oversize, writable, hardl
   assert.match(rWritable.detail, /mode 0666/u);
   assert.match(rWritable.detail, /chmod 0600 /u);
   assert.match(rWritable.detail, /chmod go-w /u);
+
+  // Writable config with trailing space: fall back to generic --config wording
+  const trailingSpacePath = join(dir, "trailing.json ");
+  writeFileSync(trailingSpacePath, JSON.stringify(siblingAConfig()), { mode: 0o600 });
+  chmodSync(trailingSpacePath, 0o664);
+  const rTrailingSpace = loadSetupConfig(trailingSpacePath);
+  assert.equal(rTrailingSpace.ok, false);
+  assert.equal(rTrailingSpace.code, "WORKTREE_CONFIG");
+  assert.match(
+    rTrailingSpace.detail,
+    /Run chmod 0600 <path> or chmod go-w <path> on the file passed to --config\.$/u,
+  );
+  assert.ok(!rTrailingSpace.detail.includes(trailingSpacePath.trim()));
+
+  // Writable config with synthetic URL userinfo: never leak credentials or interpolate redacted path
+  const userinfoDir = join(dir, "http:", "user:s3cret@localhost");
+  mkdirSync(userinfoDir, { recursive: true });
+  writeFileSync(join(userinfoDir, "config.json"), JSON.stringify(siblingAConfig()), {
+    mode: 0o600,
+  });
+  chmodSync(join(userinfoDir, "config.json"), 0o664);
+  const userinfoFile = `${dir}/http://user:s3cret@localhost/config.json`;
+  const rUserinfo = loadSetupConfig(userinfoFile);
+  assert.equal(rUserinfo.ok, false);
+  assert.equal(rUserinfo.code, "WORKTREE_CONFIG");
+  assert.match(
+    rUserinfo.detail,
+    /Run chmod 0600 <path> or chmod go-w <path> on the file passed to --config\.$/u,
+  );
+  assert.ok(!rUserinfo.detail.includes("s3cret"));
+  assert.ok(!rUserinfo.detail.includes("<redacted"));
+
+  // Writable config with U+2028 / U+2029 line/paragraph separators: generic wording, single-line output
+  for (const sep of ["\u2028", "\u2029"]) {
+    const sepPath = join(dir, `sep${sep}config.json`);
+    writeFileSync(sepPath, JSON.stringify(siblingAConfig()), { mode: 0o600 });
+    chmodSync(sepPath, 0o664);
+    const rSep = loadSetupConfig(sepPath);
+    assert.equal(rSep.ok, false);
+    assert.equal(rSep.code, "WORKTREE_CONFIG");
+    assert.match(
+      rSep.detail,
+      /Run chmod 0600 <path> or chmod go-w <path> on the file passed to --config\.$/u,
+    );
+    assert.doesNotMatch(rSep.detail, /[\r\n\u2028\u2029]/u);
+    assert.doesNotMatch(rSep.next, /[\r\n\u2028\u2029]/u);
+  }
+
+  // Writable config with single quote: properly POSIX-quoted
+  const quotedPath = join(dir, "it's-config.json");
+  writeFileSync(quotedPath, JSON.stringify(siblingAConfig()), { mode: 0o600 });
+  chmodSync(quotedPath, 0o664);
+  const rQuoted = loadSetupConfig(quotedPath);
+  assert.equal(rQuoted.ok, false);
+  assert.equal(rQuoted.code, "WORKTREE_CONFIG");
+  const expectedQuoted = "'" + quotedPath.replaceAll("'", "'\\''") + "'";
+  assert.ok(
+    rQuoted.detail.includes(`Run chmod 0600 ${expectedQuoted} or chmod go-w ${expectedQuoted}.`),
+    `expected POSIX-quoted path in detail, got: ${rQuoted.detail}`,
+  );
 
   // Wrong expectedUid
   const rUid = loadSetupConfig(validPath, { expectedUid: (process.geteuid?.() ?? 0) + 1 });
