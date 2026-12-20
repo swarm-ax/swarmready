@@ -630,18 +630,13 @@ function parseChecks(value: unknown): RecoveryChecksAttested | undefined {
 
 function parseBlobs(value: unknown): Record<string, string> | undefined {
   if (!isPlainRecord(value)) return undefined;
-  const out: Record<string, string> = {};
+  const entries: [string, string][] = [];
   for (const path of Object.keys(value)) {
     const hash = ownProp(value, path);
     if (!isSafeRelativePath(path) || !digest(hash)) return undefined;
-    Object.defineProperty(out, path, {
-      value: hash,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    entries.push([path, hash]);
   }
-  return out;
+  return Object.fromEntries(entries);
 }
 
 function hasDuplicateJsonKeys(text: string): boolean {
