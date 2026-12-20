@@ -36,8 +36,8 @@ interface Issue extends IssueMessage {
   pull_request?: object;
 }
 
-// Two macOS images each run the three runtimes from tools-matrix.yml.
-const expectedMacOSLegs = 6;
+// One macOS image runs the three runtimes from tools-matrix.yml.
+const expectedMacOSLegs = 3;
 
 function macOSJobs(pages: JobPages) {
   const current = new Map<string, Job>();

@@ -1,9 +1,12 @@
 # Release swarmready-tools
 
 Run **Tools release** with `mode=dry-run` on main before setup. It builds
-six executables, rehearses seven packages and tests both commands with
+five executables, rehearses six packages and tests both commands with
 and without the native dependency. Pull requests touching the tools package
 or workflow run the same checks. Neither path can publish.
+
+On Intel Macs, the npm wrapper runs `dist/cli.js` with an installed
+JavaScript runtime.
 
 ## One-time owner setup
 
@@ -53,7 +56,7 @@ or workflow run the same checks. Neither path can publish.
 
 3. Approve each npm 2FA link or terminal OTP, including trust reads.
    Resume with the same adapter command after an expired prompt. Check
-   all seven deprecated `0.0.0` placeholders and publisher entries for
+   all six deprecated `0.0.0` placeholders and publisher entries for
    `swarm-ax/swarmready`, `tools-release.yml`, environment `npm-release`.
    If the 36-hour placeholder guard trips before validation, rerun
    `bootstrap --apply --renew-trust`. Unvalidated trust expires after two
@@ -67,14 +70,14 @@ or workflow run the same checks. Neither path can publish.
    gh workflow run tools-release.yml --ref main -f mode=reserved
    ```
 
-   Require seven verified `0.0.1-reserved.0` markers with provenance under
+   Require six verified `0.0.1-reserved.0` markers with provenance under
    `reserved`. Rerun failed jobs to resume. Then enable “Require two-factor
    authentication and disallow tokens” on each package.
 
 ## Release or resume
 
 Tag the reviewed main commit after validation. The tag supplies the npm
-version for all seven packages.
+version for all six packages.
 
 ```sh
 git fetch origin main

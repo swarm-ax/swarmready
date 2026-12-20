@@ -37,11 +37,6 @@
       "name": "@swarm-ax/swarmready-tools-darwin-arm64",
       "os": ["darwin"],
       "cpu": ["arm64"]
-    },
-    {
-      "name": "@swarm-ax/swarmready-tools-darwin-x64",
-      "os": ["darwin"],
-      "cpu": ["x64"]
     }
   ],
   "trusted_publisher": {

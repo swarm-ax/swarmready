@@ -263,7 +263,7 @@ await test("merge groups select only Linux and pull requests reject missing, ski
   );
   const [linux, full] = lists;
   assert.deepEqual(linux, ["ubuntu-24.04", "ubuntu-24.04-arm"]);
-  assert.deepEqual(full, [...linux, "macos-15", "macos-15-intel"]);
+  assert.deepEqual(full, [...linux, "macos-15"]);
   const macOS = full.filter((os) => os.startsWith("macos-"));
   const jobs = macOS.flatMap((os) =>
     matrix.node.map((runtime) => ({
