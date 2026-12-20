@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import {
   type ArtifactRecord,
+  type CompareResult,
   type GitHubApi,
   type ReuseExpectation,
   type WorkflowJob,
@@ -17,11 +18,13 @@ import {
   fastGatesMergeGroupSteps,
   fastGatesPullRequestSteps,
   findReusableRun,
+  maxReuseAgeMs,
   nativeSmokeStep,
   packTestStep,
   planRequiredSteps,
   prepareMarkerStep,
   queueBranchPrefix,
+  rejectPullRequestProducerDiff,
   rejectRun,
   testShardJobs,
   testShardStep,
@@ -31,6 +34,7 @@ import {
 } from "./validation-key.ts";
 
 const headSha = "0123456789abcdef0123456789abcdef01234567";
+const baseSha = "fedcba9876543210fedcba9876543210fedcba98";
 const treeHash = "1111111111111111111111111111111111111111";
 const baseTreeHash = "2222222222222222222222222222222222222222";
 const digest = "a".repeat(64);
@@ -45,15 +49,25 @@ const validationKey = computeValidationKey({
   toolchainDigest: digest,
 });
 const repositoryId = 42;
+const artifactCreatedAt = "2026-12-20T12:00:05Z";
+const artifactCreatedMs = Date.parse(artifactCreatedAt);
+const nowWithinFreshnessMs = artifactCreatedMs + 10 * 60 * 1000;
+
+const cleanCompare: CompareResult = {
+  status: "ahead",
+  files: [{ filename: "packages/swarmready/src/index.ts", status: "modified" }],
+};
 
 const baseExpected: ReuseExpectation = {
   targetEvent: "merge_group",
   repositoryId,
   headSha,
+  baseSha,
   tools: true,
   docsOnly: false,
   validationKey,
-  matchByArtifact: true,
+  producerFilesChanged: false,
+  nowMs: nowWithinFreshnessMs,
 };
 
 function makeRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
@@ -77,7 +91,7 @@ function makeArtifact(overrides: Partial<ArtifactRecord> = {}): ArtifactRecord {
     id: 500,
     name: `${artifactPrefix}${validationKey}`,
     expired: false,
-    created_at: "2026-12-20T12:00:05Z",
+    created_at: artifactCreatedAt,
     workflow_run: {
       id: 100,
       repository_id: repositoryId,
@@ -261,9 +275,22 @@ void test("computeValidationKey is deterministic and changes on every input fiel
   assert.throws(() => computeValidationKey({ ...baseInput, nodeVersion: "" }));
 });
 
-void test("rejectRun accepts complete verified pull_request and merge_group runs", () => {
+void test("rejectRun accepts complete fresh verified pull_request and merge_group runs", () => {
   assert.equal(
-    rejectRun(makeRun(), makeJobs("pull_request"), baseExpected, makeArtifact()),
+    rejectRun(makeRun(), makeJobs("pull_request"), baseExpected, makeArtifact(), cleanCompare),
+    undefined,
+  );
+
+  // Exact freshness boundary (2 hours) is accepted.
+  assert.equal(maxReuseAgeMs, 2 * 60 * 60 * 1000);
+  assert.equal(
+    rejectRun(
+      makeRun(),
+      makeJobs("pull_request"),
+      { ...baseExpected, nowMs: artifactCreatedMs + maxReuseAgeMs },
+      makeArtifact(),
+      cleanCompare,
+    ),
     undefined,
   );
 
@@ -274,19 +301,24 @@ void test("rejectRun accepts complete verified pull_request and merge_group runs
     ...editJob(makeJobs("pull_request"), "test (3)", (job) => ({ ...job, conclusion: "failure" })),
     { ...shard3, id: 999 },
   ];
-  assert.equal(rejectRun(makeRun(), rerunJobs, baseExpected, makeArtifact()), undefined);
+  assert.equal(
+    rejectRun(makeRun(), rerunJobs, baseExpected, makeArtifact(), cleanCompare),
+    undefined,
+  );
 
-  // Merge-group run reused on push via direct head_sha lookup.
+  // Merge-group run reused on push requires a valid marker artifact and matching head_sha,
+  // and is allowed even when the merged change touched trusted producer files.
   const mqRun = makeRun({
     event: "merge_group",
     head_branch: `${queueBranchPrefix}pr-1-${"f".repeat(40)}`,
   });
   assert.equal(
-    rejectRun(mqRun, makeJobs("merge_group", { withMarker: false }), {
-      ...baseExpected,
-      targetEvent: "push",
-      matchByArtifact: false,
-    }),
+    rejectRun(
+      mqRun,
+      makeJobs("merge_group"),
+      { ...baseExpected, targetEvent: "push", producerFilesChanged: true },
+      makeArtifact(),
+    ),
     undefined,
   );
 
@@ -297,6 +329,7 @@ void test("rejectRun accepts complete verified pull_request and merge_group runs
       makeJobs("pull_request", { nativeSmoke: "skipped", packTest: "skipped" }),
       { ...baseExpected, tools: false, docsOnly: true },
       makeArtifact(),
+      cleanCompare,
     ),
     undefined,
   );
@@ -326,6 +359,7 @@ for (const [label, overrides, pattern] of runRejectionCases) {
       makeJobs("pull_request"),
       baseExpected,
       makeArtifact(),
+      cleanCompare,
     );
     assert.match(reason ?? "", pattern);
   });
@@ -433,7 +467,7 @@ const jobRejectionCases: readonly [string, WorkflowJob[], RegExp][] = [
 
 for (const [label, jobs, pattern] of jobRejectionCases) {
   void test(`rejectRun rejects ${label}`, () => {
-    const reason = rejectRun(makeRun(), jobs, baseExpected, makeArtifact());
+    const reason = rejectRun(makeRun(), jobs, baseExpected, makeArtifact(), cleanCompare);
     assert.match(reason ?? "", pattern);
   });
 }
@@ -484,45 +518,153 @@ for (const [label, overrides, pattern] of artifactRejectionCases) {
       makeJobs("pull_request"),
       baseExpected,
       makeArtifact(overrides),
+      cleanCompare,
     );
     assert.match(reason ?? "", pattern);
   });
 }
 
-void test("rejectRun rejects pull_request targetEvent and direct head_sha lookup for merge_group", () => {
+void test("rejectRun enforces the 2-hour freshness window and rejects missing artifacts", () => {
+  // Exceeding 2 hours by 1 ms fails closed.
+  assert.match(
+    rejectRun(
+      makeRun(),
+      makeJobs("pull_request"),
+      { ...baseExpected, nowMs: artifactCreatedMs + maxReuseAgeMs + 1 },
+      makeArtifact(),
+      cleanCompare,
+    ) ?? "",
+    /exceeds the 120m freshness window/u,
+  );
+  // Future artifact timestamp fails closed.
+  assert.match(
+    rejectRun(
+      makeRun(),
+      makeJobs("pull_request"),
+      { ...baseExpected, nowMs: artifactCreatedMs - 120_000 },
+      makeArtifact(),
+      cleanCompare,
+    ) ?? "",
+    /in the future/u,
+  );
+  // Missing artifact fails closed even for push with matching merge_group head_sha.
+  const mqRun = makeRun({
+    event: "merge_group",
+    head_branch: `${queueBranchPrefix}pr-1-${"f".repeat(40)}`,
+  });
+  assert.match(
+    rejectRun(
+      mqRun,
+      makeJobs("merge_group"),
+      { ...baseExpected, targetEvent: "push" },
+      undefined,
+    ) ?? "",
+    /missing artifact metadata/u,
+  );
+});
+
+void test("rejectRun rejects pull_request candidates that touch trusted producer files or lack compare verification", () => {
   assert.match(
     rejectRun(
       makeRun(),
       makeJobs("pull_request"),
       { ...baseExpected, targetEvent: "pull_request" },
       makeArtifact(),
+      cleanCompare,
     ) ?? "",
     /target event pull_request cannot reuse validation/u,
   );
-  const mqRun = makeRun({
-    event: "merge_group",
-    head_branch: `${queueBranchPrefix}pr-1-${"f".repeat(40)}`,
-  });
-  const reason = rejectRun(mqRun, makeJobs("merge_group"), {
-    ...baseExpected,
-    targetEvent: "merge_group",
-    matchByArtifact: false,
-  });
-  assert.match(reason ?? "", /direct head_sha reuse is not allowed for merge_group/u);
+  assert.match(
+    rejectRun(
+      makeRun(),
+      makeJobs("pull_request"),
+      { ...baseExpected, producerFilesChanged: true },
+      makeArtifact(),
+      cleanCompare,
+    ) ?? "",
+    /trusted producer files/u,
+  );
+  assert.match(
+    rejectRun(
+      makeRun(),
+      makeJobs("pull_request"),
+      { ...baseExpected, baseSha: "" },
+      makeArtifact(),
+      cleanCompare,
+    ) ?? "",
+    /valid BASE_SHA/u,
+  );
+  assert.match(
+    rejectRun(makeRun(), makeJobs("pull_request"), baseExpected, makeArtifact(), undefined) ?? "",
+    /missing producer diff verification/u,
+  );
+
+  const producerMutations: readonly [string, CompareResult, RegExp][] = [
+    [
+      "modified validate.yml",
+      { status: "ahead", files: [{ filename: ".github/workflows/validate.yml" }] },
+      /modified trusted producer file \.github\/workflows\/validate\.yml/u,
+    ],
+    [
+      "modified tools/validation-key.ts",
+      { status: "ahead", files: [{ filename: "tools/validation-key.ts" }] },
+      /modified trusted producer file tools\/validation-key\.ts/u,
+    ],
+    [
+      "modified transitive import tools/git.ts",
+      { status: "ahead", files: [{ filename: "tools/git.ts" }] },
+      /modified trusted producer file tools\/git\.ts/u,
+    ],
+    [
+      "renamed trusted producer file",
+      {
+        status: "ahead",
+        files: [{ filename: "tools/other.ts", previous_filename: "tools/validation-key.ts" }],
+      },
+      /modified trusted producer file tools\/validation-key\.ts/u,
+    ],
+    [
+      "truncated compare (>=300 files)",
+      {
+        status: "ahead",
+        files: Array.from({ length: 300 }, (_, index) => ({ filename: `docs/f-${index}.md` })),
+      },
+      /may be truncated/u,
+    ],
+    ["unexpected compare status", { status: "behind", files: [] }, /compare status is behind/u],
+  ];
+
+  for (const [label, compare, pattern] of producerMutations) {
+    assert.match(rejectPullRequestProducerDiff(100, compare) ?? "", pattern, label);
+    assert.match(
+      rejectRun(makeRun(), makeJobs("pull_request"), baseExpected, makeArtifact(), compare) ?? "",
+      pattern,
+      label,
+    );
+  }
 });
 
-void test("findReusableRun skips fork artifacts and returns a verified run", async () => {
+void test("findReusableRun skips fork artifacts and rejects pull_request candidates that edited validate.yml", async () => {
   const calls: string[] = [];
   const api: GitHubApi = {
     async listArtifacts() {
       calls.push("listArtifacts");
       return [
         makeArtifact({
+          id: 502,
+          workflow_run: {
+            id: 102,
+            repository_id: repositoryId,
+            head_repository_id: 999,
+            head_sha: headSha,
+          },
+        }),
+        makeArtifact({
           id: 501,
           workflow_run: {
             id: 101,
             repository_id: repositoryId,
-            head_repository_id: 999,
+            head_repository_id: repositoryId,
             head_sha: headSha,
           },
         }),
@@ -541,56 +683,141 @@ void test("findReusableRun skips fork artifacts and returns a verified run", asy
       calls.push("listMergeGroupRuns");
       return [];
     },
+    async compareCommits(_repo, _base, _head) {
+      const count = calls.filter((call) => call.startsWith("compare:")).length;
+      calls.push(`compare:${count}`);
+      if (count === 0) {
+        // First same-repo candidate (run 101) modified validate.yml -> rejected!
+        return { status: "ahead", files: [{ filename: ".github/workflows/validate.yml" }] };
+      }
+      return cleanCompare;
+    },
   };
 
-  const result = await findReusableRun(api, "owner/repo", {
-    targetEvent: "merge_group",
-    repositoryId,
-    headSha,
-    tools: true,
-    docsOnly: false,
-    validationKey,
-  });
+  const result = await findReusableRun(api, "owner/repo", baseExpected);
   assert.deepEqual(result, { reuse: true, runId: 100, sourceEvent: "pull_request" });
-  assert.deepEqual(calls, ["listArtifacts", "getRun:100", "listRunJobs:100"]);
+  assert.deepEqual(calls, [
+    "listArtifacts",
+    "getRun:101",
+    "compare:0",
+    "listRunJobs:101",
+    "getRun:100",
+    "compare:1",
+    "listRunJobs:100",
+  ]);
 });
 
-void test("findReusableRun falls back to direct merge_group run on push when artifact is absent", async () => {
-  let polls = 0;
+void test("findReusableRun on push rejects missing or expired markers even when merge_group head_sha matches", async () => {
   const mqRun = makeRun({
     id: 200,
     event: "merge_group",
     head_branch: `${queueBranchPrefix}pr-1-${"f".repeat(40)}`,
   });
-  const api: GitHubApi = {
+
+  // 1. No artifact marker at all -> must NOT reuse even though merge_group completed for headSha.
+  const noMarkerApi: GitHubApi = {
     async listArtifacts() {
       return [];
     },
     async getRun() {
-      throw new Error("should not be called");
+      return mqRun;
     },
     async listRunJobs() {
-      return makeJobs("merge_group", { withMarker: false });
+      return makeJobs("merge_group");
     },
     async listMergeGroupRuns() {
+      return [mqRun];
+    },
+    async compareCommits() {
+      return cleanCompare;
+    },
+  };
+  const missing = await findReusableRun(
+    noMarkerApi,
+    "owner/repo",
+    { ...baseExpected, targetEvent: "push" },
+    async () => {},
+  );
+  assert.equal(missing.reuse, false);
+
+  // 2. Expired artifact marker -> must NOT reuse.
+  const expiredApi: GitHubApi = {
+    ...noMarkerApi,
+    async listArtifacts() {
+      return [
+        makeArtifact({
+          expired: true,
+          workflow_run: {
+            id: 200,
+            repository_id: repositoryId,
+            head_repository_id: repositoryId,
+            head_sha: headSha,
+          },
+        }),
+      ];
+    },
+  };
+  const expired = await findReusableRun(
+    expiredApi,
+    "owner/repo",
+    { ...baseExpected, targetEvent: "push" },
+    async () => {},
+  );
+  assert.equal(expired.reuse, false);
+
+  // 3. Stale artifact marker (>2h) -> must NOT reuse.
+  const staleApi: GitHubApi = {
+    ...noMarkerApi,
+    async listArtifacts() {
+      return [
+        makeArtifact({
+          workflow_run: {
+            id: 200,
+            repository_id: repositoryId,
+            head_repository_id: repositoryId,
+            head_sha: headSha,
+          },
+        }),
+      ];
+    },
+  };
+  const stale = await findReusableRun(
+    staleApi,
+    "owner/repo",
+    { ...baseExpected, targetEvent: "push", nowMs: artifactCreatedMs + maxReuseAgeMs + 60_000 },
+    async () => {},
+  );
+  assert.equal(stale.reuse, false);
+  assert.match(stale.reason, /freshness window/u);
+
+  // 4. In-progress merge_group finishes and uploads a fresh valid marker -> push reuses it on retry.
+  let polls = 0;
+  const pollingApi: GitHubApi = {
+    ...noMarkerApi,
+    async listArtifacts() {
       polls += 1;
+      if (polls === 1) return [];
+      return [
+        makeArtifact({
+          workflow_run: {
+            id: 200,
+            repository_id: repositoryId,
+            head_repository_id: repositoryId,
+            head_sha: headSha,
+          },
+        }),
+      ];
+    },
+    async listMergeGroupRuns() {
       return [polls === 1 ? { ...mqRun, status: "in_progress", conclusion: null } : mqRun];
     },
   };
-
-  const result = await findReusableRun(
-    api,
+  const verified = await findReusableRun(
+    pollingApi,
     "owner/repo",
-    {
-      targetEvent: "push",
-      repositoryId,
-      headSha,
-      tools: true,
-      docsOnly: false,
-      validationKey: "",
-    },
+    { ...baseExpected, targetEvent: "push" },
     async () => {},
   );
-  assert.deepEqual(result, { reuse: true, runId: 200, sourceEvent: "merge_group" });
+  assert.deepEqual(verified, { reuse: true, runId: 200, sourceEvent: "merge_group" });
   assert.equal(polls, 2);
 });

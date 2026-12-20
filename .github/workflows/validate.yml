@@ -92,6 +92,7 @@ jobs:
         if: github.event_name == 'merge_group' || github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ steps.paths.outputs.base-sha }}
           VALIDATION_KEY: ${{ steps.validation-key.outputs.key }}
           TOOLS: ${{ steps.paths.outputs.tools }}
           DOCS_ONLY: ${{ steps.paths.outputs.docs-only }}
@@ -328,11 +329,10 @@ jobs:
           fi
           if [[ $EDITED == false && $METADATA == skipped && $PLAN == success ]]; then
             if [[ $REUSE == true && $REUSED_RUN =~ ^[1-9][0-9]*$ &&
+                  $VALIDATION_KEY =~ ^[0-9a-f]{64}$ &&
+                  ( $GITHUB_EVENT_NAME == push || $GITHUB_EVENT_NAME == merge_group ) &&
                   $FAST == skipped && $TEST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
-              if [[ $GITHUB_EVENT_NAME == push ]] ||
-                 [[ $GITHUB_EVENT_NAME == merge_group && $VALIDATION_KEY =~ ^[0-9a-f]{64}$ ]]; then
-                exit 0
-              fi
+              exit 0
             fi
             if [[ $REUSE == false && $FAST == success && $TEST == success &&
                   $SHARDS == success,success,success,success ]] &&

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { test } from "node:test";
@@ -21,6 +21,7 @@ import {
   shardCount,
   testShardStep,
   toolchainInputFiles,
+  trustedProducerFiles,
   uploadMarkerStep,
   validateGateStep,
 } from "./validation-key.ts";
@@ -96,15 +97,16 @@ void test("validate accepts only successful or explicitly inapplicable lanes", (
     [{}, 0],
     [{ TOOLS: "false", NATIVE: "skipped", DOCS_ONLY: "true", PACK: "skipped" }, 0],
     [reusedPush, 0],
-    [{ ...reusedPush, VALIDATION_KEY: "" }, 0],
     [reusedMergeGroup, 0],
     // Reuse is strictly forbidden on non-edited pull_request and other events.
     [{ ...reusedPush, GITHUB_EVENT_NAME: "pull_request" }, 1],
     [{ ...reusedPush, GITHUB_EVENT_NAME: "workflow_dispatch" }, 1],
-    // Reuse requires a valid positive numeric run id and (on merge_group) a 64-hex key.
+    // Reuse requires a valid positive numeric run id AND a 64-hex key on both push and merge_group.
     [{ ...reusedPush, REUSED_RUN: "" }, 1],
     [{ ...reusedPush, REUSED_RUN: "0" }, 1],
     [{ ...reusedPush, REUSED_RUN: "abc" }, 1],
+    [{ ...reusedPush, VALIDATION_KEY: "" }, 1],
+    [{ ...reusedPush, VALIDATION_KEY: "not-a-sha256" }, 1],
     [{ ...reusedMergeGroup, REUSED_RUN: "" }, 1],
     [{ ...reusedMergeGroup, VALIDATION_KEY: "" }, 1],
     [{ ...reusedMergeGroup, VALIDATION_KEY: "not-a-sha256" }, 1],
@@ -186,6 +188,8 @@ void test("validate.yml enforces minimal permissions and has no expression injec
       `${jobName} should inherit only top-level contents: read`,
     );
   }
+  const probeStep = workflow.jobs.plan.steps?.find((step) => step.id === "reuse");
+  assert.equal(probeStep?.env?.BASE_SHA, "${{ steps.paths.outputs.base-sha }}");
   for (const [jobName, job] of Object.entries(workflow.jobs)) {
     for (const step of job?.steps ?? []) {
       if (typeof step.run === "string") {
@@ -279,7 +283,7 @@ function localImports(root: string, entry: string): string[] {
   return [...visited].sort();
 }
 
-void test("plan sparse-checkout covers validation-key.ts, all transitive local imports, and toolchain inputs", (t) => {
+void test("plan sparse-checkout and trustedProducerFiles cover validation-key.ts and all transitive local imports", (t) => {
   const checkout = workflow.jobs.plan?.steps?.find(
     (step) => step.uses?.startsWith("actions/checkout@") === true,
   );
@@ -294,6 +298,9 @@ void test("plan sparse-checkout covers validation-key.ts, all transitive local i
   const root = fileURLToPath(new URL("..", import.meta.url));
   const closure = localImports(root, "tools/validation-key.ts");
   assert.ok(closure.includes("tools/git.ts"));
+  for (const file of [".github/workflows/validate.yml", ...closure]) {
+    assert.ok(trustedProducerFiles.includes(file), `missing ${file} in trustedProducerFiles`);
+  }
   for (const file of new Set([
     ".nvmrc",
     "tools/tools-changed.sh",
@@ -303,7 +310,7 @@ void test("plan sparse-checkout covers validation-key.ts, all transitive local i
     assert.ok(entries.includes(file), `missing ${file} in validate.yml plan sparse-checkout`);
   }
 
-  // Copy ONLY the sparse-checkout files into an isolated scratch directory and execute probe & compute.
+  // Copy ONLY the sparse-checkout files into an isolated scratch directory and execute probe.
   const dir = mkdtempSync(join(tmpdir(), "validation-key-sparse-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const file of entries) {
@@ -323,6 +330,7 @@ void test("plan sparse-checkout covers validation-key.ts, all transitive local i
       "GITHUB_REPOSITORY=owner/repo",
       "GITHUB_REPOSITORY_ID=42",
       `GITHUB_SHA=${"0123456789abcdef".repeat(2)}01234567`,
+      `BASE_SHA=${"fedcba9876543210".repeat(2)}fedcba98`,
       `VALIDATION_KEY=${validKey}`,
       "TOOLS=true",
       "DOCS_ONLY=false",
@@ -372,6 +380,19 @@ void test("validation-key CLI fails closed on invalid inputs and non-reusable ev
       "reuse=false\nrun_id=\n",
     ],
     [
+      "missing validation key on push",
+      [
+        "GITHUB_EVENT_NAME=push",
+        "GITHUB_REPOSITORY=owner/repo",
+        "GITHUB_REPOSITORY_ID=42",
+        `GITHUB_SHA=${sha}`,
+        "VALIDATION_KEY=",
+        "TOOLS=true",
+        "DOCS_ONLY=false",
+      ],
+      "reuse=false\nrun_id=\n",
+    ],
+    [
       "injected repository name",
       [
         "GITHUB_EVENT_NAME=merge_group",
@@ -407,12 +428,40 @@ void test("validation-key CLI fails closed on invalid inputs and non-reusable ev
   }
 });
 
-void test("validation-key compute produces a deterministic key and fails closed on invalid BASE_SHA", (t) => {
+void test("validation-key compute is deterministic in a disposable repo and fails closed in shallow clones", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "validation-key-compute-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const root = fileURLToPath(new URL("..", import.meta.url));
-  const baseSha = runCommand("git", ["rev-parse", "HEAD~1"], root).stdout.trim();
-  const runCompute = (name: string, extraEnv: readonly string[]) => {
+  const repo = join(dir, "repo");
+  const shallow = join(dir, "shallow");
+  mkdirSync(repo, { recursive: true });
+
+  for (const file of toolchainInputFiles) {
+    const target = join(repo, file);
+    mkdirSync(path.dirname(target), { recursive: true });
+    copyFileSync(join(root, file), target);
+  }
+
+  const git = (cwd: string, args: string[]) => {
+    const result = runCommand(
+      "git",
+      ["-c", "user.name=Test", "-c", "user.email=test", ...args],
+      cwd,
+    );
+    assert.equal(result.status, 0, `${args.join(" ")}: ${result.stdout}${result.stderr}`);
+    return result.stdout.trim();
+  };
+
+  git(repo, ["init"]);
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-m", "base"]);
+  const baseSha = git(repo, ["rev-parse", "HEAD"]);
+
+  writeFileSync(join(repo, "README.md"), "change\n");
+  git(repo, ["add", "README.md"]);
+  git(repo, ["commit", "-m", "head"]);
+
+  const runCompute = (cwd: string, name: string, extraEnv: readonly string[]) => {
     const out = join(dir, name);
     const result = runCommand(
       "env",
@@ -424,23 +473,34 @@ void test("validation-key compute produces a deterministic key and fails closed 
         "RUNNER_ARCH=X64",
         ...extraEnv,
         process.execPath,
-        "tools/validation-key.ts",
+        join(root, "tools/validation-key.ts"),
         "compute",
       ],
-      root,
+      cwd,
     );
     return { result, output: readFileSync(out, "utf8") };
   };
 
-  const first = runCompute("first", [`BASE_SHA=${baseSha}`]);
-  const second = runCompute("second", [`BASE_SHA=${baseSha}`]);
+  const first = runCompute(repo, "first", [`BASE_SHA=${baseSha}`]);
+  const second = runCompute(repo, "second", [`BASE_SHA=${baseSha}`]);
   assert.equal(first.result.status, 0, first.result.stdout + first.result.stderr);
   assert.equal(second.result.status, 0, second.result.stdout + second.result.stderr);
   assert.match(first.output, /^key=[0-9a-f]{64}\n$/u);
   assert.equal(first.output, second.output);
 
-  const invalid = runCompute("invalid", ["BASE_SHA=not-a-commit"]);
+  const invalid = runCompute(repo, "invalid", ["BASE_SHA=not-a-commit"]);
   assert.equal(invalid.result.status, 0, invalid.result.stdout + invalid.result.stderr);
   assert.equal(invalid.output, "key=\n");
   assert.match(invalid.result.stdout, /^::warning::Could not compute validation key:/u);
+
+  // Under a depth=1 shallow clone where baseSha is absent, compute fails closed cleanly.
+  git(dir, ["clone", "--depth=1", `file://${repo}`, shallow]);
+  const shallowResult = runCompute(shallow, "shallow.out", [`BASE_SHA=${baseSha}`]);
+  assert.equal(
+    shallowResult.result.status,
+    0,
+    shallowResult.result.stdout + shallowResult.result.stderr,
+  );
+  assert.equal(shallowResult.output, "key=\n");
+  assert.match(shallowResult.result.stdout, /^::warning::Could not compute validation key:/u);
 });
