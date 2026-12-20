@@ -25,6 +25,7 @@ import {
   probeAdmissionHeld,
 } from "./admission.ts";
 import { advisoryCachePath, publishAdvisoryCache, readAdvisoryCache } from "./advisory.ts";
+import { containerMounts } from "./containers.ts";
 import { reasonExit, rowsError } from "./contract.ts";
 import type { Forge, Observation } from "./forge.ts";
 import { inventory } from "./inventory.ts";
@@ -439,6 +440,64 @@ void test("WL-live-retirement derives verdicts from live state for explicit --pa
   assert.equal(existsSync(clean.target), false);
   // Local branch ref preserved after landing retirement.
   assert.equal(fx.git(fx.repo, "rev-parse", "--verify", "refs/heads/feat/landed"), clean.head);
+});
+
+void test("WL-process-container-revalidation keeps a checkout when a runtime reports a new bind", async (t) => {
+  const fx = makeFixture(t);
+  const { target } = fx.addDetached("wt-runtime-revalidation");
+  const socket = join(fx.root, "runtime.sock");
+  let mounted = false;
+  let listRequests = 0;
+  const server = createServer((req, res) => {
+    if (req.url === "/containers/json") {
+      listRequests++;
+      res.end(JSON.stringify(mounted ? [{ Id: "c1" }] : []));
+    } else if (req.url === "/containers/c1/json") {
+      res.end(JSON.stringify({ Mounts: [{ Type: "bind", Source: target }] }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socket, resolve);
+  });
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  const idle = idleProcessMount();
+  const res = await retire(
+    fx.baseFlags(["--path", target]),
+    true,
+    fx.env,
+    fx.baseOverrides({
+      processMount: {
+        ...idle,
+        async scanBatchWithSnapshot(candidates, allowlist) {
+          const scan = await idle.scanBatchWithSnapshot(candidates, allowlist);
+          const overlaps = await containerMounts([socket]);
+          return {
+            ...scan,
+            view: {
+              ...scan.view,
+              match(path) {
+                const container = overlaps(path);
+                return { active: false, exposed: container, container };
+              },
+            },
+          };
+        },
+      },
+      onAfterRelease() {
+        assert.equal(listRequests, 1);
+        mounted = true;
+      },
+    }),
+  );
+  const row = first(res.rows);
+  assert.equal(row.verdict, "keep");
+  assert.equal(row.reason, "container-mount");
+  assert.equal(listRequests, 2);
+  assert.ok(existsSync(target));
 });
 
 // =========================================================================
