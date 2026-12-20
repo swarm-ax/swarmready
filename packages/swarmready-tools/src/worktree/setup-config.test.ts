@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { portsForSlot } from "./resource-slots.ts";
 import {
   excludeOverlapsPath,
   loadSetupConfig,
@@ -384,7 +385,7 @@ void test("rejects unknown keys, invalid paths, invalid retry/profile/retire fie
   assert.equal(rMismatch.ok, false);
   assert.match(rMismatch.detail, /projectId.*match/iu);
 
-  // F2: profile.ports ranges [base, base + slotCount - 1] must be pairwise disjoint
+  // Flat port allocations must be pairwise disjoint.
   const overlapPorts = siblingAConfig();
   (overlapPorts.profile as Record<string, unknown>).slotCount = 100;
   (overlapPorts.profile as Record<string, unknown>).ports = [
@@ -436,6 +437,61 @@ void test("rejects unknown keys, invalid paths, invalid retry/profile/retire fie
     JSON.stringify(siblingAConfig()).replace('"from":"primary"', '"from":"primary","prototype":{}'),
   ) as unknown;
   assert.equal(parseSetupConfig(nestedProtoProp).ok, false);
+});
+
+function parseProfilePorts(ports: readonly Record<string, unknown>[]) {
+  const config = siblingAConfig();
+  (config.profile as Record<string, unknown>).ports = ports;
+  return parseSetupConfig(config);
+}
+
+void test("strided profile ports are unique across 800 slots", () => {
+  // The bases differ by 333, which is a multiple of neither stride.
+  for (const stride of [40, 33]) {
+    const parsed = parseProfilePorts([
+      { name: "app", base: 3000, stride },
+      { name: "api", base: 3333, stride },
+    ]);
+    assert.equal(parsed.ok, true);
+    const profile = parsed.config.profile;
+    assert.ok(profile);
+    const assigned = new Set<number>();
+    for (let slot = 0; slot < profile.slotCount; slot++) {
+      const ports = portsForSlot(profile.ports, slot);
+      assert.deepEqual(ports, { app: 3000 + slot * stride, api: 3333 + slot * stride });
+      for (const port of Object.values(ports)) assigned.add(port);
+    }
+    assert.equal(assigned.size, 1600);
+  }
+});
+
+void test("profile port collisions identify both names and slots", () => {
+  const equalStrides = parseProfilePorts([
+    { name: "app", base: 3000, stride: 33 },
+    { name: "api", base: 3330, stride: 33 },
+  ]);
+  assert.equal(equalStrides.ok, false);
+  assert.match(equalStrides.detail, /api, slot 0.*app \(slot 10\).*port 3330/u);
+
+  const mixedStrides = parseProfilePorts([
+    { name: "app", base: 3000, stride: 40 },
+    { name: "api", base: 3333, stride: 9 },
+  ]);
+  assert.equal(mixedStrides.ok, false);
+  assert.match(mixedStrides.detail, /api, slot 3.*app \(slot 9\).*port 3360/u);
+});
+
+void test("profile ports reject invalid strides and assignments above 65535", () => {
+  for (const stride of [0, -1, 1.5, "40"]) {
+    const parsed = parseProfilePorts([{ name: "app", base: 3000, stride }]);
+    assert.equal(parsed.ok, false);
+    assert.match(parsed.detail, /stride must be a positive integer/u);
+  }
+
+  const overflow = parseProfilePorts([{ name: "app", base: 3219, stride: 78 }]);
+  assert.equal(overflow.ok, false);
+  assert.match(overflow.detail, /port 65541 to slot 799.*1\.\.65535/u);
+  assert.equal(parseProfilePorts([{ name: "app", base: 3213, stride: 78 }]).ok, true);
 });
 
 void test("sanitizes userinfo and control characters from diagnostics", () => {

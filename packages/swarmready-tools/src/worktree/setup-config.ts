@@ -78,6 +78,7 @@ export type SetupStep = CommandStep | CopyStep | MergeStep;
 export interface ProfilePortSpec {
   readonly name: string;
   readonly base: number;
+  readonly stride?: number;
 }
 
 export interface ProfileConfig {
@@ -199,7 +200,7 @@ const profileKeys = new Set([
   "command",
   "timeoutMs",
 ]);
-const portKeys = new Set(["name", "base"]);
+const portKeys = new Set(["name", "base", "stride"]);
 const retireKeys = new Set([
   "requiresStoppedServices",
   "evidence",
@@ -658,7 +659,7 @@ function parseProfile(value: unknown, where: string, configProjectId: string): P
     throw new ValidationError(where + ".ports must be a non-empty array.");
   const ports: ProfilePortSpec[] = [];
   const seenPortNames = new Set<string>();
-  const portRanges: { name: string; start: number; end: number }[] = [];
+  const assignedPorts = new Map<number, { name: string; slot: number }>();
   for (let i = 0; i < rawPorts.length; i++) {
     const pWhere = where + ".ports[" + String(i) + "]";
     const pObj = checkPlainObject(rawPorts[i], pWhere);
@@ -670,29 +671,25 @@ function parseProfile(value: unknown, where: string, configProjectId: string): P
       throw new ValidationError(pWhere + ".name duplicates port " + name + ".");
     seenPortNames.add(name);
     const base = requirePositiveInt(ownProp(pObj, "base"), pWhere + ".base");
-    const end = base + slotCount - 1;
-    if (base > 65535 || end > 65535)
-      throw new ValidationError(pWhere + ".base + slotCount - 1 must not exceed 65535.");
-    for (const prev of portRanges) {
-      if (base <= prev.end && prev.start <= end) {
+    const rawStride = ownProp(pObj, "stride");
+    const stride =
+      rawStride === undefined ? undefined : requirePositiveInt(rawStride, pWhere + ".stride");
+    const step = stride ?? 1;
+    const end = base + (slotCount - 1) * step;
+    if (end > 65535)
+      throw new ValidationError(
+        `${pWhere} assigns port ${end} to slot ${slotCount - 1}. Set base, stride, or slotCount so all ports are in 1..65535.`,
+      );
+    for (let slot = 0; slot < slotCount; slot++) {
+      const port = base + slot * step;
+      const previous = assignedPorts.get(port);
+      if (previous !== undefined)
         throw new ValidationError(
-          pWhere +
-            ".base range [" +
-            String(base) +
-            ", " +
-            String(end) +
-            "] overlaps port " +
-            prev.name +
-            " range [" +
-            String(prev.start) +
-            ", " +
-            String(prev.end) +
-            "].",
+          `${pWhere} (${name}, slot ${slot}) overlaps ${previous.name} (slot ${previous.slot}) at port ${port}. Set base or stride to give each service and slot a unique port.`,
         );
-      }
+      assignedPorts.set(port, { name, slot });
     }
-    portRanges.push({ name, start: base, end });
-    ports.push({ name, base });
+    ports.push({ name, base, ...(stride !== undefined ? { stride } : {}) });
   }
   const rawReserved = ownProp(obj, "sharedReservedSlots");
   let sharedReservedSlots: number[] | undefined;

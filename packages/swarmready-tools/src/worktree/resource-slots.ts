@@ -163,7 +163,13 @@ export function portsForSlot(
         "Port base must be an integer in 1..65535 for " + sanitizeDiagnostic(spec.name),
       );
     }
-    const computed = spec.base + normalizedSlot;
+    const stride = spec.stride ?? 1;
+    if (!Number.isSafeInteger(stride) || stride < 1) {
+      throw new Error(
+        "Port stride must be a positive integer for " + sanitizeDiagnostic(spec.name),
+      );
+    }
+    const computed = spec.base + normalizedSlot * stride;
     if (!Number.isSafeInteger(computed) || computed < 1 || computed > 65535) {
       throw new Error(
         "Computed port " +
