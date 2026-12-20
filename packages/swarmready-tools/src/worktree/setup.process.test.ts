@@ -19,6 +19,15 @@ import { childProcess, execFileSync } from "../test/worktree-process.ts";
 import { contract, reasonExit } from "./contract.ts";
 import { resolveProgram } from "./git-program.ts";
 import { superviseSetupCommand } from "./git.ts";
+import { utf8PathBytes } from "./journal.ts";
+import {
+  captureGitFilePin,
+  captureTargetPin,
+  ownerReceiptPath,
+  readSetupOwnerReceipt,
+  verifyTargetPinMatches,
+} from "./owner-receipt.ts";
+import { computeCheckoutId } from "./resource-registry.ts";
 import type { ProjectWorktreeConfig } from "./setup-config.ts";
 import { fingerprintFilePath } from "./setup-fingerprint.ts";
 import { runWorktreeSetup, type RunWorktreeSetupOptions } from "./setup.ts";
@@ -1599,4 +1608,310 @@ void test("#671: setup --check returns setup-exclusion-violation when merge targ
   });
   assert.equal(applyRes.ok, false);
   assert.equal(applyRes.reason, "setup-exclusion-violation");
+});
+
+void test("W8-1: setup writes SetupOwnerReceipt with targetPin and gitFilePin; --check and primary write zero receipts", async (t) => {
+  const { root, stateHome, primary, wtCreate, git, writeConfig, runSetup } = initRepo(
+    t,
+    "w8-1-setup-receipt-",
+  );
+  const journalRoot = join(root, "custom-journal");
+  writeFileSync(join(primary, ".env.sample"), "KEY=1\n", { mode: 0o600 });
+
+  const cfgPath = writeConfig("receipt.json", {
+    version: 1,
+    projectId: "demo-w8",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "copy-sample",
+        from: "primary",
+        paths: [".env.sample"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: {
+      ...baseCommands(),
+      repair: "swarmready worktree recover --config /path/to/cfg.json",
+    },
+  });
+
+  // --check must be strictly zero-write and never create journalRoot.
+  const checkRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    journalRoot,
+    check: true,
+  });
+  assert.equal(checkRes.ok, false);
+  assert.equal(existsSync(journalRoot), false);
+
+  // Primary checkout setup must not write a linked-worktree owner receipt.
+  const primaryRes = await runSetup({
+    configPath: cfgPath,
+    target: primary,
+    stateHome,
+    journalRoot,
+  });
+  assert.equal(primaryRes.ok, true);
+  assert.equal(primaryRes.mode, "primary");
+  assert.equal(existsSync(journalRoot), false);
+
+  // Successful non-primary setup writes SetupOwnerReceipt outside target and admin,
+  // without altering the public SetupResult shape.
+  const setupRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    journalRoot,
+  });
+  assert.equal(setupRes.ok, true);
+  assert.equal("ownerReceiptPath" in setupRes, false);
+
+  const repoCommon = join(primary, ".git");
+  const expectedReceiptPath = ownerReceiptPath(
+    journalRoot,
+    utf8PathBytes(repoCommon),
+    utf8PathBytes(wtCreate),
+  );
+  assert.equal(lstatSync(expectedReceiptPath).mode & 0o777, 0o600);
+  const loaded = readSetupOwnerReceipt({
+    journalRoot,
+    repoCommon,
+    canonicalTarget: wtCreate,
+  });
+  assert.equal(loaded.status, "ok");
+  assert.equal(loaded.receipt.projectId, "demo-w8");
+  assert.equal(loaded.receipt.ownerId, computeCheckoutId(wtCreate, repoCommon));
+
+  const liveTargetPin = captureTargetPin(wtCreate);
+  assert.equal(liveTargetPin.ok, true);
+  assert.equal(verifyTargetPinMatches(liveTargetPin.pin, loaded.receipt.targetPin), true);
+
+  const liveGitPin = captureGitFilePin(wtCreate);
+  assert.equal(liveGitPin.ok, true);
+  assert.ok(loaded.receipt.gitFilePin !== undefined);
+  assert.equal(verifyTargetPinMatches(liveGitPin.pin, loaded.receipt.gitFilePin), true);
+
+  // Replacing the target worktree directory at the same path causes setup to fail closed on owner-conflict.
+  git(primary, "worktree", "remove", "--force", wtCreate);
+  git(primary, "worktree", "add", wtCreate, "feat/create");
+  const replacedRes = await runSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    stateHome,
+    journalRoot,
+  });
+  assert.equal(replacedRes.ok, false);
+  assert.equal(replacedRes.reason, "setup-install-failed");
+  assert.match(replacedRes.detail ?? "", /owner receipt/iu);
+});
+
+void test("W8-1: CLI worktree setup --json keeps exact public keys and persists default owner receipt", (t) => {
+  const { env, stateHome, primary, wtCreate, writeConfig } = initRepo(t, "w8-1-cli-schema-");
+  writeFileSync(join(primary, ".env.sample"), "KEY=1\n", { mode: 0o600 });
+
+  const cfgPath = writeConfig("cli-schema.json", {
+    version: 1,
+    projectId: "demo-w8-cli",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "copy-sample",
+        from: "primary",
+        paths: [".env.sample"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(),
+  });
+
+  const defaultJournal = join(stateHome, "swarmready", "journal");
+  mkdirSync(defaultJournal, { recursive: true, mode: 0o700 });
+  chmodSync(defaultJournal, 0o700);
+
+  const res = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
+    wtCreate,
+    env,
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const parsed = JSON.parse(res.stdout) as {
+    ok: boolean;
+    data: Record<string, unknown>;
+  };
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(Object.keys(parsed.data).sort(), [
+    "canonicalPrimary",
+    "canonicalTarget",
+    "completed",
+    "mode",
+    "ok",
+    "pending",
+    "projectId",
+    "sourceMode",
+  ]);
+  assert.equal("ownerReceiptPath" in parsed.data, false);
+
+  const repoCommon = join(primary, ".git");
+  const expectedPath = ownerReceiptPath(
+    defaultJournal,
+    utf8PathBytes(repoCommon),
+    utf8PathBytes(wtCreate),
+  );
+  assert.equal(lstatSync(expectedPath).mode & 0o777, 0o600);
+  const loaded = readSetupOwnerReceipt({
+    journalRoot: defaultJournal,
+    repoCommon,
+    canonicalTarget: wtCreate,
+  });
+  assert.equal(loaded.status, "ok");
+  assert.equal(loaded.receipt.projectId, "demo-w8-cli");
+});
+
+void test("W8-1: CLI and API fail closed when default owner receipt persistence fails, while primary and --check keep early exits", async (t) => {
+  const { env, home, stateHome, primary, wtCreate, writeConfig } = initRepo(t, "w8-1-fail-closed-");
+  writeFileSync(join(primary, ".env.sample"), "KEY=1\n", { mode: 0o600 });
+  const setupCmd = "swarmready worktree setup --config /path/to/fail-closed.json";
+
+  const cfgPath = writeConfig("fail-closed.json", {
+    version: 1,
+    projectId: "demo-w8-fail",
+    exclude: [],
+    steps: [
+      {
+        kind: "copy",
+        id: "copy-sample",
+        from: "primary",
+        paths: [".env.sample"],
+        existing: "preserve",
+        missing: "fail",
+      },
+    ],
+    commands: baseCommands(setupCmd),
+  });
+
+  // 1. Default journal directory ($XDG_STATE_HOME/swarmready/journal) with mode 0755 must fail closed via CLI.
+  const defaultJournal = join(stateHome, "swarmready", "journal");
+  mkdirSync(defaultJournal, { recursive: true, mode: 0o700 });
+  chmodSync(defaultJournal, 0o755);
+
+  const badModeCli = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
+    wtCreate,
+    env,
+  );
+  assert.equal(badModeCli.status, 1, badModeCli.stdout + badModeCli.stderr);
+  const badModeJson = JSON.parse(badModeCli.stdout) as {
+    ok: boolean;
+    data: { ok: boolean; reason?: string; detail?: string; next?: string };
+    error: { code: string; message: string; nextAction: string } | null;
+  };
+  assert.equal(badModeJson.ok, false);
+  assert.equal(badModeJson.data.ok, false);
+  assert.equal(badModeJson.data.reason, "setup-install-failed");
+  assert.match(badModeJson.data.detail ?? "", /owner receipt/iu);
+  assert.equal(badModeJson.data.next, setupCmd);
+  assert.equal(badModeJson.error?.nextAction, setupCmd);
+
+  // Early exits for exact primary and --check remain intact even while default journal is mode 0755.
+  const primaryCli = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", primary, "--json"],
+    primary,
+    env,
+  );
+  assert.equal(primaryCli.status, 0, primaryCli.stdout + primaryCli.stderr);
+  const primaryJson = JSON.parse(primaryCli.stdout) as {
+    ok: boolean;
+    data: { ok: boolean; mode: string };
+  };
+  assert.equal(primaryJson.ok, true);
+  assert.equal(primaryJson.data.mode, "primary");
+
+  const checkCli = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--check"],
+    wtCreate,
+    env,
+  );
+  assert.equal(checkCli.status, 0, checkCli.stderr);
+
+  // 2. Default journal root under /tmp must fail closed via CLI.
+  const tmpEnv: NodeJS.ProcessEnv = {
+    ...env,
+    XDG_STATE_HOME: "/tmp/swarmready-w8-1-invalid-state",
+  };
+  const tmpCli = runCli(
+    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
+    wtCreate,
+    tmpEnv,
+  );
+  assert.equal(tmpCli.status, 1, tmpCli.stdout + tmpCli.stderr);
+  const tmpJson = JSON.parse(tmpCli.stdout) as {
+    ok: boolean;
+    data: { ok: boolean; reason?: string; detail?: string; next?: string };
+  };
+  assert.equal(tmpJson.ok, false);
+  assert.equal(tmpJson.data.ok, false);
+  assert.equal(tmpJson.data.reason, "setup-install-failed");
+  assert.match(tmpJson.data.detail ?? "", /\/tmp/u);
+  assert.equal(tmpJson.data.next, setupCmd);
+
+  // 3. Missing journal root (no journalRoot, no stateHome, unset XDG_STATE_HOME and HOME) must fail closed.
+  const unsetEnv: NodeJS.ProcessEnv = {
+    ...env,
+    AGENT_EVIDENCE_ROOT_WITHIN: home,
+  };
+  delete unsetEnv.XDG_STATE_HOME;
+  delete unsetEnv.HOME;
+  const unsetRes = await runWorktreeSetup({
+    configPath: cfgPath,
+    target: wtCreate,
+    env: unsetEnv,
+  });
+  assert.equal(unsetRes.ok, false);
+  assert.equal(unsetRes.reason, "setup-install-failed");
+  assert.match(unsetRes.detail ?? "", /journal root/iu);
+  assert.equal(unsetRes.next, setupCmd);
+
+  chmodSync(defaultJournal, 0o700);
+
+  // 4. Unreadable linked .git metadata fails closed even without explicit journalRoot.
+  const corruptGitCfg = writeConfig("corrupt-git.json", {
+    version: 1,
+    projectId: "demo-w8-badmeta",
+    exclude: [],
+    steps: [
+      {
+        kind: "command",
+        id: "corrupt-dotgit",
+        command: [
+          process.execPath,
+          "-e",
+          'require("node:fs").writeFileSync(".git", "not-a-gitdir-pointer\\n");',
+        ],
+        timeoutMs: 5000,
+        phase: "install",
+      },
+    ],
+    commands: baseCommands(setupCmd),
+  });
+  const badMetaCli = runCli(
+    ["worktree", "setup", "--config", corruptGitCfg, "--target", wtCreate, "--json"],
+    wtCreate,
+    env,
+  );
+  assert.equal(badMetaCli.status, 1, badMetaCli.stdout + badMetaCli.stderr);
+  const badMetaJson = JSON.parse(badMetaCli.stdout) as {
+    ok: boolean;
+    data: { ok: boolean; reason?: string; detail?: string; next?: string };
+  };
+  assert.equal(badMetaJson.ok, false);
+  assert.equal(badMetaJson.data.reason, "setup-target-invalid");
+  assert.match(badMetaJson.data.detail ?? "", /owner receipt/iu);
+  assert.equal(badMetaJson.data.next, setupCmd);
 });

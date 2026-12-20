@@ -22,6 +22,7 @@ export interface AdmissionKey {
 }
 export interface AdmissionHold {
   readonly keys: readonly AdmissionKey[];
+  readonly holdId?: string | undefined;
 }
 export interface AdmissionLockProvider {
   verifyDirectory(dir: string): Promise<boolean>;

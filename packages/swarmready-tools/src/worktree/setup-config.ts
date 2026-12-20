@@ -17,6 +17,7 @@ import { hasUserinfo } from "./remote-url.ts";
 
 export const setupConfigVersion = 1 as const;
 export const setupConfigMaxBytes = 65536;
+export const setupCommandMaxLength = 4096;
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const linuxCloseOnExec = process.platform === "linux" ? closeOnExec : 0;
@@ -118,6 +119,7 @@ export interface SetupCommands {
   readonly inspectResource: string;
   readonly applyProfileAfterStop: string;
   readonly releaseRetry: string;
+  readonly repair?: string;
 }
 
 export interface ProjectWorktreeConfig {
@@ -221,6 +223,7 @@ const commandsKeys = new Set<string>([
   "inspectResource",
   "applyProfileAfterStop",
   "releaseRetry",
+  "repair",
 ]);
 
 export function sanitizeDiagnostic(value: string): string {
@@ -782,24 +785,34 @@ function parseRetire(value: unknown, where: string): RetireConfig {
   };
 }
 
+function validateCommandString(raw: unknown, where: string): string {
+  if (!isNonEmptySafeString(raw) || raw.trim().length === 0)
+    throw new ValidationError(where + " must be a non-empty safe string.");
+  if (raw.length > setupCommandMaxLength)
+    throw new ValidationError(
+      where + " must not exceed " + String(setupCommandMaxLength) + " characters.",
+    );
+  if (hasUserinfo(raw)) throw new ValidationError(where + " must not contain URL userinfo.");
+  return raw;
+}
+
 function parseCommands(value: unknown, where: string): SetupCommands {
   const obj = checkPlainObject(value, where);
   checkAllowedKeys(obj, commandsKeys, where);
   const out = Object.create(null) as Record<string, string>;
   for (const label of commandLabels) {
-    const raw = ownProp(obj, label);
-    if (!isNonEmptySafeString(raw))
-      throw new ValidationError(where + "." + label + " must be a non-empty safe string.");
-    if (hasUserinfo(raw))
-      throw new ValidationError(where + "." + label + " must not contain URL userinfo.");
-    out[label] = raw;
+    out[label] = validateCommandString(ownProp(obj, label), where + "." + label);
   }
+  const rawRepair = ownProp(obj, "repair");
+  const repair =
+    rawRepair === undefined ? undefined : validateCommandString(rawRepair, where + ".repair");
   return {
     setup: out.setup as string,
     allocateRetry: out.allocateRetry as string,
     inspectResource: out.inspectResource as string,
     applyProfileAfterStop: out.applyProfileAfterStop as string,
     releaseRetry: out.releaseRetry as string,
+    ...(repair !== undefined ? { repair } : {}),
   };
 }
 

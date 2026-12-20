@@ -18,6 +18,7 @@ import {
   matchesExclude,
   parseSetupConfig,
   sanitizeDiagnostic,
+  setupCommandMaxLength,
   setupConfigVersion,
   validateExcludePattern,
   validateSafeRelativePath,
@@ -535,4 +536,39 @@ void test("loadSetupConfig rejects symlink, directory, oversize, writable, hardl
   const rBadUtf8 = loadSetupConfig(badUtf8);
   assert.equal(rBadUtf8.ok, false);
   assert.match(rBadUtf8.detail, /invalid UTF-8/iu);
+});
+
+void test("W8-1: commands.repair is optional and validated identically to commands.setup", () => {
+  // Omitted repair stays valid and undefined.
+  const omitted = parseSetupConfig(siblingAConfig());
+  assert.equal(omitted.ok, true);
+  assert.equal(omitted.config.commands.repair, undefined);
+
+  // Valid repair command is accepted and preserved.
+  const withRepair = siblingAConfig();
+  (withRepair.commands as Record<string, unknown>).repair =
+    "swarmready worktree recover --config /etc/wt.json";
+  const parsed = parseSetupConfig(withRepair);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.config.commands.repair, "swarmready worktree recover --config /etc/wt.json");
+
+  // Rejects empty, whitespace-only, non-string, control chars, userinfo, and overlong values.
+  for (const badRepair of [
+    "",
+    "   ",
+    "\t ",
+    null,
+    123,
+    ["swarmready"],
+    "swarmready worktree recover\nrm -rf /",
+    "git clone https://user:pass@host/repo.git",
+    "x".repeat(setupCommandMaxLength + 1),
+  ]) {
+    const cfg = siblingAConfig();
+    (cfg.commands as Record<string, unknown>).repair = badRepair;
+    const res = parseSetupConfig(cfg);
+    assert.equal(res.ok, false, "expected invalid repair: " + JSON.stringify(badRepair));
+    assert.equal(res.code, "WORKTREE_CONFIG");
+    assert.equal(res.reason, "setup-config-invalid");
+  }
 });

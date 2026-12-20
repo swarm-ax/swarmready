@@ -29,6 +29,7 @@ import {
   admitBatch,
   compareAdmissionKeys,
   createLinuxAdmissionProvider,
+  holdId,
   pathAdmissionKey,
   resourcePoolAdmissionKey,
   sortAdmissionKeys,
@@ -834,3 +835,46 @@ void test(
     });
   },
 );
+
+void test("W8-1: acquire mints a unique per-acquisition holdId cleared on release and never reused across retries", async (t) => {
+  // capability: requires util-linux flock at /usr/bin/flock or /bin/flock.
+  if (resolveFlock() === undefined) {
+    t.skip("util-linux flock unavailable");
+    return;
+  }
+  const lockDir = makeLockDir(t, "sr-holdid-");
+  const provider = createLinuxAdmissionProvider({ lockDir });
+  assert.ok(provider.holdId !== undefined);
+  const key = pathAdmissionKey("/repo/.git", "/repo/wt-holdid");
+
+  const hold1 = await provider.acquire([key], "exclusive", performance.now() + 2000);
+  assert.ok(hold1 !== undefined);
+  const id1 = holdId(hold1);
+  assert.ok(id1 !== undefined);
+  assert.match(id1, /^[0-9a-f]{64}$/u);
+  assert.equal(hold1.holdId, id1);
+  assert.equal(provider.holdId(hold1), id1);
+
+  await provider.release(hold1);
+  assert.equal(hold1.holdId, undefined);
+  assert.equal(holdId(hold1), undefined);
+  assert.equal(provider.holdId(hold1), undefined);
+
+  // Re-acquiring the exact same key must mint a distinct non-reused holdId.
+  const hold2 = await provider.acquire([key], "exclusive", performance.now() + 2000);
+  assert.ok(hold2 !== undefined);
+  const id2 = holdId(hold2);
+  assert.ok(id2 !== undefined);
+  assert.match(id2, /^[0-9a-f]{64}$/u);
+  assert.equal(hold2.holdId, id2);
+  assert.notEqual(id2, id1);
+  await provider.release(hold2);
+  assert.equal(hold2.holdId, undefined);
+  assert.equal(holdId(hold2), undefined);
+  assert.equal(provider.holdId(hold2), undefined);
+
+  // Forged hold objects never resolve to a live holdId.
+  const forged = Object.freeze({ keys: [key], holdId: id1 });
+  assert.equal(holdId(forged), undefined);
+  assert.equal(provider.holdId(forged), undefined);
+});

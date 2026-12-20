@@ -23,6 +23,7 @@ import {
   createLinuxAdmissionProvider,
   resourcePoolAdmissionKey,
 } from "./admission.ts";
+import { verifyTargetPinMatches } from "./owner-receipt.ts";
 import {
   defaultRunProfileCommand,
   ensureProfile,
@@ -31,6 +32,7 @@ import {
   profileEnvVars,
 } from "./resource-profile.ts";
 import {
+  captureTargetPin,
   computeCheckoutId,
   computeProfileConfigDigest,
   listProjectResources,
@@ -1448,4 +1450,62 @@ void test("ensureProfile fails closed with resource-orphan on orphan record (mat
   assert.equal(ensureChanged.ok, false);
   assert.equal(ensureChanged.reason, "resource-orphan");
   assert.equal(ensureChanged.inspectCommand, changedConfig.commands.inspectResource);
+});
+
+void test("W8-1: ensureProfile captures and persists live targetPin on allocated and replaced ResourceOwnerRecord", async (t) => {
+  const scratch = makeScratchDir(t, "w8-1-prof-pin-");
+  const stateRoot = join(scratch, "state");
+  const lockDir = join(scratch, "locks");
+  const config = makeConfig();
+  const wt = makeCheckout(scratch, "wt-pin-alloc");
+
+  const expectedPin = captureTargetPin(wt.targetDir);
+  assert.equal(expectedPin.ok, true);
+
+  // inspectProfile stays strictly zero-write.
+  const inspected = inspectProfile({ config, identity: wt.identity, stateRoot });
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.status, "unallocated");
+  assert.equal(existsSync(stateRoot), false);
+
+  // First allocation persists targetPin matching live target directory.
+  const allocated = await ensureProfile({
+    config,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    isPortAvailable: () => true,
+  });
+  assert.equal(allocated.ok, true);
+  assert.ok(allocated.record.targetPin !== undefined);
+  assert.equal(verifyTargetPinMatches(expectedPin.pin, allocated.record.targetPin), true);
+
+  const stored = readResourceRecord({
+    stateRoot,
+    projectId: config.projectId,
+    checkoutId: allocated.record.checkoutId,
+  });
+  assert.equal(stored.status, "found");
+  assert.deepEqual(stored.record.targetPin, expectedPin.pin);
+
+  // Config replacement also persists targetPin.
+  const updatedConfig = makeConfig({
+    ports: [
+      { name: "api", base: 4600 },
+      { name: "web", base: 5600 },
+    ],
+  });
+  const replaced = await ensureProfile({
+    config: updatedConfig,
+    identity: wt.identity,
+    stateRoot,
+    lockDir,
+    apply: true,
+    hasLiveResource: () => false,
+    isPortAvailable: () => true,
+  });
+  assert.equal(replaced.ok, true);
+  assert.equal(replaced.action, "replaced");
+  assert.ok(replaced.record.targetPin !== undefined);
+  assert.equal(verifyTargetPinMatches(expectedPin.pin, replaced.record.targetPin), true);
 });
