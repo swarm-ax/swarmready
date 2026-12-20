@@ -4,12 +4,17 @@ on:
     tags: ["tools-v*"]
   merge_group:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
     inputs:
       mode:
         type: choice
         required: true
         options: [dry-run, reserved]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -45,9 +50,11 @@ jobs:
   build:
     needs: changes
     if: |
-      !cancelled() && inputs.mode != 'reserved' &&
+      !cancelled() && inputs.mode != 'reserved' && github.event.pull_request.draft != true &&
       needs.changes.result == 'success' && needs.changes.outputs.tools == 'true'
     uses: ./.github/workflows/tools-build.yml
+    with:
+      linux-only: ${{ github.event_name == 'merge_group' }}
 
   matrix:
     needs: build
@@ -66,11 +73,16 @@ jobs:
     steps:
       - name: Require build and matrix for tools changes
         env:
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           TOOLS_CHANGED: ${{ needs.changes.outputs.tools }}
           DETECTION_RESULT: ${{ needs.changes.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           MATRIX_RESULT: ${{ needs.matrix.result }}
         run: |
+          if [[ $PR_DRAFT == true ]]; then
+            echo "::error::Mark this pull request as ready for review to run Tools validation."
+            exit 1
+          fi
           if [[ $DETECTION_RESULT != success ]]; then
             echo "::error::Tools path detection reported $DETECTION_RESULT. Inspect the changes job, then run gh run rerun $GITHUB_RUN_ID --failed."
             exit 1
