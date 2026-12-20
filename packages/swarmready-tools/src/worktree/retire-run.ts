@@ -50,6 +50,7 @@ import {
   defaultWitnessDir,
   type DirectoryCheckOptions,
 } from "./lock-dir.ts";
+import { recoveryHint, removeSealedCandidate } from "./missing-admin-retire.ts";
 import type { AdmissionHold, AdmissionKey, StallWitnessProvider } from "./platform.ts";
 import {
   createLinuxProcessMountProvider,
@@ -1265,7 +1266,11 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
             verdict: orphan.verdict,
             reason: orphan.reason,
             ...("detail" in orphan ? { message: orphan.detail } : {}),
-            next: safeNext(orphan.next),
+            next: safeNext(
+              orphan.reason === "registration-missing"
+                ? (recoveryHint(common, canonicalReq, options.journalDir) ?? orphan.next)
+                : orphan.next,
+            ),
           });
         }
         continue;
@@ -2264,7 +2269,13 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         });
 
         // Step 7: Remove, verify & commit (zero logging/cache writes before spawn).
-        const remRes = await removeCandidate({
+        const remRes = await removeSealedCandidate({
+          sealed: sealRes,
+          candidate: cand,
+          verifyBudgetMs: sealBudgetMs,
+          ...(effectiveUserConfigPath === undefined
+            ? {}
+            : { userConfigPath: effectiveUserConfigPath }),
           repo: options.repo,
           common,
           program: requireProgram(gitProgram()),
