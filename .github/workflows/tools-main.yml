@@ -23,14 +23,51 @@ jobs:
           BASE_SHA: ${{ github.event.before }}
         run: bash -e tools/tools-changed.sh
 
-  build:
+  # The merge group already built and tested the Linux targets of this exact
+  # commit. tools-reuse.ts verifies that run and otherwise selects the full matrix.
+  reuse:
     needs: changes
     if: needs.changes.outputs.tools == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      linux: ${{ steps.merge-group.outputs.linux }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .nvmrc
+            tools/git.ts
+            tools/tools-reuse.ts
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Reuse the merge-group Linux validation of this commit
+        id: merge-group
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/tools-reuse.ts
+
+  # A failed or skipped reuse check builds and tests every target.
+  build:
+    needs: [changes, reuse]
+    if: "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.tools == 'true'"
     uses: ./.github/workflows/tools-build.yml
+    with:
+      macos-only: ${{ needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true' }}
 
   matrix:
-    needs: build
+    needs: [reuse, build]
+    if: "!cancelled() && needs.build.result == 'success'"
     uses: ./.github/workflows/tools-matrix.yml
+    with:
+      macos-only: ${{ needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true' }}
 
   report-macos:
     # Any result other than success or skipped reports, including the undocumented `abandoned`

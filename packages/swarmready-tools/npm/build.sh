@@ -1,11 +1,20 @@
 #!/bin/bash
 # Build on Linux x64 using the runtime packs locked by the shared pipeline.
 set -euo pipefail
+linux_only=${TOOLS_LINUX_ONLY:-false}
+macos_only=${TOOLS_MACOS_ONLY:-false}
+if [[ $linux_only == true && $macos_only == true ]]; then
+  echo "Set TOOLS_LINUX_ONLY or TOOLS_MACOS_ONLY, not both." >&2
+  exit 1
+fi
 cross=$SHARED/engine/tooling/cross
 pnpm --dir "$cross" install --frozen-lockfile
 pnpm install --frozen-lockfile
 pnpm --filter @swarm-ax/swarmready-tools build
-pnpm --filter @swarm-ax/swarmready-tools check:native
+# macOS-only builds follow a verified merge group that ran this check on the same commit.
+if [[ $macos_only != true ]]; then
+  pnpm --filter @swarm-ax/swarmready-tools check:native
+fi
 output=$PWD
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -32,6 +41,10 @@ wait_for_builds() {
 }
 
 # Keep at most two compilers active on the build runner.
+if [[ $macos_only == true ]]; then
+  build darwin-arm64 aarch64-macos 'Mach-O .*arm64'
+  exit 0
+fi
 build linux-x64-gnu x86_64-linux-gnu.2.34 'ELF .*x86-64.*ld-linux-x86-64' &
 gnu=$!
 build linux-x64-musl x86_64-linux-musl 'ELF .*x86-64.*(musl|statically linked|static-pie)' &
@@ -45,6 +58,6 @@ build linux-arm64-gnu aarch64-linux-gnu.2.34 'ELF .*aarch64.*ld-linux-aarch64' &
 gnu=$!
 build linux-arm64-musl aarch64-linux-musl 'ELF .*aarch64.*(musl|statically linked|static-pie)' &
 wait_for_builds "$gnu" "$!"
-if [[ ${TOOLS_LINUX_ONLY:-false} != true ]]; then
+if [[ $linux_only != true ]]; then
   build darwin-arm64 aarch64-macos 'Mach-O .*arm64'
 fi

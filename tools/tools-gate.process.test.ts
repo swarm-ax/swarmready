@@ -41,6 +41,9 @@ const workflow = readWorkflow("tools-release");
 const buildWorkflow = readWorkflow("tools-build");
 const matrixWorkflow = readWorkflow("tools-matrix");
 const mainWorkflow = readWorkflow("tools-main");
+// A failed reuse check or a missing output builds and tests every target.
+const mainMacOSOnly =
+  "${{ needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true' }}";
 
 await test("tag pushes and dispatch dry-runs have a successful changes ancestor before the full matrix", (t) => {
   assert.deepEqual(workflow.on.push, { tags: ["tools-v*"] });
@@ -115,11 +118,17 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
   });
   assert.deepEqual(buildWorkflow.on.workflow_call, {
-    inputs: { "linux-only": { type: "boolean", default: false } },
+    inputs: {
+      "linux-only": { type: "boolean", default: false },
+      "macos-only": { type: "boolean", default: false },
+    },
     outputs: { version: { value: "${{ jobs.build.outputs.version }}" } },
   });
   assert.equal(buildWorkflow.env.TOOLS_LINUX_ONLY, "${{ inputs.linux-only }}");
-  assert.equal(mainWorkflow.jobs.build?.with, undefined);
+  assert.equal(buildWorkflow.env.TOOLS_MACOS_ONLY, "${{ inputs.macos-only }}");
+  assert.deepEqual(mainWorkflow.jobs.build?.with, { "macos-only": mainMacOSOnly });
+  assert.equal(workflow.jobs.build?.with?.["macos-only"], undefined);
+  assert.equal(workflow.jobs.matrix?.with?.["macos-only"], undefined);
   assert.equal(
     workflow.jobs.build?.with?.["linux-only"],
     "${{ github.event_name == 'merge_group' }}",
@@ -254,6 +263,7 @@ await test("tools path detection compares the event base to HEAD, including rena
     ".github/workflows/tools-main.yml",
     "tools/tools-changed.sh",
     "tools/tools-matrix.ts",
+    "tools/tools-reuse.ts",
     '"$@"',
   ]);
   assert.match(step.run, /bash -e tools\/tools-changed\.sh\s*$/u);
@@ -266,8 +276,11 @@ await test("tools path detection compares the event base to HEAD, including rena
   assert.ok(mainPaths !== undefined && mainBuild !== undefined);
   assert.equal(mainPaths.env?.BASE_SHA, "${{ github.event.before }}");
   assert.equal(mainPaths.run, "bash -e tools/tools-changed.sh");
-  assert.equal(mainBuild.needs, "changes");
-  assert.equal(mainBuild.if, "needs.changes.outputs.tools == 'true'");
+  assert.deepEqual(mainBuild.needs, ["changes", "reuse"]);
+  assert.equal(
+    mainBuild.if,
+    "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.tools == 'true'",
+  );
   const output = join(dir, "output");
   function detect(base: string, expected: string, ...extraPaths: string[]) {
     writeFileSync(output, "");
@@ -305,9 +318,11 @@ await test("merge groups select only Linux and pull requests reject missing, ski
   const lists = [...matrix.os.matchAll(/'(\[[^']+\])'/gu)].map(
     (match) => JSON.parse(match[1] ?? "[]") as string[],
   );
-  const [linux, full] = lists;
+  const [linux, macOSOnly, full] = lists;
   assert.deepEqual(linux, ["ubuntu-24.04", "ubuntu-24.04-arm"]);
   assert.deepEqual(full, [...linux, "macos-15"]);
+  assert.deepEqual(macOSOnly, ["macos-15"]);
+  assert.match(matrix.os, /inputs\.linux-only && '\[[^']+\]' \|\| inputs\.macos-only && /u);
   const macOS = full.filter((os) => os.startsWith("macos-"));
   const jobs = macOS.flatMap((os) =>
     matrix.node.map((runtime) => ({
@@ -413,8 +428,12 @@ const reporterRows = [
 await test("main keeps all matrix legs and runs the reporter for every matrix result except success or skipped", () => {
   assert.deepEqual(mainWorkflow.on.push, { branches: ["main"] });
   assert.deepEqual(mainWorkflow.permissions, { contents: "read" });
-  assert.equal(mainWorkflow.jobs.matrix?.uses, workflow.jobs.matrix?.uses);
-  assert.equal(mainWorkflow.jobs.matrix?.with, undefined);
+  const mainMatrix = mainWorkflow.jobs.matrix;
+  assert.ok(mainMatrix !== undefined);
+  assert.equal(mainMatrix.uses, workflow.jobs.matrix?.uses);
+  assert.equal(mainMatrix.if, "!cancelled() && needs.build.result == 'success'");
+  assert.deepEqual(mainMatrix.with, { "macos-only": mainMacOSOnly });
+  assert.deepEqual(mainMatrix.needs, ["reuse", "build"]);
   assert.equal(
     matrixWorkflow.jobs.smoke?.strategy?.["fail-fast"],
     "${{ github.ref != 'refs/heads/main' || github.event_name != 'push' }}",

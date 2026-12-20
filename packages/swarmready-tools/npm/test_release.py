@@ -21,8 +21,10 @@ import release
 
 class NativeBuild(unittest.TestCase):
     def test_parallel_builds_use_isolated_caches_and_wait_for_failures(self):
-        for linux_only, failing in ((False, False), (True, False), (True, True)):
-            with self.subTest(linux_only=linux_only, failing=failing), TemporaryDirectory() as cwd:
+        for linux_only, macos_only, failing in ((False, False, False), (True, False, False),
+                                                (False, True, False), (True, False, True)):
+            with self.subTest(linux_only=linux_only, macos_only=macos_only, failing=failing), \
+                    TemporaryDirectory() as cwd:
                 folder = Path(cwd)
                 bin_dir = folder / "bin"
                 bin_dir.mkdir()
@@ -53,7 +55,7 @@ with (root / "lock").open("w") as lock:
     output.with_suffix(".env").write_text(json.dumps([os.environ.get(key) for key in keys]))
     fcntl.flock(lock, fcntl.LOCK_UN)
 deadline = time.monotonic() + 2
-while len(list(root.glob("*.env"))) < 2:
+while len(list(root.glob("*.env"))) < int(os.environ["CONCURRENT"]):
     if time.monotonic() >= deadline:
         sys.exit("Expected two concurrent scriptc builds")
     time.sleep(0.01)
@@ -82,6 +84,8 @@ esac
                                         env={**os.environ, "SHARED": cwd,
                                              "PATH": f"{bin_dir}:{os.environ['PATH']}",
                                              "TOOLS_LINUX_ONLY": str(linux_only).lower(),
+                                             "TOOLS_MACOS_ONLY": str(macos_only).lower(),
+                                             "CONCURRENT": "1" if macos_only else "2",
                                              "FAIL_TARGET": "swarmready-tools-linux-x64-gnu" if failing else ""},
                                         capture_output=True, text=True, timeout=15)
                 self.assertFalse(list(folder.glob("*.active")))
@@ -92,6 +96,8 @@ esac
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 if linux_only:
                     expected = [p for p in expected if p["os"] == ["linux"]]
+                if macos_only:
+                    expected = [p for p in expected if p["os"] == ["darwin"]]
                 records = sorted(folder.glob("*.env"))
                 self.assertEqual({p.stem for p in records}, {release.executable(p) for p in expected})
                 directories = set()
@@ -105,30 +111,47 @@ esac
 
 
 class Rehearsal(unittest.TestCase):
-    def test_linux_only_staging_keeps_the_release_manifest_complete(self):
-        with TemporaryDirectory() as cwd:
-            folder = Path(cwd)
-            npm_dir = folder / "npm"
-            npm_dir.mkdir()
-            for name in ("packages.json", "release.py"):
-                shutil.copyfile(release.root / name, npm_dir / name)
-            (folder / "dist").mkdir()
-            linux = [p for p in release.packages[1:] if p["os"] == ["linux"]]
-            names = {release.executable(p) for p in linux}
-            for name in names:
-                (folder / name).write_text(name)
+    def test_one_platform_staging_keeps_the_release_manifest_complete(self):
+        for variable, only in (("TOOLS_LINUX_ONLY", "linux"), ("TOOLS_MACOS_ONLY", "darwin")):
+            with self.subTest(only=only), TemporaryDirectory() as cwd:
+                folder = Path(cwd)
+                npm_dir = folder / "npm"
+                npm_dir.mkdir()
+                for name in ("packages.json", "release.py"):
+                    shutil.copyfile(release.root / name, npm_dir / name)
+                (folder / "dist").mkdir()
+                subset = [p for p in release.packages[1:] if p["os"] == [only]]
+                names = {release.executable(p) for p in subset}
+                for name in names:
+                    (folder / name).write_text(name)
 
-            result = subprocess.run(
-                [sys.executable, str(npm_dir / "release.py"), "stage", "999999.0.0"],
-                cwd=cwd, env={**os.environ, "TOOLS_LINUX_ONLY": "true"},
-                capture_output=True, text=True,
+                env = {key: value for key, value in os.environ.items()
+                       if key not in ("TOOLS_LINUX_ONLY", "TOOLS_MACOS_ONLY")}
+                env[variable] = "true"
+                result = subprocess.run(
+                    [sys.executable, str(npm_dir / "release.py"), "stage", "999999.0.0"],
+                    cwd=cwd, env=env,
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                original = json.loads((release.root / "packages.json").read_text())
+                self.assertEqual(json.loads((npm_dir / "packages.json").read_text()), original)
+                selected = json.loads((npm_dir / f"packages-{only}.json").read_text())
+                self.assertEqual(selected, {**original, "platforms": subset})
+                self.assertEqual({p.name for p in (folder / "assets").iterdir()}, names)
+
+    def test_both_platform_subsets_are_rejected(self):
+        env = {**os.environ, "TOOLS_LINUX_ONLY": "true", "TOOLS_MACOS_ONLY": "true"}
+        with TemporaryDirectory() as cwd:
+            staged = subprocess.run(
+                [sys.executable, str(release.root / "release.py"), "stage", "999999.0.0"],
+                cwd=cwd, env=env, capture_output=True, text=True,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            original = json.loads((release.root / "packages.json").read_text())
-            self.assertEqual(json.loads((npm_dir / "packages.json").read_text()), original)
-            selected = json.loads((npm_dir / "packages-linux.json").read_text())
-            self.assertEqual(selected, {**original, "platforms": linux})
-            self.assertEqual({p.name for p in (folder / "assets").iterdir()}, names)
+            built = subprocess.run(["bash", str(release.root / "build.sh")], cwd=cwd,
+                                   env={**env, "SHARED": cwd}, capture_output=True, text=True)
+        for result in (staged, built):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("TOOLS_LINUX_ONLY or TOOLS_MACOS_ONLY, not both", result.stderr)
 
     def select_version(self, event, ref, cwd, ref_type="tag"):
         output = Path(cwd) / "output"
