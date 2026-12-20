@@ -127,7 +127,7 @@ jobs:
           gh api "repos/$GH_REPO/releases/tags/$GITHUB_REF_NAME" --jq '.immutable' | grep -qx true
 
   npm:
-    # Seven sequential registry waits of up to 10 minutes plus job setup and signature checks.
+    # Six sequential registry waits of up to 10 minutes plus job setup and signature checks.
     timeout-minutes: 90
     needs: [build, release]
     if: |

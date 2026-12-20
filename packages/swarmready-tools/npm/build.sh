@@ -27,4 +27,3 @@ build linux-x64-musl x86_64-linux-musl 'ELF .*x86-64.*(musl|statically linked|st
 build linux-arm64-gnu aarch64-linux-gnu.2.34 'ELF .*aarch64.*ld-linux-aarch64'
 build linux-arm64-musl aarch64-linux-musl 'ELF .*aarch64.*(musl|statically linked|static-pie)'
 build darwin-arm64 aarch64-macos 'Mach-O .*arm64'
-build darwin-x64 x86_64-macos 'Mach-O .*x86_64'

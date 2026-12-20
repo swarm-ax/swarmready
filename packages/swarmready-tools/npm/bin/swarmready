@@ -82,7 +82,7 @@ if [ -n "$retire" ]; then
   export SWARMREADY_PACKAGE_ROOT="$root" SWARMREADY_LAUNCHER_NODE="$found"
 fi
 
-targets='darwin-arm64 darwin-x64'
+targets=darwin-arm64
 if [ -r /proc/self/maps ]; then
   targets=''
   while IFS= read -r line; do
