@@ -14,6 +14,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { runCommand } from "./git.ts";
+import { parseFragment } from "./release-fragment-parser.ts";
 
 const manifest = "packages/swarmready/package.json";
 const initialChangelog = "# Changelog\n\n## 0.2.1\n\n### Fixed\n\n- Prior fix.\n";
@@ -217,7 +218,7 @@ await test("places breaking fragments first within each section in filename orde
 await test("rejects placeholder and malformed release notes in staged fragments", (t) => {
   const { git, write, ok, fails } = fixture(t);
   const file = ok("--add", "--package", "swarmready", "patch", "Fixed", "Repair release output.");
-  for (const body of [
+  const bodies = [
     "TODO",
     "x",
     "- TODO: Fill later",
@@ -226,10 +227,15 @@ await test("rejects placeholder and malformed release notes in staged fragments"
     "- Repair output <!-- internal -->",
     "- x",
     "- Repair release output.\nSecond line without a bullet",
-  ]) {
-    write(file, `---\nbump: patch\nsection: Fixed\n---\n\n${body}\n`);
-    git("add", "--", file);
-    fails(/changelog bullets.*pnpm changes:add/u, "--base", "HEAD");
+  ];
+  for (const [index, body] of bodies.entries()) {
+    const content = `---\nbump: patch\nsection: Fixed\n---\n\n${body}\n`;
+    assert.throws(() => parseFragment(file, content), /changelog bullets.*pnpm changes:add/u);
+    if (index === 0) {
+      write(file, content);
+      git("add", "--", file);
+      fails(/changelog bullets.*pnpm changes:add/u, "--base", "HEAD");
+    }
   }
   write(
     file,
@@ -246,7 +252,7 @@ await test("rejects placeholders through changes:add and staged fragment checks"
     '{"type":"module","scripts":{"changes:add":"node tools/release-fragments.ts --add"}}\n',
   );
   const file = ok("--add", "--package", "swarmready", "patch", "Fixed", "Repair release output.");
-  for (const summary of [
+  const summaries = [
     " TODO fix this later",
     "(TODO) fix this later",
     "... and more text",
@@ -255,7 +261,20 @@ await test("rejects placeholders through changes:add and staged fragment checks"
     "Fix FIXME later now",
     "XXX repair this later",
     "tbd repair this later",
-  ]) {
+  ];
+  for (const [index, summary] of summaries.entries()) {
+    const content = `---\nbump: patch\nsection: Fixed\n---\n\n- ${summary}\n`;
+    assert.throws(() => parseFragment(file, content), /changelog bullets.*pnpm changes:add/u);
+    assert.throws(
+      () =>
+        parseFragment(
+          file,
+          content,
+          "Run pnpm changes:add --package swarmready. See RELEASING.md.",
+        ),
+      /changelog bullets.*pnpm changes:add/u,
+    );
+    if (index !== 0) continue;
     const added = runCommand(
       "pnpm",
       [
@@ -271,7 +290,7 @@ await test("rejects placeholders through changes:add and staged fragment checks"
     );
     assert.notEqual(added.status, 0, summary);
     assert.match(added.stdout + added.stderr, /changelog bullets.*pnpm changes:add/u);
-    write(file, `---\nbump: patch\nsection: Fixed\n---\n\n- ${summary}\n`);
+    write(file, content);
     git("add", "--", file);
     fails(/changelog bullets.*pnpm changes:add/u, "--base", "HEAD");
   }

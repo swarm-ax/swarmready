@@ -9,7 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -165,7 +165,7 @@ function snapshot(path: string): string[] {
 
 void test(
   "no test-path evidence write reaches the default store or a configured one",
-  { concurrency: true },
+  { concurrency: Math.min(4, availableParallelism()) },
   async (t) => {
     const bin = join(mkdtempSync(join(tmpdir(), "isolation-bin-")), "swarmready");
     t.after(() => rmSync(join(bin, ".."), { recursive: true, force: true }));
