@@ -1,4 +1,5 @@
 import { spawn as launch, type SpawnOptions } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 
 import {
@@ -19,9 +20,24 @@ import {
 export { default as childProcess, execFileSync, spawn } from "node:child_process";
 export type { SpawnSyncOptions, SpawnSyncReturns } from "node:child_process";
 
-// Tests in one file that own their fixtures run this many at a time. The bound
-// keeps child processes per file within a CI runner's CPUs and memory.
-export const fixtureConcurrency = Math.max(2, Math.min(4, availableParallelism()));
+function cpuCapacity(): number {
+  let capacity = availableParallelism();
+  try {
+    const [quota, period] = readFileSync("/sys/fs/cgroup/cpu.max", "utf8").trim().split(/\s+/u);
+    if (quota !== "max" && Number(quota) > 0 && Number(period) > 0)
+      capacity = Math.min(capacity, Math.max(1, Math.ceil(Number(quota) / Number(period))));
+  } catch {
+    // Non-cgroup hosts use the available CPU affinity.
+  }
+  return capacity;
+}
+
+// Tests in one file that own their fixtures run concurrently only when the host
+// has headroom beyond `node --test`'s own file-level parallelism. On small
+// runners (such as 4-vCPU CI workers), nested concurrency starves bounded
+// process-scan and socket deadlines in sibling tests.
+export const fixtureConcurrency =
+  cpuCapacity() > 4 ? Math.max(2, Math.min(4, Math.floor(cpuCapacity() / 2))) : 1;
 
 export interface ChildResult {
   status: number | null;
