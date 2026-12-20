@@ -405,8 +405,90 @@ export type ValidateRecoveryRecordResult =
   | { readonly ok: true; readonly record: CompactRecoveryRecord }
   | { readonly ok: false; readonly detail: string };
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+const forbiddenObjectKeys = new Set(["__proto__", "constructor", "prototype"]);
+const allowedRecordKeys = new Set([
+  "schema",
+  "generation",
+  "attemptId",
+  "commonHex",
+  "canonicalTargetHex",
+  "rawTargetHex",
+  "canonicalAdminHex",
+  "pins",
+  "pointers",
+  "branch",
+  "headOid",
+  "sparseConfig",
+  "ignoredEntries",
+  "prunedDisposable",
+  "checkSummaries",
+  "admissionHoldId",
+  "checksAttested",
+  "ignoredEntryMeta",
+  "normalizedBlobs",
+  "ignoredPolicyDigest",
+]);
+const allowedPinsKeys = new Set(["target", "gitFile", "admin"]);
+const allowedInodePinKeys = new Set(["dev", "ino", "birthtimeNs"]);
+const allowedPointersKeys = new Set(["gitFile", "adminGitdir", "adminCommondir"]);
+const allowedSparseConfigKeys = new Set(["enabled", "patterns", "skipWorktree"]);
+const allowedCheckSummariesKeys = new Set([
+  "step3At",
+  "releasedAt",
+  "step5At",
+  "sealedAt",
+  "containerInspection",
+]);
+const allowedChecksAttestedKeys = new Set([
+  "stagedAndHiddenClean",
+  "unlocked",
+  "noOperationMarkers",
+  "localOnlyRefsVerified",
+  "lfsStorageSafe",
+  "worktreeRefOids",
+]);
+const allowedIgnoredMetaKeys = new Set([
+  "relPath",
+  "kind",
+  "size",
+  "mode",
+  "dev",
+  "ino",
+  "mtimeNs",
+  "ctimeNs",
+  "classification",
+  "proofRef",
+]);
+
+function isPlainRecord(
+  value: unknown,
+  allowedKeys?: ReadonlySet<string>,
+): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string") return false;
+    if (forbiddenObjectKeys.has(key)) return false;
+    if (allowedKeys !== undefined && !allowedKeys.has(key)) return false;
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc === undefined || desc.enumerable !== true || !("value" in desc)) return false;
+  }
+  return true;
+}
+
+function isPlainArray(value: unknown): value is readonly unknown[] {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return false;
+  if (Reflect.ownKeys(value).length !== value.length + 1) return false;
+  for (let i = 0; i < value.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(value, i);
+    if (desc === undefined || desc.enumerable !== true || !("value" in desc)) return false;
+  }
+  return true;
+}
+
+function ownProp(obj: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(obj, key) ? obj[key] : undefined;
 }
 
 function isDecimalIntString(value: unknown): value is string {
@@ -419,14 +501,19 @@ function isBoundedString(value: unknown, maxLen: number, allowEmpty = false): va
   if (typeof value !== "string") return false;
   if (!allowEmpty && value.length === 0) return false;
   if (value.length > maxLen) return false;
+  if (!value.isWellFormed()) return false;
   return !value.includes("\0");
 }
 
-function isSafeRelativePath(value: unknown): value is string {
+function isSafeRelativePath(value: unknown, allowTrailingSlash = false): value is string {
   if (!isBoundedString(value, maxStringFieldLength)) return false;
-  if (value.startsWith("/") || value.startsWith("\\")) return false;
-  const parts = value.split("/");
-  return !parts.some((segment) => segment === "..");
+  if (value.startsWith("/") || value.includes("\\")) return false;
+  const body = allowTrailingSlash && value.endsWith("/") ? value.slice(0, -1) : value;
+  if (body.length === 0 || body.endsWith("/")) return false;
+  const parts = body.split("/");
+  return parts.every(
+    (segment) => segment !== "" && segment !== "." && segment !== ".." && segment !== ".git",
+  );
 }
 
 function isValidAbsPathHex(value: unknown): value is string {
@@ -439,10 +526,10 @@ function isValidAbsPathHex(value: unknown): value is string {
 }
 
 function parseInodePin(value: unknown): InodePin | undefined {
-  if (!isPlainRecord(value)) return undefined;
-  const dev = value.dev;
-  const ino = value.ino;
-  const birthtimeNs = value.birthtimeNs;
+  if (!isPlainRecord(value, allowedInodePinKeys)) return undefined;
+  const dev = ownProp(value, "dev");
+  const ino = ownProp(value, "ino");
+  const birthtimeNs = ownProp(value, "birthtimeNs");
   if (!isDecimalIntString(dev) || !isDecimalIntString(ino) || !isDecimalIntString(birthtimeNs)) {
     return undefined;
   }
@@ -457,91 +544,236 @@ function digest(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 }
 
-function validMeta(value: unknown): value is IgnoredEntryMeta {
-  if (!isPlainRecord(value)) return false;
-  const { relPath, kind, size, mode, dev, ino, mtimeNs, ctimeNs, classification, proofRef } = value;
-  return (
-    isSafeRelativePath(relPath) &&
-    (kind === "file" || kind === "symlink") &&
-    typeof size === "number" &&
-    Number.isSafeInteger(size) &&
-    size >= 0 &&
-    typeof mode === "number" &&
-    Number.isInteger(mode) &&
-    mode >= 0 &&
-    mode <= 0o7777 &&
-    isDecimalIntString(dev) &&
-    isDecimalIntString(ino) &&
-    isDecimalIntString(mtimeNs) &&
-    isDecimalIntString(ctimeNs) &&
-    (classification === "disposable" ||
-      classification === "evidence" ||
-      classification === "copied-config" ||
-      classification === "unknown") &&
-    (proofRef === undefined ||
-      (isBoundedString(proofRef, maxStringFieldLength) && !hasUserinfo(proofRef)))
-  );
+function parseMeta(value: unknown): IgnoredEntryMeta | undefined {
+  if (!isPlainRecord(value, allowedIgnoredMetaKeys)) return undefined;
+  const relPath = ownProp(value, "relPath");
+  const kind = ownProp(value, "kind");
+  const size = ownProp(value, "size");
+  const mode = ownProp(value, "mode");
+  const dev = ownProp(value, "dev");
+  const ino = ownProp(value, "ino");
+  const mtimeNs = ownProp(value, "mtimeNs");
+  const ctimeNs = ownProp(value, "ctimeNs");
+  const classification = ownProp(value, "classification");
+  const proofRef = ownProp(value, "proofRef");
+  if (
+    !isSafeRelativePath(relPath) ||
+    (kind !== "file" && kind !== "symlink") ||
+    typeof size !== "number" ||
+    !Number.isSafeInteger(size) ||
+    size < 0 ||
+    typeof mode !== "number" ||
+    !Number.isInteger(mode) ||
+    mode < 0 ||
+    mode > 0o7777 ||
+    !isDecimalIntString(dev) ||
+    !isDecimalIntString(ino) ||
+    !isDecimalIntString(mtimeNs) ||
+    !isDecimalIntString(ctimeNs) ||
+    (classification !== "disposable" &&
+      classification !== "evidence" &&
+      classification !== "copied-config" &&
+      classification !== "unknown")
+  ) {
+    return undefined;
+  }
+  if (proofRef !== undefined) {
+    if (!isBoundedString(proofRef, maxStringFieldLength) || hasUserinfo(proofRef)) {
+      return undefined;
+    }
+    return { relPath, kind, size, mode, dev, ino, mtimeNs, ctimeNs, classification, proofRef };
+  }
+  return { relPath, kind, size, mode, dev, ino, mtimeNs, ctimeNs, classification };
 }
 
-function validChecks(value: unknown): value is RecoveryChecksAttested {
-  return (
-    isPlainRecord(value) &&
-    value.stagedAndHiddenClean === true &&
-    value.unlocked === true &&
-    value.noOperationMarkers === true &&
-    value.localOnlyRefsVerified === true &&
-    value.lfsStorageSafe === true &&
-    Array.isArray(value.worktreeRefOids) &&
-    value.worktreeRefOids.every(
-      (oid: unknown) => typeof oid === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid),
-    )
-  );
+function parseChecks(value: unknown): RecoveryChecksAttested | undefined {
+  if (!isPlainRecord(value, allowedChecksAttestedKeys)) return undefined;
+  const rawOids = ownProp(value, "worktreeRefOids");
+  if (
+    ownProp(value, "stagedAndHiddenClean") !== true ||
+    ownProp(value, "unlocked") !== true ||
+    ownProp(value, "noOperationMarkers") !== true ||
+    ownProp(value, "localOnlyRefsVerified") !== true ||
+    ownProp(value, "lfsStorageSafe") !== true ||
+    !isPlainArray(rawOids)
+  ) {
+    return undefined;
+  }
+  const worktreeRefOids: string[] = [];
+  for (const oid of rawOids) {
+    if (typeof oid !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid)) {
+      return undefined;
+    }
+    worktreeRefOids.push(oid);
+  }
+  return {
+    stagedAndHiddenClean: true,
+    unlocked: true,
+    noOperationMarkers: true,
+    localOnlyRefsVerified: true,
+    lfsStorageSafe: true,
+    worktreeRefOids,
+  };
 }
 
-function validBlobs(value: unknown): value is Record<string, string> {
-  return (
-    isPlainRecord(value) &&
-    Object.entries(value).every(([path, hash]) => isSafeRelativePath(path) && digest(hash))
-  );
+function parseBlobs(value: unknown): Record<string, string> | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const path of Object.keys(value)) {
+    const hash = ownProp(value, path);
+    if (!isSafeRelativePath(path) || !digest(hash)) return undefined;
+    Object.defineProperty(out, path, {
+      value: hash,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+function hasDuplicateJsonKeys(text: string): boolean {
+  const frames: (
+    | { readonly kind: "object"; readonly keys: Set<string>; expectKey: boolean }
+    | { readonly kind: "array" }
+  )[] = [];
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+      i++;
+      continue;
+    }
+    if (ch === 0x7b) {
+      frames.push({ kind: "object", keys: new Set<string>(), expectKey: true });
+      i++;
+      continue;
+    }
+    if (ch === 0x7d || ch === 0x5d) {
+      frames.pop();
+      i++;
+      continue;
+    }
+    if (ch === 0x5b) {
+      frames.push({ kind: "array" });
+      i++;
+      continue;
+    }
+    if (ch === 0x3a) {
+      const top = frames[frames.length - 1];
+      if (top !== undefined && top.kind === "object") top.expectKey = false;
+      i++;
+      continue;
+    }
+    if (ch === 0x2c) {
+      const top = frames[frames.length - 1];
+      if (top !== undefined && top.kind === "object") top.expectKey = true;
+      i++;
+      continue;
+    }
+    if (ch === 0x22) {
+      let j = i + 1;
+      let escaped = false;
+      while (j < len) {
+        const c = text.charCodeAt(j);
+        if (c === 0x5c) {
+          escaped = true;
+          j += 2;
+          continue;
+        }
+        if (c === 0x22) break;
+        j++;
+      }
+      const top = frames[frames.length - 1];
+      if (top !== undefined && top.kind === "object" && top.expectKey) {
+        const key = escaped ? (JSON.parse(text.slice(i, j + 1)) as string) : text.slice(i + 1, j);
+        if (top.keys.has(key)) return true;
+        top.keys.add(key);
+        top.expectKey = false;
+      }
+      i = j + 1;
+      continue;
+    }
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (
+        c === 0x20 ||
+        c === 0x09 ||
+        c === 0x0a ||
+        c === 0x0d ||
+        c === 0x2c ||
+        c === 0x7d ||
+        c === 0x5d
+      ) {
+        break;
+      }
+      i++;
+    }
+  }
+  return false;
 }
 
 export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResult {
-  if (!isPlainRecord(raw)) return { ok: false, detail: "record is not an object" };
-  if (raw.schema !== 1) return { ok: false, detail: "unsupported schema" };
+  if (!isPlainRecord(raw, allowedRecordKeys))
+    return { ok: false, detail: "record is not an object" };
+  if (ownProp(raw, "schema") !== 1) return { ok: false, detail: "unsupported schema" };
 
-  const {
-    admissionHoldId,
-    checksAttested,
-    ignoredEntryMeta,
-    normalizedBlobs,
-    ignoredPolicyDigest,
-  } = raw;
-  if (
-    (admissionHoldId !== undefined && !digest(admissionHoldId)) ||
-    (checksAttested !== undefined && !validChecks(checksAttested)) ||
-    (ignoredEntryMeta !== undefined &&
-      (!Array.isArray(ignoredEntryMeta) || !ignoredEntryMeta.every(validMeta))) ||
-    (normalizedBlobs !== undefined && !validBlobs(normalizedBlobs)) ||
-    (ignoredPolicyDigest !== undefined && !digest(ignoredPolicyDigest))
-  ) {
-    return { ok: false, detail: "invalid missing-admin proof" };
+  const rawHoldId = ownProp(raw, "admissionHoldId");
+  const rawChecks = ownProp(raw, "checksAttested");
+  const rawMeta = ownProp(raw, "ignoredEntryMeta");
+  const rawBlobs = ownProp(raw, "normalizedBlobs");
+  const rawPolicyDigest = ownProp(raw, "ignoredPolicyDigest");
+
+  let admissionHoldId: string | undefined;
+  if (rawHoldId !== undefined) {
+    if (!digest(rawHoldId)) return { ok: false, detail: "invalid missing-admin proof" };
+    admissionHoldId = rawHoldId;
   }
+  let checksAttested: RecoveryChecksAttested | undefined;
+  if (rawChecks !== undefined) {
+    checksAttested = parseChecks(rawChecks);
+    if (checksAttested === undefined) return { ok: false, detail: "invalid missing-admin proof" };
+  }
+  let ignoredEntryMeta: IgnoredEntryMeta[] | undefined;
+  if (rawMeta !== undefined) {
+    if (!isPlainArray(rawMeta)) return { ok: false, detail: "invalid missing-admin proof" };
+    ignoredEntryMeta = [];
+    for (const item of rawMeta) {
+      const parsedMeta = parseMeta(item);
+      if (parsedMeta === undefined) return { ok: false, detail: "invalid missing-admin proof" };
+      ignoredEntryMeta.push(parsedMeta);
+    }
+  }
+  let normalizedBlobs: Record<string, string> | undefined;
+  if (rawBlobs !== undefined) {
+    normalizedBlobs = parseBlobs(rawBlobs);
+    if (normalizedBlobs === undefined) return { ok: false, detail: "invalid missing-admin proof" };
+  }
+  let policyDigest: string | undefined;
+  if (rawPolicyDigest !== undefined) {
+    if (!digest(rawPolicyDigest)) return { ok: false, detail: "invalid missing-admin proof" };
+    policyDigest = rawPolicyDigest;
+  }
+
   let generation: string | undefined;
-  if (raw.generation !== undefined) {
-    if (!isBoundedString(raw.generation, maxAttemptIdLength)) {
+  const rawGeneration = ownProp(raw, "generation");
+  if (rawGeneration !== undefined) {
+    if (!isBoundedString(rawGeneration, maxAttemptIdLength)) {
       return { ok: false, detail: "invalid generation" };
     }
-    generation = raw.generation;
+    generation = rawGeneration;
   }
 
-  if (typeof raw.attemptId !== "string" || !isValidAttemptId(raw.attemptId)) {
+  const attemptId = ownProp(raw, "attemptId");
+  if (typeof attemptId !== "string" || !isValidAttemptId(attemptId)) {
     return { ok: false, detail: "invalid attemptId" };
   }
 
-  const commonHex = raw.commonHex;
-  const canonicalTargetHex = raw.canonicalTargetHex;
-  const rawTargetHex = raw.rawTargetHex;
-  const canonicalAdminHex = raw.canonicalAdminHex;
+  const commonHex = ownProp(raw, "commonHex");
+  const canonicalTargetHex = ownProp(raw, "canonicalTargetHex");
+  const rawTargetHex = ownProp(raw, "rawTargetHex");
+  const canonicalAdminHex = ownProp(raw, "canonicalAdminHex");
   if (
     !isValidAbsPathHex(commonHex) ||
     !isValidAbsPathHex(canonicalTargetHex) ||
@@ -551,18 +783,21 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
     return { ok: false, detail: "invalid path hex field" };
   }
 
-  if (!isPlainRecord(raw.pins)) return { ok: false, detail: "invalid pins" };
-  const targetPin = parseInodePin(raw.pins.target);
-  const gitFilePin = parseInodePin(raw.pins.gitFile);
-  const adminPin = parseInodePin(raw.pins.admin);
+  const rawPins = ownProp(raw, "pins");
+  if (!isPlainRecord(rawPins, allowedPinsKeys)) return { ok: false, detail: "invalid pins" };
+  const targetPin = parseInodePin(ownProp(rawPins, "target"));
+  const gitFilePin = parseInodePin(ownProp(rawPins, "gitFile"));
+  const adminPin = parseInodePin(ownProp(rawPins, "admin"));
   if (targetPin === undefined || gitFilePin === undefined || adminPin === undefined) {
     return { ok: false, detail: "invalid checkout inode pins" };
   }
 
-  if (!isPlainRecord(raw.pointers)) return { ok: false, detail: "invalid pointers" };
-  const gitFile = raw.pointers.gitFile;
-  const adminGitdir = raw.pointers.adminGitdir;
-  const adminCommondir = raw.pointers.adminCommondir;
+  const rawPointers = ownProp(raw, "pointers");
+  if (!isPlainRecord(rawPointers, allowedPointersKeys))
+    return { ok: false, detail: "invalid pointers" };
+  const gitFile = ownProp(rawPointers, "gitFile");
+  const adminGitdir = ownProp(rawPointers, "adminGitdir");
+  const adminCommondir = ownProp(rawPointers, "adminCommondir");
   if (
     !isBoundedString(gitFile, maxPointerFieldLength, true) ||
     !isBoundedString(adminGitdir, maxPointerFieldLength, true) ||
@@ -574,59 +809,65 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
     return { ok: false, detail: "invalid pointer fields" };
   }
 
-  const branch = raw.branch;
+  const branch = ownProp(raw, "branch");
   if (branch !== null && !isBoundedString(branch, maxStringFieldLength)) {
     return { ok: false, detail: "invalid branch" };
   }
 
-  const headOid = raw.headOid;
+  const headOid = ownProp(raw, "headOid");
   if (typeof headOid !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(headOid)) {
     return { ok: false, detail: "invalid headOid" };
   }
 
-  if (!isPlainRecord(raw.sparseConfig)) return { ok: false, detail: "invalid sparseConfig" };
-  if (typeof raw.sparseConfig.enabled !== "boolean") {
+  const rawSparse = ownProp(raw, "sparseConfig");
+  if (!isPlainRecord(rawSparse, allowedSparseConfigKeys))
+    return { ok: false, detail: "invalid sparseConfig" };
+  const sparseEnabled = ownProp(rawSparse, "enabled");
+  if (typeof sparseEnabled !== "boolean") {
     return { ok: false, detail: "invalid sparseConfig.enabled" };
   }
   let patterns: string[] | undefined;
-  if (raw.sparseConfig.patterns !== undefined) {
-    if (!Array.isArray(raw.sparseConfig.patterns)) {
+  const rawPatterns = ownProp(rawSparse, "patterns");
+  if (rawPatterns !== undefined) {
+    if (!isPlainArray(rawPatterns)) {
       return { ok: false, detail: "invalid sparseConfig.patterns" };
     }
     patterns = [];
-    for (const item of raw.sparseConfig.patterns) {
+    for (const item of rawPatterns) {
       if (!isBoundedString(item, maxStringFieldLength, true)) {
         return { ok: false, detail: "invalid sparseConfig pattern entry" };
       }
       patterns.push(item);
     }
   }
-  if (!Array.isArray(raw.sparseConfig.skipWorktree)) {
+  const rawSkipWorktree = ownProp(rawSparse, "skipWorktree");
+  if (!isPlainArray(rawSkipWorktree)) {
     return { ok: false, detail: "invalid sparseConfig.skipWorktree" };
   }
   const skipWorktree: string[] = [];
-  for (const item of raw.sparseConfig.skipWorktree) {
-    if (!isBoundedString(item, maxStringFieldLength)) {
+  for (const item of rawSkipWorktree) {
+    if (!isSafeRelativePath(item)) {
       return { ok: false, detail: "invalid sparseConfig.skipWorktree entry" };
     }
     skipWorktree.push(item);
   }
 
-  if (!Array.isArray(raw.ignoredEntries)) return { ok: false, detail: "invalid ignoredEntries" };
-  if (ignoredEntryMeta !== undefined && ignoredEntryMeta.length !== raw.ignoredEntries.length)
+  const rawIgnored = ownProp(raw, "ignoredEntries");
+  if (!isPlainArray(rawIgnored)) return { ok: false, detail: "invalid ignoredEntries" };
+  if (ignoredEntryMeta !== undefined && ignoredEntryMeta.length !== rawIgnored.length)
     return { ok: false, detail: "ignored metadata count mismatch" };
   let metaIndex = 0;
   const ignoredEntries: (readonly [string, string, number, string, string?])[] = [];
-  for (const entry of raw.ignoredEntries) {
-    if (!Array.isArray(entry) || (entry.length !== 4 && entry.length !== 5)) {
+  for (const entry of rawIgnored) {
+    if (!isPlainArray(entry) || (entry.length !== 4 && entry.length !== 5)) {
       return { ok: false, detail: "invalid ignoredEntries tuple" };
     }
-    const [relPath, kind, size, classification, proofRef] = entry as unknown[];
+    const [relPath, kind, size, classification, proofRef] = entry;
     if (
       !isSafeRelativePath(relPath) ||
       !isBoundedString(kind, 64) ||
       typeof size !== "number" ||
-      !Number.isInteger(size) ||
+      !Number.isSafeInteger(size) ||
       size < 0 ||
       !isBoundedString(classification, 128)
     ) {
@@ -654,17 +895,18 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
     }
   }
 
-  if (!Array.isArray(raw.prunedDisposable)) {
+  const rawPruned = ownProp(raw, "prunedDisposable");
+  if (!isPlainArray(rawPruned)) {
     return { ok: false, detail: "invalid prunedDisposable" };
   }
   const prunedDisposable: (readonly [string, string, string, string])[] = [];
-  for (const entry of raw.prunedDisposable) {
-    if (!Array.isArray(entry) || entry.length !== 4) {
+  for (const entry of rawPruned) {
+    if (!isPlainArray(entry) || entry.length !== 4) {
       return { ok: false, detail: "invalid prunedDisposable tuple" };
     }
-    const [prefix, rule, dev, ino] = entry as unknown[];
+    const [prefix, rule, dev, ino] = entry;
     if (
-      !isSafeRelativePath(prefix) ||
+      !isSafeRelativePath(prefix, true) ||
       !isBoundedString(rule, 256) ||
       !isDecimalIntString(dev) ||
       !isDecimalIntString(ino)
@@ -674,12 +916,14 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
     prunedDisposable.push([prefix, rule, dev, ino] as const);
   }
 
-  if (!isPlainRecord(raw.checkSummaries)) return { ok: false, detail: "invalid checkSummaries" };
-  const step3At = raw.checkSummaries.step3At;
-  const releasedAt = raw.checkSummaries.releasedAt;
-  const step5At = raw.checkSummaries.step5At;
-  const sealedAt = raw.checkSummaries.sealedAt;
-  const containerInspection = raw.checkSummaries.containerInspection;
+  const rawSummaries = ownProp(raw, "checkSummaries");
+  if (!isPlainRecord(rawSummaries, allowedCheckSummariesKeys))
+    return { ok: false, detail: "invalid checkSummaries" };
+  const step3At = ownProp(rawSummaries, "step3At");
+  const releasedAt = ownProp(rawSummaries, "releasedAt");
+  const step5At = ownProp(rawSummaries, "step5At");
+  const sealedAt = ownProp(rawSummaries, "sealedAt");
+  const containerInspection = ownProp(rawSummaries, "containerInspection");
   if (!isNonNegativeFiniteNumber(releasedAt) || !isNonNegativeFiniteNumber(sealedAt)) {
     return { ok: false, detail: "invalid checkSummaries timestamps" };
   }
@@ -701,9 +945,9 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
       ...(checksAttested === undefined ? {} : { checksAttested }),
       ...(ignoredEntryMeta === undefined ? {} : { ignoredEntryMeta }),
       ...(normalizedBlobs === undefined ? {} : { normalizedBlobs }),
-      ...(ignoredPolicyDigest === undefined ? {} : { ignoredPolicyDigest }),
+      ...(policyDigest === undefined ? {} : { ignoredPolicyDigest: policyDigest }),
       ...(generation === undefined ? {} : { generation }),
-      attemptId: raw.attemptId,
+      attemptId,
       commonHex,
       canonicalTargetHex,
       rawTargetHex,
@@ -713,7 +957,7 @@ export function validateRecoveryRecord(raw: unknown): ValidateRecoveryRecordResu
       branch,
       headOid,
       sparseConfig: {
-        enabled: raw.sparseConfig.enabled,
+        enabled: sparseEnabled,
         ...(patterns === undefined ? {} : { patterns }),
         skipWorktree,
       },
@@ -823,6 +1067,13 @@ export function readRecoveryRecord(options: ReadRecoveryRecordOptions): ReadReco
       parsed = JSON.parse(text);
     } catch {
       return { ok: false, reason: "invalid", detail: "recovery record is not valid JSON" };
+    }
+    if (hasDuplicateJsonKeys(text)) {
+      return {
+        ok: false,
+        reason: "invalid",
+        detail: "recovery record contains duplicate JSON keys",
+      };
     }
     const validated = validateRecoveryRecord(parsed);
     if (!validated.ok) {

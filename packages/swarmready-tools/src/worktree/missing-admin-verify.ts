@@ -11,6 +11,7 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import {
   adminAdmissionKey,
@@ -28,7 +29,7 @@ import { gate as publication } from "./gates/publication.ts";
 import { gate as trusted } from "./gates/trusted-remote.ts";
 import { gitBlobHash } from "./git-index.ts";
 import { gitProgram, requireProgram } from "./git-program.ts";
-import { inspectGit, outside, outsideBatch } from "./git.ts";
+import { inspectGit, inspectionTimeout, outside, outsideBatch } from "./git.ts";
 import { emptyIgnoredPolicy, validDisposable } from "./ignored-policy.ts";
 import type { InodePin } from "./journal.ts";
 import { closeOnExec } from "./lock-dir.ts";
@@ -44,21 +45,24 @@ import {
 import { pinsEqual } from "./recovery.ts";
 import { registrations, type Registration } from "./registrations.ts";
 import { hasUserinfo } from "./remote-url.ts";
-import { defaultCommitBudgetMs } from "./revalidation.ts";
+import { defaultCommitBudgetMs, defaultSealBudgetMs } from "./revalidation.ts";
 import {
   parseLsTreeZ,
   readRegularBounded,
   type SealCandidateOptions,
   type SealCandidateResult,
 } from "./seal.ts";
+import { sanitizeDiagnostic } from "./setup-config.ts";
 import { readUserRetireConfig } from "./user-config.ts";
 
 export interface MissingAdminInput extends Pick<
   SealCandidateOptions,
-  "candidate" | "admission" | "hold" | "processMount" | "userConfigPath"
+  "candidate" | "admission" | "hold" | "processMount" | "userConfigPath" | "monotonic"
 > {
   readonly sealed: Extract<SealCandidateResult, { ok: true }>;
   readonly repairCommand: string;
+  readonly verifyBudgetMs?: number;
+  readonly commitBudgetMs?: number;
 }
 export type MissingAdminResult =
   | { ok: true }
@@ -133,6 +137,19 @@ function readProof({ sealed, candidate }: MissingAdminInput): Proof {
   };
 }
 
+function safeRepairCommand(command: string): string {
+  if (!command.isWellFormed() || hasUserinfo(command)) return "swarmready help worktree";
+  if (hasUserinfo(stripVTControlCharacters(command))) return "swarmready help worktree";
+  const cleaned = sanitizeDiagnostic(command);
+  return cleaned !== "" && !hasUserinfo(cleaned) ? cleaned : "swarmready help worktree";
+}
+
+export function parentRemovable(parent: BigIntStats, euid: bigint): boolean {
+  if (!parent.isDirectory()) return false;
+  if (parent.uid === euid) return (parent.mode & 0o700n) === 0o700n;
+  return parent.uid === 0n && (parent.mode & 0o1003n) === 0o1003n;
+}
+
 export async function sameAdmission(
   { admission, hold }: Pick<MissingAdminInput, "admission" | "hold">,
   common: string,
@@ -154,16 +171,24 @@ export async function sameAdmission(
       const actual = hold.keys[i],
         path = paths[i],
         fd = fds[i];
-      return (
-        actual !== undefined &&
-        compareAdmissionKeys(actual, key) === 0 &&
-        path !== undefined &&
-        basename(path) === admissionLockFilename(key) &&
-        fd !== undefined &&
-        /^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+/mu.test(
+      if (
+        actual === undefined ||
+        compareAdmissionKeys(actual, key) !== 0 ||
+        path === undefined ||
+        basename(path) !== admissionLockFilename(key) ||
+        fd === undefined ||
+        !Number.isInteger(fd) ||
+        fd < 0
+      ) {
+        return false;
+      }
+      try {
+        return /^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+/mu.test(
           readFileSync("/proc/self/fdinfo/" + fd, "latin1"),
-        )
-      );
+        );
+      } catch {
+        return false;
+      }
     })
   );
 }
@@ -222,11 +247,32 @@ async function unregistered(ctx: Context, target: string, admin: string) {
   }
 }
 
-async function liveContext(input: MissingAdminInput, proof: Proof) {
+async function liveContext(
+  input: MissingAdminInput,
+  proof: Proof,
+  clock: () => number,
+  deadline: number,
+) {
+  requireProof(clock() < deadline);
   const { cwd: common, canonicalTarget: target, canonicalAdmin: admin } = input.sealed.payload;
   const program = requireProgram(gitProgram());
   const options = input.candidate.context.options;
   const base = input.candidate.context;
+  const pref = await readUserRetireConfig({
+    ...(input.userConfigPath === undefined ? {} : { configPath: input.userConfigPath }),
+    excludedRoots: [target, admin, common],
+  });
+  requireProof(
+    clock() < deadline &&
+      pref.status === "ok" &&
+      (options.automatic !== true || pref.autoRetireEnabled === true),
+  );
+  const liveOptions = createOptions(options);
+  liveOptions.optOutLabels = [...new Set([...(options.optOutLabels ?? []), ...pref.optOutLabels])];
+  const containersConfig: "default" | "none" =
+    pref.containers === "none" && options.containersConfig === "none" ? "none" : "default";
+  liveOptions.containersConfig = containersConfig;
+
   function context(entry: Registration, adminDir: string, policy: Options): Context {
     return {
       admin: adminDir,
@@ -236,7 +282,17 @@ async function liveContext(input: MissingAdminInput, proof: Proof) {
       entry,
       options: policy,
       common,
-      git: (_cwd, args) => inspectGit(program, common, ["--git-dir=" + common, ...args]),
+      git: (_cwd, args) => {
+        const remaining = Math.floor(deadline - clock());
+        requireProof(remaining > 0);
+        return inspectGit(
+          program,
+          common,
+          ["--git-dir=" + common, ...args],
+          undefined,
+          Math.min(inspectionTimeout, remaining),
+        );
+      },
       program,
       target,
       sharedTarget: base.sharedTarget,
@@ -256,14 +312,16 @@ async function liveContext(input: MissingAdminInput, proof: Proof) {
       sparseSkipWorktree: undefined,
     };
   }
-  const ctx = context(input.candidate.entry, admin, options);
+  const ctx = context(input.candidate.entry, admin, liveOptions);
   await unregistered(ctx, target, admin);
+  requireProof(clock() < deadline);
   const pass: Pass = { candidates: [ctx] };
   requireProof(
     !ctx.sharedTarget &&
-      (await validPolicy(options, ctx.git)) &&
+      (await validPolicy(liveOptions, ctx.git)) &&
       !(await branch.check(ctx, pass)) &&
-      !(await checkout.check(ctx, pass)),
+      !(await checkout.check(ctx, pass)) &&
+      clock() < deadline,
   );
   if (proof.branch !== null) {
     const current = await ctx.git(common, [
@@ -272,15 +330,18 @@ async function liveContext(input: MissingAdminInput, proof: Proof) {
       "--hash",
       "refs/heads/" + proof.branch,
     ]);
-    requireProof(current.toString().trim() === proof.headOid);
+    requireProof(current.toString().trim() === proof.headOid && clock() < deadline);
   }
-  requireProof(!(await publication.check(ctx, pass)));
+  requireProof(!(await publication.check(ctx, pass)) && clock() < deadline);
   // Reuse the trusted refspec, transport and ancestry checks. Treat each sealed
   // per-worktree OID as a detached tip, with only the common Git directory live.
   const tips = new Set(proof.checksAttested.worktreeRefOids);
   if (proof.branch === null) tips.add(proof.headOid);
-  const remoteOptions = createOptions(options);
+  const remoteOptions = createOptions(liveOptions);
   remoteOptions.repo = common;
+  const remainingRemote = Math.floor(deadline - clock());
+  requireProof(remainingRemote > 0);
+  remoteOptions.lookupTimeoutMs = Math.min(liveOptions.lookupTimeoutMs ?? 15000, remainingRemote);
   const candidates = [...tips].map((head) =>
     context(
       {
@@ -300,24 +361,21 @@ async function liveContext(input: MissingAdminInput, proof: Proof) {
     ),
   );
   const remotePass: Pass = { candidates };
-  for (const tip of candidates) requireProof(!(await trusted.check(tip, remotePass)));
-  const pref = await readUserRetireConfig({
-    ...(input.userConfigPath === undefined ? {} : { configPath: input.userConfigPath }),
-    excludedRoots: [target, admin, common],
-  });
-  requireProof(
-    pref.status === "ok" && (options.automatic !== true || pref.autoRetireEnabled === true),
-  );
-  ctx.ownership = await ownershipPass(options, proof.headOid.length, options.stallWitness);
+  for (const tip of candidates) {
+    requireProof(clock() < deadline && !(await trusted.check(tip, remotePass)));
+  }
+  requireProof(clock() < deadline);
+  ctx.ownership = await ownershipPass(liveOptions, proof.headOid.length, liveOptions.stallWitness);
+  requireProof(clock() < deadline);
   const scan = await input.processMount.scanBatchWithSnapshot(
     [{ target, admin }],
-    options.processAllowlist,
-    options.containersConfig === undefined ? {} : { containersConfig: options.containersConfig },
+    liveOptions.processAllowlist,
+    { containersConfig },
   );
-  requireProof(scan.mountTable !== undefined);
+  requireProof(clock() < deadline && scan.mountTable !== undefined);
   checkMounts(input, scan.mountTable);
   ctx.processes = () => Promise.resolve(scan.view);
-  requireProof(!(await processes.check(ctx, pass)));
+  requireProof(!(await processes.check(ctx, pass)) && clock() < deadline);
   return ctx;
 }
 
@@ -368,6 +426,8 @@ export function snapshot(st: BigIntStats): string {
     String(st.dev),
     String(st.ino),
     String(st.mode),
+    String(st.uid),
+    String(st.nlink),
     String(st.size),
     String(st.ctimeNs),
     String(st.mtimeNs),
@@ -379,7 +439,7 @@ export function unchanged(a: BigIntStats, b: BigIntStats): boolean {
 
 function verifyMeta(st: BigIntStats, item: IgnoredEntryMeta) {
   requireProof(
-    (item.kind === "file" ? st.isFile() : st.isSymbolicLink()) &&
+    (item.kind === "file" ? st.isFile() && st.nlink === 1n : st.isSymbolicLink()) &&
       st.size === BigInt(item.size) &&
       Number(st.mode & 0o7777n) === item.mode &&
       String(st.dev) === item.dev &&
@@ -394,6 +454,10 @@ export interface VerifiedTree {
   readonly parentFd: number;
   readonly root: BigIntStats;
   readonly entries: Map<string, string>;
+  readonly clock: () => number;
+  readonly verifyDeadline: number;
+  readonly commitDeadline: number;
+  readonly euid: bigint;
 }
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -404,6 +468,9 @@ async function verifyTree(
   proof: Proof,
   targetFd: number,
   root: BigIntStats,
+  clock: () => number,
+  verifyDeadline: number,
+  euid: bigint,
 ) {
   const { canonicalTarget: target, canonicalAdmin: admin } = input.sealed.payload;
   const manifest = parseLsTreeZ(await ctx.git(ctx.common, ["ls-tree", "-r", "-z", proof.headOid]));
@@ -421,17 +488,15 @@ async function verifyTree(
     for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
   }
   const entries = new Map<string, string>();
-  const clock = ctx.options.monotonic ?? (() => performance.now());
-  const deadline = clock() + (ctx.options.walkBudgetMs ?? 1000);
+  const deadline = Math.min(verifyDeadline, clock() + (ctx.options.walkBudgetMs ?? 1000));
   const now = ctx.options.now ?? Date.now;
   const cutoff = now() - (ctx.options.minIdleHours ?? 24) * 3600000;
 
   async function walk(fd: number, prefix: string, dir: BigIntStats) {
     requireProof(
-      Number(dir.mtimeNs) / 1e6 <= cutoff &&
-        Number(dir.uid) === process.geteuid?.() &&
-        (dir.mode & 0o700n) === 0o700n,
+      Number(dir.mtimeNs) / 1e6 <= cutoff && dir.uid === euid && (dir.mode & 0o700n) === 0o700n,
     );
+    const sticky = (dir.mode & 0o1000n) !== 0n;
     const names = readdirSync(fdPath(fd), { encoding: "buffer" }).map((b) => utf8.decode(b));
     requireProof(
       !(
@@ -448,6 +513,8 @@ async function verifyTree(
       requireProof(
         st.dev === root.dev &&
           Number(st.mtimeNs) / 1e6 <= cutoff &&
+          (!sticky || st.uid === euid) &&
+          (!st.isFile() || st.nlink === 1n) &&
           (name !== ".git" || prefix === ""),
       );
       entries.set(rel, snapshot(st));
@@ -461,7 +528,7 @@ async function verifyTree(
           closeSync(child);
         }
       } else if (rel === ".git") {
-        requireProof(st.isFile());
+        requireProof(st.isFile() && st.nlink === 1n);
         const data = readRegularBounded(path, 8192, clock, deadline);
         requireProof(data.ok && unchanged(st, data.stat) && pinned(data.stat, proof.pins.gitFile));
         const text = utf8.decode(data.data).trim();
@@ -517,6 +584,7 @@ async function verifyTree(
           } else {
             requireProof(
               st.isFile() &&
+                st.nlink === 1n &&
                 (blob.mode === 0o100755 ? (st.mode & 0o100n) !== 0n : (st.mode & 0o111n) === 0n),
             );
             const read = readRegularBounded(path, 16 * 1024 * 1024, clock, deadline);
@@ -549,6 +617,23 @@ export async function verifyMissingAdmin(
   const { cwd: common, canonicalTarget: target, canonicalAdmin: admin } = sealed.payload;
   let removing = false;
   try {
+    const clock =
+      input.monotonic ?? input.candidate.context.options.monotonic ?? (() => performance.now());
+    const verifyBudgetMs = input.verifyBudgetMs ?? defaultSealBudgetMs;
+    const commitBudgetMs = input.commitBudgetMs ?? defaultCommitBudgetMs;
+    requireProof(
+      Number.isFinite(verifyBudgetMs) &&
+        verifyBudgetMs > 0 &&
+        Number.isFinite(commitBudgetMs) &&
+        commitBudgetMs > 0,
+    );
+    const start = clock();
+    const verifyDeadline = start + verifyBudgetMs;
+    const commitDeadline = start + commitBudgetMs;
+    const rawEuid = process.geteuid?.();
+    requireProof(rawEuid !== undefined);
+    const euid = BigInt(rawEuid);
+
     const proof = readProof(input);
     const mounts = () => checkMounts(input, input.processMount.readMountSnapshot());
     const held = () =>
@@ -561,11 +646,15 @@ export async function verifyMissingAdmin(
       );
     mounts();
     requireProof(await held());
-    const ctx = await liveContext(input, proof);
-    requireProof(await held());
+    const ctx = await liveContext(input, proof, clock, verifyDeadline);
+    requireProof(clock() < verifyDeadline && (await held()));
     mounts();
     const parentFd = openSync(dirname(target), dirFlags);
     try {
+      const parentStat = fstatSync(parentFd, { bigint: true });
+      requireProof(
+        parentRemovable(parentStat, euid) && readlinkSync(fdPath(parentFd)) === dirname(target),
+      );
       const targetFd = openSync(fdPath(parentFd) + "/" + basename(target), dirFlags);
       try {
         const root = fstatSync(targetFd, { bigint: true });
@@ -577,14 +666,35 @@ export async function verifyMissingAdmin(
             mountId === resolveMountForPath(sealed.finalMountTable, target)?.id,
         );
         requireProof(pinned(root, proof.pins.target) && readlinkSync(fdPath(targetFd)) === target);
-        const entries = await verifyTree(input, ctx, proof, targetFd, root);
+        const entries = await verifyTree(
+          input,
+          ctx,
+          proof,
+          targetFd,
+          root,
+          clock,
+          verifyDeadline,
+          euid,
+        );
+        requireProof(clock() < verifyDeadline);
         await unregistered(ctx, target, admin);
         mounts();
         // Complete the read-only removal preflight before the final lock/mount bracket.
-        const remove = prepare?.({ targetFd, parentFd, root, entries });
+        const remove = prepare?.({
+          targetFd,
+          parentFd,
+          root,
+          entries,
+          clock,
+          verifyDeadline,
+          commitDeadline,
+          euid,
+        });
         readProof(input);
         requireProof(
           absent(admin) &&
+            parentRemovable(fstatSync(parentFd, { bigint: true }), euid) &&
+            readlinkSync(fdPath(parentFd)) === dirname(target) &&
             unchanged(root, lstatSync(target, { bigint: true })) &&
             readlinkSync(fdPath(targetFd)) === target,
         );
@@ -602,7 +712,7 @@ export async function verifyMissingAdmin(
         }
         requireProof(await held());
         mounts();
-        requireProof(absent(admin));
+        requireProof(absent(admin) && clock() < verifyDeadline && clock() < commitDeadline);
         if (remove) {
           removing = true;
           remove();
@@ -618,8 +728,7 @@ export async function verifyMissingAdmin(
     return {
       ok: false,
       reason: removing ? "remove-failed" : "recovery-required",
-      next:
-        repairCommand && !hasUserinfo(repairCommand) ? repairCommand : "swarmready help worktree",
+      next: safeRepairCommand(repairCommand),
     };
   }
 }

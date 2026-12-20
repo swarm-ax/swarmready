@@ -14,6 +14,7 @@ import { basename } from "node:path";
 import {
   dirFlags,
   fdPath,
+  parentRemovable,
   snapshot,
   unchanged,
   verifyMissingAdmin,
@@ -27,7 +28,7 @@ function check(condition: boolean): asserts condition {
 }
 
 function prepareRemoval(tree: VerifiedTree, target: string) {
-  const { root, entries, parentFd, targetFd } = tree;
+  const { root, entries, parentFd, targetFd, clock, verifyDeadline, commitDeadline, euid } = tree;
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const targetPath = fdPath(parentFd) + "/" + basename(target);
   function verifyDirectory(fd: number, rel: string, expected: BigIntStats) {
@@ -41,22 +42,31 @@ function prepareRemoval(tree: VerifiedTree, target: string) {
   // Repeat the metadata pass before the first unlink, then recheck each
   // original leaf immediately before use. Never delete an unverified name.
   function visit(fd: number, prefix: string, dir: BigIntStats, remove: boolean): number {
+    const deadline = remove ? commitDeadline : verifyDeadline;
+    check(clock() < deadline);
     verifyDirectory(fd, prefix, dir);
     check(unchanged(dir, fstatSync(fd, { bigint: true })));
     let count = 0;
     for (const raw of readdirSync(fdPath(fd), { encoding: "buffer" })) {
+      check(clock() < deadline);
       const name = decoder.decode(raw);
       const rel = prefix ? prefix + "/" + name : name;
       const path = fdPath(fd) + "/" + name;
       const expected = entries.get(rel);
       const st = lstatSync(path, { bigint: true });
-      check(expected !== undefined && st.dev === root.dev && expected === snapshot(st));
+      check(
+        expected !== undefined &&
+          st.dev === root.dev &&
+          expected === snapshot(st) &&
+          (!st.isFile() || st.nlink === 1n),
+      );
       count++;
       if (st.isDirectory()) {
         const child = openSync(path, dirFlags);
         try {
           count += visit(child, rel, st, remove);
           if (remove) {
+            check(clock() < deadline);
             verifyDirectory(child, rel, st);
             const current = lstatSync(path, { bigint: true });
             check(current.dev === root.dev && current.ino === st.ino);
@@ -68,14 +78,24 @@ function prepareRemoval(tree: VerifiedTree, target: string) {
       } else if (remove) {
         check(st.isFile() || st.isSymbolicLink());
         verifyDirectory(fd, prefix, dir);
+        const current = lstatSync(path, { bigint: true });
+        check(
+          clock() < deadline &&
+            current.dev === root.dev &&
+            expected === snapshot(current) &&
+            (!current.isFile() || current.nlink === 1n),
+        );
         unlinkSync(path);
       }
     }
     return count;
   }
+  check(parentRemovable(fstatSync(parentFd, { bigint: true }), euid));
   check(visit(targetFd, "", root, false) === entries.size);
   return () => {
+    check(clock() < commitDeadline);
     check(visit(targetFd, "", root, true) === entries.size);
+    check(clock() < commitDeadline);
     verifyDirectory(targetFd, "", root);
     const current = lstatSync(targetPath, { bigint: true });
     check(current.dev === root.dev && current.ino === root.ino);
