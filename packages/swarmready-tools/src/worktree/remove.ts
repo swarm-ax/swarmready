@@ -87,7 +87,7 @@ export type RemoveCandidateResult =
       readonly verdict: "keep";
       readonly reason: "remove-failed" | "record-failed" | "container-mount";
       readonly next: string;
-      readonly exitCode: 1;
+      readonly exitCode: 0 | 1;
       readonly mutated: boolean;
       readonly batchHalted?: true;
       readonly branch?: 1 | 2 | 3 | 4 | "superseded";
@@ -570,7 +570,7 @@ export async function removeCandidate(
       verdict: "keep",
       reason: mountNext === undefined ? "remove-failed" : "container-mount",
       next: mountNext ?? safeRetryNext,
-      exitCode: 1,
+      exitCode: mountNext === undefined ? 1 : 0,
       mutated: false,
       detail: failureDetail,
     };

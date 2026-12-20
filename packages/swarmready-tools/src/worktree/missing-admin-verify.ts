@@ -370,22 +370,36 @@ async function liveContext(
   requireProof(clock() < deadline);
   ctx.ownership = await ownershipPass(liveOptions, proof.headOid.length, liveOptions.stallWitness);
   requireProof(clock() < deadline);
+  await checkProcesses(input, ctx, clock, deadline);
+  return ctx;
+}
+
+async function checkProcesses(
+  input: MissingAdminInput,
+  ctx: Context,
+  clock: () => number,
+  deadline: number,
+) {
+  const { canonicalTarget: target, canonicalAdmin: admin } = input.sealed.payload;
+  const liveOptions = ctx.options;
+  requireProof(clock() < deadline);
   const scan = await input.processMount.scanBatchWithSnapshot(
     [{ target, admin }],
     liveOptions.processAllowlist,
-    { containersConfig },
+    { containersConfig: liveOptions.containersConfig ?? "default" },
   );
   requireProof(clock() < deadline && scan.mountTable !== undefined);
   checkMounts(input, scan.mountTable);
   ctx.processes = () => Promise.resolve(scan.view);
-  const decision = await processes.check(ctx, pass);
+  const decision = await processes.check(ctx, { candidates: [ctx] });
   if (decision?.reason === "container-mount") {
     // Preserve the recovery command and append only the mount evidence.
     const comment = decision.next.indexOf(" # ");
     if (comment >= 0) throw new BlockingContainer(decision.next.slice(comment));
   }
+  if (input.processMount.hasMountExceptions === true)
+    requireProof(scan.view.match !== undefined && scan.view.partial === false);
   requireProof(!decision && clock() < deadline);
-  return ctx;
 }
 
 function checkIgnored(ctx: Context, proof: Proof) {
@@ -699,6 +713,8 @@ export async function verifyMissingAdmin(
           commitDeadline,
           euid,
         });
+        if (remove !== undefined && input.processMount.hasMountExceptions === true)
+          await checkProcesses(input, ctx, clock, Math.min(verifyDeadline, commitDeadline));
         readProof(input);
         requireProof(
           absent(admin) &&
@@ -739,7 +755,10 @@ export async function verifyMissingAdmin(
       reason: removing ? "remove-failed" : "recovery-required",
       next:
         safeRepairCommand(repairCommand) +
-        (error instanceof BlockingContainer ? error.message : ""),
+        (error instanceof BlockingContainer &&
+        safeRepairCommand(error.message) === error.message.trim()
+          ? error.message
+          : ""),
     };
   }
 }

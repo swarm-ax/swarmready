@@ -15,6 +15,7 @@ import fs, {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -27,6 +28,7 @@ import {
   pathAdmissionKey,
   holdId,
 } from "./admission.ts";
+import { containerMounts } from "./containers.ts";
 import type { ProofPolicy } from "./export-proof.ts";
 import type { Observation } from "./forge.ts";
 import { removeMissingAdmin } from "./missing-admin-remove.ts";
@@ -1317,4 +1319,54 @@ void test("WL-missing-git-admin: monotonic deadline expiry fails closed in liveC
       unlinkMock.mock.restore();
       syncBuiltinESMExports();
     }
+  }));
+
+void test("WL-missing-git-admin: writable bind on final scan preserves checkout and repair command", (t) =>
+  withTestGit(async () => {
+    const { input, admin, file } = await fixture(t);
+    rmSync(admin, { recursive: true });
+    const socket = join(dirname(input.userConfigPath), "runtime.sock");
+    let scans = 0;
+    const server = createServer((req, res) =>
+      res.end(
+        JSON.stringify(
+          req.url === "/containers/json"
+            ? [{ Id: "c1", Names: ["/metrics"], Image: "https://token@localhost/img:v1" }]
+            : { Mounts: [{ Type: "bind", Source: "/", Destination: "/host", RW: ++scans > 1 }] },
+        ),
+      ),
+    );
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
+    t.after(() => server.close());
+    const processMount: typeof input.processMount = {
+      ...input.processMount,
+      hasMountExceptions: true,
+      async scanBatchWithSnapshot(candidates, allow, options) {
+        const scan = await input.processMount.scanBatchWithSnapshot(candidates, allow, options);
+        const mounts = await containerMounts([socket], undefined, [
+          { source: "/", destination: "/host", name: "metrics", readOnly: true },
+        ]);
+        return {
+          ...scan,
+          view: {
+            paths: [],
+            complete: true,
+            partial: false,
+            match: (path) => ({
+              active: false,
+              exposed: mounts(path),
+              container: mounts(path),
+              containerMounts: mounts.matches([path]),
+            }),
+          },
+        };
+      },
+    };
+    const result = await removeMissingAdmin({ ...input, processMount });
+    assert.equal(scans, 2);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "recovery-required");
+    assert.match(result.next, /^repair # .*c1.*\[redacted\].*"rw"/u);
+    assert.doesNotMatch(result.next, /token/u);
+    assert.ok(existsSync(file("dir/file")));
   }));

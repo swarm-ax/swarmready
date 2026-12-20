@@ -133,7 +133,21 @@ function fixture(t: TestContext, variant = "attached") {
         ? {
             paths: [],
             complete: true,
-            match: () => ({ active: false, exposed: true, container: true }),
+            match: () => ({
+              active: false,
+              exposed: true,
+              container: true,
+              containerMounts: [
+                {
+                  id: "c1",
+                  names: ["metrics"],
+                  image: "https://token@localhost/img:v1",
+                  source: "/",
+                  destination: "/host",
+                  mode: "rw",
+                },
+              ],
+            }),
           }
         : fault.process
           ? [target]
@@ -403,7 +417,10 @@ function rejection(name: string, change: (f: Fixture) => void, variant = "attach
     assert.equal(row.reason, "recovery-required", JSON.stringify(row));
     assert.equal(row.verdict, "keep");
     assert.equal(reasonExit(row.reason, row.mutated), 1);
-    assert.equal(row.next, "echo repair");
+    if (f.fault.container) {
+      assert.match(row.next, /^echo repair # .*c1.*\[redacted\].*"rw"/u);
+      assert.doesNotMatch(row.next, /token/u);
+    } else assert.equal(row.next, "echo repair");
     assert.deepEqual(f.counts(), { releases: 1, spawns: 0, sealed: true });
     assert.deepEqual(snapshot(f.target), f.before());
     assert.ok(existsSync(f.dispatch) && !existsSync(f.completed));

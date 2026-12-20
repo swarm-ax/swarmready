@@ -20,7 +20,9 @@ export function containerNext(mounts: ContainerMount[] | undefined): string {
   if (mounts === undefined || mounts.length === 0) return command;
   const details = mounts
     .map((m) =>
-      JSON.stringify(m).replace(
+      JSON.stringify(m, (_key, value: unknown) =>
+        typeof value === "string" && hasUserinfo(value) ? "[redacted]" : value,
+      ).replace(
         /[\u007f-\u009f\u2028\u2029$\x60']/gu,
         (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
       ),
@@ -248,10 +250,10 @@ export async function containerMounts(
       const identity =
         image !== undefined &&
         image.trim() !== "" &&
-        names.length > 0 &&
+        names.length === 1 &&
         (inspect.Id === undefined || inspect.Id === id) &&
         (inspect.Name === undefined ||
-          (typeof inspect.Name === "string" && names.includes(inspect.Name.replace(/^\//u, ""))));
+          (typeof inspect.Name === "string" && names[0] === inspect.Name.replace(/^\//u, "")));
       if (!Array.isArray(Mounts))
         throw fail("container runtime socket " + socket + ": missing mount list");
       for (const value of Mounts) {
@@ -274,7 +276,7 @@ export async function containerMounts(
               rule.source === source &&
               rule.destination === destination &&
               (rule.image === undefined || rule.image === image) &&
-              (rule.name === undefined || names.includes(rule.name.replace(/^\//u, ""))),
+              (rule.name === undefined || names[0] === rule.name.replace(/^\//u, "")),
           )
         )
           continue;

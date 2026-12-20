@@ -643,7 +643,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
       containersConfig,
     });
 
-  const processMount: LinuxProcessMountProvider = {
+  const createProcessMount = (common: string): LinuxProcessMountProvider => ({
     diffDetailed: (before, after, targets, mode) =>
       provider.diffDetailed(before, after, targets, mode),
     diffMountSnapshot: (before, after, paths) => provider.diffMountSnapshot(before, after, paths),
@@ -660,6 +660,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
       if (rules !== undefined && rules.length > 0 && containersConfig !== "none") {
         const live = await readPref([
           options.repo,
+          common,
           ...candidates.flatMap((c) =>
             [c.target, c.admin].filter((p): p is string => p !== undefined),
           ),
@@ -683,7 +684,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
         warnings.push({ code, message });
       return result;
     },
-  };
+  });
 
   const selectionContext: RetireSelectionContext = {
     parsed,
@@ -714,7 +715,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     effectiveOptOutLabels,
     containersConfig,
     witness,
-    processMount,
+    createProcessMount,
   };
 
   // Step 1.4: Single top-level withGitSelection scope for Steps 1.5 -> 7.
@@ -790,7 +791,7 @@ interface RetireSelectionContext {
   readonly effectiveOptOutLabels: readonly string[];
   readonly containersConfig: "default" | "none";
   readonly witness: StallWitnessProvider;
-  readonly processMount: LinuxProcessMountProvider;
+  readonly createProcessMount: (common: string) => LinuxProcessMountProvider;
 }
 
 async function retireInsideSelection(ctx: RetireSelectionContext): Promise<RetireResult> {
@@ -827,7 +828,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     effectiveOptOutLabels,
     containersConfig,
     witness,
-    processMount,
+    createProcessMount,
   } = ctx;
   const program = gitProgram();
   const discoverDeadline = monotonic() + defaultDiscoverBudgetMs;
@@ -895,6 +896,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   }
 
   // Re-verify user config is not inside common dir.
+  const processMount = createProcessMount(common);
   const commonPref = await readPref([options.repo, common]);
   if (commonPref.status === "disabled") {
     return {

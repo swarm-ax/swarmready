@@ -401,8 +401,8 @@ void test("Step 6: F28 diff-before-adopt, F29 diff-before-in-process-read order,
         match: () => ({ active: false, exposed: false }),
       }),
     });
-    const f28Res = await sealCandidate({
-      candidateIndex: 1, // triggers 6.0b per-candidate scan
+    const mountOptions = {
+      candidateIndex: 1,
       repo,
       common,
       candidate: cand,
@@ -420,7 +420,43 @@ void test("Step 6: F28 diff-before-adopt, F29 diff-before-in-process-read order,
       retryCommand: "R",
       recoveryCommand: "H",
       exportCommand: "E",
+    } as const;
+    const blockedByMount = await sealCandidate({
+      ...mountOptions,
+      candidateIndex: 0,
+      monotonic: () => 500,
+      processScanObservedAt: 499,
+      processMount: {
+        ...createLinuxProcessMountProvider({
+          processSource: () => ({
+            paths: [],
+            complete: true,
+            partial: false,
+            match: () => ({
+              active: false,
+              exposed: true,
+              container: true,
+              containerMounts: [
+                {
+                  id: "c1",
+                  names: ["metrics"],
+                  image: "https://token@localhost/img:v1",
+                  source: "/",
+                  destination: "/host",
+                  mode: "rw" as const,
+                },
+              ],
+            }),
+          }),
+          readMountinfo: () => baseMountinfo,
+        }),
+        hasMountExceptions: true,
+      },
     });
+    assert.equal(blockedByMount.ok, false);
+    assert.equal(blockedByMount.reason, "container-mount");
+    assert.match(blockedByMount.next, /docker ps && podman ps # .*c1.*\[redacted\].*"rw"/u);
+    const f28Res = await sealCandidate(mountOptions);
     assert.equal(f28Res.ok, false);
     assert.equal(f28Res.reason, "mount-changed");
 

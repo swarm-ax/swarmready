@@ -1768,7 +1768,7 @@ void test("rev662-r1 F7: !pinRes.ok returns early Keep, Step 4.1 rejects unset a
   }
 });
 
-for (const change of [false, true])
+for (const change of ["", "writable", "config"])
   void test(
     "WL-process-container-revalidation read-only exception at removal, changed=" + String(change),
     async (t) => {
@@ -1829,13 +1829,14 @@ for (const change of [false, true])
             },
           },
           onBeforeRemove() {
-            writable = change;
+            writable = change === "writable";
+            if (change === "config") writeFileSync(config, "{}");
           },
         }),
       );
       const row = first(result.rows);
       assert.equal(row.reason, change ? "container-mount" : "retired", JSON.stringify(row));
-      if (change) assert.match(row.next, /"rw"/u);
-      assert.equal(existsSync(target), change);
+      if (change) assert.match(row.next, change === "config" ? /"ro"/u : /"rw"/u);
+      assert.equal(existsSync(target), Boolean(change));
     },
   );

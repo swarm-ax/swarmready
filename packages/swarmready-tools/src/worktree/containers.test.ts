@@ -886,8 +886,17 @@ void test("WL-process-container-mount exceptions match a single complete read-on
   const mount = { Type: "bind", Source: "/", Destination: "/host", RW: false };
   let list: unknown[] = [container],
     binds: unknown[] = [mount];
+  let inspectName: string | undefined;
   const server = createServer((req, res) =>
-    res.end(JSON.stringify(req.url === "/containers/json" ? list : { Mounts: binds })),
+    res.end(
+      JSON.stringify(
+        req.url === "/containers/json"
+          ? list
+          : req.url === "/volumes/data"
+            ? { Driver: "local", Options: { o: "bind", device: "/" } }
+            : { Name: inspectName, Mounts: binds },
+      ),
+    ),
   );
   t.after(() => {
     server.close();
@@ -922,6 +931,21 @@ void test("WL-process-container-mount exceptions match a single complete read-on
     list = [{ ...container, ...changes }];
     assert.equal((await inspect()).length, 1);
   }
+  list = [{ ...container, Names: ["/backup", "/exporter"] }];
+  for (inspectName of ["/backup", undefined]) assert.equal((await inspect()).length, 1);
+  list = [container];
+  binds = [{ ...mount, Type: "volume", Name: "data" }];
+  assert.equal((await inspect()).length, 1);
+  const alias = join(root, "alias");
+  symlinkSync("/", alias);
+  binds = [{ ...mount, Source: alias }];
+  assert.deepEqual(await inspect(), []);
+  assert.equal(
+    (await containerMounts([socket], undefined, [{ ...rule, source: alias }])).matches([root])
+      .length,
+    1,
+  );
+  binds = [mount];
   list = [container, { ...container, Id: "c2", Names: ["/backup"] }];
   assert.deepEqual(
     (await inspect()).map((m) => m.id),
@@ -934,4 +958,21 @@ void test("WL-process-container-mount exceptions match a single complete read-on
   const next = containerNext(blocked);
   assert.doesNotMatch(next, /[\n$\u2028]/u);
   assert.equal(next, containerNext(blocked.reverse()));
+});
+
+void test("WL-process-container-mount redacts URL credentials in mount evidence", async () => {
+  const { containerNext } = await import("./containers.ts");
+  const url = "https://token@localhost/img:v1";
+  const next = containerNext([
+    {
+      id: url,
+      names: [url],
+      image: url,
+      source: "/tmp/" + url,
+      destination: "/tmp/" + url,
+      mode: "rw",
+    },
+  ]);
+  assert.doesNotMatch(next, /token/u);
+  assert.equal(next.split("[redacted]").length, 6);
 });
