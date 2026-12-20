@@ -1,3 +1,8 @@
+import { spawn as launch, type SpawnOptions } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
+import { dirname, join } from "node:path";
+
 import {
   gitProgram,
   gitSelectionActive,
@@ -15,6 +20,86 @@ import {
 
 export { default as childProcess, execFileSync, spawn } from "node:child_process";
 export type { SpawnSyncOptions, SpawnSyncReturns } from "node:child_process";
+
+function cpuCapacity(): number {
+  let capacity = availableParallelism();
+  const cgroupRoot = "/sys/fs/cgroup";
+  let current = cgroupRoot;
+  try {
+    const entry = readFileSync("/proc/self/cgroup", "utf8")
+      .split("\n")
+      .find((line) => line.startsWith("0::/"));
+    if (entry !== undefined) {
+      const relative = entry.slice(4);
+      if (relative !== "" && !relative.split("/").includes(".."))
+        current = join(cgroupRoot, relative);
+    }
+  } catch {
+    // Fall back to the root cgroup when /proc/self/cgroup is unavailable.
+  }
+  while (current === cgroupRoot || current.startsWith(cgroupRoot + "/")) {
+    try {
+      const [quota, period] = readFileSync(join(current, "cpu.max"), "utf8").trim().split(/\s+/u);
+      if (quota !== "max" && Number(quota) > 0 && Number(period) > 0)
+        capacity = Math.min(capacity, Math.max(1, Math.ceil(Number(quota) / Number(period))));
+    } catch {
+      // Skip cgroup levels without a readable cpu.max file.
+    }
+    if (current === cgroupRoot) break;
+    current = dirname(current);
+  }
+  return capacity;
+}
+
+// Tests in one file that own their fixtures run concurrently only when the host
+// has headroom beyond `node --test`'s own file-level parallelism. On small
+// runners (such as 4-vCPU CI workers), nested concurrency starves bounded
+// process-scan and socket deadlines in sibling tests.
+export const fixtureConcurrency =
+  cpuCapacity() > 4 ? Math.max(2, Math.min(4, Math.floor(cpuCapacity() / 2))) : 1;
+
+export interface ChildResult {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  error?: Error;
+}
+
+// Asynchronous spawnSync: stdin is an empty pipe and the result keeps the same
+// fields, so concurrent tests can wait for children without blocking each other.
+export function spawnChild(
+  command: string,
+  args: readonly string[],
+  options: Omit<SpawnOptions, "stdio"> = {},
+): Promise<ChildResult> {
+  return new Promise((resolve) => {
+    let stdout = "",
+      stderr = "";
+    const child = launch(command, args, { ...options, stdio: "pipe" });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+    child.once("error", (error) => resolve({ status: null, signal: null, stdout, stderr, error }));
+    child.once("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
+    child.stdin.end();
+  });
+}
+
+// Asynchronous execFileSync: resolves with stdout, rejects on a failed launch or exit.
+export async function execChild(
+  command: string,
+  args: readonly string[],
+  options: Omit<SpawnOptions, "stdio"> = {},
+): Promise<string> {
+  const result = await spawnChild(command, args, options);
+  if (result.error !== undefined) throw result.error;
+  if (result.status !== 0)
+    throw Object.assign(
+      new Error(`Command failed: ${command} ${args.join(" ")}\n${result.stderr}`),
+      result,
+    );
+  return result.stdout;
+}
 
 export function inspectGit(cwd: string, args: string[], ceiling?: string): Promise<Buffer> {
   return withTestGit((git) => readGit(requireProgram(git), cwd, args, ceiling));
