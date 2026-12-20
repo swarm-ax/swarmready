@@ -794,8 +794,11 @@ void test("set hashing rejects changed parents, hardlinks, symlinks and deadline
   fs.linkSync(file, join(repo, "other"));
   assert.ok((await check()).treeChanged === true);
   rmSync(file);
+  assert.ok((await check()).treeChanged === true);
   symlinkSync(sibling, file);
   opened.mock.resetCalls();
   assert.equal((await check()).ok, false);
   assert.equal(opened.mock.calls.filter((c) => c.arguments[0] === file).length, 0);
+  rmSync(join(topic, "cache"), { recursive: true });
+  assert.ok((await check()).treeChanged === true);
 });

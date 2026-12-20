@@ -581,7 +581,7 @@ async function verifyTree(
               const sha256 = hashLeaf(path, item.size, statPin(st), () => clock() >= deadline);
               requireProof(sha256 !== undefined);
               members.push({ path: rel, bytes: item.size, sha256 });
-              if (item.proofRef?.startsWith("set:v1:") === true) {
+              if (item.proofRef?.startsWith("set:") === true) {
                 const digest = /^set:v1:([a-f0-9]{64}):[a-zA-Z0-9._-]+$/u.exec(item.proofRef)?.[1];
                 requireProof(digest !== undefined);
                 expected.add(digest);

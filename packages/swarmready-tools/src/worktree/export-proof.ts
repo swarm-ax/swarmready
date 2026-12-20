@@ -207,6 +207,16 @@ function unchanged(a: NonNullable<CheckoutEvidenceCandidate["pin"]>, b: BigIntSt
   return a.dev === b.dev && a.ino === b.ino && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
+function checkoutRead<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    if (["ENOENT", "ELOOP", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? ""))
+      return undefined;
+    throw error;
+  }
+}
+
 export function hashLeaf(
   path: string,
   size: number,
@@ -432,8 +442,8 @@ async function prove(
       for (const part of item.relPath.split("/")) {
         if (stop()) return { ok: false, timedOut: true };
         if (!parents.has(dir)) {
-          const stat = lstatSync(dir, { bigint: true });
-          if (!stat.isDirectory()) return failed;
+          const stat = checkoutRead(() => lstatSync(dir, { bigint: true }));
+          if (stat?.isDirectory() !== true) return { ok: false, treeChanged: true };
           parents.set(dir, statPin(stat));
         }
         dir = join(dir, part);
@@ -442,7 +452,9 @@ async function prove(
     const members: EvidenceSetMember[] = [];
     for (const [path, item] of [...sorted].sort(([a], [b]) => compareUtf8(a, b))) {
       if (!hashed) {
-        const sha256 = hashLeaf(join(worktree, path), item.size, item.pin, stop);
+        const sha256 = checkoutRead(() =>
+          hashLeaf(join(worktree, path), item.size, item.pin, stop),
+        );
         if (stop()) return { ok: false, timedOut: true };
         if (sha256 === undefined || (item.sha256 !== undefined && item.sha256 !== sha256))
           return { ok: false, treeChanged: true };
@@ -451,7 +463,11 @@ async function prove(
     }
     const stable = () => {
       for (const [path, stat] of parents) {
-        if (stop() || !unchanged(stat, lstatSync(path, { bigint: true }))) return false;
+        if (
+          stop() ||
+          checkoutRead(() => unchanged(stat, lstatSync(path, { bigint: true }))) !== true
+        )
+          return false;
       }
       return true;
     };

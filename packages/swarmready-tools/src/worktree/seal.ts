@@ -1775,6 +1775,13 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       detail: "Missing evidence policy at 6.4",
     };
   if (policy?.mode === "set" && evidence.length) {
+    if (!ctx.evidenceSetProof || evidence.some((ev) => ev.sha256 === undefined))
+      return {
+        ok: false,
+        reason: "evidence-export-proof",
+        next: options.exportCommand,
+        detail: "Missing evidence set proof or digest at 6.4",
+      };
     const candidates: CheckoutEvidenceCandidate[] = [];
     for (const ev of evidence)
       candidates.push({ relPath: ev.relPath, size: ev.size, sha256: ev.sha256 ?? "" });
@@ -1799,11 +1806,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         next: options.retryCommand,
         detail: "Evidence changed before 6.4",
       };
-    if (
-      !result.ok ||
-      result.setDigest !== ctx.evidenceSetProof?.setDigest ||
-      evidence.some((ev) => ev.sha256 === undefined)
-    )
+    if (!result.ok || result.setDigest !== ctx.evidenceSetProof.setDigest)
       return {
         ok: false,
         reason: "evidence-export-proof",

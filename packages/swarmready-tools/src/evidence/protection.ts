@@ -320,6 +320,7 @@ export function retention(
   for (const cr of entries(directory(base, "links", "change-request"), strict?.visit).sort()) {
     const dir = directory(base, "links", "change-request", cr);
     if (dir === undefined) continue;
+    if (strict && changeRequestId({ changeRequest: cr }) !== cr) invalidRecord(dir, base);
     try {
       const pointer = readPointer(join(dir, m.runId + ".json"), m.runId, true);
       if (!pointer) continue;

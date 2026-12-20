@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { execFileSync, execFile } from "node:child_process";
 import {
   chmodSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   realpathSync,
   rmSync,
   statSync,
@@ -454,6 +456,34 @@ void test("implicit Git selectors require a checkout", async (t) => {
   );
 });
 
+void test("full verification tolerates concurrent links and prunes of a shared blob", async (t) => {
+  const { write, base, repo, temp, config } = fixture(t);
+  const { runId, directory } = await write();
+  const sha = fingerprint("data");
+  const blob = join(base, "blobs/sha256", sha.slice(0, 2), sha);
+  assert.equal(statSync(blob).ino, statSync(join(directory, "files/sub/file")).ino);
+  const alias = join(temp, "concurrent");
+  let linked = false;
+  const reader = createEvidenceStore({
+    ...config,
+    policy: {
+      inspectPath() {},
+      inspector() {
+        return {
+          update() {
+            linkSync(blob, alias);
+            unlinkSync(alias);
+            linked = true;
+          },
+          finish() {},
+        };
+      },
+    },
+  }).openRepo(repo.repo);
+  assert.ok((await reader.verifyRun(runId)).ok);
+  assert.ok(linked);
+});
+
 void test("full verification checks every file, companion and index", async (t) => {
   const { write, repo, base } = fixture(t);
   const { runId } = await write();
@@ -481,6 +511,10 @@ void test("full verification checks every file, companion and index", async (t) 
   assert.ok((await repo.verifyRun(runId)).ok);
   assert.equal((await repo.verifyRun(runId, { maxBytes: 4 })).ok, false);
   for (const file of [path, blob]) {
+    chmodSync(file, 0);
+    const unreadable = await repo.verifyRun(runId);
+    assert.ok(!unreadable.ok);
+    assert.deepEqual(unreadable.issues, [{ path: "sub/file", reason: "mode" }]);
     chmodSync(file, 0o600);
     assert.equal((await repo.verifyRun(runId)).ok, false);
     writeFileSync(file, "oops");
@@ -499,6 +533,10 @@ void test("full verification checks every file, companion and index", async (t) 
   unlinkSync(stray);
   await repo.linkChangeRequest({ changeRequest: "pr-42", runIds: [runId] });
   assert.ok((await repo.verifyRun(runId, { requireChangeRequestLink: true })).ok);
+  const links = join(base, "links/change-request");
+  renameSync(join(links, "pr-42"), join(links, "PR-42"));
+  const invalid = await repo.verifyRun(runId);
+  assert.ok(!invalid.ok && invalid.issues[0]?.reason === "link-invalid");
 });
 
 void test("full verification rejects missing, swapped and malformed index records", async (t) => {

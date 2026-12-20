@@ -73,13 +73,7 @@ function scan(root: string, paths: Set<string>, limit: number, poll: () => void)
 }
 
 function same(a: BigIntStats, b: BigIntStats) {
-  return (
-    a.dev === b.dev &&
-    a.ino === b.ino &&
-    a.size === b.size &&
-    a.mtimeNs === b.mtimeNs &&
-    a.ctimeNs === b.ctimeNs
-  );
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs;
 }
 function payloads(
   ctx: Context,
@@ -100,6 +94,7 @@ function payloads(
     const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     if (!stat) fail("missing", file.path);
     if (!stat.isFile()) fail("invalid", file.path);
+    if ((stat.mode & 0o777n) !== 0o400n) fail("mode", file.path);
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const before = fstatSync(fd, { bigint: true });
@@ -127,11 +122,9 @@ function payloads(
         inspector?.update(chunk);
       }
       inspector?.finish();
-      if (
-        total !== file.bytes ||
-        !same(before, fstatSync(fd, { bigint: true })) ||
-        hash.digest("hex") !== file.sha256
-      )
+      const after = fstatSync(fd, { bigint: true });
+      if ((after.mode & 0o777n) !== 0o400n) fail("mode", file.path);
+      if (total !== file.bytes || !same(before, after) || hash.digest("hex") !== file.sha256)
         fail("digest", file.path);
       return before;
     } catch (e) {
@@ -250,7 +243,9 @@ export function verifyRun(
     if (!stat) fail("run-not-found");
     if (!stat.isFile() || (stat.mode & 0o777n) !== 0o400n) fail("invalid-manifest");
     const m = manifestFor(base, runId);
-    if (!m || !same(stat, lstatSync(path, { bigint: true }))) fail("invalid-manifest");
+    const after = lstatSync(path, { bigint: true });
+    if (!m || !same(stat, after) || stat.ctimeNs !== after.ctimeNs || stat.mode !== after.mode)
+      fail("invalid-manifest");
     if (m.repo !== repo) fail("repo-mismatch");
     if (m.files.length > maxEntries) fail("limit-exceeded");
     validateManifest(m, repo, runId);
@@ -315,8 +310,8 @@ export function verifyRun(
       repo,
       runId,
       producer: m.producer,
-      source: m.source,
-      summary: m.summary,
+      source: { worktree: m.source.worktree, branch, initialChangeRequest: cr, headSha },
+      summary: { fileCount: m.summary.fileCount, logicalBytes: m.summary.logicalBytes },
       setDigest,
       sourceSetDigest,
       members: m.files.map((f) => ({
