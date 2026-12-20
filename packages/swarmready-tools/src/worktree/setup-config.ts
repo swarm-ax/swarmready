@@ -157,6 +157,7 @@ export interface LoadSetupConfigOptions {
 
 const forbiddenObjectKeys = new Set(["__proto__", "constructor", "prototype"]);
 const controlChars = /[\p{Cc}]/u;
+const unsafeDiagnosticChars = /[\p{Cc}\u2028\u2029]/u;
 const safeIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u;
 const urlWithUserinfo = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^/\s?#]*@[^\s]*/giu;
 
@@ -248,8 +249,21 @@ export function sanitizeDiagnostic(value: string): string {
   return hasUserinfo(redacted) ? "<redacted>" : redacted.trim();
 }
 
+function safeQuotedConfigPath(configPath?: string): string | null {
+  if (
+    configPath === undefined ||
+    configPath === "" ||
+    unsafeDiagnosticChars.test(configPath) ||
+    hasUserinfo(configPath) ||
+    sanitizeDiagnostic(configPath) !== configPath
+  ) {
+    return null;
+  }
+  return shellQuote(configPath);
+}
+
 function configNext(configPath?: string): string {
-  if (configPath !== undefined && configPath !== "" && !controlChars.test(configPath)) {
+  if (configPath !== undefined && configPath !== "" && !unsafeDiagnosticChars.test(configPath)) {
     return (
       "Fix the worktree setup config at " +
       shellQuote(sanitizeDiagnostic(configPath)) +
@@ -947,7 +961,19 @@ export function loadSetupConfig(
     return fail("setup config must be owned by the current user.", configPath);
   }
   if ((listed.mode & 0o022n) !== 0n) {
-    return fail("setup config must not be group-writable or world-writable.", configPath);
+    const mode = (listed.mode & 0o777n).toString(8).padStart(4, "0");
+    const target = safeQuotedConfigPath(configPath);
+    const remedy =
+      target === null
+        ? "Run chmod 0600 <path> or chmod go-w <path> on the file passed to --config."
+        : "Run chmod 0600 " + target + " or chmod go-w " + target + ".";
+    return fail(
+      "setup config must not be group-writable or world-writable (mode " +
+        mode +
+        "; under a umask such as 0002, Git checks out regular non-executable files as 0664). " +
+        remedy,
+      configPath,
+    );
   }
   if (listed.size > BigInt(maxBytes)) {
     return fail("setup config exceeds " + String(maxBytes) + " bytes.", configPath);
