@@ -55,12 +55,12 @@ def executable(package):
     return package["name"].split("/")[1]
 
 
-def stage(linux_only=False):
+def stage(only=None):
     selected = packages
-    if linux_only:
+    if only is not None:
         manifest = json.loads((root / "packages.json").read_text())
-        manifest["platforms"] = [p for p in manifest["platforms"] if p["os"] == ["linux"]]
-        (root / "packages-linux.json").write_text(json.dumps(manifest))
+        manifest["platforms"] = [p for p in manifest["platforms"] if p["os"] == [only]]
+        (root / f"packages-{only}.json").write_text(json.dumps(manifest))
         selected = [packages[0], *manifest["platforms"]]
     out.mkdir()
     shutil.copytree(root.parent / "dist", root / "dist")
@@ -134,14 +134,18 @@ if __name__ == "__main__":
         if not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version):
             raise ValueError("Use a stable X.Y.Z version without leading zeros")
         linux_only = os.getenv("TOOLS_LINUX_ONLY") == "true"
+        macos_only = os.getenv("TOOLS_MACOS_ONLY") == "true"
+        if linux_only and macos_only:
+            raise ValueError("Set TOOLS_LINUX_ONLY or TOOLS_MACOS_ONLY, not both")
+        only = "linux" if linux_only else "darwin" if macos_only else None
         if mode == "stage":
-            stage(linux_only)
+            stage(only)
         else:
             # npm refuses to run inside the pnpm-only workspace (EBADDEVENGINES).
             with TemporaryDirectory() as cwd:
                 os.chdir(cwd)
-                if mode == "pack" and linux_only:
-                    selected, _, _, _ = load_npm_manifest(root / "packages-linux.json")
+                if mode == "pack" and only is not None:
+                    selected, _, _, _ = load_npm_manifest(root / f"packages-{only}.json")
                     prepare(version, selected)
                 else:
                     {"pack": prepare, "verify": inspect, "publish": publish}[mode](version)

@@ -5,6 +5,10 @@ on:
       linux-only:
         type: boolean
         default: false
+      # Only for a commit whose Linux legs passed in a verified merge group.
+      macos-only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,7 +24,7 @@ jobs:
     strategy:
       fail-fast: ${{ github.ref != 'refs/heads/main' || github.event_name != 'push' }}
       matrix:
-        os: ${{ fromJSON(inputs.linux-only && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
+        os: ${{ fromJSON(inputs.linux-only && '["ubuntu-24.04","ubuntu-24.04-arm"]' || inputs.macos-only && '["macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
         node: ["24.17.0", "26.15.0", bun]
     runs-on: ${{ matrix.os }}
     steps:

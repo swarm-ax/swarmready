@@ -5,6 +5,10 @@ on:
       linux-only:
         type: boolean
         default: false
+      # Only for a commit whose Linux build passed in a verified merge group.
+      macos-only:
+        type: boolean
+        default: false
     outputs:
       version:
         value: ${{ jobs.build.outputs.version }}
@@ -16,6 +20,7 @@ env:
   SHARED_SHA: 78e0fcbce7d73762805ec82eba0cc37b3fc59207
   TOOLS: packages/swarmready-tools/npm
   TOOLS_LINUX_ONLY: ${{ inputs.linux-only }}
+  TOOLS_MACOS_ONLY: ${{ inputs.macos-only }}
   TOOLS_VALIDATION: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'true' || 'false' }}
 
 jobs:
@@ -69,10 +74,13 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/native"
           source "$RUNNER_TEMP/native/bin/activate"
+          # The runner is discarded, so skip pip's wheel cache. The hash pins the wheel.
+          zig=(pip install --no-cache-dir --disable-pip-version-check --only-binary=:all:
+            --require-hashes -r "$TOOLS/zig-requirements.txt")
           if [[ $TOOLS_VALIDATION == true ]]; then
-            pip install ziglang==0.16.0 || pip install ziglang==0.16.0
+            "${zig[@]}" || "${zig[@]}"
           else
-            pip install ziglang==0.16.0
+            "${zig[@]}"
           fi
           ln -s "$(python -c 'import pathlib,ziglang; print(pathlib.Path(ziglang.__file__).with_name("zig"))')" "$VIRTUAL_ENV/bin/zig"
           bash "$TOOLS/build.sh"
@@ -86,6 +94,8 @@ jobs:
           manifest="$PWD/$TOOLS/packages.json"
           if [[ $TOOLS_LINUX_ONLY == true ]]; then
             manifest="$PWD/$TOOLS/packages-linux.json"
+          elif [[ $TOOLS_MACOS_ONLY == true ]]; then
+            manifest="$PWD/$TOOLS/packages-darwin.json"
           fi
           (cd "$SHARED" && python3 -m tools.npm_publish check --manifest "$manifest")
           (cd "$SHARED" && GITHUB_REF="refs/tags/tools-v$VERSION" python3 -m tools.npm_publish release --dry-run --manifest "$manifest")
