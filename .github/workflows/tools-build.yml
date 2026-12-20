@@ -1,6 +1,10 @@
 name: Build tools
 on:
   workflow_call:
+    inputs:
+      linux-only:
+        type: boolean
+        default: false
     outputs:
       version:
         value: ${{ jobs.build.outputs.version }}
@@ -11,6 +15,7 @@ permissions:
 env:
   SHARED_SHA: 78e0fcbce7d73762805ec82eba0cc37b3fc59207
   TOOLS: packages/swarmready-tools/npm
+  TOOLS_LINUX_ONLY: ${{ inputs.linux-only }}
   TOOLS_VALIDATION: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'true' || 'false' }}
 
 jobs:
@@ -60,7 +65,7 @@ jobs:
             sudo apt-get install -y busybox-static
           fi
           bash "$TOOLS/test-launcher.sh"
-      - name: Build five native targets
+      - name: Build native targets
         run: |
           python3 -m venv "$RUNNER_TEMP/native"
           source "$RUNNER_TEMP/native/bin/activate"
@@ -79,6 +84,9 @@ jobs:
           python3 -B "$TOOLS/test_release.py" -q
           python3 "$TOOLS/release.py" stage "$VERSION"
           manifest="$PWD/$TOOLS/packages.json"
+          if [[ $TOOLS_LINUX_ONLY == true ]]; then
+            manifest="$PWD/$TOOLS/packages-linux.json"
+          fi
           (cd "$SHARED" && python3 -m tools.npm_publish check --manifest "$manifest")
           (cd "$SHARED" && GITHUB_REF="refs/tags/tools-v$VERSION" python3 -m tools.npm_publish release --dry-run --manifest "$manifest")
           python3 "$TOOLS/release.py" pack "$VERSION"
@@ -87,4 +95,5 @@ jobs:
         with:
           name: tools
           path: assets/
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 1 }}
           if-no-files-found: error

@@ -3,7 +3,9 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -17,7 +19,117 @@ import bootstrap
 import release
 
 
+class NativeBuild(unittest.TestCase):
+    def test_parallel_builds_use_isolated_caches_and_wait_for_failures(self):
+        for linux_only, failing in ((False, False), (True, False), (True, True)):
+            with self.subTest(linux_only=linux_only, failing=failing), TemporaryDirectory() as cwd:
+                folder = Path(cwd)
+                bin_dir = folder / "bin"
+                bin_dir.mkdir()
+                (folder / "packages/swarmready-tools").mkdir(parents=True)
+                expected = release.packages[1:]
+                for package in expected:
+                    target = release.executable(package).removeprefix("swarmready-tools-")
+                    runtime = folder / "engine/tooling/cross/node_modules/@scriptc" / f"runtime-{target}"
+                    runtime.mkdir(parents=True)
+                    (runtime / "runtime-pack.json").touch()
+
+                commands = {
+                    "pnpm": """#!/usr/bin/env python3
+import fcntl, json, os, sys, time
+from pathlib import Path
+
+if sys.argv[1:3] != ["exec", "scriptc"]:
+    sys.exit(0)
+output = Path(sys.argv[-1])
+root = output.parent
+keys = ("SCRIPTC_STATE_DIR", "SCRIPTC_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR",
+        "SCRIPTC_CHECKER_SERVER", "SCRIPTC_CODEGEN_SERVER")
+with (root / "lock").open("w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    active = root / (output.name + ".active")
+    active.touch()
+    assert len(list(root.glob("*.active"))) <= 2
+    output.with_suffix(".env").write_text(json.dumps([os.environ.get(key) for key in keys]))
+    fcntl.flock(lock, fcntl.LOCK_UN)
+deadline = time.monotonic() + 2
+while len(list(root.glob("*.env"))) < 2:
+    if time.monotonic() >= deadline:
+        sys.exit("Expected two concurrent scriptc builds")
+    time.sleep(0.01)
+active.unlink()
+if os.environ["FAIL_TARGET"] == output.name:
+    sys.exit(42)
+output.touch()
+""",
+                    "file": """#!/bin/bash
+case "$1" in
+  *linux-x64-gnu) echo 'ELF x86-64 ld-linux-x86-64' ;;
+  *linux-arm64-gnu) echo 'ELF aarch64 ld-linux-aarch64' ;;
+  *linux-x64-musl) echo 'ELF x86-64 statically linked' ;;
+  *linux-arm64-musl) echo 'ELF aarch64 statically linked' ;;
+  *darwin-arm64) echo 'Mach-O arm64' ;;
+esac
+""",
+                    "objdump": "#!/bin/bash\ntest -f \"$2\" && echo GLIBC_2.34\n",
+                }
+                for name, script in commands.items():
+                    command = bin_dir / name
+                    command.write_text(script)
+                    command.chmod(0o755)
+
+                result = subprocess.run(["bash", str(release.root / "build.sh")], cwd=cwd,
+                                        env={**os.environ, "SHARED": cwd,
+                                             "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                                             "TOOLS_LINUX_ONLY": str(linux_only).lower(),
+                                             "FAIL_TARGET": "swarmready-tools-linux-x64-gnu" if failing else ""},
+                                        capture_output=True, text=True, timeout=15)
+                self.assertFalse(list(folder.glob("*.active")))
+                if failing:
+                    self.assertEqual(result.returncode, 42, result.stderr)
+                    self.assertTrue((folder / "swarmready-tools-linux-x64-musl").is_file())
+                    return
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if linux_only:
+                    expected = [p for p in expected if p["os"] == ["linux"]]
+                records = sorted(folder.glob("*.env"))
+                self.assertEqual({p.stem for p in records}, {release.executable(p) for p in expected})
+                directories = set()
+                for record in records:
+                    state, cache, zig, checker, codegen = json.loads(record.read_text())
+                    self.assertEqual((checker, codegen), ("0", "0"))
+                    for directory in (state, cache, zig):
+                        self.assertTrue(Path(directory).is_absolute())
+                        self.assertNotIn(directory, directories)
+                        directories.add(directory)
+
+
 class Rehearsal(unittest.TestCase):
+    def test_linux_only_staging_keeps_the_release_manifest_complete(self):
+        with TemporaryDirectory() as cwd:
+            folder = Path(cwd)
+            npm_dir = folder / "npm"
+            npm_dir.mkdir()
+            for name in ("packages.json", "release.py"):
+                shutil.copyfile(release.root / name, npm_dir / name)
+            (folder / "dist").mkdir()
+            linux = [p for p in release.packages[1:] if p["os"] == ["linux"]]
+            names = {release.executable(p) for p in linux}
+            for name in names:
+                (folder / name).write_text(name)
+
+            result = subprocess.run(
+                [sys.executable, str(npm_dir / "release.py"), "stage", "999999.0.0"],
+                cwd=cwd, env={**os.environ, "TOOLS_LINUX_ONLY": "true"},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            original = json.loads((release.root / "packages.json").read_text())
+            self.assertEqual(json.loads((npm_dir / "packages.json").read_text()), original)
+            selected = json.loads((npm_dir / "packages-linux.json").read_text())
+            self.assertEqual(selected, {**original, "platforms": linux})
+            self.assertEqual({p.name for p in (folder / "assets").iterdir()}, names)
+
     def select_version(self, event, ref, cwd, ref_type="tag"):
         output = Path(cwd) / "output"
         output.unlink(missing_ok=True)

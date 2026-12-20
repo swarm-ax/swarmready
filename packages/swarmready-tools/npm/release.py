@@ -55,10 +55,16 @@ def executable(package):
     return package["name"].split("/")[1]
 
 
-def stage():
+def stage(linux_only=False):
+    selected = packages
+    if linux_only:
+        manifest = json.loads((root / "packages.json").read_text())
+        manifest["platforms"] = [p for p in manifest["platforms"] if p["os"] == ["linux"]]
+        (root / "packages-linux.json").write_text(json.dumps(manifest))
+        selected = [packages[0], *manifest["platforms"]]
     out.mkdir()
     shutil.copytree(root.parent / "dist", root / "dist")
-    for package in packages[1:]:
+    for package in selected[1:]:
         name = executable(package)
         binary = root / "platforms" / name / "bin/swarmready"
         binary.parent.mkdir(parents=True)
@@ -67,28 +73,32 @@ def stage():
         shutil.copy2(binary, out / name)
 
 
-def prepare(version):
+def prepare(version, selected=None):
+    if selected is None:
+        selected = packages
     with TemporaryDirectory() as folder:
-        batch = pack(npm, packages, trust, Path(folder), False, root, version,
+        batch = pack(npm, selected, trust, Path(folder), False, root, version,
                      retry=rerun_command())
         for path, _ in batch.values():
             shutil.copy2(path, out)
-    for path, _ in inspect(version).values():
+    for path, _ in inspect(version, selected).values():
         subprocess.run(npm.command("publish", str(path), "--dry-run", "--ignore-scripts",
                                    "--access", "public", "--no-provenance"), check=True)
 
 
-def inspect(version):
+def inspect(version, selected=None):
+    if selected is None:
+        selected = packages
     result = {}
     # The shared publisher expects the wrapper first and publishes it last.
-    for package in packages:
+    for package in selected:
         name = package["name"]
         path = out / f"{name[1:].replace('/', '-')}-{version}.tgz"
         with tarfile.open(path) as archive:
             data = json.load(archive.extractfile("package/package.json"))
             if (data["name"], data["version"]) != (name, version):
                 raise ValueError(f"Rebuild {path.name} for {name}@{version}")
-            if package is not packages[0]:
+            if package is not selected[0]:
                 binary = archive.extractfile("package/bin/swarmready").read()
                 expected = (out / executable(package)).read_bytes()
                 if hashlib.sha256(binary).digest() != hashlib.sha256(expected).digest():
@@ -123,13 +133,18 @@ if __name__ == "__main__":
         mode, version = sys.argv[1:]
         if not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version):
             raise ValueError("Use a stable X.Y.Z version without leading zeros")
+        linux_only = os.getenv("TOOLS_LINUX_ONLY") == "true"
         if mode == "stage":
-            stage()
+            stage(linux_only)
         else:
             # npm refuses to run inside the pnpm-only workspace (EBADDEVENGINES).
             with TemporaryDirectory() as cwd:
                 os.chdir(cwd)
-                {"pack": prepare, "verify": inspect, "publish": publish}[mode](version)
+                if mode == "pack" and linux_only:
+                    selected, _, _, _ = load_npm_manifest(root / "packages-linux.json")
+                    prepare(version, selected)
+                else:
+                    {"pack": prepare, "verify": inspect, "publish": publish}[mode](version)
     except Hold as error:
         report_hold(error, mode, rerun_command())
         sys.exit(1)

@@ -31,6 +31,7 @@ function readWorkflow(name: string) {
   ) as {
     on: Record<string, unknown>;
     env: Record<string, string>;
+    concurrency?: Record<string, string>;
     permissions: Record<string, string>;
     jobs: Partial<Record<string, Job>>;
   };
@@ -77,7 +78,7 @@ await test("tag pushes and dispatch dry-runs have a successful changes ancestor 
   assert.equal(build.uses, "./.github/workflows/tools-build.yml");
   assert.equal(
     build.if?.trim().replaceAll(/\s+/gu, " "),
-    "!cancelled() && inputs.mode != 'reserved' && needs.changes.result == 'success' && needs.changes.outputs.tools == 'true'",
+    "!cancelled() && inputs.mode != 'reserved' && github.event.pull_request.draft != true && needs.changes.result == 'success' && needs.changes.outputs.tools == 'true'",
   );
   assert.equal(matrix.needs, "build");
   assert.equal(matrix.if, undefined);
@@ -105,7 +106,24 @@ await test("tag pushes and dispatch dry-runs have a successful changes ancestor 
 });
 
 await test("tools-gate reports on PRs and merge groups after build and matrix", () => {
-  assert.equal(workflow.on.pull_request, null);
+  assert.deepEqual(workflow.on.pull_request, {
+    types: ["opened", "reopened", "synchronize", "ready_for_review"],
+  });
+  assert.deepEqual(workflow.concurrency, {
+    group:
+      "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+  });
+  assert.deepEqual(buildWorkflow.on.workflow_call, {
+    inputs: { "linux-only": { type: "boolean", default: false } },
+    outputs: { version: { value: "${{ jobs.build.outputs.version }}" } },
+  });
+  assert.equal(buildWorkflow.env.TOOLS_LINUX_ONLY, "${{ inputs.linux-only }}");
+  assert.equal(mainWorkflow.jobs.build?.with, undefined);
+  assert.equal(
+    workflow.jobs.build?.with?.["linux-only"],
+    "${{ github.event_name == 'merge_group' }}",
+  );
   assert.equal(workflow.on.merge_group, null);
   const gate = workflow.jobs["tools-gate"];
   assert.ok(gate !== undefined);
@@ -122,6 +140,28 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
     "github.event_name == 'pull_request' && needs.changes.outputs.tools == 'true'",
   );
   assert.match(macOS.run ?? "", /node tools\/tools-matrix\.ts require-macos\s*$/u);
+});
+
+await test("draft tools-gate fails even when path detection reports no tools changes", () => {
+  const step = workflow.jobs["tools-gate"]?.steps[0];
+  assert.ok(step?.run !== undefined);
+  const result = runCommand(
+    "env",
+    [
+      "PR_DRAFT=true",
+      "DETECTION_RESULT=success",
+      "TOOLS_CHANGED=false",
+      "BUILD_RESULT=skipped",
+      "MATRIX_RESULT=skipped",
+      "bash",
+      "-e",
+      "-c",
+      step.run,
+    ],
+    process.cwd(),
+  );
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /::error::.*ready for review/u);
 });
 
 const gateRows = [
@@ -150,6 +190,7 @@ for (const [
     const step = workflow.jobs["tools-gate"]?.steps[0];
     assert.ok(step?.run !== undefined);
     assert.deepEqual(step.env, {
+      PR_DRAFT: "${{ github.event.pull_request.draft }}",
       TOOLS_CHANGED: "${{ needs.changes.outputs.tools }}",
       DETECTION_RESULT: "${{ needs.changes.result }}",
       BUILD_RESULT: "${{ needs.build.result }}",
@@ -158,6 +199,7 @@ for (const [
     const result = runCommand(
       "env",
       [
+        "PR_DRAFT=false",
         `DETECTION_RESULT=${DETECTION_RESULT}`,
         `TOOLS_CHANGED=${TOOLS_CHANGED}`,
         `BUILD_RESULT=${BUILD_RESULT}`,
