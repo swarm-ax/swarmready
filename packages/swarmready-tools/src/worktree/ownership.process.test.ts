@@ -11,15 +11,22 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, after } from "node:test";
+import { after, suite, test } from "node:test";
 
 import { Ajv2020 } from "ajv/dist/2020.js";
 
 import { shellQuote } from "../shared/output.ts";
-import { childProcess, execFileSync, inspectGit, spawn } from "../test/worktree-process.ts";
+import {
+  childProcess,
+  execFileSync,
+  fixtureConcurrency,
+  inspectGit,
+  spawn,
+} from "../test/worktree-process.ts";
 import { gates } from "./gates.generated.ts";
 import { gate as ownerGate } from "./gates/orchestration-owner.ts";
-import { programPath, requireProgram, resolveProgram } from "./git-program.ts";
+import { gitProgram, programPath, requireProgram, resolveProgram } from "./git-program.ts";
+import { lookupIdentities } from "./identity-batch.ts";
 import { gateVerdicts, inventory } from "./inventory.ts";
 import { linuxPaths, processObservation } from "./observation.ts";
 import { ownershipPass } from "./ownership.ts";
@@ -86,15 +93,68 @@ const options = {
   now: () => now,
   processes: () => [],
 };
+// The fixture repo, linked worktrees, and HEAD never change after setup.
+// Memoize read-only runner responses so ownership and simulated-process tests
+// do not re-spawn the same Git queries hundreds of times. Tests that check
+// live Git behavior pass `cacheGit = false`.
+const gitCache = new Map<string, Promise<Buffer>>();
+function cachedGit(cwd: string, args: string[], ceiling?: string): Promise<Buffer> {
+  const key = JSON.stringify([cwd, ceiling ?? null, args]);
+  let pending = gitCache.get(key);
+  if (pending === undefined) {
+    pending = inspectGit(cwd, args, ceiling).catch((error: unknown) => {
+      gitCache.delete(key);
+      throw error;
+    });
+    gitCache.set(key, pending);
+  }
+  return pending.then((buffer) => Buffer.from(buffer));
+}
+const identityCache = new Map<string, ReturnType<typeof lookupIdentities>>();
+function cachedIdentityLookup(data: string[]) {
+  const program = gitProgram() ?? null;
+  const key = JSON.stringify([program === null ? null : programPath(program), data]);
+  let pending = identityCache.get(key);
+  if (pending === undefined) {
+    pending = lookupIdentities(data, program).catch((error: unknown) => {
+      identityCache.delete(key);
+      throw error;
+    });
+    identityCache.set(key, pending);
+  }
+  return pending.then((result) => ({
+    ...result,
+    stdout: Buffer.from(result.stdout),
+    stderr: Buffer.from(result.stderr),
+  }));
+}
 async function inspect(
   change: object = {},
   overrides: object = {},
   settings: object = {},
   raw?: string,
+  cacheGit = true,
 ) {
   writeFileSync(config, JSON.stringify({ ...policy, ...settings }));
   writeFileSync(file, raw ?? JSON.stringify({ ...snapshot, ...change }));
-  const rows = await inventory({ ...options, ...overrides });
+  const rows = await inventory(
+    { ...options, ...(cacheGit ? { identityLookup: cachedIdentityLookup } : {}), ...overrides },
+    cacheGit ? cachedGit : undefined,
+  );
+  for (const row of rows) assert.equal(row.verdict, "keep");
+  return rows;
+}
+// Simulated process views read one unchanging policy and snapshot, so tests
+// that run at the same time share these files read-only.
+const staticConfig = join(root, "static config"),
+  staticFile = join(root, "static snapshot");
+writeFileSync(staticConfig, JSON.stringify({ ...policy, file: staticFile }));
+writeFileSync(staticFile, JSON.stringify(snapshot));
+async function inspectStatic(overrides: object) {
+  const rows = await inventory(
+    { ...options, ownership: staticConfig, identityLookup: cachedIdentityLookup, ...overrides },
+    cachedGit,
+  );
   for (const row of rows) assert.equal(row.verdict, "keep");
   return rows;
 }
@@ -293,7 +353,7 @@ void test(
     t.after(() => {
       process.chdir(cwd);
     });
-    const { reason } = candidate(await inspect({}, { processes: undefined }));
+    const { reason } = candidate(await inspect({}, { processes: undefined }, {}, undefined, false));
     assert.notEqual(reason, "checkout-process");
   },
 );
@@ -310,7 +370,10 @@ void test(busy + "another process with cwd in subdirectory", async (t) => {
   const processes = () => [String(data).trim()];
   assert.equal(candidate(await inspect({}, { processes })).reason, "checkout-process");
   if (process.platform === "linux")
-    assert.equal(candidate(await inspect({}, { processes: undefined })).reason, "checkout-process");
+    assert.equal(
+      candidate(await inspect({}, { processes: undefined }, {}, undefined, false)).reason,
+      "checkout-process",
+    );
 });
 void test(busy + "open file", async () =>
   assert.equal(
@@ -339,7 +402,8 @@ void test(busy + "sibling prefix and read-only inspection", async () => {
     [topic, admin(topic), join(admin(topic), "index")].map((p) => statSync(p).mtimeMs);
   const before = metadata();
   assert.equal(
-    candidate(await inspect({}, { processes: () => [topic + "-other"] })).reason,
+    candidate(await inspect({}, { processes: () => [topic + "-other"] }, {}, undefined, false))
+      .reason,
     "inspection-incomplete",
   );
   assert.deepEqual(metadata(), before);
@@ -433,7 +497,10 @@ void test(
       child.kill();
     });
     await once(child.stdout, "data");
-    assert.equal(candidate(await inspect({}, { processes: undefined })).reason, "checkout-process");
+    assert.equal(
+      candidate(await inspect({}, { processes: undefined }, {}, undefined, false)).reason,
+      "checkout-process",
+    );
   },
 );
 void test(owned + "200 branch claims use no Git subprocess", async () => {
@@ -557,7 +624,9 @@ void test(unknown + "producer ignores inherited Git environment", async () => {
       file,
     ];
     assert.equal(
-      candidate(await inspect({}, {}, { file: undefined, command, timeoutMs: 5000 })).reason,
+      candidate(
+        await inspect({}, {}, { file: undefined, command, timeoutMs: 5000 }, undefined, false),
+      ).reason,
       "inspection-incomplete",
     );
   } finally {
@@ -608,32 +677,34 @@ async function threadView(cwd: string, fd: string, exited = false, unreadable = 
     },
   };
   const processes = () => linuxPaths(fs);
-  return candidate(await inspect({}, { processes })).reason;
+  return candidate(await inspectStatic({ processes })).reason;
 }
-void test(busy + "complete idle thread view passes", async () =>
-  assert.equal(await threadView("/", "/"), "inspection-incomplete"),
-);
-void test(busy + "mount namespace remaps cwd under a checkout", async () =>
-  assert.equal(await threadView("/workspace/sub", "/"), "checkout-process"),
-);
-void test(busy + "mount namespace remaps an open descriptor", async () =>
-  assert.equal(await threadView("/", "/workspace/.git"), "checkout-process"),
-);
-void test(busy + "CLONE_FS worker cwd differs from leader", async () =>
-  assert.equal(await threadView(sub, "/"), "checkout-process"),
-);
-void test(busy + "pthread_exit leaves a worker holding an fd", async () =>
-  assert.equal(await threadView("/", join(topic, ".git"), true), "checkout-process"),
-);
-void test(busy + "unreadable worker fails closed", async () =>
-  assert.equal(await threadView("/", "/", false, worker + "/cwd"), "unknown-checkout-process"),
-);
-void test(busy + "unreadable namespace ancestor fails closed", async () =>
-  assert.equal(
-    await threadView("/workspace/sub", "/", false, task + leader + "/mountinfo"),
-    "unknown-checkout-process",
-  ),
-);
+void suite("simulated thread views", { concurrency: fixtureConcurrency }, () => {
+  void test(busy + "complete idle thread view passes", async () =>
+    assert.equal(await threadView("/", "/"), "inspection-incomplete"),
+  );
+  void test(busy + "mount namespace remaps cwd under a checkout", async () =>
+    assert.equal(await threadView("/workspace/sub", "/"), "checkout-process"),
+  );
+  void test(busy + "mount namespace remaps an open descriptor", async () =>
+    assert.equal(await threadView("/", "/workspace/.git"), "checkout-process"),
+  );
+  void test(busy + "CLONE_FS worker cwd differs from leader", async () =>
+    assert.equal(await threadView(sub, "/"), "checkout-process"),
+  );
+  void test(busy + "pthread_exit leaves a worker holding an fd", async () =>
+    assert.equal(await threadView("/", join(topic, ".git"), true), "checkout-process"),
+  );
+  void test(busy + "unreadable worker fails closed", async () =>
+    assert.equal(await threadView("/", "/", false, worker + "/cwd"), "unknown-checkout-process"),
+  );
+  void test(busy + "unreadable namespace ancestor fails closed", async () =>
+    assert.equal(
+      await threadView("/workspace/sub", "/", false, task + leader + "/mountinfo"),
+      "unknown-checkout-process",
+    ),
+  );
+});
 void test(
   busy + "real private bind mount",
   { skip: process.platform !== "linux" || process.getuid?.() !== 0 },
@@ -674,7 +745,10 @@ void test(
     if (!ready) {
       assert.fail("The privileged bind mount fixture did not start");
     }
-    assert.equal(candidate(await inspect({}, { processes: undefined })).reason, "checkout-process");
+    assert.equal(
+      candidate(await inspect({}, { processes: undefined }, {}, undefined, false)).reason,
+      "checkout-process",
+    );
   },
 );
 
@@ -732,28 +806,32 @@ async function mountReason({
       return { dev: 1n, ino: 1n };
     },
   };
-  return candidate(await inspect({}, { ownership: "none", processes: () => linuxPaths(fs) }))
+  return candidate(await inspectStatic({ ownership: "none", processes: () => linuxPaths(fs) }))
     .reason;
 }
 const bindSub = "61 10 8:1 " + sub + " /app rw - ext4 /dev/root rw\n";
-for (const [name, settings] of [
-  ["subdirectory bind cwd", { mount: bindSub, cwd: "/app" }],
-  ["subdirectory bind fd only", { mount: bindSub, fds: ["/app/file"] }],
-  [
-    "overlay lowerdir checkout",
-    {
-      mount:
-        "62 10 0:51 / /app rw - overlay overlay rw,lowerdir=/base:" +
-        topic +
-        ",upperdir=/upper,workdir=/work\n",
-      cwd: "/app/sub",
-    },
-  ],
-  ["same-namespace subdirectory bind", { mount: bindSub, shared: true, cwd: "/app" }],
-  ["deleted open file in checkout", { fds: [join(sub, "gone") + " (deleted)"] }],
-  ["running executable only", { exe: join(topic, "bin", "worker") }],
-] as const)
-  void test(busy + name, async () => assert.equal(await mountReason(settings), "checkout-process"));
+void suite("simulated mount references", { concurrency: fixtureConcurrency }, () => {
+  for (const [name, settings] of [
+    ["subdirectory bind cwd", { mount: bindSub, cwd: "/app" }],
+    ["subdirectory bind fd only", { mount: bindSub, fds: ["/app/file"] }],
+    [
+      "overlay lowerdir checkout",
+      {
+        mount:
+          "62 10 0:51 / /app rw - overlay overlay rw,lowerdir=/base:" +
+          topic +
+          ",upperdir=/upper,workdir=/work\n",
+        cwd: "/app/sub",
+      },
+    ],
+    ["same-namespace subdirectory bind", { mount: bindSub, shared: true, cwd: "/app" }],
+    ["deleted open file in checkout", { fds: [join(sub, "gone") + " (deleted)"] }],
+    ["running executable only", { exe: join(topic, "bin", "worker") }],
+  ] as const)
+    void test(busy + name, async () =>
+      assert.equal(await mountReason(settings), "checkout-process"),
+    );
+});
 const pseudoFiles = [
   "/memfd:systemd-udevd (deleted)",
   "anon_inode:[eventpoll]",
@@ -761,19 +839,21 @@ const pseudoFiles = [
   "socket:[55]",
   "pipe:[42]",
 ];
-void test(busy + "non-path descriptors on an idle host", async () =>
-  assert.equal(await mountReason({ fds: pseudoFiles }), "inspection-incomplete"),
-);
-for (const fd of pseudoFiles)
-  void test(busy + "non-path descriptor " + fd, async () =>
-    assert.equal(await mountReason({ fds: [fd] }), "inspection-incomplete"),
+void suite("simulated descriptors", { concurrency: fixtureConcurrency }, () => {
+  void test(busy + "non-path descriptors on an idle host", async () =>
+    assert.equal(await mountReason({ fds: pseudoFiles }), "inspection-incomplete"),
   );
-void test(busy + "vanished process", async () =>
-  assert.equal(await mountReason({ taskError: "ENOENT" }), "inspection-incomplete"),
-);
-void test(busy + "unreadable task list", async () =>
-  assert.equal(await mountReason({ taskError: "EACCES" }), "unknown-checkout-process"),
-);
+  for (const fd of pseudoFiles)
+    void test(busy + "non-path descriptor " + fd, async () =>
+      assert.equal(await mountReason({ fds: [fd] }), "inspection-incomplete"),
+    );
+  void test(busy + "vanished process", async () =>
+    assert.equal(await mountReason({ taskError: "ENOENT" }), "inspection-incomplete"),
+  );
+  void test(busy + "unreadable task list", async () =>
+    assert.equal(await mountReason({ taskError: "EACCES" }), "unknown-checkout-process"),
+  );
+});
 
 const used = "checkout-process",
   uncertain = "unknown-checkout-process",
@@ -887,7 +967,9 @@ async function design(f: DesignFixture) {
     uid: 1000,
     privatePath: () => f.privateDir === true,
   };
-  const row = candidate(await inspect({}, { ownership: "none", processes: () => linuxPaths(fs) }));
+  const row = candidate(
+    await inspectStatic({ ownership: "none", processes: () => linuxPaths(fs) }),
+  );
   if (f.churn === true) assert.ok(reads >= 4);
   if (f.transient === true) assert.ok(misses >= 2);
   return row;
@@ -1044,69 +1126,71 @@ const cases: [string, DesignFixture, string][] = [
     idle,
   ],
 ];
-for (const [name, fixture, reason] of cases)
-  void test(busy + "design " + name, async () => {
-    const row = await design(fixture);
-    assert.equal(row.reason, reason);
-    if (name.startsWith("22")) assert.match(row.next, /\/shared/u);
+void suite("simulated process designs", { concurrency: fixtureConcurrency }, () => {
+  for (const [name, fixture, reason] of cases)
+    void test(busy + "design " + name, async () => {
+      const row = await design(fixture);
+      assert.equal(row.reason, reason);
+      if (name.startsWith("22")) assert.match(row.next, /\/shared/u);
+    });
+
+  void test("WL-process-same-user-unreadable rejects lookalikes of an allowlisted name", async () => {
+    for (const name of ["ssh-agent-evil", "evil-ssh-agent"]) {
+      const row = await design({
+        fault: "maps",
+        name,
+        user: String(process.getuid?.()),
+        privateDir: true,
+      });
+      assert.equal(row.reason, uncertain, name);
+      assert.ok(row.next.includes(name));
+    }
   });
 
-void test("WL-process-same-user-unreadable rejects lookalikes of an allowlisted name", async () => {
-  for (const name of ["ssh-agent-evil", "evil-ssh-agent"]) {
-    const row = await design({
-      fault: "maps",
-      name,
-      user: String(process.getuid?.()),
-      privateDir: true,
-    });
-    assert.equal(row.reason, uncertain, name);
-    assert.ok(row.next.includes(name));
-  }
-});
+  void test("WL-process-vanished tolerates process exit and keeps on permission denial", async () => {
+    assert.equal((await design({ taskError: "ENOENT" })).reason, idle);
+    assert.equal(
+      (await design({ fault: "maps", user: String(process.getuid?.()) })).reason,
+      uncertain,
+    );
+  });
 
-void test("WL-process-vanished tolerates process exit and keeps on permission denial", async () => {
-  assert.equal((await design({ taskError: "ENOENT" })).reason, idle);
-  assert.equal(
-    (await design({ fault: "maps", user: String(process.getuid?.()) })).reason,
-    uncertain,
-  );
-});
-
-void test("WL-process-unknown-owner keeps even with a private path", async () => {
-  const row = await design({ fault: "maps", privateDir: true, user: "" });
-  assert.equal(row.reason, uncertain);
-  assert.match(row.next, /lsof/u);
-});
-
-void test("WL-process-other-mount-namespace translates process references", async () => {
-  const mount = bindSub;
-  for (const fixture of [
-    { cwd: "/app" },
-    { root: sub },
-    { exe: "/app/bin" },
-    { fds: ["/app/file"] },
-    { maps: "7f0-7ff r-xp 00000000 08:01 100   /app/lib.so\n" },
-  ])
-    assert.equal((await design({ mount, ...fixture })).reason, used, JSON.stringify(fixture));
-  assert.equal((await design({ mount: bind(topic + "2"), cwd: "/app" })).reason, idle);
-});
-
-void test("WL-process-partial-view keeps when procfs hides processes or uses a nested PID namespace", async () => {
-  for (const options of [
-    "hidepid=1",
-    "hidepid=2",
-    "hidepid=invisible",
-    "hidepid=noaccess",
-    "hidepid=ptraceable",
-    "hidepid=2,gid=1000",
-    "subset=pid",
-  ]) {
-    const row = await design({ mountOptions: "rw," + options });
-    assert.equal(row.reason, uncertain, options);
+  void test("WL-process-unknown-owner keeps even with a private path", async () => {
+    const row = await design({ fault: "maps", privateDir: true, user: "" });
+    assert.equal(row.reason, uncertain);
     assert.match(row.next, /lsof/u);
-  }
-  assert.equal((await design({ pidNamespace: "pid:[4026533000]" })).reason, uncertain);
-  assert.equal((await design({})).reason, idle);
+  });
+
+  void test("WL-process-other-mount-namespace translates process references", async () => {
+    const mount = bindSub;
+    for (const fixture of [
+      { cwd: "/app" },
+      { root: sub },
+      { exe: "/app/bin" },
+      { fds: ["/app/file"] },
+      { maps: "7f0-7ff r-xp 00000000 08:01 100   /app/lib.so\n" },
+    ])
+      assert.equal((await design({ mount, ...fixture })).reason, used, JSON.stringify(fixture));
+    assert.equal((await design({ mount: bind(topic + "2"), cwd: "/app" })).reason, idle);
+  });
+
+  void test("WL-process-partial-view keeps when procfs hides processes or uses a nested PID namespace", async () => {
+    for (const options of [
+      "hidepid=1",
+      "hidepid=2",
+      "hidepid=invisible",
+      "hidepid=noaccess",
+      "hidepid=ptraceable",
+      "hidepid=2,gid=1000",
+      "subset=pid",
+    ]) {
+      const row = await design({ mountOptions: "rw," + options });
+      assert.equal(row.reason, uncertain, options);
+      assert.match(row.next, /lsof/u);
+    }
+    assert.equal((await design({ pidNamespace: "pid:[4026533000]" })).reason, uncertain);
+    assert.equal((await design({})).reason, idle);
+  });
 });
 
 void test(busy + "failed launch preserves the deadline reason through inventory", async () => {
@@ -1175,37 +1259,40 @@ void test(busy + "empty process allowlist names fail before inventory", () => {
   }
 });
 
-for (const privateDir of [true, false])
-  for (const fault of [{ namespaceDenied: true }, { nsFault: true }, { rootDenied: true }])
-    for (const actor of [
-      { label: "other", user: "99999" },
-      { label: "allowlisted", user: String(process.getuid?.()), name: "ssh-agent" },
-    ])
-      void test(
-        "WL-process-unknown-mount-namespace " + JSON.stringify({ privateDir, ...fault, ...actor }),
-        async () => {
-          const row = await design({
-            ...fault,
-            privateDir,
-            user: actor.user,
-            ...(actor.name === undefined ? {} : { name: actor.name }),
-          });
-          assert.equal(row.reason, "unknown-checkout-process");
-        },
-      );
+void suite("simulated namespace faults", { concurrency: fixtureConcurrency }, () => {
+  for (const privateDir of [true, false])
+    for (const fault of [{ namespaceDenied: true }, { nsFault: true }, { rootDenied: true }])
+      for (const actor of [
+        { label: "other", user: "99999" },
+        { label: "allowlisted", user: String(process.getuid?.()), name: "ssh-agent" },
+      ])
+        void test(
+          "WL-process-unknown-mount-namespace " +
+            JSON.stringify({ privateDir, ...fault, ...actor }),
+          async () => {
+            const row = await design({
+              ...fault,
+              privateDir,
+              user: actor.user,
+              ...(actor.name === undefined ? {} : { name: actor.name }),
+            });
+            assert.equal(row.reason, "unknown-checkout-process");
+          },
+        );
 
-void test("WL-checkout-process nested admin mount", async () => {
-  const point = join(repo, ".git/worktrees/topic/cache");
-  const row = await design({ shared: true, mount: bind("/else", point) });
-  assert.equal(row.reason, "nested-mount");
-  assert.ok(row.next.includes(point));
-});
+  void test("WL-checkout-process nested admin mount", async () => {
+    const point = join(repo, ".git/worktrees/topic/cache");
+    const row = await design({ shared: true, mount: bind("/else", point) });
+    assert.equal(row.reason, "nested-mount");
+    assert.ok(row.next.includes(point));
+  });
 
-void test("WL-checkout-process bind mount directly on admin (F1)", async () => {
-  const point = join(repo, ".git/worktrees/topic");
-  const row = await design({ shared: true, mount: bind("/else", point) });
-  assert.equal(row.reason, "nested-mount");
-  assert.ok(row.next.includes(point));
+  void test("WL-checkout-process bind mount directly on admin (F1)", async () => {
+    const point = join(repo, ".git/worktrees/topic");
+    const row = await design({ shared: true, mount: bind("/else", point) });
+    assert.equal(row.reason, "nested-mount");
+    assert.ok(row.next.includes(point));
+  });
 });
 
 void test("WL-stalled-fuse nested mount precedes tree-walk and ignored", async (t) => {

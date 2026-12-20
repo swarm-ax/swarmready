@@ -1,3 +1,6 @@
+import { spawn as launch, type SpawnOptions } from "node:child_process";
+import { availableParallelism } from "node:os";
+
 import {
   gitProgram,
   gitSelectionActive,
@@ -15,6 +18,53 @@ import {
 
 export { default as childProcess, execFileSync, spawn } from "node:child_process";
 export type { SpawnSyncOptions, SpawnSyncReturns } from "node:child_process";
+
+// Tests in one file that own their fixtures run this many at a time. The bound
+// keeps child processes per file within a CI runner's CPUs and memory.
+export const fixtureConcurrency = Math.max(2, Math.min(4, availableParallelism()));
+
+export interface ChildResult {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  error?: Error;
+}
+
+// Asynchronous spawnSync: stdin is an empty pipe and the result keeps the same
+// fields, so concurrent tests can wait for children without blocking each other.
+export function spawnChild(
+  command: string,
+  args: readonly string[],
+  options: Omit<SpawnOptions, "stdio"> = {},
+): Promise<ChildResult> {
+  return new Promise((resolve) => {
+    let stdout = "",
+      stderr = "";
+    const child = launch(command, args, { ...options, stdio: "pipe" });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+    child.once("error", (error) => resolve({ status: null, signal: null, stdout, stderr, error }));
+    child.once("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
+    child.stdin.end();
+  });
+}
+
+// Asynchronous execFileSync: resolves with stdout, rejects on a failed launch or exit.
+export async function execChild(
+  command: string,
+  args: readonly string[],
+  options: Omit<SpawnOptions, "stdio"> = {},
+): Promise<string> {
+  const result = await spawnChild(command, args, options);
+  if (result.error !== undefined) throw result.error;
+  if (result.status !== 0)
+    throw Object.assign(
+      new Error(`Command failed: ${command} ${args.join(" ")}\n${result.stderr}`),
+      result,
+    );
+  return result.stdout;
+}
 
 export function inspectGit(cwd: string, args: string[], ceiling?: string): Promise<Buffer> {
   return withTestGit((git) => readGit(requireProgram(git), cwd, args, ceiling));

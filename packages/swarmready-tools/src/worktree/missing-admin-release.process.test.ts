@@ -18,9 +18,9 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { suite, test, type TestContext } from "node:test";
 
-import { childProcess, execFileSync } from "../test/worktree-process.ts";
+import { execFileSync, fixtureConcurrency, spawnChild } from "../test/worktree-process.ts";
 import { createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { builtInRecoveryCommand, defaultJournalDir } from "./journal.ts";
 import { recover } from "./missing-admin-release.ts";
@@ -139,7 +139,7 @@ interface Options {
   realCli?: boolean;
 }
 
-function fixture(
+async function fixture(
   t: TestContext,
   opts: { intact?: boolean; preserve?: boolean; fallback?: boolean; missingBinary?: boolean } = {},
 ) {
@@ -237,10 +237,10 @@ function fixture(
     },
   });
   for (const cmd of ["setup", "resource"]) {
-    const setup = childProcess.spawnSync(
+    const setup = await spawnChild(
       process.execPath,
       [cli, "worktree", cmd, "--target", target, "--config", config, "--json"],
-      { cwd: primary, env, encoding: "utf8" },
+      { cwd: primary, env },
     );
     assert.equal(setup.status, 0, setup.stdout + setup.stderr);
   }
@@ -300,7 +300,7 @@ function fixture(
   );
   const driverFile = join(root, "driver.mjs");
   writeFileSync(driverFile, driver);
-  function check(o: Options = {}) {
+  async function check(o: Options = {}) {
     const selected = o.target ?? target;
     const before = snapshot(selected);
     const args = [
@@ -314,7 +314,7 @@ function fixture(
       ...(o.ownership === null ? [] : ["--ownership", o.ownership ?? "none"]),
       ...(o.flags ?? []),
     ];
-    const res = childProcess.spawnSync(
+    const res = await spawnChild(
       process.execPath,
       o.realCli === true
         ? [cli, "worktree", ...args, "--json"]
@@ -322,7 +322,6 @@ function fixture(
       {
         cwd: o.cwd ?? primary,
         env: { ...env, PATH: bin + ":" + process.env.PATH },
-        encoding: "utf8",
       },
     );
     assert.deepEqual(snapshot(selected), before);
@@ -375,356 +374,364 @@ function fixture(
   };
 }
 
-void test("WL-missing-git-admin: path1 releases verified resource and keeps directory with repair command", (t) => {
-  const f = fixture(t);
-  const calls = ["service", "volume"];
-  assert.equal(f.check({ calls }).mutated, true);
-  assert.equal(lstatSync(f.progress).mode & 0o777, 0o600);
-  assert.equal(existsSync(f.owner), false);
-  f.check({ calls });
-});
+void suite("missing Git admin recovery", { concurrency: fixtureConcurrency }, () => {
+  void test("WL-missing-git-admin: path1 releases verified resource and keeps directory with repair command", async (t) => {
+    const f = await fixture(t);
+    const calls = ["service", "volume"];
+    assert.equal((await f.check({ calls })).mutated, true);
+    assert.equal(lstatSync(f.progress).mode & 0o777, 0o600);
+    assert.equal(existsSync(f.owner), false);
+    await f.check({ calls });
+  });
 
-void test("WL-missing-git-admin: path1 preserves volume on explicit --preserve-volumes", (t) => {
-  for (const preserve of [false, true]) {
-    const f = fixture(t, { preserve });
-    f.check({ flags: preserve ? [] : ["--preserve-volumes"], calls: ["service"] });
-    assert.equal(read(f.owner).status, "preserved-by-policy");
-    assert.equal(
-      (read(f.progress).steps as { status: string }[])[1]?.status,
-      "preserved by policy",
+  void test("WL-missing-git-admin: path1 preserves volume on explicit --preserve-volumes", async (t) => {
+    for (const preserve of [false, true]) {
+      const f = await fixture(t, { preserve });
+      await f.check({ flags: preserve ? [] : ["--preserve-volumes"], calls: ["service"] });
+      assert.equal(read(f.owner).status, "preserved-by-policy");
+      assert.equal(
+        (read(f.progress).steps as { status: string }[])[1]?.status,
+        "preserved by policy",
+      );
+      await f.check({ calls: ["service"] });
+    }
+  });
+
+  void test("WL-missing-git-admin: path1 resumes partial release from durable receipts", async (t) => {
+    const f = await fixture(t);
+    write(f.fail, true);
+    const calls = ["service", "volume"];
+    await f.check({ calls, reason: "release-failed" });
+    assert.deepEqual(
+      (read(f.progress).steps as { status: string }[]).map((s) => s.status),
+      ["completed", "blocked"],
     );
-    f.check({ calls: ["service"] });
+    unlinkSync(f.fail);
+    await f.check({ calls: [...calls, "volume"] });
+  });
+
+  void test("WL-missing-git-admin: path1 rejects missing ownership receipt", async (t) => {
+    const f = await fixture(t);
+    const record = read(f.owner);
+    delete record.targetPin;
+    write(f.owner, record);
+    await f.check();
+    unlinkSync(f.owner);
+    await f.check();
+    unlinkSync(f.receipt);
+    await f.check({ realCli: true });
+  });
+
+  void test("WL-missing-git-admin: path1 rejects mismatched ownerId / projectId / repoCommon", async (t) => {
+    const f = await fixture(t);
+    const data = read(f.receipt);
+    for (const [key, value] of [
+      ["ownerId", "f".repeat(64)],
+      ["projectId", "foreign"],
+      ["commonHex", "2f78"],
+    ] as const) {
+      write(f.receipt, { ...data, [key]: value });
+      await f.check();
+    }
+  });
+
+  void test("WL-missing-git-admin: path1 rejects replaced directory (path substitution)", async (t) => {
+    const f = await fixture(t);
+    renameSync(f.target, f.target + "-old");
+    mkdirSync(f.target);
+    writeFileSync(join(f.target, ".git"), readFileSync(join(f.target + "-old", ".git")));
+    await f.check();
+  });
+
+  void test("WL-missing-git-admin: path1 rejects symlinked target or symlinked receipt", async (t) => {
+    const f = await fixture(t);
+    renameSync(f.target, f.target + "-old");
+    symlinkSync(f.target + "-old", f.target);
+    await f.check();
+    unlinkSync(f.target);
+    renameSync(f.target + "-old", f.target);
+    await f.check({ scan: "wrong-uid" });
+    const copy = f.receipt + ".copy";
+    renameSync(f.receipt, copy);
+    symlinkSync(copy, f.receipt);
+    await f.check();
+    unlinkSync(f.receipt);
+    linkSync(copy, f.receipt);
+    await f.check();
+    unlinkSync(copy);
+    chmodSync(f.receipt, 0o644);
+    await f.check();
+    chmodSync(f.receipt, 0o600);
+    writeFileSync(f.receipt, "{");
+    await f.check();
+  });
+
+  void test("WL-missing-git-admin: path1 refuses intact Git admin directory", async (t) => {
+    const f = await fixture(t, { intact: true });
+    await f.check({ realCli: true });
+    assert.ok(existsSync(f.admin));
+    renameSync(f.admin, f.admin + "-renamed");
+    await f.check();
+  });
+
+  void test("WL-missing-git-admin: path1 blocks on active or unknown orchestration ownership", async (t) => {
+    const f = await fixture(t);
+    const ownership = join(f.root, "ownership"),
+      file = join(f.root, "snapshot");
+    const config = { repo: "org/repo", requiredSources: ["adapter"], maxAgeMs: 60000 };
+    write(ownership, { ...config, file });
+    const snapshot = {
+      repo: config.repo,
+      observed_at: new Date().toISOString(),
+      valid_until: new Date(Date.now() + 60000).toISOString(),
+      sources: [{ id: "adapter", status: "ok" }],
+      complete: true,
+      claims: [],
+    };
+    await f.check({ ownership: null });
+    for (const selector of [
+      { path: f.target },
+      { admin_dir: f.admin },
+      { branch: "refs/heads/topic" },
+      { pr: { repo: config.repo, forge: "github", id: 42, head_sha: f.head } },
+    ]) {
+      write(file, { ...snapshot, claims: [{ state: "active", owner_ref: "thread", ...selector }] });
+      await f.check({ ownership });
+      if (selector.branch !== undefined) {
+        const patch = { branch: selector.branch };
+        write(f.close, {
+          ...f.allocation,
+          ...patch,
+          bindingSha256: f.bind(f.allocation.planSha256, patch),
+        });
+        await f.check({ ownership, reason: "release-plan-invalid" });
+        write(f.close, f.allocation);
+      }
+    }
+    write(file, { ...snapshot, complete: false });
+    await f.check({ ownership });
+    write(file, { ...snapshot, observed_at: new Date(0).toISOString() });
+    await f.check({ ownership });
+    write(ownership, { ...config, command: ["/bin/false"], timeoutMs: 1000 });
+    await f.check({ ownership });
+    write(file, snapshot);
+    write(ownership, { ...config, file });
+    await f.check({ ownership, calls: ["service", "volume"] });
+  });
+
+  void test("WL-missing-git-admin: path1 blocks on active process, nested mount, or container mount", async (t) => {
+    const f = await fixture(t);
+    for (const scan of ["active", "nested", "container", "proc", "mountinfo"])
+      await f.check({ scan });
+  });
+
+  void test("WL-missing-git-admin: path1 blocks on protected primary checkout or invoking cwd", async (t) => {
+    const f = await fixture(t);
+    await f.check({ target: f.primary });
+    await f.check({ cwd: f.records });
+  });
+
+  void test("WL-missing-git-admin: path1 blocks on tampered close plan or unsafe record directory", async (t) => {
+    const f = await fixture(t);
+    const { allocation } = f;
+    const reason = "release-plan-invalid";
+    unlinkSync(f.close);
+    await f.check({ reason });
+    write(f.close, {
+      ...allocation,
+      planSha256: "0".repeat(64),
+      bindingSha256: f.bind("0".repeat(64)),
+    });
+    await f.check({ reason });
+    assert.ok(allocation.plan.steps[0]);
+    const plan = {
+      ...allocation.plan,
+      steps: [allocation.plan.steps[0], { id: "volume", ownerTarget: f.primary }],
+    };
+    const planSha256 = computeClosePlanSha256(plan);
+    write(f.close, { ...allocation, plan, planSha256, bindingSha256: f.bind(planSha256) });
+    await f.check({ reason });
+    write(f.close, allocation);
+    const bad = join(f.records, "bad");
+    symlinkSync(f.primary, bad);
+    await f.check({ reason: "unsafe-record-entry" });
+    unlinkSync(bad);
+    execFileSync("mkfifo", [bad]);
+    await f.check({ reason: "unsafe-record-entry" });
+  });
+
+  void test("WL-missing-git-admin: path1 admission timeout keeps directory with zero release", async (t) => {
+    const f = await fixture(t);
+    const admission = createLinuxAdmissionProvider({
+      lockDir: join(f.env.XDG_STATE_HOME, "swarmready/worktree-locks"),
+    });
+    const hold = await admission.acquire(
+      [pathAdmissionKey(f.common, f.target)],
+      "exclusive",
+      performance.now() + 5000,
+    );
+    assert.ok(hold);
+    try {
+      await f.check({ reason: "admission-timeout", realCli: true });
+    } finally {
+      await admission.release(hold);
+    }
+  });
+
+  void test("WL-missing-git-admin: path1 loses admission during a hook and keeps its pending receipt", async (t) => {
+    const f = await fixture(t);
+    write(join(f.root, "lose-lock"), true);
+    const calls = ["service"];
+    await f.check({ reason: "admission-lost", calls });
+    assert.equal(read(f.progress).pending, "service");
+    assert.deepEqual(read(f.progress).steps, []);
+    await f.check({ reason: "record-failed", calls });
+  });
+
+  void test("WL-missing-git-admin: path1 built-in fallback when repair command unconfigured", async (t) => {
+    const f = await fixture(t, { fallback: true });
+    const next = builtInRecoveryCommand({
+      branch: "missingAdmin",
+      journalPath: "",
+      journalExists: false,
+      repoPath: f.primary,
+      targetPath: f.target,
+    });
+    assert.ok(!next.includes("cat ") && !next.includes("@"));
+    await f.check({ next, calls: ["service", "volume"] });
+  });
+
+  for (const mode of ["forge", "crash"]) {
+    void test("reconcile a hook after " + mode + " before retrying", async (t) => {
+      const f = await fixture(t);
+      write(join(f.root, mode), true);
+      const calls = ["service"];
+      await f.check({
+        calls,
+        reason: mode === "forge" ? "release-plan-invalid" : "release-failed",
+      });
+      assert.equal(read(f.progress).pending, "service");
+      assert.deepEqual(read(f.progress).steps, []);
+      await f.check({ calls, reason: "record-failed" });
+      assert.ok(existsSync(f.owner));
+    });
   }
-});
-
-void test("WL-missing-git-admin: path1 resumes partial release from durable receipts", (t) => {
-  const f = fixture(t);
-  write(f.fail, true);
-  const calls = ["service", "volume"];
-  f.check({ calls, reason: "release-failed" });
-  assert.deepEqual(
-    (read(f.progress).steps as { status: string }[]).map((s) => s.status),
-    ["completed", "blocked"],
-  );
-  unlinkSync(f.fail);
-  f.check({ calls: [...calls, "volume"] });
-});
-
-void test("WL-missing-git-admin: path1 rejects missing ownership receipt", (t) => {
-  const f = fixture(t);
-  const record = read(f.owner);
-  delete record.targetPin;
-  write(f.owner, record);
-  f.check();
-  unlinkSync(f.owner);
-  f.check();
-  unlinkSync(f.receipt);
-  f.check({ realCli: true });
-});
-
-void test("WL-missing-git-admin: path1 rejects mismatched ownerId / projectId / repoCommon", (t) => {
-  const f = fixture(t);
-  const data = read(f.receipt);
-  for (const [key, value] of [
-    ["ownerId", "f".repeat(64)],
-    ["projectId", "foreign"],
-    ["commonHex", "2f78"],
-  ] as const) {
-    write(f.receipt, { ...data, [key]: value });
-    f.check();
+  for (const scan of ["missing-binary", "beforeSpawn", "hasLiveOwnership", "failed-sync"]) {
+    void test("leave no receipt when launch fails at " + scan, async (t) => {
+      const f = await fixture(t, { missingBinary: scan === "missing-binary" });
+      assert.equal(
+        (
+          await f.check({
+            scan,
+            reason: scan === "hasLiveOwnership" ? "resource-ownership-unknown" : "release-failed",
+          })
+        ).mutated,
+        false,
+      );
+      assert.equal(existsSync(f.progress), false);
+      assert.ok(existsSync(f.owner));
+      if (scan !== "missing-binary") {
+        if (scan !== "failed-sync") renameSync(f.close + ".saved", f.close);
+        await f.check({ calls: ["service", "volume"] });
+      }
+    });
   }
-});
 
-void test("WL-missing-git-admin: path1 rejects replaced directory (path substitution)", (t) => {
-  const f = fixture(t);
-  renameSync(f.target, f.target + "-old");
-  mkdirSync(f.target);
-  writeFileSync(join(f.target, ".git"), readFileSync(join(f.target + "-old", ".git")));
-  f.check();
-});
-
-void test("WL-missing-git-admin: path1 rejects symlinked target or symlinked receipt", (t) => {
-  const f = fixture(t);
-  renameSync(f.target, f.target + "-old");
-  symlinkSync(f.target + "-old", f.target);
-  f.check();
-  unlinkSync(f.target);
-  renameSync(f.target + "-old", f.target);
-  f.check({ scan: "wrong-uid" });
-  const copy = f.receipt + ".copy";
-  renameSync(f.receipt, copy);
-  symlinkSync(copy, f.receipt);
-  f.check();
-  unlinkSync(f.receipt);
-  linkSync(copy, f.receipt);
-  f.check();
-  unlinkSync(copy);
-  chmodSync(f.receipt, 0o644);
-  f.check();
-  chmodSync(f.receipt, 0o600);
-  writeFileSync(f.receipt, "{");
-  f.check();
-});
-
-void test("WL-missing-git-admin: path1 refuses intact Git admin directory", (t) => {
-  const f = fixture(t, { intact: true });
-  f.check({ realCli: true });
-  assert.ok(existsSync(f.admin));
-  renameSync(f.admin, f.admin + "-renamed");
-  f.check();
-});
-
-void test("WL-missing-git-admin: path1 blocks on active or unknown orchestration ownership", (t) => {
-  const f = fixture(t);
-  const ownership = join(f.root, "ownership"),
-    file = join(f.root, "snapshot");
-  const config = { repo: "org/repo", requiredSources: ["adapter"], maxAgeMs: 60000 };
-  write(ownership, { ...config, file });
-  const snapshot = {
-    repo: config.repo,
-    observed_at: new Date().toISOString(),
-    valid_until: new Date(Date.now() + 60000).toISOString(),
-    sources: [{ id: "adapter", status: "ok" }],
-    complete: true,
-    claims: [],
-  };
-  f.check({ ownership: null });
-  for (const selector of [
-    { path: f.target },
-    { admin_dir: f.admin },
-    { branch: "refs/heads/topic" },
-    { pr: { repo: config.repo, forge: "github", id: 42, head_sha: f.head } },
-  ]) {
-    write(file, { ...snapshot, claims: [{ state: "active", owner_ref: "thread", ...selector }] });
-    f.check({ ownership });
-    if (selector.branch !== undefined) {
-      const patch = { branch: selector.branch };
+  void test("reject noncanonical branches, duplicate volumes and unsafe record paths even with matching bindings", async (t) => {
+    const f = await fixture(t);
+    for (const patch of [
+      ...["-flag", "HEAD", "a b", "a..b", "a.lock", "x/.y", "a@{b", "a[", "x\ud800"].map(
+        (branch) => ({ branch }),
+      ),
+      { volumeStepIds: ["volume", "volume"] },
+      ...["rec\nord", "rec\\ord", "rec\ud800ord"].map((recordDir) => ({ recordDir })),
+    ]) {
       write(f.close, {
         ...f.allocation,
         ...patch,
         bindingSha256: f.bind(f.allocation.planSha256, patch),
       });
-      f.check({ ownership, reason: "release-plan-invalid" });
-      write(f.close, f.allocation);
-    }
-  }
-  write(file, { ...snapshot, complete: false });
-  f.check({ ownership });
-  write(file, { ...snapshot, observed_at: new Date(0).toISOString() });
-  f.check({ ownership });
-  write(ownership, { ...config, command: ["/bin/false"], timeoutMs: 1000 });
-  f.check({ ownership });
-  write(file, snapshot);
-  write(ownership, { ...config, file });
-  f.check({ ownership, calls: ["service", "volume"] });
-});
-
-void test("WL-missing-git-admin: path1 blocks on active process, nested mount, or container mount", (t) => {
-  const f = fixture(t);
-  for (const scan of ["active", "nested", "container", "proc", "mountinfo"]) f.check({ scan });
-});
-
-void test("WL-missing-git-admin: path1 blocks on protected primary checkout or invoking cwd", (t) => {
-  const f = fixture(t);
-  f.check({ target: f.primary });
-  f.check({ cwd: f.records });
-});
-
-void test("WL-missing-git-admin: path1 blocks on tampered close plan or unsafe record directory", (t) => {
-  const f = fixture(t);
-  const { allocation } = f;
-  const reason = "release-plan-invalid";
-  unlinkSync(f.close);
-  f.check({ reason });
-  write(f.close, {
-    ...allocation,
-    planSha256: "0".repeat(64),
-    bindingSha256: f.bind("0".repeat(64)),
-  });
-  f.check({ reason });
-  assert.ok(allocation.plan.steps[0]);
-  const plan = {
-    ...allocation.plan,
-    steps: [allocation.plan.steps[0], { id: "volume", ownerTarget: f.primary }],
-  };
-  const planSha256 = computeClosePlanSha256(plan);
-  write(f.close, { ...allocation, plan, planSha256, bindingSha256: f.bind(planSha256) });
-  f.check({ reason });
-  write(f.close, allocation);
-  const bad = join(f.records, "bad");
-  symlinkSync(f.primary, bad);
-  f.check({ reason: "unsafe-record-entry" });
-  unlinkSync(bad);
-  execFileSync("mkfifo", [bad]);
-  f.check({ reason: "unsafe-record-entry" });
-});
-
-void test("WL-missing-git-admin: path1 admission timeout keeps directory with zero release", async (t) => {
-  const f = fixture(t);
-  const admission = createLinuxAdmissionProvider({
-    lockDir: join(f.env.XDG_STATE_HOME, "swarmready/worktree-locks"),
-  });
-  const hold = await admission.acquire(
-    [pathAdmissionKey(f.common, f.target)],
-    "exclusive",
-    performance.now() + 5000,
-  );
-  assert.ok(hold);
-  try {
-    f.check({ reason: "admission-timeout", realCli: true });
-  } finally {
-    await admission.release(hold);
-  }
-});
-
-void test("WL-missing-git-admin: path1 loses admission during a hook and keeps its pending receipt", (t) => {
-  const f = fixture(t);
-  write(join(f.root, "lose-lock"), true);
-  const calls = ["service"];
-  f.check({ reason: "admission-lost", calls });
-  assert.equal(read(f.progress).pending, "service");
-  assert.deepEqual(read(f.progress).steps, []);
-  f.check({ reason: "record-failed", calls });
-});
-
-void test("WL-missing-git-admin: path1 built-in fallback when repair command unconfigured", (t) => {
-  const f = fixture(t, { fallback: true });
-  const next = builtInRecoveryCommand({
-    branch: "missingAdmin",
-    journalPath: "",
-    journalExists: false,
-    repoPath: f.primary,
-    targetPath: f.target,
-  });
-  assert.ok(!next.includes("cat ") && !next.includes("@"));
-  f.check({ next, calls: ["service", "volume"] });
-});
-
-for (const mode of ["forge", "crash"]) {
-  void test("reconcile a hook after " + mode + " before retrying", (t) => {
-    const f = fixture(t);
-    write(join(f.root, mode), true);
-    const calls = ["service"];
-    f.check({ calls, reason: mode === "forge" ? "release-plan-invalid" : "release-failed" });
-    assert.equal(read(f.progress).pending, "service");
-    assert.deepEqual(read(f.progress).steps, []);
-    f.check({ calls, reason: "record-failed" });
-    assert.ok(existsSync(f.owner));
-  });
-}
-for (const scan of ["missing-binary", "beforeSpawn", "hasLiveOwnership", "failed-sync"]) {
-  void test("leave no receipt when launch fails at " + scan, (t) => {
-    const f = fixture(t, { missingBinary: scan === "missing-binary" });
-    assert.equal(
-      f.check({
-        scan,
-        reason: scan === "hasLiveOwnership" ? "resource-ownership-unknown" : "release-failed",
-      }).mutated,
-      false,
-    );
-    assert.equal(existsSync(f.progress), false);
-    assert.ok(existsSync(f.owner));
-    if (scan !== "missing-binary") {
-      if (scan !== "failed-sync") renameSync(f.close + ".saved", f.close);
-      f.check({ calls: ["service", "volume"] });
+      await f.check({ reason: "release-plan-invalid" });
     }
   });
-}
-
-void test("reject noncanonical branches, duplicate volumes and unsafe record paths even with matching bindings", (t) => {
-  const f = fixture(t);
-  for (const patch of [
-    ...["-flag", "HEAD", "a b", "a..b", "a.lock", "x/.y", "a@{b", "a[", "x\ud800"].map(
-      (branch) => ({ branch }),
-    ),
-    { volumeStepIds: ["volume", "volume"] },
-    ...["rec\nord", "rec\\ord", "rec\ud800ord"].map((recordDir) => ({ recordDir })),
-  ]) {
-    write(f.close, {
-      ...f.allocation,
-      ...patch,
-      bindingSha256: f.bind(f.allocation.planSha256, patch),
-    });
-    f.check({ reason: "release-plan-invalid" });
-  }
-});
-void test("reject unknown keys throughout the allocation and progress files", (t) => {
-  const f = fixture(t);
-  const { allocation, completed } = f;
-  for (const key of ["__proto__", "constructor", "prototype", "extra"]) {
-    const extra = { [key]: true };
-    for (const data of [
-      { ...allocation, ...extra },
-      { ...allocation, plan: { ...allocation.plan, ...extra } },
-      {
-        ...allocation,
-        plan: { ...allocation.plan, steps: [{ ...allocation.plan.steps[0], ...extra }] },
-      },
-    ]) {
-      write(f.close, data);
-      f.check({ reason: "release-plan-invalid" });
+  void test("reject unknown keys throughout the allocation and progress files", async (t) => {
+    const f = await fixture(t);
+    const { allocation, completed } = f;
+    for (const key of ["__proto__", "constructor", "prototype", "extra"]) {
+      const extra = { [key]: true };
+      for (const data of [
+        { ...allocation, ...extra },
+        { ...allocation, plan: { ...allocation.plan, ...extra } },
+        {
+          ...allocation,
+          plan: { ...allocation.plan, steps: [{ ...allocation.plan.steps[0], ...extra }] },
+        },
+      ]) {
+        write(f.close, data);
+        await f.check({ reason: "release-plan-invalid" });
+      }
+      write(f.close, allocation);
+      for (const data of [
+        { ...completed, ...extra },
+        { ...completed, steps: [{ ...completed.steps[0], ...extra }] },
+      ]) {
+        write(f.progress, data);
+        await f.check({ reason: "record-failed" });
+      }
     }
-    write(f.close, allocation);
-    for (const data of [
-      { ...completed, ...extra },
-      { ...completed, steps: [{ ...completed.steps[0], ...extra }] },
-    ]) {
-      write(f.progress, data);
-      f.check({ reason: "record-failed" });
+  });
+  void test("recheck every gate on terminal receipts before removing or updating the owner", async (t) => {
+    const f = await fixture(t);
+    const prefs = join(f.root, "prefs");
+    write(prefs, { retire: "off" });
+    for (const status of ["completed", "preserved by policy"]) {
+      write(f.progress, {
+        ...f.completed,
+        steps: [f.completed.steps[0], { ...f.completed.steps[1], status }],
+      });
+      await f.check({ ownership: null });
+      assert.equal(read(f.owner).status, "active");
+      await f.check({ scan: "active" });
+      assert.equal(read(f.owner).status, "active");
+      const link = join(f.records, "link");
+      symlinkSync(f.primary, link);
+      await f.check({ reason: "unsafe-record-entry" });
+      unlinkSync(link);
+      await f.check({ flags: ["--user-config", prefs], reason: "user-retirement-disabled" });
+      assert.equal(read(f.owner).status, "active");
     }
-  }
-});
-void test("recheck every gate on terminal receipts before removing or updating the owner", (t) => {
-  const f = fixture(t);
-  const prefs = join(f.root, "prefs");
-  write(prefs, { retire: "off" });
-  for (const status of ["completed", "preserved by policy"]) {
-    write(f.progress, {
-      ...f.completed,
-      steps: [f.completed.steps[0], { ...f.completed.steps[1], status }],
-    });
-    f.check({ ownership: null });
-    assert.equal(read(f.owner).status, "active");
-    f.check({ scan: "active" });
-    assert.equal(read(f.owner).status, "active");
-    const link = join(f.records, "link");
-    symlinkSync(f.primary, link);
-    f.check({ reason: "unsafe-record-entry" });
-    unlinkSync(link);
-    f.check({ flags: ["--user-config", prefs], reason: "user-retirement-disabled" });
-    assert.equal(read(f.owner).status, "active");
-  }
-  write(f.progress, f.completed);
-  f.check();
-  assert.equal(existsSync(f.owner), false);
-});
-void test("reject missing record directory and malformed CLI values", (t) => {
-  const f = fixture(t);
-  rmSync(f.records, { recursive: true });
-  f.check({ reason: "unsafe-record-entry" });
-  return assert.rejects(
-    recover(["--target", f.target, "--config", f.config, "--ownership", "\ud800"]),
-    /Invalid worktree recover options/,
-  );
-});
-void test("anchor git pointer and journal I/O to directory descriptors", (t) => {
-  const f = fixture(t);
-  f.check({ scan: "anchored", calls: ["service", "volume"] });
-  assert.equal(existsSync(f.owner), false);
-});
-for (const scan of ["swap-close", "swap-progress", "swap-owner-dir"]) {
-  void test("refuse a different opened inode at " + scan, (t) => {
-    const f = fixture(t);
     write(f.progress, f.completed);
-    f.check({
-      scan,
-      reason:
-        scan === "swap-close"
-          ? "release-plan-invalid"
-          : scan === "swap-progress"
-            ? "record-failed"
-            : "admission-lost",
-    });
-    assert.ok(existsSync(f.owner));
+    await f.check();
+    assert.equal(existsSync(f.owner), false);
   });
-}
+  void test("reject missing record directory and malformed CLI values", async (t) => {
+    const f = await fixture(t);
+    rmSync(f.records, { recursive: true });
+    await f.check({ reason: "unsafe-record-entry" });
+    return assert.rejects(
+      recover(["--target", f.target, "--config", f.config, "--ownership", "\ud800"]),
+      /Invalid worktree recover options/,
+    );
+  });
+  void test("anchor git pointer and journal I/O to directory descriptors", async (t) => {
+    const f = await fixture(t);
+    await f.check({ scan: "anchored", calls: ["service", "volume"] });
+    assert.equal(existsSync(f.owner), false);
+  });
+  for (const scan of ["swap-close", "swap-progress", "swap-owner-dir"]) {
+    void test("refuse a different opened inode at " + scan, async (t) => {
+      const f = await fixture(t);
+      write(f.progress, f.completed);
+      await f.check({
+        scan,
+        reason:
+          scan === "swap-close"
+            ? "release-plan-invalid"
+            : scan === "swap-progress"
+              ? "record-failed"
+              : "admission-lost",
+      });
+      assert.ok(existsSync(f.owner));
+    });
+  }
+});

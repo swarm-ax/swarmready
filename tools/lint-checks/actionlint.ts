@@ -1,5 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import {
   copyFile,
   mkdir,
@@ -23,6 +24,14 @@ const checksums: Record<string, string> = {
   linux_arm64: "325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6",
   darwin_amd64: "5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644",
   darwin_arm64: "aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f",
+};
+// SHA-256 of the `actionlint` executable inside each pinned archive. The cache
+// keeps the extracted executable; every run verifies these bytes before it runs them.
+const binaryChecksums: Record<string, string> = {
+  linux_amd64: "c872d6db8c6bf83a8eaa704fc93999f027d55dffbc63b8a6abdccb47df5f4cd4",
+  linux_arm64: "ac0323433c2853ec3fb978c611430c5b3dc5d43c58d1a1ec031b00ab572beb60",
+  darwin_amd64: "d1f7cee75ae2873609bd9567b4600bebc5315a5e733e73202987a44fafdd53b2",
+  darwin_arm64: "8db11704dc296f096216db4db65d86cd7f0ebfdf4c38453a1da276b137b88388",
 };
 
 class DownloadError extends Error {}
@@ -62,8 +71,7 @@ async function download(archive: string, checksum: string, cache: string): Promi
   }
 }
 
-async function archivePath(cache: string, scratch: string): Promise<string> {
-  const platform = `${process.platform}_${process.arch === "x64" ? "amd64" : process.arch}`;
+async function archivePath(cache: string, scratch: string, platform: string): Promise<string> {
   const checksum = checksums[platform];
   if (checksum === undefined) throw new Error(`unsupported actionlint platform ${platform}`);
   const archive = `actionlint_${version}_${platform}.tar.gz`;
@@ -83,6 +91,32 @@ async function archivePath(cache: string, scratch: string): Promise<string> {
     await rename(staging, cached);
   }
   return input;
+}
+
+// Open a regular executable file without following a final symlink and return the
+// descriptor only when its bytes match the pinned checksum. The caller runs this
+// descriptor, so a later rename over the path cannot change the verified bytes.
+function openVerified(file: string, checksum: string): { fd: number; bytes: Buffer } | undefined {
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ELOOP" || code === "EMLINK") return undefined;
+    throw error;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (info.isFile() && (info.mode & 0o100) !== 0) {
+      const bytes = readFileSync(fd);
+      if (verified(bytes, checksum)) return { fd, bytes };
+    }
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+  closeSync(fd);
+  return undefined;
 }
 
 async function cleanStaleRuns(cache: string): Promise<void> {
@@ -140,21 +174,44 @@ async function lint(): Promise<void> {
   const cache =
     process.env.SWARMREADY_ACTIONLINT_CACHE ??
     path.join(homedir(), ".cache", "swarmready-actionlint");
+  const platform = `${process.platform}_${process.arch === "x64" ? "amd64" : process.arch}`;
+  const binaryChecksum = binaryChecksums[platform];
+  if (binaryChecksum === undefined) throw new Error(`unsupported actionlint platform ${platform}`);
   await mkdir(cache, { recursive: true });
   await cleanStaleRuns(cache);
-  const scratch = await mkdtemp(path.join(cache, ".run-"));
+  const cached = path.join(cache, `actionlint_${version}_${platform}`);
+  const args = ["-shellcheck=", "-pyflakes=", "-no-color", "-oneline", ...workflows];
+  let scratch: string | undefined;
+  let binary = openVerified(cached, binaryChecksum);
   try {
-    const archive = await archivePath(cache, scratch);
-    const extraction = spawnSync("tar", ["-xzf", archive, "-C", scratch, "actionlint"], {
-      encoding: "utf8",
-    });
-    if (extraction.status !== 0)
-      throw new Error(extraction.error?.message ?? extraction.stderr.trim());
-    const result = spawnSync(
-      path.resolve(scratch, "actionlint"),
-      ["-shellcheck=", "-pyflakes=", "-no-color", "-oneline", ...workflows],
-      { encoding: "utf8" },
-    );
+    if (binary === undefined) {
+      scratch = await mkdtemp(path.join(cache, ".run-"));
+      const archive = await archivePath(cache, scratch, platform);
+      const extraction = spawnSync("tar", ["-xzf", archive, "-C", scratch, "actionlint"], {
+        encoding: "utf8",
+      });
+      if (extraction.status !== 0)
+        throw new Error(extraction.error?.message ?? extraction.stderr.trim());
+      const extracted = path.join(scratch, "actionlint");
+      binary = openVerified(extracted, binaryChecksum);
+      if (binary === undefined) throw new Error(`SHA-256 mismatch for the extracted actionlint`);
+      // Publish the verified file atomically; this run keeps its own descriptor.
+      await rename(extracted, cached);
+    }
+    let result: SpawnSyncReturns<string>;
+    if (process.platform === "linux") {
+      // Run the verified inode through the descriptor the child inherits as fd 3.
+      result = spawnSync("/proc/self/fd/3", args, {
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe", binary.fd],
+      });
+    } else {
+      // Other platforms run a private copy of the verified bytes.
+      scratch ??= await mkdtemp(path.join(cache, ".run-"));
+      const copy = path.join(scratch, "actionlint-verified");
+      await writeFile(copy, binary.bytes, { mode: 0o700, flag: "wx" });
+      result = spawnSync(copy, args, { encoding: "utf8" });
+    }
     const output = [result.stdout, result.stderr].join("\n").trim();
     if (
       result.error !== undefined ||
@@ -168,7 +225,8 @@ async function lint(): Promise<void> {
     reportFindings(output, process.argv.includes("--full"));
     process.exitCode = result.status ?? 1;
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    if (binary !== undefined) closeSync(binary.fd);
+    if (scratch !== undefined) await rm(scratch, { recursive: true, force: true });
   }
 }
 
