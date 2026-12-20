@@ -50,7 +50,7 @@ function failureDetails(check: string, stdout: string, stderr: string) {
 async function main(): Promise<void> {
   const { values } = parseOptions(
     { options: { json: { type: "boolean" }, fast: { type: "boolean" } } },
-    "pnpm --silent gates [--json]",
+    "pnpm --silent gates [--json] [--fast]",
   );
   const json = values.json === true;
   const fast = values.fast === true;
@@ -59,7 +59,9 @@ async function main(): Promise<void> {
     throw new Error("Set SWARMREADY_GATE_TIMEOUT_MS to an integer from 1 to 2147483647.");
   const started = performance.now();
   const root = repositoryRoot();
-  const temp = process.env.SWARMREADY_TEST_TMPDIR ?? os.tmpdir();
+  const temp =
+    (process.env.SWARMREADY_TEST_TMPDIR === "" ? undefined : process.env.SWARMREADY_TEST_TMPDIR) ??
+    os.tmpdir();
   await cleanLogs(temp).catch(() => {});
   const run = async (check: string, env: string[] = []) => ({
     check,

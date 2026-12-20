@@ -7,7 +7,10 @@ import { join } from "node:path";
 // for evidence configuration, default roots and fixtures.
 // Resolve TMPDIR first: join() collapses "link/.." lexically, which can name
 // a different directory than the kernel resolves.
-const temp = realpathSync(process.env.SWARMREADY_TEST_TMPDIR ?? tmpdir());
+const temp = realpathSync(
+  (process.env.SWARMREADY_TEST_TMPDIR === "" ? undefined : process.env.SWARMREADY_TEST_TMPDIR) ??
+    tmpdir(),
+);
 const dir = mkdtempSync(join(temp, "swarmready-test-home-"));
 const cleanup = () => rmSync(dir, { recursive: true, force: true });
 process.on("exit", cleanup);
