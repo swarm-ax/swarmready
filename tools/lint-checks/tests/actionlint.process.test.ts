@@ -94,25 +94,25 @@ await test(
     assert.equal(green.status, 0, green.stderr);
     assert.equal(green.stdout + green.stderr, "");
 
-    // A replaced or symlinked cached executable is never run: the runner
-    // re-extracts the pinned archive and still reports the invalid step.
+    // A replaced, symlinked, or FIFO cached executable is never run or hung on:
+    // the runner re-extracts the pinned archive and still reports the invalid step.
     const defaultCache =
       process.env.SWARMREADY_ACTIONLINT_CACHE ??
       path.join(homedir(), ".cache", "swarmready-actionlint");
-    const archive = (await readdir(defaultCache)).find((name) =>
-      /^actionlint_1\.7\.12_\w+\.tar\.gz$/u.test(name),
-    );
-    assert.ok(archive !== undefined);
+    const platform = `${process.platform}_${process.arch === "x64" ? "amd64" : process.arch}`;
+    const archive = `actionlint_1.7.12_${platform}.tar.gz`;
+    assert.ok((await readdir(defaultCache)).includes(archive));
     await copyFile(path.join(defaultCache, archive), path.join(cache, archive));
     const cachedRun = () =>
       spawnSync(process.execPath, [runner], {
         cwd: root,
         encoding: "utf8",
         env: { ...process.env, SWARMREADY_ACTIONLINT_CACHE: cache },
+        timeout: 10_000,
       });
     const seeded = cachedRun();
     assert.equal(seeded.status, 0, seeded.stderr);
-    const binary = path.join(cache, archive.replace(/\.tar\.gz$/u, ""));
+    const binary = path.join(cache, `actionlint_1.7.12_${platform}`);
     const pinned = await readFile(binary);
     const fake = path.join(root, "fake-actionlint");
     await writeFile(fake, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -122,6 +122,11 @@ await test(
       async () => {
         await rm(binary);
         await symlink(fake, binary);
+      },
+      async () => {
+        await rm(binary);
+        const mkfifo = spawnSync("mkfifo", [binary], { encoding: "utf8" });
+        assert.equal(mkfifo.status, 0, mkfifo.error?.message ?? mkfifo.stderr);
       },
     ]) {
       await tamper();

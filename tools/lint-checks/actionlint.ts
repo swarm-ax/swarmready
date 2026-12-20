@@ -1,4 +1,4 @@
-import { spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import {
@@ -93,13 +93,12 @@ async function archivePath(cache: string, scratch: string, platform: string): Pr
   return input;
 }
 
-// Open a regular executable file without following a final symlink and return the
-// descriptor only when its bytes match the pinned checksum. The caller runs this
-// descriptor, so a later rename over the path cannot change the verified bytes.
-function openVerified(file: string, checksum: string): { fd: number; bytes: Buffer } | undefined {
+// Open a regular executable file without following a final symlink or blocking
+// on a FIFO, and return its bytes only when they match the pinned checksum.
+function readVerified(file: string, checksum: string): Buffer | undefined {
   let fd: number;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
     if (code === "ENOENT" || code === "ELOOP" || code === "EMLINK") return undefined;
@@ -109,14 +108,12 @@ function openVerified(file: string, checksum: string): { fd: number; bytes: Buff
     const info = fstatSync(fd);
     if (info.isFile() && (info.mode & 0o100) !== 0) {
       const bytes = readFileSync(fd);
-      if (verified(bytes, checksum)) return { fd, bytes };
+      if (verified(bytes, checksum)) return bytes;
     }
-  } catch (error) {
+    return undefined;
+  } finally {
     closeSync(fd);
-    throw error;
   }
-  closeSync(fd);
-  return undefined;
 }
 
 async function cleanStaleRuns(cache: string): Promise<void> {
@@ -182,9 +179,9 @@ async function lint(): Promise<void> {
   const cached = path.join(cache, `actionlint_${version}_${platform}`);
   const args = ["-shellcheck=", "-pyflakes=", "-no-color", "-oneline", ...workflows];
   let scratch: string | undefined;
-  let binary = openVerified(cached, binaryChecksum);
   try {
-    if (binary === undefined) {
+    let bytes = readVerified(cached, binaryChecksum);
+    if (bytes === undefined) {
       scratch = await mkdtemp(path.join(cache, ".run-"));
       const archive = await archivePath(cache, scratch, platform);
       const extraction = spawnSync("tar", ["-xzf", archive, "-C", scratch, "actionlint"], {
@@ -193,25 +190,17 @@ async function lint(): Promise<void> {
       if (extraction.status !== 0)
         throw new Error(extraction.error?.message ?? extraction.stderr.trim());
       const extracted = path.join(scratch, "actionlint");
-      binary = openVerified(extracted, binaryChecksum);
-      if (binary === undefined) throw new Error(`SHA-256 mismatch for the extracted actionlint`);
-      // Publish the verified file atomically; this run keeps its own descriptor.
+      bytes = readVerified(extracted, binaryChecksum);
+      if (bytes === undefined) throw new Error(`SHA-256 mismatch for the extracted actionlint`);
+      // Publish the verified file atomically for future runs.
       await rename(extracted, cached);
     }
-    let result: SpawnSyncReturns<string>;
-    if (process.platform === "linux") {
-      // Run the verified inode through the descriptor the child inherits as fd 3.
-      result = spawnSync("/proc/self/fd/3", args, {
-        encoding: "utf8",
-        stdio: ["pipe", "pipe", "pipe", binary.fd],
-      });
-    } else {
-      // Other platforms run a private copy of the verified bytes.
-      scratch ??= await mkdtemp(path.join(cache, ".run-"));
-      const copy = path.join(scratch, "actionlint-verified");
-      await writeFile(copy, binary.bytes, { mode: 0o700, flag: "wx" });
-      result = spawnSync(copy, args, { encoding: "utf8" });
-    }
+    // Always execute a private copy of the verified bytes in a 0700 directory so
+    // a concurrent writer cannot modify the executable between verification and exec.
+    scratch ??= await mkdtemp(path.join(cache, ".run-"));
+    const copy = path.join(scratch, "actionlint-verified");
+    await writeFile(copy, bytes, { mode: 0o700, flag: "wx" });
+    const result = spawnSync(copy, args, { encoding: "utf8" });
     const output = [result.stdout, result.stderr].join("\n").trim();
     if (
       result.error !== undefined ||
@@ -225,7 +214,6 @@ async function lint(): Promise<void> {
     reportFindings(output, process.argv.includes("--full"));
     process.exitCode = result.status ?? 1;
   } finally {
-    if (binary !== undefined) closeSync(binary.fd);
     if (scratch !== undefined) await rm(scratch, { recursive: true, force: true });
   }
 }

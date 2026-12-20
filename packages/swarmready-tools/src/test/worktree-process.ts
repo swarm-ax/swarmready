@@ -1,6 +1,7 @@
 import { spawn as launch, type SpawnOptions } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
+import { dirname, join } from "node:path";
 
 import {
   gitProgram,
@@ -22,12 +23,30 @@ export type { SpawnSyncOptions, SpawnSyncReturns } from "node:child_process";
 
 function cpuCapacity(): number {
   let capacity = availableParallelism();
+  const cgroupRoot = "/sys/fs/cgroup";
+  let current = cgroupRoot;
   try {
-    const [quota, period] = readFileSync("/sys/fs/cgroup/cpu.max", "utf8").trim().split(/\s+/u);
-    if (quota !== "max" && Number(quota) > 0 && Number(period) > 0)
-      capacity = Math.min(capacity, Math.max(1, Math.ceil(Number(quota) / Number(period))));
+    const entry = readFileSync("/proc/self/cgroup", "utf8")
+      .split("\n")
+      .find((line) => line.startsWith("0::/"));
+    if (entry !== undefined) {
+      const relative = entry.slice(4);
+      if (relative !== "" && !relative.split("/").includes(".."))
+        current = join(cgroupRoot, relative);
+    }
   } catch {
-    // Non-cgroup hosts use the available CPU affinity.
+    // Fall back to the root cgroup when /proc/self/cgroup is unavailable.
+  }
+  while (current === cgroupRoot || current.startsWith(cgroupRoot + "/")) {
+    try {
+      const [quota, period] = readFileSync(join(current, "cpu.max"), "utf8").trim().split(/\s+/u);
+      if (quota !== "max" && Number(quota) > 0 && Number(period) > 0)
+        capacity = Math.min(capacity, Math.max(1, Math.ceil(Number(quota) / Number(period))));
+    } catch {
+      // Skip cgroup levels without a readable cpu.max file.
+    }
+    if (current === cgroupRoot) break;
+    current = dirname(current);
   }
   return capacity;
 }
