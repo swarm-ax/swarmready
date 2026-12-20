@@ -125,9 +125,12 @@ class Rehearsal(unittest.TestCase):
                 for name in names:
                     (folder / name).write_text(name)
 
+                env = {key: value for key, value in os.environ.items()
+                       if key not in ("TOOLS_LINUX_ONLY", "TOOLS_MACOS_ONLY")}
+                env[variable] = "true"
                 result = subprocess.run(
                     [sys.executable, str(npm_dir / "release.py"), "stage", "999999.0.0"],
-                    cwd=cwd, env={**os.environ, variable: "true"},
+                    cwd=cwd, env=env,
                     capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
