@@ -3,10 +3,11 @@ import { resolve } from "node:path";
 import { ToolError, ToolResult } from "../shared/output.ts";
 import { actionRequired, contract, rowsError, type ExitRow } from "../worktree/contract.ts";
 import { github } from "../worktree/forge.ts";
-import { emptyOptions, type Options } from "../worktree/gate.ts";
+import { emptyOptions, type Options, type ProcessMountSnapshotter } from "../worktree/gate.ts";
 import { protectTransports } from "../worktree/git.ts";
 import { emptyIgnoredPolicy, ignoredFlags, ignoredOption } from "../worktree/ignored-policy.ts";
 import { inventory, checkIndex } from "../worktree/inventory.ts";
+import { recover } from "../worktree/missing-admin-release.ts";
 import { hasUserinfo } from "../worktree/remote-url.ts";
 import { parseResourceArgs, runWorktreeResource } from "../worktree/resource-cli.ts";
 import { retire } from "../worktree/retire.ts";
@@ -18,7 +19,7 @@ export const schema = {
   name: "worktree",
   description:
     "Worktree inventory, guarded retire, and setup. Missing policy keeps; --config FILE for setup.",
-  commands: ["inventory", "contract", "retire", "setup", "resource"],
+  commands: ["inventory", "contract", "retire", "setup", "resource", "recover"],
   flags: [
     "--help",
     "--json",
@@ -48,6 +49,7 @@ export const schema = {
     "--check",
     "--slot N",
     "--allow-tmp-target",
+    "--preserve-volumes",
   ],
 };
 export const codes: ReadonlyMap<string, string> = new Map<string, string>();
@@ -131,7 +133,11 @@ export function parseOptions(args: string[]): Options {
     options.forge = github(repository, options.lookupTimeoutMs ?? 15000, maxAge);
   return options;
 }
-export async function run([command, ...args]: string[], json = true): Promise<unknown> {
+export async function run(
+  [command, ...args]: string[],
+  json = true,
+  processMount?: ProcessMountSnapshotter,
+): Promise<unknown> {
   checkIndex();
   if (command === "contract" && !args.length) return contract();
   if (command === "retire") {
@@ -164,6 +170,16 @@ export async function run([command, ...args]: string[], json = true): Promise<un
         )
         .join("\n");
       return new ToolResult(result.rows, human, error, [...result.warnings]);
+    } finally {
+      cleanup();
+    }
+  }
+  if (command === "recover") {
+    if (process.argv[0] === "scriptc") closeInherited();
+    const cleanup = protectTransports();
+    try {
+      const row = await recover(args, processMount);
+      return new ToolResult(row, "", new ToolError(actionRequired, row.message, row.next));
     } finally {
       cleanup();
     }
