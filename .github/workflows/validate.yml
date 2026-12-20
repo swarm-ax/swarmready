@@ -11,40 +11,46 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
-  actions: read
   contents: read
-  issues: read
 
 jobs:
   plan:
     if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
-      reuse: ${{ steps.prior-validation.outputs.verified || 'false' }}
+      reuse: ${{ steps.reuse.outputs.reuse || 'false' }}
+      reused-run: ${{ steps.reuse.outputs.run_id || '' }}
+      validation-key: ${{ steps.validation-key.outputs.key || '' }}
       tools: ${{ steps.paths.outputs.tools }}
       docs-only: ${{ steps.paths.outputs.docs-only }}
     steps:
-      - name: Find validation for the merged commit
-        id: prior-validation
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if run_id=$(timeout 8s gh api --method GET \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/validate.yml/runs" \
-            -f event=merge_group -f status=success -f head_sha="$GITHUB_SHA" -f per_page=10 \
-            --jq "[.workflow_runs[] | select(.event == \"merge_group\" and .status == \"completed\" and .conclusion == \"success\" and .head_sha == \"$GITHUB_SHA\")] | .[0].id // empty") && [[ "$run_id" =~ ^[0-9]+$ ]]; then
-            echo "Reusing successful merge queue validation from run $run_id."
-            echo "verified=true" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.prior-validation.outputs.verified != 'true'
         with:
           persist-credentials: false
           fetch-depth: 0
+          sparse-checkout: |
+            .nvmrc
+            package.json
+            pnpm-lock.yaml
+            pnpm-workspace.yaml
+            .github/workflows/validate.yml
+            .github/actions/validation-setup/action.yml
+            .github/actions/validate/action.yml
+            .github/actions/private-terms/action.yml
+            tools/tools-changed.sh
+            tools/git.ts
+            tools/validation-key.ts
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
       - name: Classify changed paths
         id: paths
-        if: steps.prior-validation.outputs.verified != 'true'
         env:
           BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
         run: |
@@ -53,10 +59,14 @@ jobs:
           fi
           # An unavailable push base requires the full suite.
           if [[ $GITHUB_EVENT_NAME == push ]] && ! git cat-file -e "${BASE_SHA}^{commit}"; then
-            echo 'tools=true' >> "$GITHUB_OUTPUT"
-            echo 'docs-only=false' >> "$GITHUB_OUTPUT"
+            {
+              echo 'tools=true'
+              echo 'docs-only=false'
+              echo 'base-sha='
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "base-sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
           export BASE_SHA
           bash -e tools/tools-changed.sh tsconfig.json tools/git.ts \
             .github/workflows/validate.yml .github/actions/validation-setup/action.yml
@@ -70,11 +80,30 @@ jobs:
             1) echo 'docs-only=false' >> "$GITHUB_OUTPUT" ;;
             *) exit "$status" ;;
           esac
+      - name: Compute validation key
+        id: validation-key
+        env:
+          BASE_SHA: ${{ steps.paths.outputs.base-sha }}
+          TOOLS: ${{ steps.paths.outputs.tools }}
+          DOCS_ONLY: ${{ steps.paths.outputs.docs-only }}
+        run: node tools/validation-key.ts compute
+      - name: Probe reusable validation
+        id: reuse
+        if: github.event_name == 'merge_group' || github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATION_KEY: ${{ steps.validation-key.outputs.key }}
+          TOOLS: ${{ steps.paths.outputs.tools }}
+          DOCS_ONLY: ${{ steps.paths.outputs.docs-only }}
+        run: node tools/validation-key.ts probe
 
   fast-gates:
     needs: plan
     if: needs.plan.outputs.reuse == 'false'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,7 +116,8 @@ jobs:
       - name: Check changelog fragments against the merge queue base
         if: github.event_name == 'merge_group'
         run: node tools/release-fragments.ts --base HEAD~1
-      - uses: ./.github/actions/validate
+      - name: Check formatting
+        uses: ./.github/actions/validate
         with:
           command: format
       - name: Prepare private terms
@@ -97,10 +127,12 @@ jobs:
           private-terms: ${{ secrets.SWARMREADY_PRIVATE_TERMS }}
           required: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
           missing-message: Private-term scan requires the SWARMREADY_PRIVATE_TERMS secret for same-repository pull requests.
-      - uses: ./.github/actions/validate
+      - name: Check schema and privacy
+        uses: ./.github/actions/validate
         with:
           command: check
-      - uses: ./.github/actions/pr-metadata
+      - name: Check pull request metadata
+        uses: ./.github/actions/pr-metadata
         if: github.event_name == 'pull_request'
         with:
           title: ${{ github.event.pull_request.title }}
@@ -117,10 +149,12 @@ jobs:
         with:
           path: ~/.cache/swarmready-actionlint/*.tar.gz
           key: actionlint-${{ hashFiles('tools/lint-checks/actionlint.ts') }}-${{ runner.os }}-${{ runner.arch }}
-      - uses: ./.github/actions/validate
+      - name: Lint
+        uses: ./.github/actions/validate
         with:
           command: lint
-      - run: pnpm check:native
+      - name: Check native build
+        run: pnpm check:native
 
   test:
     needs: plan
@@ -144,7 +178,8 @@ jobs:
         with:
           path: ~/.cache/swarmready-actionlint/*.tar.gz
           key: actionlint-${{ hashFiles('tools/lint-checks/actionlint.ts') }}-${{ runner.os }}-${{ runner.arch }}
-      - run: |
+      - name: Run test shard
+        run: |
           node packages/swarmready-tools/registry.ts
           # The planner fails the job unless the four shards cover every test file exactly once.
           plan=$(mktemp)
@@ -157,7 +192,8 @@ jobs:
         env:
           SWARMREADY_ACTIONLINT_IT: "1"
           SHARD: ${{ matrix.shard }}
-      - id: complete
+      - name: Mark shard complete
+        id: complete
         env:
           SHARD: ${{ matrix.shard }}
         run: echo "shard-$SHARD=success" >> "$GITHUB_OUTPUT"
@@ -198,11 +234,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/validation-setup
-      - run: pnpm test:pack
+      - name: Run package pack tests
+        run: pnpm test:pack
 
   edited-metadata:
     if: github.event_name == 'pull_request' && github.event.action == 'edited'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     outputs:
       prior: ${{ steps.prior.outputs.verified }}
     steps:
@@ -263,6 +303,7 @@ jobs:
     if: always()
     needs: [plan, fast-gates, test, native-smoke, pack-test, edited-metadata]
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Require every applicable validation lane
         env:
@@ -271,6 +312,8 @@ jobs:
           PRIOR: ${{ needs.edited-metadata.outputs.prior }}
           PLAN: ${{ needs.plan.result }}
           REUSE: ${{ needs.plan.outputs.reuse }}
+          REUSED_RUN: ${{ needs.plan.outputs.reused-run }}
+          VALIDATION_KEY: ${{ needs.plan.outputs.validation-key }}
           TOOLS: ${{ needs.plan.outputs.tools }}
           DOCS_ONLY: ${{ needs.plan.outputs.docs-only }}
           FAST: ${{ needs.fast-gates.result }}
@@ -284,9 +327,12 @@ jobs:
             exit 0
           fi
           if [[ $EDITED == false && $METADATA == skipped && $PLAN == success ]]; then
-            if [[ $REUSE == true && $GITHUB_EVENT_NAME == push &&
+            if [[ $REUSE == true && $REUSED_RUN =~ ^[1-9][0-9]*$ &&
                   $FAST == skipped && $TEST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
-              exit 0
+              if [[ $GITHUB_EVENT_NAME == push ]] ||
+                 [[ $GITHUB_EVENT_NAME == merge_group && $VALIDATION_KEY =~ ^[0-9a-f]{64}$ ]]; then
+                exit 0
+              fi
             fi
             if [[ $REUSE == false && $FAST == success && $TEST == success &&
                   $SHARDS == success,success,success,success ]] &&
@@ -295,5 +341,37 @@ jobs:
               exit 0
             fi
           fi
-          echo "::error::Validation reported metadata=$METADATA, prior=$PRIOR, plan=$PLAN, reuse=$REUSE, fast-gates=$FAST, test=$TEST ($SHARDS), tools=$TOOLS, native-smoke=$NATIVE, docs-only=$DOCS_ONLY, pack-test=$PACK. Inspect the failing jobs, then run gh run rerun $GITHUB_RUN_ID --failed."
+          echo "::error::Validation reported metadata=$METADATA, prior=$PRIOR, plan=$PLAN, reuse=$REUSE, reused-run=$REUSED_RUN, fast-gates=$FAST, test=$TEST ($SHARDS), tools=$TOOLS, native-smoke=$NATIVE, docs-only=$DOCS_ONLY, pack-test=$PACK. Inspect the failing jobs, then run gh run rerun $GITHUB_RUN_ID --failed."
           exit 1
+      - name: Prepare validation key marker
+        id: marker
+        if: >-
+          success() &&
+          needs.plan.result == 'success' &&
+          needs.plan.outputs.reuse == 'false' &&
+          needs.plan.outputs.validation-key != '' &&
+          (
+            github.event_name == 'merge_group' ||
+            (github.event_name == 'pull_request' &&
+              github.event.action != 'edited' &&
+              github.event.pull_request.head.repo.full_name == github.repository)
+          )
+        env:
+          VALIDATION_KEY: ${{ needs.plan.outputs.validation-key }}
+        run: |
+          if [[ ! $VALIDATION_KEY =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid validation key format."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/validation-key"
+          printf '%s\n' "$VALIDATION_KEY" > "$RUNNER_TEMP/validation-key/key.txt"
+          echo "artifact=validation-key-$VALIDATION_KEY" >> "$GITHUB_OUTPUT"
+      - name: Upload validation key marker
+        if: steps.marker.outputs.artifact != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.marker.outputs.artifact }}
+          path: ${{ runner.temp }}/validation-key/key.txt
+          retention-days: 1
+          if-no-files-found: error

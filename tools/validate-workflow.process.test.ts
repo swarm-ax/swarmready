@@ -1,16 +1,58 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path, { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
+import { parseSync, Visitor } from "oxc-parser";
 import { parse } from "yaml";
 
 import { runCommand } from "./git.ts";
+import {
+  fastGatesBaseSteps,
+  fastGatesMergeGroupSteps,
+  fastGatesPullRequestSteps,
+  knownJobs,
+  nativeSmokeStep,
+  packTestStep,
+  planRequiredSteps,
+  prepareMarkerStep,
+  shardCount,
+  testShardStep,
+  toolchainInputFiles,
+  uploadMarkerStep,
+  validateGateStep,
+} from "./validation-key.ts";
 
-const workflow = parse(readFileSync(".github/workflows/validate.yml", "utf8")) as {
+interface WorkflowStep {
+  id?: string;
+  name?: string;
+  uses?: string;
+  if?: string;
+  with?: Record<string, unknown>;
+  run?: string;
+  env?: Record<string, string>;
+}
+
+interface WorkflowJob {
+  name?: string;
+  if?: string;
+  permissions?: Record<string, string>;
+  outputs?: Record<string, string>;
+  strategy?: { matrix?: { shard?: number[] } };
+  steps?: WorkflowStep[];
+}
+
+interface ValidateWorkflow {
   on: { pull_request: { types: string[] } };
-  jobs: { validate: { if: string; steps: { run: string }[] } };
-};
+  permissions?: Record<string, string>;
+  jobs: Record<string, WorkflowJob | undefined>;
+}
 
+const workflow = parse(readFileSync(".github/workflows/validate.yml", "utf8")) as ValidateWorkflow;
+
+const validKey = "a".repeat(64);
 const full = {
   GITHUB_EVENT_NAME: "pull_request",
   EDITED: "false",
@@ -18,6 +60,8 @@ const full = {
   PRIOR: "",
   PLAN: "success",
   REUSE: "false",
+  REUSED_RUN: "",
+  VALIDATION_KEY: validKey,
   TOOLS: "true",
   DOCS_ONLY: "false",
   FAST: "success",
@@ -26,31 +70,58 @@ const full = {
   NATIVE: "success",
   PACK: "success",
 };
-const reused = {
+const reusedPush = {
   GITHUB_EVENT_NAME: "push",
   REUSE: "true",
+  REUSED_RUN: "12345",
+  VALIDATION_KEY: validKey,
   FAST: "skipped",
   TEST: "skipped",
   NATIVE: "skipped",
   PACK: "skipped",
   SHARDS: ",,,",
 };
+const reusedMergeGroup = {
+  ...reusedPush,
+  GITHUB_EVENT_NAME: "merge_group",
+};
 
 void test("validate accepts only successful or explicitly inapplicable lanes", () => {
   const gate = workflow.jobs.validate;
+  assert.ok(gate !== undefined);
   assert.equal(gate.if, "always()");
-  const script = gate.steps[0]?.run;
+  const script = gate.steps?.[0]?.run;
   assert.ok(typeof script === "string" && script.length > 0);
   const cases = [
     [{}, 0],
     [{ TOOLS: "false", NATIVE: "skipped", DOCS_ONLY: "true", PACK: "skipped" }, 0],
-    [reused, 0],
-    [{ ...reused, GITHUB_EVENT_NAME: "pull_request" }, 1],
-    [{ ...reused, PLAN: "cancelled" }, 1],
-    [{ ...reused, FAST: "cancelled" }, 1],
+    [reusedPush, 0],
+    [{ ...reusedPush, VALIDATION_KEY: "" }, 0],
+    [reusedMergeGroup, 0],
+    // Reuse is strictly forbidden on non-edited pull_request and other events.
+    [{ ...reusedPush, GITHUB_EVENT_NAME: "pull_request" }, 1],
+    [{ ...reusedPush, GITHUB_EVENT_NAME: "workflow_dispatch" }, 1],
+    // Reuse requires a valid positive numeric run id and (on merge_group) a 64-hex key.
+    [{ ...reusedPush, REUSED_RUN: "" }, 1],
+    [{ ...reusedPush, REUSED_RUN: "0" }, 1],
+    [{ ...reusedPush, REUSED_RUN: "abc" }, 1],
+    [{ ...reusedMergeGroup, REUSED_RUN: "" }, 1],
+    [{ ...reusedMergeGroup, VALIDATION_KEY: "" }, 1],
+    [{ ...reusedMergeGroup, VALIDATION_KEY: "not-a-sha256" }, 1],
+    // Reuse rejects failed/cancelled plan or non-skipped downstream lanes.
+    [{ ...reusedPush, PLAN: "cancelled" }, 1],
+    [{ ...reusedPush, FAST: "cancelled" }, 1],
+    [{ ...reusedMergeGroup, PLAN: "failure" }, 1],
+    [{ ...reusedMergeGroup, FAST: "failure" }, 1],
+    [{ ...reusedMergeGroup, TEST: "failure" }, 1],
+    [{ ...reusedMergeGroup, NATIVE: "failure" }, 1],
+    [{ ...reusedMergeGroup, PACK: "failure" }, 1],
+    [{ ...reusedMergeGroup, TEST: "success" }, 1],
+    [{ ...reusedMergeGroup, METADATA: "success" }, 1],
     [{ TOOLS: "", NATIVE: "skipped" }, 1],
     [{ DOCS_ONLY: "", PACK: "skipped" }, 1],
     [{ SHARDS: "success,,success,success" }, 1],
+    [{ REUSE: "" }, 1],
     ...["PLAN", "FAST", "TEST", "NATIVE", "PACK"].flatMap((lane) =>
       ["cancelled", "skipped", "failure", "abandoned"].map(
         (result) => [{ [lane]: result }, 1] as const,
@@ -66,23 +137,26 @@ void test("validate accepts only successful or explicitly inapplicable lanes", (
 
 void test("pull request edits require valid metadata and prior validation", () => {
   assert.equal(workflow.on.pull_request.types.includes("edited"), true);
-  const script = workflow.jobs.validate.steps[0]?.run;
+  const script = workflow.jobs.validate?.steps?.[0]?.run;
   assert.ok(typeof script === "string" && script.length > 0);
   const edited = {
     ...full,
-    ...reused,
+    ...reusedPush,
     GITHUB_EVENT_NAME: "pull_request",
     EDITED: "true",
     METADATA: "success",
     PRIOR: "true",
     PLAN: "skipped",
     REUSE: "",
+    REUSED_RUN: "",
+    VALIDATION_KEY: "",
   };
   const cases = [
     [{}, 0],
     [{ METADATA: "failure" }, 1],
     [{ PRIOR: "" }, 1],
     [{ TEST: "success" }, 1],
+    [{ PLAN: "success", REUSE: "true", REUSED_RUN: "123" }, 1],
   ] as const;
   for (const [overrides, expected] of cases) {
     const env = Object.entries({ ...edited, ...overrides }).map(
@@ -91,4 +165,282 @@ void test("pull request edits require valid metadata and prior validation", () =
     const result = runCommand("env", [...env, "bash", "-ec", script], process.cwd());
     assert.equal(result.status, expected, JSON.stringify(overrides));
   }
+});
+
+void test("validate.yml enforces minimal permissions and has no expression injection in run blocks", () => {
+  assert.deepEqual(workflow.permissions, { contents: "read" });
+  assert.deepEqual(workflow.jobs.plan?.permissions, { actions: "read", contents: "read" });
+  assert.deepEqual(workflow.jobs["fast-gates"]?.permissions, {
+    contents: "read",
+    issues: "read",
+  });
+  assert.deepEqual(workflow.jobs["edited-metadata"]?.permissions, {
+    actions: "read",
+    contents: "read",
+  });
+  assert.deepEqual(workflow.jobs.validate?.permissions, {});
+  for (const jobName of ["test", "native-smoke", "pack-test"]) {
+    assert.equal(
+      workflow.jobs[jobName]?.permissions,
+      undefined,
+      `${jobName} should inherit only top-level contents: read`,
+    );
+  }
+  for (const [jobName, job] of Object.entries(workflow.jobs)) {
+    for (const step of job?.steps ?? []) {
+      if (typeof step.run === "string") {
+        assert.doesNotMatch(
+          step.run,
+          /\$\{\{/u,
+          `expression injection in ${jobName}/${step.name ?? "<unnamed>"}`,
+        );
+      }
+    }
+  }
+});
+
+void test("validation-key job and step constants match validate.yml exactly", () => {
+  const stepNames = (job: WorkflowJob | undefined) =>
+    (job?.steps ?? [])
+      .map((step) => step.name)
+      .filter((name): name is string => name !== undefined);
+
+  assert.deepEqual(Object.keys(workflow.jobs).sort(), [
+    "edited-metadata",
+    "fast-gates",
+    "native-smoke",
+    "pack-test",
+    "plan",
+    "test",
+    "validate",
+  ]);
+  assert.equal(workflow.jobs.test?.strategy?.matrix?.shard?.length, shardCount);
+  assert.equal(knownJobs.size, 10);
+
+  for (const step of planRequiredSteps) {
+    assert.ok(stepNames(workflow.jobs.plan).includes(step), `plan missing step: ${step}`);
+  }
+  for (const step of [
+    ...fastGatesBaseSteps,
+    ...fastGatesPullRequestSteps,
+    ...fastGatesMergeGroupSteps,
+  ]) {
+    assert.ok(
+      stepNames(workflow.jobs["fast-gates"]).includes(step),
+      `fast-gates missing step: ${step}`,
+    );
+  }
+  assert.ok(stepNames(workflow.jobs.test).includes(testShardStep));
+  assert.ok(stepNames(workflow.jobs["native-smoke"]).includes(nativeSmokeStep));
+  assert.ok(stepNames(workflow.jobs["pack-test"]).includes(packTestStep));
+  for (const step of [validateGateStep, prepareMarkerStep, uploadMarkerStep]) {
+    assert.ok(stepNames(workflow.jobs.validate).includes(step), `validate missing step: ${step}`);
+  }
+});
+
+function localImports(root: string, entry: string): string[] {
+  const visited = new Set<string>();
+  const queue = [entry];
+  while (queue.length > 0) {
+    const file = queue.shift();
+    if (file === undefined || visited.has(file)) continue;
+    visited.add(file);
+    const source = readFileSync(join(root, file), "utf8");
+    const parsed = parseSync(file, source);
+    assert.deepEqual(parsed.errors, [], `parse errors in ${file}`);
+    const specifiers: string[] = [];
+    new Visitor({
+      ImportDeclaration({ source: module }) {
+        specifiers.push(module.value);
+      },
+      ExportAllDeclaration({ source: module }) {
+        specifiers.push(module.value);
+      },
+      ExportNamedDeclaration({ source: module }) {
+        if (module !== null) specifiers.push(module.value);
+      },
+      ImportExpression({ source: module }) {
+        assert.ok(
+          module.type === "Literal" && typeof module.value === "string",
+          `non-literal dynamic import in ${file}`,
+        );
+        specifiers.push(module.value);
+      },
+    }).visit(parsed.program);
+    for (const specifier of specifiers) {
+      if (specifier.startsWith("node:")) continue;
+      assert.ok(
+        specifier.startsWith("./") || specifier.startsWith("../"),
+        `non-relative import ${specifier} in ${file}`,
+      );
+      queue.push(path.posix.normalize(path.posix.join(path.posix.dirname(file), specifier)));
+    }
+  }
+  return [...visited].sort();
+}
+
+void test("plan sparse-checkout covers validation-key.ts, all transitive local imports, and toolchain inputs", (t) => {
+  const checkout = workflow.jobs.plan?.steps?.find(
+    (step) => step.uses?.startsWith("actions/checkout@") === true,
+  );
+  const raw = checkout?.with?.["sparse-checkout"];
+  assert.ok(typeof raw === "string");
+  assert.equal(checkout?.with?.["sparse-checkout-cone-mode"], false);
+  const entries = raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const closure = localImports(root, "tools/validation-key.ts");
+  assert.ok(closure.includes("tools/git.ts"));
+  for (const file of new Set([
+    ".nvmrc",
+    "tools/tools-changed.sh",
+    ...toolchainInputFiles,
+    ...closure,
+  ])) {
+    assert.ok(entries.includes(file), `missing ${file} in validate.yml plan sparse-checkout`);
+  }
+
+  // Copy ONLY the sparse-checkout files into an isolated scratch directory and execute probe & compute.
+  const dir = mkdtempSync(join(tmpdir(), "validation-key-sparse-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const file of entries) {
+    const target = join(dir, file);
+    mkdirSync(path.dirname(target), { recursive: true });
+    copyFileSync(join(root, file), target);
+  }
+  const output = join(dir, "output");
+  const probe = runCommand(
+    "env",
+    [
+      "-i",
+      `AGENT_EVIDENCE_ROOT_WITHIN=${dir}`,
+      `PATH=${dir}`,
+      `GITHUB_OUTPUT=${output}`,
+      "GITHUB_EVENT_NAME=merge_group",
+      "GITHUB_REPOSITORY=owner/repo",
+      "GITHUB_REPOSITORY_ID=42",
+      `GITHUB_SHA=${"0123456789abcdef".repeat(2)}01234567`,
+      `VALIDATION_KEY=${validKey}`,
+      "TOOLS=true",
+      "DOCS_ONLY=false",
+      process.execPath,
+      "tools/validation-key.ts",
+      "probe",
+    ],
+    dir,
+  );
+  assert.equal(probe.status, 0, probe.stdout + probe.stderr);
+  assert.equal(readFileSync(output, "utf8"), "reuse=false\nrun_id=\n");
+  assert.doesNotMatch(probe.stderr, /ERR_MODULE_NOT_FOUND/u);
+  assert.match(probe.stdout, /^::warning::Running full validation: gh api /u);
+});
+
+void test("validation-key CLI fails closed on invalid inputs and non-reusable events", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "validation-key-cli-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL("./validation-key.ts", import.meta.url));
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+
+  const cases: readonly [string, readonly string[], string][] = [
+    [
+      "pull_request event",
+      [
+        "GITHUB_EVENT_NAME=pull_request",
+        "GITHUB_REPOSITORY=owner/repo",
+        "GITHUB_REPOSITORY_ID=42",
+        `GITHUB_SHA=${sha}`,
+        `VALIDATION_KEY=${validKey}`,
+        "TOOLS=true",
+        "DOCS_ONLY=false",
+      ],
+      "reuse=false\nrun_id=\n",
+    ],
+    [
+      "missing validation key on merge_group",
+      [
+        "GITHUB_EVENT_NAME=merge_group",
+        "GITHUB_REPOSITORY=owner/repo",
+        "GITHUB_REPOSITORY_ID=42",
+        `GITHUB_SHA=${sha}`,
+        "VALIDATION_KEY=",
+        "TOOLS=true",
+        "DOCS_ONLY=false",
+      ],
+      "reuse=false\nrun_id=\n",
+    ],
+    [
+      "injected repository name",
+      [
+        "GITHUB_EVENT_NAME=merge_group",
+        "GITHUB_REPOSITORY=owner/repo?x=1",
+        "GITHUB_REPOSITORY_ID=42",
+        `GITHUB_SHA=${sha}`,
+        `VALIDATION_KEY=${validKey}`,
+        "TOOLS=true",
+        "DOCS_ONLY=false",
+      ],
+      "reuse=false\nrun_id=\n",
+    ],
+  ];
+
+  for (const [label, environment, expectedOutput] of cases) {
+    const out = join(dir, `out-${label.replaceAll(/\W+/gu, "-")}`);
+    const result = runCommand(
+      "env",
+      [
+        "-i",
+        `AGENT_EVIDENCE_ROOT_WITHIN=${dir}`,
+        `PATH=${dir}`,
+        `GITHUB_OUTPUT=${out}`,
+        ...environment,
+        process.execPath,
+        script,
+        "probe",
+      ],
+      dir,
+    );
+    assert.equal(result.status, 0, `${label}: ${result.stdout}${result.stderr}`);
+    assert.equal(readFileSync(out, "utf8"), expectedOutput, label);
+  }
+});
+
+void test("validation-key compute produces a deterministic key and fails closed on invalid BASE_SHA", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "validation-key-compute-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const baseSha = runCommand("git", ["rev-parse", "HEAD~1"], root).stdout.trim();
+  const runCompute = (name: string, extraEnv: readonly string[]) => {
+    const out = join(dir, name);
+    const result = runCommand(
+      "env",
+      [
+        `GITHUB_OUTPUT=${out}`,
+        "TOOLS=true",
+        "DOCS_ONLY=false",
+        "RUNNER_OS=Linux",
+        "RUNNER_ARCH=X64",
+        ...extraEnv,
+        process.execPath,
+        "tools/validation-key.ts",
+        "compute",
+      ],
+      root,
+    );
+    return { result, output: readFileSync(out, "utf8") };
+  };
+
+  const first = runCompute("first", [`BASE_SHA=${baseSha}`]);
+  const second = runCompute("second", [`BASE_SHA=${baseSha}`]);
+  assert.equal(first.result.status, 0, first.result.stdout + first.result.stderr);
+  assert.equal(second.result.status, 0, second.result.stdout + second.result.stderr);
+  assert.match(first.output, /^key=[0-9a-f]{64}\n$/u);
+  assert.equal(first.output, second.output);
+
+  const invalid = runCompute("invalid", ["BASE_SHA=not-a-commit"]);
+  assert.equal(invalid.result.status, 0, invalid.result.stdout + invalid.result.stderr);
+  assert.equal(invalid.output, "key=\n");
+  assert.match(invalid.result.stdout, /^::warning::Could not compute validation key:/u);
 });
