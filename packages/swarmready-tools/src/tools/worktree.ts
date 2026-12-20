@@ -18,13 +18,13 @@ import { closeInherited } from "../worktree/supervise-process.ts";
 export const schema = {
   name: "worktree",
   description:
-    "Worktree inventory, guarded retire, and setup. Missing policy keeps; --config FILE for setup.",
+    "Worktree inventory, guarded retire, and setup. Use --path DIR with inventory or retire to select a checkout. Missing policy keeps; --config FILE for setup.",
   commands: ["inventory", "contract", "retire", "setup", "resource", "recover"],
   flags: [
     "--help",
     "--json",
     "--repo-dir DIR",
-    "--path PATH",
+    "--path DIR",
     "--apply",
     "--branch NAME",
     "--mode advise|auto",
@@ -76,7 +76,10 @@ export function parseOptions(args: string[]): Options {
       usage();
     if (flag !== "--trusted-remote" && hasUserinfo(value)) usage();
     if (flag === "--repo-dir") options.repo = resolve(cwd, value);
-    else if (flag === "--process-allowlist") {
+    else if (flag === "--path") {
+      if (options.inventoryPath !== undefined) usage();
+      options.inventoryPath = resolve(cwd, value);
+    } else if (flag === "--process-allowlist") {
       options.processAllowlist = value === "none" ? [] : value.split(",");
       if (options.processAllowlist.includes(""))
         throw new ToolError(
