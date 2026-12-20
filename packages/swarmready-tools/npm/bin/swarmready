@@ -51,26 +51,57 @@ for arg do
     1:*) break ;;
   esac
 done
-# printf keeps literal \n intact; neutralize raw CR/LF so diagnostics stay one line.
+# Use printf when available (builtin in dash/busybox/bash, or on PATH).
+# Otherwise use ksh/mksh's print builtin (mksh -o posix with PATH='' has no
+# printf builtin) so literal \n stays intact and raw CR/LF are neutralized.
 one_line() {
   _s=$1
   while :; do
     case $_s in
       *"$_lf"*) _s="${_s%%"$_lf"*} ${_s#*"$_lf"}" ;;
-      *"$_cr"*) _s="${_s%%"$_cr"*} ${_s#*"$_cr"}" ;;
       *) break ;;
     esac
   done
+  if [ -n "$_cr" ]; then
+    while :; do
+      case $_s in
+        *"$_cr"*) _s="${_s%%"$_cr"*} ${_s#*"$_cr"}" ;;
+        *) break ;;
+      esac
+    done
+  fi
 }
 need_node() {
   _lf='
 '
-  _cr=$(printf '\r')
+  _cr=
+  _out='echo'
+  if command -v printf >/dev/null 2>&1; then
+    _out='printf'
+    _cr=$(printf '\r')
+  else
+    case $(command -v print 2>/dev/null || true) in
+      print)
+        _out='print'
+        _cr=$(print -n '\r')
+        ;;
+    esac
+  fi
   one_line "${found:-no node}"
   _found=$_s
   one_line "$root"
-  printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found %s. Run %s/dist/cli.js with it.\n' \
-    "$node_cmd" "$_found" "$_s" >&2
+  case $_out in
+    printf)
+      printf 'swarmready: worktree %s needs Node.js 22.17.0 or later on PATH; found %s. Run %s/dist/cli.js with it.\n' \
+        "$node_cmd" "$_found" "$_s" >&2
+      ;;
+    print)
+      print -r -- "swarmready: worktree $node_cmd needs Node.js 22.17.0 or later on PATH; found $_found. Run $_s/dist/cli.js with it." >&2
+      ;;
+    *)
+      echo "swarmready: worktree $node_cmd needs Node.js 22.17.0 or later on PATH; found $_found. Run $_s/dist/cli.js with it." >&2
+      ;;
+  esac
   exit 127
 }
 if [ -n "$node_cmd" ]; then
