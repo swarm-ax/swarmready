@@ -4,6 +4,32 @@ import { join } from "node:path";
 
 import { scanRealpath } from "./git.ts";
 import { hasUserinfo } from "./remote-url.ts";
+import type { ContainerMountRule } from "./user-config.ts";
+
+export interface ContainerMount {
+  id: string;
+  names: string[];
+  image: string | undefined;
+  source: string;
+  destination: string | undefined;
+  mode: "ro" | "rw" | "unknown";
+}
+
+export function containerNext(mounts: ContainerMount[] | undefined): string {
+  const command = "docker ps && podman ps";
+  if (mounts === undefined || mounts.length === 0) return command;
+  const details = mounts
+    .map((m) =>
+      JSON.stringify(m, (_key, value: unknown) =>
+        typeof value === "string" && hasUserinfo(value) ? "[redacted]" : value,
+      ).replace(
+        /[\u007f-\u009f\u2028\u2029$\x60']/gu,
+        (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+      ),
+    )
+    .sort();
+  return command + " # " + details.join(" ");
+}
 
 export function runtimeSockets(env: NodeJS.ProcessEnv): string[] {
   const paths = ["/var/run/docker.sock", "/run/podman/podman.sock"];
@@ -189,9 +215,10 @@ async function volume(socket: string, mount: Record<string, unknown>) {
 export async function containerMounts(
   sockets: string[],
   onAbsent?: () => void,
-): Promise<(target: string) => boolean> {
+  allowlist: readonly ContainerMountRule[] = [],
+): Promise<((target: string) => boolean) & { matches: (targets: string[]) => ContainerMount[] }> {
   let inspected = false;
-  const sources = new Set<string>();
+  const mounts: ContainerMount[] = [];
   for (const socket of sockets) {
     if (!socket.startsWith("/") || Buffer.byteLength(socket) > 107)
       throw new Error("Invalid runtime socket");
@@ -206,26 +233,67 @@ export async function containerMounts(
     if (!Array.isArray(containers))
       throw fail("container runtime socket " + socket + ": missing container list");
     for (const container of containers) {
-      const id = name(socket, object(socket, container).Id);
-      const { Mounts } = object(socket, await query(socket, "/containers/" + id + "/json"));
+      const { Id, Names, Image } = object(socket, container);
+      const id = name(socket, Id);
+      const inspect = object(socket, await query(socket, "/containers/" + id + "/json"));
+      const { Mounts } = inspect;
+      const names =
+        Array.isArray(Names) &&
+        Names.every(
+          (n: unknown): n is string =>
+            typeof n === "string" && /^\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(n),
+        )
+          ? Names.map((n) => n.replace(/^\//u, "")).sort()
+          : [];
+      const image = typeof Image === "string" ? Image : undefined;
+      // Inspect.Image is an image ID. Match the exact reference from the list.
+      const identity =
+        image !== undefined &&
+        image.trim() !== "" &&
+        names.length === 1 &&
+        (inspect.Id === undefined || inspect.Id === id) &&
+        (inspect.Name === undefined ||
+          (typeof inspect.Name === "string" && names[0] === inspect.Name.replace(/^\//u, "")));
       if (!Array.isArray(Mounts))
         throw fail("container runtime socket " + socket + ": missing mount list");
       for (const value of Mounts) {
         const mount = object(socket, value);
-        if (mount.Type === "bind") sources.add(canonical(socket, mount.Source, "bind source"));
-        else if (mount.Type === "volume") sources.add(await volume(socket, mount));
-        else if (mount.Type !== "tmpfs")
+        if (mount.Type === "tmpfs") continue;
+        if (mount.Type !== "bind" && mount.Type !== "volume")
           throw fail("container runtime socket " + socket + ": unknown mount type");
+        const source =
+          mount.Type === "bind"
+            ? canonical(socket, mount.Source, "bind source")
+            : await volume(socket, mount);
+        const destination = typeof mount.Destination === "string" ? mount.Destination : undefined;
+        const mode = mount.RW === false ? "ro" : mount.RW === true ? "rw" : "unknown";
+        if (
+          mount.Type === "bind" &&
+          identity &&
+          mode === "ro" &&
+          allowlist.some(
+            (rule) =>
+              rule.source === source &&
+              rule.destination === destination &&
+              (rule.image === undefined || rule.image === image) &&
+              (rule.name === undefined || names[0] === rule.name.replace(/^\//u, "")),
+          )
+        )
+          continue;
+        mounts.push({ id, names, image, source, destination, mode });
       }
     }
   }
   if (!inspected) onAbsent?.();
-  return (target: string) =>
-    [...sources].some(
-      (source) =>
-        source === "/" ||
-        source === target ||
-        source.startsWith(target + "/") ||
-        target.startsWith(source + "/"),
+  const matches = (targets: string[]) =>
+    mounts.filter(({ source }) =>
+      targets.some(
+        (target) =>
+          source === "/" ||
+          source === target ||
+          source.startsWith(target + "/") ||
+          target.startsWith(source + "/"),
+      ),
     );
+  return Object.assign((target: string) => matches([target]).length > 0, { matches });
 }

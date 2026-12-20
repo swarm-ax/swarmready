@@ -128,6 +128,7 @@ export function processFixture(t: TestContext): {
               [],
               options?.containersConfig === "none" ? [] : [socket],
               source,
+              options?.containerMountAllowlist,
             );
             return {
               view: restoreScan(targets, scan),

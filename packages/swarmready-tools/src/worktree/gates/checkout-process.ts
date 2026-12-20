@@ -1,4 +1,5 @@
 import { shellQuote } from "../../shared/output.ts";
+import { containerNext } from "../containers.ts";
 import type { Gate } from "../gate.ts";
 import { nestedMountNext } from "../mounts.ts";
 
@@ -23,7 +24,7 @@ export const gate: Gate = {
             next: nestedMountNext(result.nested),
           };
         if (result.container === true)
-          return { reason: "container-mount", next: "docker ps && podman ps" };
+          return { reason: "container-mount", next: containerNext(result.containerMounts) };
         if (result.active) return { reason: "checkout-process", next };
         if (result.uncertain !== undefined) {
           context.processScanAllowsSecondary = true;

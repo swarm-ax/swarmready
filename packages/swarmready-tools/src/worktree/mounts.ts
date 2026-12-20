@@ -258,6 +258,7 @@ export function nestedMount(table: Table, target: string, admin?: string): strin
 export interface Match {
   nested?: string;
   container?: boolean;
+  containerMounts?: import("./containers.ts").ContainerMount[];
   active: boolean;
   exposed: boolean;
   uncertain?: string;

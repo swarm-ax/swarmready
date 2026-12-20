@@ -677,7 +677,7 @@ void test("Step 5 sidebar: WL-evidence-discard enforces pure-Node /proc/self/fd 
       match: () => ({ active: true, exposed: false }),
     }),
   });
-  const busyRes = await executeManualEvidenceDiscard({
+  const mountOptions = {
     common,
     target: wt,
     admin,
@@ -693,7 +693,39 @@ void test("Step 5 sidebar: WL-evidence-discard enforces pure-Node /proc/self/fd 
     exportCommand: "E",
     recoveryCommand: "H",
     retryCommand: "R",
+  } as const;
+  const blockedByMount = await executeManualEvidenceDiscard({
+    ...mountOptions,
+    processMount: {
+      ...createLinuxProcessMountProvider({
+        processSource: () => ({
+          paths: [],
+          complete: true,
+          partial: false,
+          match: () => ({
+            active: false,
+            exposed: true,
+            container: true,
+            containerMounts: [
+              {
+                id: "c1",
+                names: ["metrics"],
+                image: "https://token@localhost/img:v1",
+                source: "/",
+                destination: "/host",
+                mode: "rw" as const,
+              },
+            ],
+          }),
+        }),
+      }),
+      hasMountExceptions: true,
+    },
   });
+  assert.equal(blockedByMount.ok, false);
+  assert.equal(blockedByMount.reason, "container-mount");
+  assert.match(blockedByMount.next, /docker ps && podman ps # .*c1.*\[redacted\].*"rw"/u);
+  const busyRes = await executeManualEvidenceDiscard(mountOptions);
   assert.equal(busyRes.ok, false);
   assert.equal(busyRes.reason, "checkout-process");
   assert.equal(existsSync(evFile), true);

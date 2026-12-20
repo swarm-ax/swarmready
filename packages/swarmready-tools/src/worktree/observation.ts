@@ -9,6 +9,7 @@ import type { Match } from "./mounts.ts";
 import type { StallWitnessProvider } from "./platform.ts";
 import { procWitnessScope, StalledWitnessError } from "./stall-witness.ts";
 import { closeInherited, superviseProcess, type Descriptors } from "./supervise-process.ts";
+import { validMountRules, type ContainerMountRule } from "./user-config.ts";
 export { linuxPaths };
 export interface View {
   paths: string[];
@@ -58,6 +59,7 @@ export async function scanBatch(
   admins: (string | undefined)[],
   sockets: string[],
   readPaths = linuxPaths,
+  rules: readonly ContainerMountRule[] = [],
 ): Promise<Scan> {
   if (process.platform !== "linux")
     return { paths: macPaths(undefined, inspector).paths, complete: false };
@@ -81,9 +83,13 @@ export async function scanBatch(
   if (matches.every(Boolean) && matches.length) return { paths: [], complete: false, matches };
   let containerFailure: string | undefined;
   const inspection = { absent: false };
-  const overlaps = await containerMounts(sockets, () => {
-    inspection.absent = true;
-  }).catch((error: unknown) => {
+  const overlaps = await containerMounts(
+    sockets,
+    () => {
+      inspection.absent = true;
+    },
+    rules,
+  ).catch((error: unknown) => {
     containerFailure = error instanceof Error ? error.message : String(error);
     return undefined;
   });
@@ -101,13 +107,16 @@ export async function scanBatch(
           exposed: true,
           uncertain: containerFailure ?? "container runtime inspection failed",
         };
-      else if (
-        overlaps(path) ||
-        overlaps(toCanonical(path)) ||
-        (admin !== undefined && (overlaps(admin) || overlaps(toCanonical(admin))))
-      )
-        matches[i] = { active: false, exposed: true, container: true };
-      else matches[i] = result ?? null;
+      else {
+        const containerMounts = overlaps.matches([
+          path,
+          toCanonical(path),
+          ...(admin === undefined ? [] : [admin, toCanonical(admin)]),
+        ]);
+        matches[i] = containerMounts.length
+          ? { active: false, exposed: true, container: true, containerMounts }
+          : (result ?? null);
+      }
     } catch {
       matches[i] = null;
     }
@@ -137,7 +146,8 @@ export function writeProcessScan(args: string[], descriptors?: Descriptors): Pro
     Array.isArray(value) && value.every(isPath);
   if (
     !Array.isArray(metadata) ||
-    metadata.length !== 2 ||
+    (metadata.length !== 2 && metadata.length !== 3) ||
+    (metadata.length === 3 && !validMountRules(metadata[2])) ||
     !isAdmins(metadata[0]) ||
     !isSockets(metadata[1]) ||
     (metadata[0].length > 0 && metadata[0].length !== targets.length)
@@ -154,7 +164,15 @@ export function writeProcessScan(args: string[], descriptors?: Descriptors): Pro
   )
     throw new SyntaxError("Invalid process scan arguments");
   // Ignore the caller's own references, as when it ran the scan in-process.
-  return scanBatch(targets, allow ?? undefined, process.ppid, admins, sockets).then((view) => {
+  return scanBatch(
+    targets,
+    allow ?? undefined,
+    process.ppid,
+    admins,
+    sockets,
+    undefined,
+    metadata[2] as ContainerMountRule[] | undefined,
+  ).then((view) => {
     process.stdout.write(JSON.stringify(view));
   });
 }
@@ -169,9 +187,14 @@ async function batch(
   allow?: string[],
   witness?: StallWitnessProvider,
   containersConfig?: "default" | "none",
+  rules: readonly ContainerMountRule[] = [],
 ): Promise<View> {
   const sockets: string[] = containersConfig === "none" ? [] : runtimeSockets(process.env);
-  const mountsPayload: readonly [readonly (string | null)[], readonly string[]] = [admins, sockets];
+  const mountsPayload: readonly [
+    readonly (string | null)[],
+    readonly string[],
+    readonly ContainerMountRule[],
+  ] = [admins, sockets, rules];
   const data = [
     JSON.stringify(allow ?? null),
     "--mounts",
@@ -230,6 +253,7 @@ export function processObservation(
   source?: () => string[] | View,
   witness?: StallWitnessProvider,
   containersConfig?: "default" | "none",
+  rules: readonly ContainerMountRule[] = [],
 ): (candidates: Candidates, allow?: string[]) => Promise<View> {
   let result: Promise<View> | undefined;
   async function collect(candidates: Candidates, allow?: string[]): Promise<View> {
@@ -241,6 +265,7 @@ export function processObservation(
           allow,
           witness,
           containersConfig,
+          rules,
         );
       const view = source();
       return Array.isArray(view) ? { paths: view, complete: true } : view;

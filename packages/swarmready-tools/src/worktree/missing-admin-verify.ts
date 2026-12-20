@@ -248,6 +248,8 @@ async function unregistered(ctx: Context, target: string, admin: string) {
   }
 }
 
+class BlockingContainer extends Error {}
+
 async function liveContext(
   input: MissingAdminInput,
   proof: Proof,
@@ -368,16 +370,36 @@ async function liveContext(
   requireProof(clock() < deadline);
   ctx.ownership = await ownershipPass(liveOptions, proof.headOid.length, liveOptions.stallWitness);
   requireProof(clock() < deadline);
+  await checkProcesses(input, ctx, clock, deadline);
+  return ctx;
+}
+
+async function checkProcesses(
+  input: MissingAdminInput,
+  ctx: Context,
+  clock: () => number,
+  deadline: number,
+) {
+  const { canonicalTarget: target, canonicalAdmin: admin } = input.sealed.payload;
+  const liveOptions = ctx.options;
+  requireProof(clock() < deadline);
   const scan = await input.processMount.scanBatchWithSnapshot(
     [{ target, admin }],
     liveOptions.processAllowlist,
-    { containersConfig },
+    { containersConfig: liveOptions.containersConfig ?? "default" },
   );
   requireProof(clock() < deadline && scan.mountTable !== undefined);
   checkMounts(input, scan.mountTable);
   ctx.processes = () => Promise.resolve(scan.view);
-  requireProof(!(await processes.check(ctx, pass)) && clock() < deadline);
-  return ctx;
+  const decision = await processes.check(ctx, { candidates: [ctx] });
+  if (decision?.reason === "container-mount") {
+    // Preserve the recovery command and append only the mount evidence.
+    const comment = decision.next.indexOf(" # ");
+    if (comment >= 0) throw new BlockingContainer(decision.next.slice(comment));
+  }
+  if (input.processMount.hasMountExceptions === true)
+    requireProof(scan.view.match !== undefined && scan.view.partial === false);
+  requireProof(!decision && clock() < deadline);
 }
 
 function checkIgnored(ctx: Context, proof: Proof) {
@@ -691,6 +713,8 @@ export async function verifyMissingAdmin(
           commitDeadline,
           euid,
         });
+        if (remove !== undefined && input.processMount.hasMountExceptions === true)
+          await checkProcesses(input, ctx, clock, Math.min(verifyDeadline, commitDeadline));
         readProof(input);
         requireProof(
           absent(admin) &&
@@ -725,11 +749,16 @@ export async function verifyMissingAdmin(
     } finally {
       closeSync(parentFd);
     }
-  } catch {
+  } catch (error) {
     return {
       ok: false,
       reason: removing ? "remove-failed" : "recovery-required",
-      next: safeRepairCommand(repairCommand),
+      next:
+        safeRepairCommand(repairCommand) +
+        (error instanceof BlockingContainer &&
+        safeRepairCommand(error.message) === error.message.trim()
+          ? error.message
+          : ""),
     };
   }
 }

@@ -128,7 +128,7 @@ export async function removeSealedCandidate(options: Options): Promise<Result> {
     // twice, keeping the verified directory descriptor open through deletion.
     const result = await removeMissingAdmin({ ...options, repairCommand: next });
     mutated = result.ok || result.reason === "remove-failed";
-    if (!result.ok) return keep(result.reason);
+    if (!result.ok) return { ...keep(result.reason), next: result.next };
     if (!(await admission.verifyHeldExclusive(hold, keys))) return keep();
     const completed = commitTerminalRecord(
       journal,

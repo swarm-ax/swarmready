@@ -15,6 +15,46 @@ import { closeOnExec, currentUid } from "./lock-dir.ts";
 const configMaxBytes = 65536;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+export interface ContainerMountRule {
+  readonly source: string;
+  readonly destination: string;
+  readonly readOnly: true;
+  readonly name?: string;
+  readonly image?: string;
+}
+
+function absolutePath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.startsWith("/") &&
+    resolve(value) === value &&
+    !/\p{Cc}/u.test(value)
+  );
+}
+
+export function validMountRules(value: unknown): value is ContainerMountRule[] {
+  return (
+    Array.isArray(value) &&
+    value.every((item: unknown) => {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
+      const rule = item as Record<string, unknown>;
+      return (
+        Object.keys(rule).every((key) =>
+          ["source", "destination", "readOnly", "image", "name"].includes(key),
+        ) &&
+        absolutePath(rule.source) &&
+        absolutePath(rule.destination) &&
+        rule.readOnly === true &&
+        (rule.name !== undefined || rule.image !== undefined) &&
+        (rule.name === undefined ||
+          (typeof rule.name === "string" && /^\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(rule.name))) &&
+        (rule.image === undefined ||
+          (typeof rule.image === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:@/-]*$/u.test(rule.image)))
+      );
+    })
+  );
+}
+
 export interface UserRetireConfigOptions {
   readonly configPath?: string;
   readonly env?: NodeJS.ProcessEnv;
@@ -30,6 +70,7 @@ export type UserRetireConfigResult =
       readonly retire: "advise" | "auto";
       readonly autoRetireEnabled: boolean | undefined;
       readonly optOutLabels: readonly string[];
+      readonly containerMountAllowlist?: readonly ContainerMountRule[];
       readonly containers: "default" | "none";
     }
   | {
@@ -404,6 +445,17 @@ export function readUserRetireConfig(
     }
   }
 
+  const rules = obj.containerMountAllowlist;
+  if (rules !== undefined && !validMountRules(rules)) {
+    return Promise.resolve({
+      status: "unknown",
+      path,
+      reason: "unknown-retirement-preference",
+      next,
+      detail:
+        "Each containerMountAllowlist entry requires canonical absolute source and destination paths, readOnly true and an exact image or name.",
+    });
+  }
   const containers = obj.containers ?? "default";
   if (containers !== "default" && containers !== "none") {
     return Promise.resolve({
@@ -421,6 +473,7 @@ export function readUserRetireConfig(
     retire: retireVal,
     autoRetireEnabled,
     optOutLabels,
+    ...(rules === undefined ? {} : { containerMountAllowlist: rules }),
     containers,
   });
 }

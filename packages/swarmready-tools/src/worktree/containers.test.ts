@@ -749,8 +749,8 @@ void test(
       res.end(
         JSON.stringify(
           req.url === "/containers/json"
-            ? [{ Id: "c1" }]
-            : { Mounts: [{ Type: "bind", Source: source }] },
+            ? [{ Id: "c1", Names: ["/exporter"], Image: "prom/node-exporter" }]
+            : { Mounts: [{ Type: "bind", Source: source, Destination: "/host", RW: false }] },
         ),
       ),
     );
@@ -762,7 +762,7 @@ void test(
     server.listen(sock);
     await once(server, "listening");
 
-    async function runScan(sockets: string[]) {
+    async function runScan(sockets: string[], rules: unknown[] = []) {
       const output = await superviseProcess(
         runtimeProgram(),
         [
@@ -770,7 +770,7 @@ void test(
           "--worktree-process-scan",
           "null",
           "--mounts",
-          JSON.stringify([[admin], sockets]),
+          JSON.stringify([[admin], sockets, rules]),
           target,
         ],
         5000,
@@ -814,6 +814,14 @@ void test(
     );
     assert.equal(targetDecision?.reason, "container-mount");
 
+    assert.match(targetDecision.next, /prom\/node-exporter.*host.*ro/u);
+    const scoped = await runScan(
+      [sock],
+      [{ source: target, destination: "/host", readOnly: true, name: "/exporter" }],
+    );
+    assert.ok(scoped.matches[0]);
+    assert.notEqual(scoped.matches[0].container, true);
+    assert.equal(scoped.matches[0].uncertain?.includes("runtime"), undefined);
     // 2. Container bind on admin (via symlink) while target is elsewhere (F4).
     source = adminAlias;
     const adminScan = await runScan([sock]);
@@ -863,3 +871,108 @@ void test(
     assert.equal(batchView.match?.(target).nested, "/proc");
   },
 );
+
+void test("WL-process-container-mount exceptions match a single complete read-only bind", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rt-")));
+  const socket = join(root, "docker.sock");
+  const rule = {
+    source: "/",
+    destination: "/host",
+    readOnly: true,
+    image: "prom/node-exporter:v1",
+    name: "exporter",
+  } as const;
+  const container = { Id: "c1", Image: rule.image, Names: ["/exporter"] };
+  const mount = { Type: "bind", Source: "/", Destination: "/host", RW: false };
+  let list: unknown[] = [container],
+    binds: unknown[] = [mount];
+  let inspectName: string | undefined;
+  const server = createServer((req, res) =>
+    res.end(
+      JSON.stringify(
+        req.url === "/containers/json"
+          ? list
+          : req.url === "/volumes/data"
+            ? { Driver: "local", Options: { o: "bind", device: "/" } }
+            : { Name: inspectName, Mounts: binds },
+      ),
+    ),
+  );
+  t.after(() => {
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  server.listen(socket);
+  await once(server, "listening");
+  const { containerMounts, containerNext } = await import("./containers.ts");
+  const inspect = async () => (await containerMounts([socket], undefined, [rule])).matches([root]);
+  assert.deepEqual(await inspect(), []);
+  for (const changes of [
+    { RW: true },
+    { RW: "false" },
+    { RW: undefined },
+    { Destination: "/other" },
+    { Destination: undefined },
+    { Destination: 1 },
+    { Source: root },
+  ]) {
+    binds = [{ ...mount, ...changes }];
+    assert.equal((await inspect()).length, 1);
+  }
+  binds = [mount];
+  for (const changes of [
+    { Image: "prom/node-exporter:v2" },
+    { Image: undefined },
+    { Image: 1 },
+    { Names: ["/other"] },
+    { Names: undefined },
+    { Names: "exporter" },
+  ]) {
+    list = [{ ...container, ...changes }];
+    assert.equal((await inspect()).length, 1);
+  }
+  list = [{ ...container, Names: ["/backup", "/exporter"] }];
+  for (inspectName of ["/backup", undefined]) assert.equal((await inspect()).length, 1);
+  list = [container];
+  binds = [{ ...mount, Type: "volume", Name: "data" }];
+  assert.equal((await inspect()).length, 1);
+  const alias = join(root, "alias");
+  symlinkSync("/", alias);
+  binds = [{ ...mount, Source: alias }];
+  assert.deepEqual(await inspect(), []);
+  assert.equal(
+    (await containerMounts([socket], undefined, [{ ...rule, source: alias }])).matches([root])
+      .length,
+    1,
+  );
+  binds = [mount];
+  list = [container, { ...container, Id: "c2", Names: ["/backup"] }];
+  assert.deepEqual(
+    (await inspect()).map((m) => m.id),
+    ["c2"],
+  );
+  list = [container];
+  binds = [mount, { ...mount, Destination: "/other\n$(id)\u2028" }, { ...mount, RW: true }];
+  const blocked = await inspect();
+  assert.equal(blocked.length, 2);
+  const next = containerNext(blocked);
+  assert.doesNotMatch(next, /[\n$\u2028]/u);
+  assert.equal(next, containerNext(blocked.reverse()));
+});
+
+void test("WL-process-container-mount redacts URL credentials in mount evidence", async () => {
+  const { containerNext } = await import("./containers.ts");
+  const url = "https://token@localhost/img:v1";
+  const next = containerNext([
+    {
+      id: url,
+      names: [url],
+      image: url,
+      source: "/tmp/" + url,
+      destination: "/tmp/" + url,
+      mode: "rw",
+    },
+  ]);
+  assert.doesNotMatch(next, /token/u);
+  assert.equal(next.split("[redacted]").length, 6);
+});

@@ -2915,3 +2915,65 @@ void test("#661 F-r2-1/F-r2-2/F-r2-3/O-r2-1/O-r2-3 hardening regressions", async
     }
   }
 });
+
+void test("WL-process-container-mount before Git starts keeps the checkout with exit code zero", async (t) => {
+  const { root, repo, common, head, lockDir, journalDir, git } = makeFixture(t);
+  const wt = join(root, "wt-container");
+  git(repo, "worktree", "add", "--detach", wt, "HEAD");
+  const target = realpathSync(wt);
+  const admin = realpathSync(git(wt, "rev-parse", "--absolute-git-dir"));
+  const pinRes = await captureCheckoutPins(utf8PathBytes(target), utf8PathBytes(admin));
+  assert.equal(pinRes.ok, true);
+
+  const admission = createLinuxAdmissionProvider({ lockDir });
+  const hold = await admission.acquire(
+    [pathAdmissionKey(common, target), adminAdmissionKey(common, admin)],
+    "exclusive",
+    performance.now() + 2000,
+  );
+  assert.ok(hold);
+  t.after(() => admission.release(hold));
+
+  const { payload, dispatch } = makePayloadAndDispatch({
+    common,
+    target,
+    admin,
+    head,
+    branch: null,
+    pins: pinRes.pins,
+    lockFds: admission.mutatorFds(hold),
+    lockFiles: admission.lockPaths(hold),
+    journalDir,
+  });
+  const processMount = createLinuxProcessMountProvider({
+    readMountinfo: () => baseMountinfo,
+    processSource: () => ({
+      paths: [],
+      complete: true,
+      partial: false,
+      match: () => ({ active: false, exposed: true, container: true }),
+    }),
+  });
+  const baseline = processMount.readMountSnapshot();
+
+  const res = await withGitSelection(async () =>
+    removeCandidate({
+      repo,
+      common,
+      program: requireProgram(gitProgram()),
+      payload,
+      dispatchRecord: dispatch,
+      baselineMountTable: baseline,
+      admission,
+      hold,
+      processMount: { ...processMount, hasMountExceptions: true },
+      journalDir,
+      retryCommand: "R",
+    }),
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "container-mount");
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.mutated, false);
+  assert.ok(existsSync(target));
+});

@@ -11,6 +11,7 @@ import { isAbsolute, join, resolve } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
 import type { LinuxAdmissionLockProvider } from "./admission.ts";
+import { containerNext } from "./containers.ts";
 import { gitProgramPath, type GitProgram } from "./git-program.ts";
 import {
   inspectGit,
@@ -55,6 +56,7 @@ export interface RemoveCandidateOptions {
   readonly admission: LinuxAdmissionLockProvider;
   readonly hold: AdmissionHold;
   readonly processMount: LinuxProcessMountProvider;
+  readonly processAllowlist?: string[] | undefined;
   readonly journalDir?: string;
   readonly journalDirCheck?: DirectoryCheckOptions;
   readonly commitBudgetMs?: number;
@@ -83,9 +85,9 @@ export type RemoveCandidateResult =
   | {
       readonly ok: false;
       readonly verdict: "keep";
-      readonly reason: "remove-failed" | "record-failed";
+      readonly reason: "remove-failed" | "record-failed" | "container-mount";
       readonly next: string;
-      readonly exitCode: 1;
+      readonly exitCode: 0 | 1;
       readonly mutated: boolean;
       readonly batchHalted?: true;
       readonly branch?: 1 | 2 | 3 | 4 | "superseded";
@@ -530,6 +532,7 @@ export async function removeCandidate(
   const abortPreSpawn = async (
     recordReason: string,
     failureDetail: string,
+    mountNext?: string,
   ): Promise<RemoveCandidateResult> => {
     if (journalBase === undefined) {
       await options.admission.release(options.hold);
@@ -565,9 +568,9 @@ export async function removeCandidate(
     return {
       ok: false,
       verdict: "keep",
-      reason: "remove-failed",
-      next: safeRetryNext,
-      exitCode: 1,
+      reason: mountNext === undefined ? "remove-failed" : "container-mount",
+      next: mountNext ?? safeRetryNext,
+      exitCode: mountNext === undefined ? 1 : 0,
       mutated: false,
       detail: failureDetail,
     };
@@ -594,6 +597,38 @@ export async function removeCandidate(
     return abortPreSpawn(payloadProblem, payloadProblem);
   }
 
+  // A bind can change after seal without changing host mountinfo.
+  if (options.processMount.hasMountExceptions === true) {
+    const { canonicalTarget: target, canonicalAdmin: admin } = payload;
+    const failure = "Could not confirm container mount exceptions before removal.";
+    let blocked: string | undefined;
+    try {
+      const { view, mountTable } = await options.processMount.scanBatchWithSnapshot(
+        [{ target, admin }],
+        options.processAllowlist,
+      );
+      const match = view.match?.(target, options.processAllowlist, admin);
+      if (match?.container === true) blocked = containerNext(match.containerMounts);
+      else if (
+        mountTable === undefined ||
+        view.failure !== undefined ||
+        match === undefined ||
+        match.active ||
+        match.nested !== undefined ||
+        match.uncertain !== undefined ||
+        view.partial !== false
+      )
+        throw new Error(failure);
+    } catch {
+      return abortPreSpawn(failure, failure);
+    }
+    if (blocked !== undefined)
+      return abortPreSpawn(
+        "Container mount before removal.",
+        "Container mount before removal.",
+        blocked,
+      );
+  }
   // Step 7.1: Launch unforced `git worktree remove` under superviseMutator.
   const commitDeadline = monotonic() + commitBudgetMs;
   await options.onEvent?.("mutator:spawn");

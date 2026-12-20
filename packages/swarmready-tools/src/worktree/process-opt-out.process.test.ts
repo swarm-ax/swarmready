@@ -101,3 +101,69 @@ void test(
     assert.match(invalid.row.message ?? "", /invalid containers/u);
   },
 );
+
+void test(
+  "WL-process-container-opt-out only trusted preferences exempt an exact read-only bind",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { preview, config, untrusted, root } = processFixture(t);
+    const socket = join(root, "docker.sock");
+    const entry = {
+      source: "/",
+      destination: "/host",
+      image: "prom/node-exporter:v1",
+      name: "exporter",
+      readOnly: true,
+    };
+    const prefs = JSON.stringify({ containerMountAllowlist: [entry] });
+    fs.writeFileSync(untrusted, prefs);
+    const previous = process.env.SWARMREADY_CONTAINER_MOUNT_ALLOWLIST;
+    process.env.SWARMREADY_CONTAINER_MOUNT_ALLOWLIST = JSON.stringify([entry]);
+    t.after(() => {
+      if (previous === undefined) delete process.env.SWARMREADY_CONTAINER_MOUNT_ALLOWLIST;
+      else process.env.SWARMREADY_CONTAINER_MOUNT_ALLOWLIST = previous;
+    });
+    let writable = false;
+    const server = http.createServer((req, res) =>
+      res.end(
+        JSON.stringify(
+          req.url === "/containers/json"
+            ? [{ Id: "c1", Names: ["/exporter"], Image: entry.image }]
+            : { Mounts: [{ Type: "bind", Source: "/", Destination: "/host", RW: writable }] },
+        ),
+      ),
+    );
+    server.listen(socket);
+    await once(server, "listening");
+    t.after(() => server.close());
+    const normal = await preview(idle, [], socket);
+    assert.equal(normal.row.reason, "container-mount");
+    assert.match(normal.row.next, /c1.*exporter.*prom\/node-exporter:v1.*"\/".*"\/host".*"ro"/u);
+    assert.equal(
+      (await preview(idle, ["--user-config", untrusted], socket)).row.reason,
+      "unknown-retirement-preference",
+    );
+    const run = async () => (await preview(idle, ["--user-config", config], socket)).row;
+    fs.writeFileSync(config, prefs, { mode: 0o600 });
+    assert.equal((await run()).verdict, "retire");
+    writable = true;
+    assert.equal((await run()).reason, "container-mount");
+    for (const change of [
+      { readOnly: false },
+      { readOnly: undefined },
+      { image: undefined, name: undefined },
+      { source: "." },
+      { source: "/a/.." },
+      { destination: "host" },
+      { name: "*" },
+      { image: "" },
+      { extra: true },
+    ]) {
+      fs.writeFileSync(
+        config,
+        JSON.stringify({ containerMountAllowlist: [{ ...entry, ...change }] }),
+      );
+      assert.equal((await run()).reason, "unknown-retirement-preference", JSON.stringify(change));
+    }
+  },
+);
