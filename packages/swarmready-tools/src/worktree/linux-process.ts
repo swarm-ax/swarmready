@@ -2,6 +2,7 @@ import { closeSync, openSync, readFileSync, readdirSync, readlinkSync, statSync 
 import { dirname } from "node:path";
 
 import { scanTool } from "./git.ts";
+import { readExportTable } from "./mount-exports.ts";
 import { lexical, parseMounts, mountMatcher, type Match, type Table } from "./mounts.ts";
 import type { View } from "./observation.ts";
 
@@ -14,6 +15,8 @@ interface Proc {
   list: (path: string) => string[];
   link: (path: string) => string;
   stat: (path: string) => Identity;
+  readTable?: typeof readExportTable;
+  directory?: (path: string) => boolean;
   privatePath?: (target: string) => boolean;
   // The kernel's ID for the mount that holds path, from fdinfo.
   mount?: (path: string) => string;
@@ -56,6 +59,8 @@ const proc: Proc = {
     return { dev: s.dev, ino: s.ino };
   },
   privatePath,
+  readTable: readExportTable,
+  directory: (path) => statSync(native(path)).isDirectory(),
   mount: mountOf,
   symlink: (path) => {
     try {
@@ -146,7 +151,16 @@ function canonical(
         cache.set(key, target);
       } catch (error) {
         // Without search permission, compare the text as written.
-        if (code(error) === "EACCES" || code(error) === "EPERM") return lexical(path);
+        if (code(error) === "EACCES" || code(error) === "EPERM")
+          return lexical([next, ...parts].join("/"));
+        if (code(error) === "ENOENT") {
+          // The mount may retain the original object even if the name returns.
+          try {
+            read(key);
+          } catch {
+            /* Either result leaves the first lookup uncertain. */
+          }
+        }
         cache.set(key, null);
         return null;
       }
@@ -232,7 +246,9 @@ function scan(fs: Proc, inspector?: number) {
   const tasks: Task[] = [];
   const denied = new Map<string, Permission>();
   const paths = new Set<string>();
-  const unverified = new Set<bigint>();
+  let unverified = false;
+  const mismatchedDevices = new Set<bigint>();
+  const namespaces = new Map<string, Table>([[self, own]]);
   const tables: Table[] = [own];
   // Where to follow links for each table. A chrooted reader's table uses text only.
   const prefixes: (string | undefined)[] = [""];
@@ -335,7 +351,9 @@ function scan(fs: Proc, inspector?: number) {
     const path = reader.dir + "/mountinfo";
     try {
       const raw = fs.read(path);
-      tables.push(parseMounts(raw, reader.root));
+      const table = parseMounts(raw, reader.root);
+      tables.push(table);
+      namespaces.set(ns, table);
       prefixes.push(reader.root === "/" ? reader.dir + "/root" : undefined);
       snapshots.set(path, raw);
     } catch {
@@ -375,17 +393,40 @@ function scan(fs: Proc, inspector?: number) {
           }
           throw error;
         }
+        let resolvedName = false;
         for (const candidate of [path, dir + "/root" + path]) {
           try {
             const found =
               (attempt === 0 ? resolved.get(candidate) : undefined) ?? fs.stat(candidate);
+            resolvedName = true;
             if (candidate === path) resolved.set(path, found);
             if (found.dev === ref.dev && found.ino === ref.ino) return;
           } catch {
             continue;
           }
         }
-        if (attempt === 1) unverified.add(ref.dev);
+        if (attempt === 1) {
+          // Sources without mount IDs can still separate a resolved identity
+          // mismatch by device. A missing path always requires mount proof.
+          if (resolvedName && fs.mount === undefined) {
+            mismatchedDevices.add(ref.dev);
+            return;
+          }
+          // A vanished pseudo-file is harmless only on the task's attached mount.
+          // Decode Linux dev_t from the magic link, never the missing pathname.
+          const major = ((ref.dev >> 8n) & 0xfffn) | ((ref.dev >> 32n) & 0xfffff000n);
+          const minor = (ref.dev & 0xffn) | ((ref.dev >> 12n) & 0xffffff00n);
+          try {
+            const id = fs.mount?.(link);
+            const mount = namespaces
+              .get(ns)
+              ?.find((m) => m.id === id && m.device === major + ":" + minor);
+            if (!mount || !["proc", "sysfs", "cgroup2", "devpts", "mqueue"].includes(mount.type))
+              unverified = true;
+          } catch {
+            unverified = true;
+          }
+        }
       } catch (error) {
         if (!gone(error)) failure(dir, error, ns, start);
         return;
@@ -447,9 +488,31 @@ function scan(fs: Proc, inspector?: number) {
     }
   }
   const cache = new Map<string, string | undefined | null>();
-  const matchMounts = mountMatcher(tables, ancestors, (path, table) =>
-    canonical(fs, cache, prefixes[table], path),
+  const matchMounts = mountMatcher(
+    tables,
+    ancestors,
+    (path, table) => canonical(fs, cache, prefixes[table], path),
+    {
+      ...(fs.readTable ? { readTable: fs.readTable } : {}),
+      directory(path, index) {
+        const prefix = prefixes[index];
+        if (prefix === undefined) return null;
+        try {
+          return fs.directory?.(prefix + path) ?? true;
+        } catch (error) {
+          if (code(error) === "ENOENT") {
+            try {
+              fs.directory?.(prefix + path);
+            } catch {
+              /* The source vanished. */
+            }
+          }
+          return null;
+        }
+      },
+    },
   );
+
   function match(target: string, allow = defaults, admin?: string): Match {
     const path = Buffer.from(target).toString("latin1");
     let id: string | undefined;
@@ -464,7 +527,8 @@ function scan(fs: Proc, inspector?: number) {
       admin === undefined ? undefined : Buffer.from(admin).toString("latin1"),
     );
     if (verdict.active || verdict.uncertain !== undefined) return verdict;
-    if (unverified.size && unverified.has(fs.stat(path).dev)) verdict.uncertain = target;
+    if (unverified || (mismatchedDevices.size > 0 && mismatchedDevices.has(fs.stat(path).dev)))
+      verdict.uncertain = target;
     let privacy: boolean | undefined;
     for (const { other, name, userService } of denied.values()) {
       if (other) {

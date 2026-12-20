@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { gate as checkoutProcessGate } from "./gates/checkout-process.ts";
 import { linuxPaths } from "./linux-process.ts";
+import { lexical, mountMatcher, parseMounts } from "./mounts.ts";
 
 // Mount shapes from the #481 review. Every procfs link verifies, so the mount
 // tables alone decide the verdict. Paths are synthetic; nothing touches disk.
@@ -1476,4 +1478,273 @@ void test("WL-process-unknown-mount-namespace non-ENOENT error on snapshot re-re
   });
   const m = view.match?.("/ck/wt");
   assert.ok(m?.active === true || view.partial === true, "non-ENOENT snapshot re-read must keep");
+});
+
+for (const type of ["overlay overlay rw,lowerdir=/gone", "fuse.bindfs /gone rw"])
+  for (const returns of [true, false])
+    void test(
+      "WL-mount-reexposure-fixtures vanished " + type + " returns " + String(returns),
+      () => {
+        const { fs } = fixture({ target: "/ck/wt", own: "40 10 0:90 / /view rw - " + type + "\n" });
+        let reads = 0;
+        const view = linuxPaths({
+          ...fs,
+          ...(type.startsWith("fuse.")
+            ? {
+                directory(path) {
+                  if (path === "/gone" && (++reads === 1 || !returns)) return fail("ENOENT");
+                  return true;
+                },
+              }
+            : {
+                symlink(path) {
+                  if (path === "/gone" && (++reads === 1 || !returns)) return fail("ENOENT");
+                  return undefined;
+                },
+              }),
+        });
+        assert.equal(view.match?.("/ck/wt").exposed, true);
+        assert.equal(reads, 2);
+      },
+    );
+
+for (const [name, expected] of [
+  ["mapped file", "active"],
+  ["chroot", "active"],
+  ["live thread", "active"],
+  ["inherited fd", "active"],
+  ["unstable table", "partial"],
+  ["unreadable maps", "uncertain"],
+  ["sibling", "clear"],
+  ["vanished task", "clear"],
+] as const)
+  void test("WL-mount-reexposure-fixtures " + name, () => {
+    const target = "/ck/wt";
+    const { fs } = fixture({
+      target,
+      ...(name === "chroot" ? {} : { foreign: ext4("21", "10", "8:1", target, "/app") }),
+      cwd: name === "sibling" ? target + "2" : "/",
+    });
+    let changes = 0;
+    let vanished = false;
+    const view = linuxPaths({
+      ...fs,
+      list(path) {
+        if (path === "/proc" && vanished) return ["1", self];
+        if (path === base + "/task" && name === "live thread") return ["9999"];
+        if (path === "/proc/1/task/1/fd" && name === "inherited fd") return ["3"];
+        return fs.list(path);
+      },
+      read(path) {
+        if (path.startsWith(base + "/")) {
+          if (name === "vanished task" && path.endsWith("/stat")) {
+            vanished = true;
+            return fail("ENOENT");
+          }
+          if (path.endsWith("/maps")) {
+            if (name === "mapped file")
+              return "00400000-00401000 r--p 00000000 08:01 1 /app/lib.so";
+            if (name === "unreadable maps") return fail("EACCES");
+          }
+          if (name === "unstable table" && path.endsWith("/mountinfo"))
+            return fs.read(path) + tmpfs(String(80 + changes++), "10", "0:90", "/other");
+        }
+        return fs.read(path);
+      },
+      link(path) {
+        if (path.startsWith(base + "/") && path.endsWith("/root") && name === "chroot")
+          return target;
+        if (path === base + "/task/9999/cwd" && name === "live thread") return "/app";
+        if (path === "/proc/1/task/1/fd/3") return "/app/file";
+        return fs.link(path);
+      },
+    });
+    const m = view.match?.(target);
+    assert.ok(m);
+    if (expected === "active") {
+      assert.equal(view.partial, false);
+      assert.equal(m.active, true);
+    } else if (expected === "partial") {
+      assert.equal(view.partial, true);
+    } else if (expected === "uncertain") {
+      assert.equal(view.partial, false);
+      assert.equal(m.active, false);
+      assert.notEqual(m.uncertain, undefined);
+    } else {
+      assert.equal(view.partial, false);
+      assert.equal(m.active, false);
+      assert.equal(m.uncertain, undefined);
+    }
+  });
+
+void test("WL-mount-reexposure-fixtures foreign btrfs and cifs/smb3 non-VFS sbOptions stay clear", () => {
+  for (const [desc, foreignTable, missing] of [
+    [
+      "btrfs missing subvol",
+      "900 899 0:44 /@machines/c / rw - btrfs /dev/nvme1n1p2 rw,subvol=/@machines/c\n",
+      ["ns:/@machines/c"],
+    ],
+    [
+      "btrfs subvol colliding lexically with checkout",
+      "900 899 0:44 /work/wt / rw - btrfs /dev/nvme1n1p2 rw,subvol=/work/wt\n",
+      [],
+    ],
+    [
+      "cifs unc and prefixpath",
+      rootMount +
+        "901 10 0:45 / /mnt/c rw - cifs //server/share rw,unc=//server/share,prefixpath=/sub\n",
+      ["ns://server/share", "ns:/sub"],
+    ],
+    [
+      "smb3 unc and prefixpath",
+      rootMount +
+        "902 10 0:46 / /mnt/s rw - smb3 //server/share rw,unc=//server/share,prefixpath=/sub\n",
+      ["ns://server/share", "ns:/sub"],
+    ],
+  ] as const) {
+    const { fs } = fixture({
+      target: "/work/wt",
+      own: ext4("20", "10", "8:2", "/", "/work"),
+      foreign: "",
+      links: {},
+      missing: [...missing],
+    });
+    const m = linuxPaths({
+      ...fs,
+      read(path) {
+        if (path.startsWith(base) && path.endsWith("/mountinfo")) return foreignTable;
+        return fs.read(path);
+      },
+    }).match?.("/work/wt");
+    assert.ok(m, desc);
+    assert.equal(m.exposed, false, desc);
+    assert.equal(m.uncertain, undefined, desc);
+  }
+});
+
+void test("WL-mount-reexposure-fixtures local export overlapping via bind mount keeps", () => {
+  for (const [desc, bindRoot, kind, tableText, expectedExposed, missing] of [
+    ["nfs bind export", "/work", "nfs", "/srv/share *(rw)\n", true, []],
+    ["smb bind export", "/work", "smb", "[share]\npath = /srv/share\n", true, []],
+    ["unrelated bind export", "/other", "nfs", "/srv/share *(rw)\n", false, []],
+    ["unresolvable export path", "/other", "nfs", "/gone *(rw)\n", true, ["own:/gone"]],
+  ] as const) {
+    const { fs } = fixture({
+      target: "/work/wt",
+      own: "20 10 8:1 " + bindRoot + " /srv/share rw - ext4 /dev/sda1 rw\n",
+      ...(missing.length ? { links: {}, missing: [...missing] } : {}),
+    });
+    const m = linuxPaths({
+      ...fs,
+      readTable: (k) => (k === kind ? tableText : ""),
+    }).match?.("/work/wt");
+    assert.ok(m, desc);
+    assert.equal(m.exposed, expectedExposed, desc);
+    assert.equal(m.uncertain !== undefined, expectedExposed, desc);
+  }
+});
+
+void test("WL-mount-reexposure-fixtures foreign FUSE probes.directory resolves symlinks in foreign namespace", () => {
+  const { fs } = fixture({
+    target: "/ck/wt",
+    foreign: "90 10 0:95 / /view rw - fuse.bindfs /lnk rw,user_id=1000,group_id=1000\n",
+    links: { "ns:/lnk": "/ck" },
+  });
+  const probed: string[] = [];
+  const m = linuxPaths({
+    ...fs,
+    directory(path) {
+      probed.push(path);
+      // Simulates an absolute symlink resolved against inspector's root being non-dir
+      // while the resolved foreign target is a directory.
+      if (path === reader + "/lnk") return false;
+      return path === reader + "/ck";
+    },
+  }).match?.("/ck/wt");
+  assert.ok(m);
+  assert.equal(m.exposed, true);
+  assert.deepEqual(probed, [reader + "/ck"]);
+
+  // EACCES on symlink + directory probe still fails closed (Y50).
+  const { fs: deniedFs } = fixture({
+    target: "/ck/wt",
+    foreign:
+      "91 10 0:96 / /pub rw - fuse.sshfs /var/lib/private/x rw,user_id=0,group_id=0,allow_other\n",
+    links: {},
+    denied: ["ns:/var/lib/private"],
+  });
+  const deniedMatch = linuxPaths({
+    ...deniedFs,
+    directory(path) {
+      if (path === reader + "/var/lib/private/x") return fail("EACCES");
+      return true;
+    },
+  }).match?.("/ck/wt");
+  assert.ok(deniedMatch);
+  assert.equal(deniedMatch.exposed, true);
+});
+
+void test("WL-mount-reexposure-fixtures scan snapshots both local tables and resolves exports once", () => {
+  const { fs } = fixture({ target: "/ck/wt", links: { "own:/alias": "/ck" } });
+  const calls: string[] = [];
+  const view = linuxPaths({
+    ...fs,
+    readTable(kind) {
+      calls.push(kind);
+      return kind === "nfs" ? "/other *(rw)" : "[docs]\npath = /alias/wt";
+    },
+  });
+  assert.equal(view.match?.("/ck/wt").uncertain, "/ck/wt");
+  assert.equal(view.match("/ck/wt2").exposed, false);
+  assert.deepEqual(calls, ["nfs", "smb"]);
+});
+
+void test("WL-mount-reexposure-fixtures local export ancestor of nested bind mount keeps at matcher and gate levels", async () => {
+  const table = parseMounts(
+    [
+      "1 0 8:1 / / rw - ext4 disk rw",
+      "2 1 8:2 / /work rw - ext4 data rw",
+      "3 1 8:2 / /srv/share/projects rw - ext4 data rw",
+    ].join("\n"),
+  );
+  const target = "/work/wt";
+  const cases = [
+    ["smb ancestor export", "smb", "[share]\npath = /srv/share\n", true],
+    ["nfs crossmnt ancestor export", "nfs", "/srv/share *(rw,crossmnt)\n", true],
+    ["smb direct bind export", "smb", "[share]\npath = /srv/share/projects\n", true],
+    ["nfs direct bind export", "nfs", "/srv/share/projects *(rw)\n", true],
+    ["smb sibling control", "smb", "[share]\npath = /srv/share2\n", false],
+    ["nfs sibling control", "nfs", "/srv/share2 *(rw,crossmnt)\n", false],
+  ] as const;
+
+  for (const [desc, kind, tableText, shouldKeep] of cases) {
+    const matcher = mountMatcher([table], new Set(), lexical, {
+      readTable: (k) => (k === kind ? tableText : ""),
+    });
+    const m = matcher(target);
+    assert.equal(m.active, false, desc);
+    assert.equal(m.exposed, true, desc);
+    assert.equal(m.uncertain !== undefined, shouldKeep, desc);
+
+    const decision = await checkoutProcessGate.check(
+      {
+        entry: { path: target },
+        target,
+        options: {},
+        processes: () =>
+          Promise.resolve({
+            paths: [],
+            complete: true,
+            partial: false,
+            match: (path: string) => matcher(path),
+          }),
+      } as never,
+      { candidates: [{ target } as never] },
+    );
+    if (shouldKeep) {
+      assert.equal(decision?.reason, "unknown-checkout-process", desc);
+    } else {
+      assert.equal(decision, undefined, desc);
+    }
+  }
 });
