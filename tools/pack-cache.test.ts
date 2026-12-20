@@ -169,3 +169,49 @@ void test("tools pack cache keys on all package sources and rebuilds invalid tar
   assert.equal(await run(), "5");
   assert.equal(await run(), "5");
 });
+
+void test("pack cache falls back to a fresh build when tar is unavailable", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "swarmready-pack-cache-notar-"));
+  const previous = {
+    CI: process.env.CI,
+    XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
+    PATH: process.env.PATH,
+  };
+  t.after(async () => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(temp, { recursive: true, force: true });
+  });
+  delete process.env.CI;
+  process.env.XDG_CACHE_HOME = path.join(temp, "cache");
+  const root = path.join(temp, "repo");
+  const tools = path.join(root, "packages/swarmready-tools");
+  await mkdir(path.join(tools, "src"), { recursive: true });
+  await mkdir(path.join(root, "node_modules/.pnpm"), { recursive: true });
+  await writeFile(path.join(root, "node_modules/.pnpm/lock.yaml"), "installation");
+  await writeFile(path.join(tools, "package.json"), '{"version":"0.0.0"}');
+  await writeFile(path.join(tools, "src/main.ts"), "export const ok = true;\n");
+  const archive = "swarm-ax-swarmready-tools-0.0.0.tgz";
+  const emptyBin = path.join(temp, "empty-bin");
+  await mkdir(emptyBin);
+  process.env.PATH = emptyBin;
+  let builds = 0;
+  async function run(): Promise<string> {
+    const destination = await mkdtemp(path.join(temp, "consumer-"));
+    return reusePack(
+      root,
+      destination,
+      async () => {
+        builds++;
+        await writeFile(path.join(destination, archive), "built");
+        return archive;
+      },
+      swarmreadyToolsPack,
+    );
+  }
+  assert.equal(await run(), archive);
+  assert.equal(await run(), archive);
+  assert.equal(builds, 2);
+});

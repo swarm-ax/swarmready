@@ -114,11 +114,15 @@ async function prune(cache: string): Promise<void> {
 
 /** A valid gzip stream can still carry a non-tar payload; verify the tarball lists package/package.json. */
 function intact(file: string): boolean {
-  const result = runCommand("tar", ["-tzf", file], path.dirname(file));
-  if (result.status !== 0) return false;
-  return result.stdout
-    .split(/\r?\n/u)
-    .some((entry) => entry === "package/package.json" || entry === "./package/package.json");
+  try {
+    const result = runCommand("tar", ["-tzf", file], path.dirname(file));
+    if (result.status !== 0) return false;
+    return result.stdout
+      .split(/\r?\n/u)
+      .some((entry) => entry === "package/package.json" || entry === "./package/package.json");
+  } catch {
+    return false;
+  }
 }
 
 export async function reusePack(
