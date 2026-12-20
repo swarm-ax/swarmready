@@ -15,6 +15,7 @@ export interface View {
   complete: boolean;
   partial?: boolean;
   failure?: string;
+  containerWarning?: "container mounts not inspected";
   match?: (target: string, allow?: string[], admin?: string) => Match;
 }
 function macTool([name, ...args]: string[], timeout: number) {
@@ -50,12 +51,13 @@ type Scan = Omit<View, "match" | "failure"> & { matches?: (Match | null)[] };
 
 // Match inside the same deadline as the scan. Matching can access the
 // filesystem too, for example to check a directory ACL.
-async function scanBatch(
+export async function scanBatch(
   targets: string[],
   allow: string[] | undefined,
   inspector: number,
   admins: (string | undefined)[],
   sockets: string[],
+  readPaths = linuxPaths,
 ): Promise<Scan> {
   if (process.platform !== "linux")
     return { paths: macPaths(undefined, inspector).paths, complete: false };
@@ -78,14 +80,14 @@ async function scanBatch(
   );
   if (matches.every(Boolean) && matches.length) return { paths: [], complete: false, matches };
   let containerFailure: string | undefined;
-  const overlaps =
-    sockets.length === 0
-      ? () => false
-      : await containerMounts(sockets).catch((error: unknown) => {
-          containerFailure = error instanceof Error ? error.message : String(error);
-          return undefined;
-        });
-  const view = linuxPaths(undefined, inspector);
+  const inspection = { absent: false };
+  const overlaps = await containerMounts(sockets, () => {
+    inspection.absent = true;
+  }).catch((error: unknown) => {
+    containerFailure = error instanceof Error ? error.message : String(error);
+    return undefined;
+  });
+  const view = readPaths(undefined, inspector);
   const toCanonical = (path: string) => Buffer.from(canonicalPath(path), "latin1").toString();
   for (const [i, path] of targets.entries()) {
     if (matches[i]) continue;
@@ -112,6 +114,7 @@ async function scanBatch(
   }
   return {
     paths: [],
+    ...(inspection.absent ? { containerWarning: "container mounts not inspected" as const } : {}),
     complete: overlaps !== undefined && view.complete,
     partial: overlaps === undefined || (view.partial ?? !view.complete),
     matches,
@@ -202,24 +205,24 @@ async function batch(
       complete: false,
       failure: "Process scan failed or exceeded " + deadline + " ms",
     };
-  const { matches, ...view } = JSON.parse(output.toString()) as Scan;
-  if (!matches)
-    return {
-      paths: view.paths,
-      complete: view.complete,
-      ...(view.partial === undefined ? {} : { partial: view.partial }),
-    };
-  const results = new Map(targets.map((target, i) => [target, matches[i]]));
-  return {
+  return restoreScan(targets, JSON.parse(output.toString()) as Scan);
+}
+
+export function restoreScan(targets: string[], { matches, ...view }: Scan): View {
+  const resultView: View = {
     paths: view.paths,
     complete: view.complete,
     ...(view.partial === undefined ? {} : { partial: view.partial }),
-    match(target) {
-      const result = results.get(target);
-      if (!result) throw new Error("Missing process result");
-      return result;
-    },
+    ...(view.containerWarning === undefined ? {} : { containerWarning: view.containerWarning }),
   };
+  if (!matches) return resultView;
+  const results = new Map(targets.map((target, i) => [target, matches[i]]));
+  resultView.match = (target) => {
+    const result = results.get(target);
+    if (!result) throw new Error("Missing process result");
+    return result;
+  };
+  return resultView;
 }
 
 type Candidates = { admin?: string | undefined; target: string | undefined }[];
