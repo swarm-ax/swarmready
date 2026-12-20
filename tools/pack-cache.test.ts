@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -213,5 +213,54 @@ void test("pack cache falls back to a fresh build when tar is unavailable", asyn
   }
   assert.equal(await run(), archive);
   assert.equal(await run(), archive);
+  assert.equal(builds, 2);
+});
+
+void test("pack cache still rebuilds when a read-only cache holds a damaged entry", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "swarmready-pack-cache-ro-"));
+  const cacheDir = path.join(temp, "cache", "swarmready-pack");
+  const previous = { CI: process.env.CI, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  t.after(async () => {
+    await chmod(cacheDir, 0o700).catch(() => {});
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(temp, { recursive: true, force: true });
+  });
+  delete process.env.CI;
+  process.env.XDG_CACHE_HOME = path.join(temp, "cache");
+  const root = path.join(temp, "repo");
+  const tools = path.join(root, "packages/swarmready-tools");
+  await mkdir(path.join(tools, "src"), { recursive: true });
+  await mkdir(path.join(root, "node_modules/.pnpm"), { recursive: true });
+  await writeFile(path.join(root, "node_modules/.pnpm/lock.yaml"), "installation");
+  await writeFile(path.join(tools, "package.json"), '{"version":"0.0.0"}');
+  await writeFile(path.join(tools, "src/main.ts"), "export const ok = true;\n");
+  const archive = "swarm-ax-swarmready-tools-0.0.0.tgz";
+  let builds = 0;
+  async function run(): Promise<string> {
+    const destination = await mkdtemp(path.join(temp, "consumer-"));
+    const name = await reusePack(
+      root,
+      destination,
+      async () => {
+        builds++;
+        await writeTarball(path.join(destination, archive), String(builds));
+        return archive;
+      },
+      swarmreadyToolsPack,
+    );
+    return readTarballMarker(path.join(destination, name));
+  }
+
+  assert.equal(await run(), "1");
+  const entries = (await readdir(cacheDir)).filter((file) => file.endsWith(".tgz"));
+  assert.ok(entries.length > 0);
+  for (const entry of entries) {
+    await writeFile(path.join(cacheDir, entry), gzipSync("not a tar archive"));
+  }
+  await chmod(cacheDir, 0o500);
+  assert.equal(await run(), "2");
   assert.equal(builds, 2);
 });

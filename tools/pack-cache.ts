@@ -151,9 +151,9 @@ export async function reusePack(
   );
   if (restored && intact(restoredTo)) return archive;
   if (restored) {
-    // Drop the damaged entry and its copy. The build below publishes a verified replacement.
+    // Drop the damaged copy and try dropping the cached entry; read-only caches must still rebuild.
     await rm(restoredTo, { force: true });
-    await rm(cached, { force: true });
+    await rm(cached, { force: true }).catch(() => {});
   }
   const built = await build();
   if (
