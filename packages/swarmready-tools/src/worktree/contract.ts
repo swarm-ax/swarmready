@@ -79,6 +79,21 @@ export const resourceExits: Readonly<Record<string, 1>> = {
   "profile-incomplete": 1,
 };
 
+// A recovered resource still leaves a checkout requiring operator action.
+const recoverExits = {
+  "user-retirement-disabled": 1,
+  "unknown-retirement-preference": 1,
+  "recovery-required": 1,
+  "admission-timeout": 1,
+  "admission-lost": 1,
+  "unsafe-record-entry": 1,
+  "release-plan-invalid": 1,
+  "resource-ownership-unknown": 1,
+  "record-failed": 1,
+  "release-failed": 1,
+} as const;
+export type RecoverReason = keyof typeof recoverExits;
+
 export const setupConfigReason = "setup-config-invalid" as const;
 export const resourceConfigReasons: readonly string[] = [
   "profile-not-configured",
@@ -112,6 +127,7 @@ export interface Contract {
   invalidUtf8: string;
   warnings: string[];
   retire: { enabled: boolean; reasons: string[] };
+  recover: { reasons: string[]; exit: Record<string, 1> };
   setup: {
     reasons: string[];
     configError: { reason: "setup-config-invalid"; code: "WORKTREE_CONFIG"; exit: 2 };
@@ -148,6 +164,7 @@ export function contract(): Contract {
     // Warnings never change a verdict or the exit code.
     warnings: ["advisory-unavailable"],
     retire: { enabled: true, reasons: retire },
+    recover: { reasons: Object.keys(recoverExits).sort(), exit: { ...recoverExits } },
     setup: {
       reasons: Object.keys(setupExits).sort(),
       configError: { reason: setupConfigReason, code: "WORKTREE_CONFIG", exit: 2 },

@@ -166,3 +166,25 @@ void test("setup and resource contract reasons and exits are listed explicitly",
   });
   assert.equal(data.exit.errors[data.resource.configError.code], 2);
 });
+
+void test("recover always requires action without changing inventory or retire exits", () => {
+  assert.deepEqual(data.recover.reasons, Object.keys(data.recover.exit).sort());
+  for (const reason of data.recover.reasons) assert.equal(data.recover.exit[reason], 1);
+  for (const reason of [
+    "admission-timeout",
+    "admission-lost",
+    "release-plan-invalid",
+    "unsafe-record-entry",
+    "resource-ownership-unknown",
+  ]) {
+    assert.equal(data.recover.exit[reason], 1);
+    assert.equal(reasonExit(reason), 0);
+  }
+  for (const reason of ["user-retirement-disabled", "unknown-retirement-preference"]) {
+    assert.ok(data.recover.reasons.includes(reason), reason);
+    assert.equal(data.recover.exit[reason], 1, reason);
+    assert.equal(reasonExit(reason), 0, reason);
+  }
+  assert.equal(data.recover.exit["recovery-required"], 1);
+  assert.equal(data.exit.byReason["recovery-required"], 1);
+});
