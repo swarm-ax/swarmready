@@ -336,7 +336,11 @@ export function computeProfileConfigDigest(
     throw new Error("profile.slotCount must be a positive safe integer.");
   }
   const sortedPorts: ProfilePortSpec[] = [...profile.ports]
-    .map((spec) => ({ name: spec.name, base: spec.base }))
+    .map(({ name, base, stride }) => ({
+      name,
+      base,
+      ...(stride !== undefined && stride !== 1 ? { stride } : {}),
+    }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const sortedReserved = [...new Set(profile.sharedReservedSlots ?? [])].sort((a, b) => a - b);
   const canonical = JSON.stringify({

@@ -53,10 +53,10 @@
   "profile": {
     "allocate": "on-demand",
     "projectId": "sample-app",
-    "slotCount": 16,
+    "slotCount": 800,
     "ports": [
-      { "name": "api", "base": 4100 },
-      { "name": "web", "base": 5100 }
+      { "name": "api", "base": 3000, "stride": 40 },
+      { "name": "web", "base": 3333, "stride": 40 }
     ],
     "sharedReservedSlots": [0],
     "cachePath": ".worktree/profile.json",

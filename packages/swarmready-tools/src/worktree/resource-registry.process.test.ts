@@ -138,6 +138,21 @@ void test("computeProfileConfigDigest is deterministic across port and reserved 
   assert.match(a, /^[0-9a-f]{64}$/u);
 });
 
+void test("computeProfileConfigDigest preserves the flat digest and tracks stride changes", () => {
+  const port = { name: "api", base: 4000 };
+  const profile = { projectId: "demo-app", slotCount: 16, ports: [port] };
+  const flat = computeProfileConfigDigest(profile);
+  const withStride = (stride: number) =>
+    computeProfileConfigDigest({
+      ...profile,
+      ports: [{ ...port, stride }],
+    });
+
+  assert.equal(withStride(1), flat);
+  assert.notEqual(withStride(40), flat);
+  assert.notEqual(withStride(40), withStride(41));
+});
+
 void test("writeResourceRecord persists atomically with 0700 dir and 0600 file and round-trips", (t) => {
   const scratch = makeScratchDir(t);
   const stateRoot = join(scratch, "state");
