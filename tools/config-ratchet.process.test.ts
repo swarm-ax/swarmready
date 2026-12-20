@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { describe, regressions } from "../packages/swarmready/src/config-ratchet/compare.ts";
+import { loadConfig } from "../packages/swarmready/src/config-ratchet/config.ts";
 import { runCommand } from "./git.ts";
 
 const cli = fileURLToPath(
@@ -72,7 +74,14 @@ void test("protects type-aware options and accepts exact exceptions", async (t) 
   for (const setting of ["typeAware", "typeCheck"]) {
     await t.test(setting, async (t) => {
       const cwd = await repository(t, { [config]: { options: { [setting]: true } } });
+      const load = (options: object) =>
+        loadConfig("fixture", config, JSON.stringify({ options }), new Map());
       for (const options of [{ [setting]: false }, {}]) {
+        const changes = regressions(load({ [setting]: true }), load(options), "root");
+        const change = changes.get(JSON.stringify(["setting", setting]));
+        assert.ok(change !== undefined);
+        assert.match(describe(change), new RegExp(`${setting} disabled`, "u"));
+        assert.equal(changes.size, 1);
         await commit(cwd, { [config]: { options } });
         const result = check(cwd);
         assert.equal(result.status, 1, result.stderr);
@@ -95,10 +104,10 @@ void test("protects type-aware options and accepts exact exceptions", async (t) 
         ),
       );
     });
-    await t.test(`${setting} can be enabled`, async (t) => {
-      const cwd = await repository(t, { [config]: { options: { [setting]: false } } });
-      await commit(cwd, { [config]: { options: { [setting]: true } } });
-      assert.deepEqual(check(cwd), quiet);
+    await t.test(`${setting} can be enabled`, () => {
+      const load = (value: boolean) =>
+        loadConfig("fixture", config, JSON.stringify({ options: { [setting]: value } }), new Map());
+      assert.equal(regressions(load(false), load(true), "root").size, 0);
     });
   }
 });
