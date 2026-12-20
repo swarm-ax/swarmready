@@ -146,7 +146,7 @@ jobs:
           key: actionlint-${{ hashFiles('tools/lint-checks/actionlint.ts') }}-${{ runner.os }}-${{ runner.arch }}
       - run: |
           node packages/swarmready-tools/registry.ts
-          node --import ./tools/test-isolation.ts --test --test-shard="$SHARD/4" "tools/**/*.test.ts" "packages/**/*.test.ts"
+          pnpm exec node --import ./tools/test-isolation.ts --test --test-shard="$SHARD/4" "tools/**/*.test.ts" "packages/**/*.test.ts"
         env:
           SWARMREADY_ACTIONLINT_IT: "1"
           SHARD: ${{ matrix.shard }}

@@ -14,6 +14,11 @@ void test("validate runs every workspace test file in exactly one Node shard", (
   };
   const job = workflow.jobs.test;
   const command = job.steps.find(({ run }) => run?.includes("--test-shard=") === true)?.run ?? "";
+  assert.match(
+    command,
+    /^pnpm exec node /mu,
+    "Use pnpm exec so test subprocesses can find workspace binaries.",
+  );
   const args = /--test-shard="\$SHARD\/(?<total>\d+)" "(?<tools>[^"]+)" "(?<packages>[^"]+)"/u.exec(
     command,
   )?.groups;
