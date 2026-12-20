@@ -878,3 +878,95 @@ void test("W8-1: acquire mints a unique per-acquisition holdId cleared on releas
   assert.equal(holdId(forged), undefined);
   assert.equal(provider.holdId(forged), undefined);
 });
+
+void test(
+  "verifyHeldExclusive checks both checkout keys against a live private acquisition",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const lockDir = makeLockDir(t);
+    const provider = createLinuxAdmissionProvider({ lockDir });
+    const path = pathAdmissionKey("/repo/.git", "/trees/a");
+    const admin = adminAdmissionKey("/repo/.git", "/repo/.git/worktrees/a");
+    const required = [path, admin];
+    const hold = await provider.acquire(required, "exclusive", performance.now());
+    assert.ok(hold);
+    try {
+      assert.equal(await provider.verifyHeldExclusive(hold, [admin, path]), true);
+      assert.equal(await provider.verifyHeldExclusive(hold, []), false);
+      assert.equal(
+        await provider.verifyHeldExclusive(hold, [
+          path,
+          adminAdmissionKey("/repo/.git", "/repo/.git/worktrees/b"),
+        ]),
+        false,
+      );
+      assert.equal(
+        await provider.verifyHeldExclusive(hold, [
+          pathAdmissionKey("/other/.git", path.key),
+          admin,
+        ]),
+        false,
+      );
+      assert.equal(
+        await provider.verifyHeldExclusive(hold, [
+          pathAdmissionKey("/repo/.git", "/trees/b"),
+          adminAdmissionKey("/repo/.git", "/repo/.git/worktrees/b"),
+        ]),
+        false,
+      );
+      assert.equal(await provider.verifyHeldExclusive({ ...hold }, required), false);
+      assert.equal(
+        await createLinuxAdmissionProvider({ lockDir }).verifyHeldExclusive(hold, required),
+        false,
+      );
+      const publicPath = hold.keys[0];
+      assert.ok(publicPath);
+      publicPath.key.write("/trees/b");
+      assert.equal(await provider.verifyHeldExclusive(hold, [publicPath, admin]), false);
+      assert.equal(
+        await provider.verifyHeldExclusive(hold, [
+          pathAdmissionKey("/repo/.git", "/trees/a"),
+          admin,
+        ]),
+        true,
+      );
+    } finally {
+      await provider.release(hold);
+    }
+    assert.equal(
+      await provider.verifyHeldExclusive(hold, [pathAdmissionKey("/repo/.git", "/trees/a"), admin]),
+      false,
+    );
+  },
+);
+
+void test(
+  "verifyHeldExclusive rejects shared or incomplete holds and rechecks extra batch locks",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const lockDir = makeLockDir(t);
+    const provider = createLinuxAdmissionProvider({ lockDir });
+    const path = pathAdmissionKey("/repo/.git", "/trees/a");
+    const admin = adminAdmissionKey("/repo/.git", "/repo/.git/worktrees/a");
+    const required = [path, admin];
+    const shared = await provider.acquire(required, "shared", performance.now());
+    assert.ok(shared);
+    try {
+      assert.equal(await provider.verifyHeld(shared), true);
+      assert.equal(await provider.verifyHeldExclusive(shared, required), false);
+    } finally {
+      await provider.release(shared);
+    }
+    const extra = pathAdmissionKey("/repo/.git", "/trees/b");
+    const batch = await provider.acquire([...required, extra], "exclusive", performance.now());
+    assert.ok(batch);
+    try {
+      assert.equal(await provider.verifyHeldExclusive(batch, required), true);
+      unlinkSync(admissionLockPath(lockDir, extra));
+      writeFileSync(admissionLockPath(lockDir, extra), "", { mode: 0o600 });
+      assert.equal(await provider.verifyHeldExclusive(batch, required), false);
+    } finally {
+      await provider.release(batch);
+    }
+  },
+);

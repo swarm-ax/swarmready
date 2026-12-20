@@ -2263,3 +2263,100 @@ void test("#676 N1+N2+N3+N5+N6: timeout clamp, stacked /dev/shm rejection, nativ
   assert.equal(n6Abs.timedOut, true);
   assert.equal(n6Abs.detail, "release hook timed out before launch");
 });
+
+void test("beforeSpawn rejects false and exceptions, cleans native requests and charges callback time", async (t) => {
+  const scratch = makeScratchDir(t);
+  const fixture = makeFixture(scratch);
+  const tempBase = join(scratch, "requests");
+  mkdirSync(tempBase, { mode: 0o700 });
+  const request: ReleaseHookRequest = {
+    schema: 1,
+    repoCommon: fixture.identity.repoCommon,
+    canonicalTarget: fixture.targetDir,
+    adminDir: fixture.identity.adminDir,
+    planSha256: fixture.planSha256,
+    preserveVolumes: false,
+    outstandingStepIds: ["stop-container"],
+  };
+  const timeouts: Array<number | undefined> = [];
+  for (const outcome of ["deny", "throw", "expire", "allow"]) {
+    let clock = 100;
+    let stagedRequest: string | undefined;
+    const result = await defaultRunReleaseHookCommand({
+      command: [process.execPath, "-e", "process.exit(0)"],
+      cwd: fixture.targetDir,
+      timeoutMs: 5000,
+      deadlineMs: 1100,
+      request,
+      requestJson: JSON.stringify(request),
+      env: { PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
+      monotonic: () => clock,
+      nativeRuntime: true,
+      requestTempBaseDir: tempBase,
+      beforeSpawn: async () => {
+        const [dir] = readdirSync(tempBase);
+        if (dir !== undefined) {
+          const [file] = readdirSync(join(tempBase, dir));
+          if (file !== undefined) stagedRequest = readFileSync(join(tempBase, dir, file), "utf8");
+        }
+        if (outcome === "throw") throw new Error("verification failed");
+        await Promise.resolve();
+        clock = outcome === "expire" ? 1100 : 800;
+        return outcome !== "deny";
+      },
+      supervise: (_executable, _args, timeout) => {
+        timeouts.push(timeout);
+        return Promise.resolve(Buffer.from("ok"));
+      },
+    });
+    assert.equal(stagedRequest, JSON.stringify(request));
+    assert.deepEqual(readdirSync(tempBase), []);
+    if (outcome === "allow") {
+      assert.equal(result.ok, true);
+      assert.deepEqual(timeouts, [301]);
+    } else {
+      assert.equal(result.ok, false);
+      assert.deepEqual(timeouts, []);
+      if (outcome === "expire") assert.equal(result.timedOut, true);
+      else
+        assert.match(
+          result.detail ?? "",
+          outcome === "throw" ? /pre-spawn check failed/u : /aborted before spawn/u,
+        );
+    }
+  }
+});
+
+void test("deadlineMs prevents late launch, caps the command timeout and makes timeout retryable", async (t) => {
+  const { identity, ownerRecord, plan } = makeFixture(makeScratchDir(t));
+  const calls: Array<[number, number | undefined]> = [];
+  for (const deadlineMs of [100, 350.75, 10000]) {
+    const result = await executeReleaseHook({
+      hook: makeNodeHook("process.exit(0)", 5000),
+      plan,
+      identity,
+      ownerRecord,
+      commands: sampleCommands,
+      preserveVolumes: false,
+      monotonic: () => 100,
+      deadlineMs,
+      runCommand: (ctx) => {
+        calls.push([ctx.timeoutMs, ctx.deadlineMs]);
+        return Promise.resolve({ ok: false, timedOut: true });
+      },
+    });
+    assert.equal(result.status, "retryable-failure");
+    assert.equal(result.reason, "release-failed");
+    assert.equal(result.mutated, false);
+    assert.equal(result.retainOwnerRecord, true);
+    assert.deepEqual(
+      result.remainingStepIds,
+      plan.steps.map((step) => step.id),
+    );
+    if (deadlineMs === 100) assert.deepEqual(calls, []);
+  }
+  assert.deepEqual(calls, [
+    [250, 350.75],
+    [5000, 10000],
+  ]);
+});

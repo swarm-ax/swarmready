@@ -32,6 +32,10 @@ export interface AdmissionLockProvider {
     deadline: number,
   ): Promise<AdmissionHold | undefined>;
   verifyHeld(hold: AdmissionHold): Promise<boolean>;
+  verifyHeldExclusive?(
+    hold: AdmissionHold,
+    requiredKeys: readonly AdmissionKey[],
+  ): Promise<boolean>;
   mutatorFds(hold: AdmissionHold): readonly number[];
   release(hold: AdmissionHold): Promise<void>;
   gc(dir: string): Promise<void>;
