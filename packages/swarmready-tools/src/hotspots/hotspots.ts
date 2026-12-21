@@ -231,6 +231,13 @@ function repair(path: string, sharedEntries: Set<string>): { rank: number; messa
   return ordinaryRepair;
 }
 
+function formatHumanPath(path: string): string {
+  return JSON.stringify(path).replace(
+    /[\p{Cc}\u2028\u2029]/gu,
+    (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
 export function runHotspots(args: string[]): ToolResult {
   try {
     const { values } = parseArgs({ args, options });
@@ -292,7 +299,7 @@ export function runHotspots(args: string[]): ToolResult {
     }));
     const lines = findings.map(
       ({ path, count, message }) =>
-        `${JSON.stringify(path)}: ${count} commits within ${intervalHours}h. ${message}`,
+        `${formatHumanPath(path)}: ${count} commits within ${intervalHours}h. ${message}`,
     );
     return new ToolResult(
       { findings, intervalHours, blocking },

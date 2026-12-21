@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 
 import { guardDetail } from "../agent-guard/command.ts";
-import { ToolError, ToolResult } from "../shared/output.ts";
+import { sanitizeLegacyLine, ToolError, ToolResult } from "../shared/output.ts";
 
 export const schema = {
   name: "agent-guard",
@@ -72,7 +72,9 @@ function runAgentGuard(): ToolResult {
     process.env.SWARMREADY_GITHUB_POLL === "user-requested",
   );
   if (verdict !== "allow") {
-    const clean = segment.replaceAll(/[\p{C}\s]+/gu, " ").trim();
+    const clean = sanitizeLegacyLine(segment)
+      .replaceAll(/[\p{C}\s]+/gu, " ")
+      .trim();
     const chars = Array.from(clean);
     const short = chars.length > 80 ? chars.slice(0, 79).join("") + "…" : clean;
     const message = `Blocked ${JSON.stringify(short)}. ${messages[verdict]}`;

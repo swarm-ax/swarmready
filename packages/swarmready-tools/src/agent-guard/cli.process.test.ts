@@ -173,6 +173,39 @@ for (const invocation of invocations) {
     assert.equal(malformedEnv.error.code, "AGENT_GUARD_USAGE");
     assert.match(malformedEnv.error.message, /pass the PreToolUse JSON payload on stdin/u);
   });
+
+  void test(`${invocation.name}: redacts URL credentials before truncating in human and --json modes`, () => {
+    for (const command of [
+      "pkill -f http://user:s3cret@localhost/path",
+      `pkill -f http://user:s3cret${"a".repeat(80)}@localhost/path`,
+    ]) {
+      const human = run(invocation, payload(command));
+      assert.equal(human.status, 2);
+      assert.equal(human.stdout, "");
+      assert.equal(human.stderr.trim().split("\n").length, 1);
+      assert.ok(!human.stderr.includes("s3cret"), human.stderr);
+      assert.ok(!human.stderr.includes("user:"), human.stderr);
+      assert.ok(human.stderr.includes("<redacted-url>"), human.stderr);
+
+      const json = run(invocation, payload(command), ["--json"]);
+      assert.equal(json.status, 1);
+      assert.equal(json.stderr, "");
+      const env = JSON.parse(json.stdout) as {
+        ok: boolean;
+        data: { verdict: string; segment: string };
+        error: { code: string; message: string };
+      };
+      assert.equal(env.ok, false);
+      assert.equal(env.data.verdict, "process");
+      assert.equal(env.error.code, "AGENT_GUARD_BLOCKED");
+      assert.ok(!env.data.segment.includes("s3cret"), env.data.segment);
+      assert.ok(!env.data.segment.includes("user:"), env.data.segment);
+      assert.ok(!env.error.message.includes("s3cret"), env.error.message);
+      assert.ok(!env.error.message.includes("user:"), env.error.message);
+      assert.ok(env.data.segment.includes("<redacted-url>"), env.data.segment);
+      assert.equal(human.stderr.trimEnd(), env.error.message);
+    }
+  });
 }
 
 void test("allows scoped signals and bounded reads while blocking broad targets and polling", () => {

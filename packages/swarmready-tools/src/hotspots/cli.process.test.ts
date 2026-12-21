@@ -245,3 +245,72 @@ await test("rejects a window that includes a shallow first-parent boundary", asy
     assert.match(incomplete.stderr, /^swarmready-hotspots: [^\n]*git fetch --deepen=<n>[^\n]*\n$/u);
   }
 });
+
+await test("preserves distinct path identities when filenames contain CSI/control characters", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "swarmready-tools-hotspots-csi-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const cleanFile = "AB.txt";
+  const csiFile = "A\u009b31mB.txt";
+
+  function git(args: string[], date: string): void {
+    execFileSync("git", args, {
+      cwd,
+      env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+    });
+  }
+
+  git(["init", "-q", "-b", "main"], "2026-01-01T00:00:00Z");
+  git(["config", "user.name", "Fixture"], "2026-01-01T00:00:00Z");
+  git(["config", "user.email", "noreply@example.invalid"], "2026-01-01T00:00:00Z");
+  git(["config", "commit.gpgsign", "false"], "2026-01-01T00:00:00Z");
+  git(["config", "core.hooksPath", ".git/no-hooks"], "2026-01-01T00:00:00Z");
+
+  for (let i = 1; i <= 4; i += 1) {
+    const date = `2026-01-04T0${i}:00:00Z`;
+    await writeFile(join(cwd, cleanFile), `clean ${i}\n`);
+    await writeFile(join(cwd, csiFile), `csi ${i}\n`);
+    git(["add", "--all"], date);
+    git(["commit", "-q", "-m", `change ${i}`], date);
+  }
+
+  for (const invocation of invocations) {
+    const human = runCommand(
+      process.execPath,
+      [invocation.entry, ...invocation.prefix, "--ref", "main"],
+      cwd,
+    );
+    assert.equal(human.status, 0, `${invocation.name}: ${human.stderr}`);
+    assert.equal(human.stderr, "");
+    assert.ok(!human.stdout.includes("\u009b"), human.stdout);
+    const lines = human.stdout.trimEnd().split("\n");
+    assert.equal(lines.length, 2, human.stdout);
+    const labels = lines.map((line) => {
+      const sep = line.indexOf(": ");
+      assert.ok(sep > 0, line);
+      return line.slice(0, sep);
+    });
+    assert.deepEqual([...labels].sort(), ['"AB.txt"', '"A\\u009b31mB.txt"'].sort());
+    assert.deepEqual(
+      labels.map((label) => JSON.parse(label) as string).sort(),
+      [cleanFile, csiFile].sort(),
+    );
+
+    const json = runCommand(
+      process.execPath,
+      [invocation.entry, ...invocation.prefix, "--ref", "main", "--json"],
+      cwd,
+    );
+    assert.equal(json.status, 0, `${invocation.name}: ${json.stderr}`);
+    assert.equal(json.stderr, "");
+    const parsed = JSON.parse(json.stdout) as {
+      ok: boolean;
+      data: { findings: { path: string; count: number }[] };
+    };
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(
+      parsed.data.findings.map((finding) => finding.path).sort(),
+      [cleanFile, csiFile].sort(),
+    );
+  }
+});
