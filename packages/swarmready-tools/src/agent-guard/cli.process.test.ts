@@ -209,6 +209,8 @@ for (const invocation of invocations) {
       ["pkill -f 'user:a!b$c*d+e,f=g@localhost/path'", "<redacted>", ["a!b$c*d+e,f=g", "user:"]],
       ["pkill -f 'user:samplepass@localhost/pkg@1.0.0'", "<redacted>", ["samplepass", "user:"]],
       ["pkill -f '//user:samplepass@localhost/path'", "<redacted>", ["samplepass", "user:"]],
+      ["pkill -f '//user:páss@localhost/path'", "<redacted>", ["páss", "user:"]],
+      ["pkill -f '//user:p🔑ss@localhost/path'", "<redacted>", ["p🔑ss", "user:"]],
       ["pkill -f 'user:samplepass@localhost?next=a@b'", "<redacted>", ["samplepass", "user:"]],
       ["pkill -f 'user:samplepass@localhost#a@b'", "<redacted>", ["samplepass", "user:"]],
       [
@@ -280,7 +282,7 @@ for (const invocation of invocations) {
   });
 
   void test(`${invocation.name}: stays linear on 64000-character @-heavy arguments`, () => {
-    const noColon = run(invocation, payload(`pkill -f ${"a@".repeat(32_000)}`), [], "", 2000);
+    const noColon = run(invocation, payload(`pkill -f ${"a@".repeat(32_000)} x:y`), [], "", 2000);
     assert.equal(noColon.status, 2);
     assert.equal(noColon.stdout, "");
     assert.ok(noColon.stderr.includes('…"'), noColon.stderr);

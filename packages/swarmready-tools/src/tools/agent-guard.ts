@@ -96,7 +96,7 @@ function isTokenDelimiter(code: number): boolean {
 }
 
 function isUserinfoChar(code: number): boolean {
-  // RFC 3986 Section 3.2.1: unreserved / pct-encoded / sub-delims / ":"
+  // RFC 3986 Section 3.2.1: unreserved / pct-encoded / sub-delims / ":" plus non-ASCII
   return (
     (code >= 65 && code <= 90) ||
     (code >= 97 && code <= 122) ||
@@ -117,7 +117,8 @@ function isUserinfoChar(code: number): boolean {
     code === 44 ||
     code === 59 ||
     code === 61 ||
-    code === 58
+    code === 58 ||
+    code >= 128
   );
 }
 
