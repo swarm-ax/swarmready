@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { runCommand } from "../../../tools/git.ts";
 import { pruneEntry } from "./evidence/prune-entry.ts";
 import { gitContext, spawnGitSync, ToolError } from "./shared/index.ts";
-import { toolError } from "./shared/output.ts";
+import { envelope, sanitizeLine, toolError } from "./shared/output.ts";
 import { codes } from "./tools/evidence.ts";
 
 function cli(...args: string[]) {
@@ -131,7 +131,38 @@ void test("short -h flag matches --help for listing, tools, json, and aliases", 
     run("cli.ts", "evidence", "-h", "--json"),
     run("cli.ts", "evidence", "--help", "--json"),
   );
+  assert.deepEqual(run("cli.ts", "worktree", "-h"), run("cli.ts", "worktree", "--help"));
   assert.deepEqual(run("aliases/evidence.ts", "-h"), run("cli.ts", "evidence", "--help"));
+
+  // -h as an option value and --help after -- must never be intercepted as help.
+  const evidenceBranch = cli(
+    "evidence",
+    "list",
+    "--repo",
+    "fixture/fixture",
+    "--branch",
+    "-h",
+    "--json",
+  );
+  assert.equal(evidenceBranch.status, 0, evidenceBranch.stderr);
+  assert.equal(
+    (JSON.parse(evidenceBranch.stdout) as { command: string }).command,
+    "swarmready evidence list",
+  );
+  const worktreeDir = cli("worktree", "inventory", "--repo-dir", "-h", "--json");
+  assert.equal(worktreeDir.status, 1, worktreeDir.stderr);
+  const worktreeJson = JSON.parse(worktreeDir.stdout) as {
+    command: string;
+    error: { code: string };
+  };
+  assert.equal(worktreeJson.command, "swarmready worktree inventory");
+  assert.equal(worktreeJson.error.code, "WORKTREE_DISCOVERY");
+  const afterDoubleDash = cli("evidence", "--", "--help", "--json");
+  assert.equal(afterDoubleDash.status, 2, afterDoubleDash.stderr);
+  assert.equal(
+    (JSON.parse(afterDoubleDash.stdout) as { command: string }).command,
+    "swarmready evidence",
+  );
 });
 
 function runToolResult(
@@ -264,9 +295,67 @@ void test("ToolResult optional fields preserve legacy human output and standard 
     [stdErr.status, stdErr.stdout, stdErr.stderr],
     [1, "", "SOME_FAIL Failed. Retry.\n"],
   );
+
+  // rawHumanError and stderr[] redact URL userinfo and neutralize control chars.
+  const dirty =
+    "fail http://user:s3cret@localhost/path \x07bel \x08bs \r\nline \u2028sep \u2029para";
+  for (const [label, build] of [
+    [
+      "rawHumanError",
+      `new ToolResult({ verdict: 'block' }, null, new ToolError('AGENT_GUARD_BLOCKED', ${JSON.stringify(dirty)}, 'Next.'), [], { exitCode: 2, rawHumanError: true })`,
+    ],
+    [
+      "stderr[]",
+      `new ToolResult({ ok: false }, null, null, [], { stderr: [${JSON.stringify(dirty)}] })`,
+    ],
+  ] as const) {
+    const res = runToolResult(["evidence"], build);
+    assert.equal(res.stdout, "", label);
+    assert.ok(res.stderr.endsWith("\n"), label);
+    assert.equal(res.stderr.slice(0, -1).includes("\n"), false, label);
+    assert.ok(!res.stderr.includes("s3cret"), label + " leaked userinfo: " + res.stderr);
+    assert.ok(res.stderr.includes("<redacted-url>"), label + " missing redaction marker");
+    for (const ch of ["\x07", "\x08", "\r", "\u2028", "\u2029"]) {
+      assert.ok(!res.stderr.includes(ch), label + " leaked control char");
+    }
+  }
+
+  // Control char inside URL authority still triggers full redaction fallback.
+  const ctrlUrl = sanitizeLine("http://user:s3cret\x07@localhost/path");
+  assert.ok(!ctrlUrl.includes("s3cret"), ctrlUrl);
+  assert.equal(ctrlUrl, "<redacted>");
+
+  // v1 JSON envelope always preserves the "data" key when data is undefined.
+  const undefEnvelope = JSON.parse(JSON.stringify(envelope("swarmready test", undefined))) as {
+    data: unknown;
+  };
+  assert.equal(Object.hasOwn(undefEnvelope, "data"), true);
+  assert.equal(undefEnvelope.data, null);
 });
 
 void test("spawnGitSync runs git, forwards stdin, reports non-zero status, and surfaces missing binary", () => {
+  const versionDefault = spawnGitSync(["--version"]);
+  assert.equal(versionDefault.status, 0);
+  assert.equal(versionDefault.errorCode, undefined);
+  assert.match(versionDefault.stdout, /^git version /u);
+
+  const versionTimeout = spawnGitSync(["--version"], { timeout: 5000 });
+  assert.equal(versionTimeout.status, 0);
+  assert.equal(versionTimeout.errorCode, undefined);
+
+  const versionMaxBuffer = spawnGitSync(["--version"], { maxBuffer: 1024 * 1024 });
+  assert.equal(versionMaxBuffer.status, 0);
+  assert.equal(versionMaxBuffer.errorCode, undefined);
+
+  const versionExplicitUndefined = spawnGitSync(["--version"], {
+    cwd: undefined,
+    input: undefined,
+    maxBuffer: undefined,
+    timeout: undefined,
+  });
+  assert.equal(versionExplicitUndefined.status, 0);
+  assert.equal(versionExplicitUndefined.errorCode, undefined);
+
   const ok = spawnGitSync(["rev-parse", "--is-inside-work-tree"], { cwd: import.meta.dirname });
   assert.equal(ok.status, 0);
   assert.equal(ok.stdout.trim(), "true");

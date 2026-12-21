@@ -1,5 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 
+import { hasUserinfo } from "./evidence-set.ts";
+
 export class ToolError extends Error {
   readonly code: string;
   readonly nextAction: string;
@@ -80,7 +82,7 @@ export function envelope(
     schema: 1 as const,
     ok: error === null,
     command,
-    data,
+    data: data === undefined ? null : data,
     warnings: warnings.map(({ code, message }) => ({ code, message })),
     error:
       error === null
@@ -115,8 +117,14 @@ export function exitStatus(code: string): 1 | 2 {
   return /(?:^|_)(?:USAGE|CONFIG)$/u.test(code) ? 2 : 1;
 }
 
+const urlWithUserinfo = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^/\s?#]*@[^\s]*/giu;
+
 export function sanitizeLine(text: string): string {
-  return stripVTControlCharacters(text).replace(/[\r\n]+/gu, " ");
+  const withoutControls = stripVTControlCharacters(text).replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
+  const redacted = hasUserinfo(withoutControls)
+    ? withoutControls.replace(urlWithUserinfo, "<redacted-url>")
+    : withoutControls;
+  return hasUserinfo(redacted) ? "<redacted>" : redacted;
 }
 
 export function emit(result: Envelope, json: boolean, rawHumanError = false): void {

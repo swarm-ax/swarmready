@@ -29,6 +29,15 @@ function isHelpFlag(arg: string): boolean {
   return arg === "--help" || arg === "-h";
 }
 
+function requestsHelp(name: string, rest: string[]): boolean {
+  if (name === "help" || rest[0] === "-h") return true;
+  for (const arg of rest) {
+    if (arg === "--") return false;
+    if (arg === "--help") return true;
+  }
+  return false;
+}
+
 function emitHumanToolResult(command: string, data: ToolResult): void {
   if (data.error !== null && data.stderr.length === 0) {
     emit(resultEnvelope(command, data), false, data.rawHumanError);
@@ -50,7 +59,7 @@ function canonical(name: string, rest: string[], listing: boolean, tool?: Tool):
   if (listing) return [name === "schema" ? "schema" : "help"];
   if (tool === undefined) return [];
   const { name: toolName, commands } = tool.schema;
-  if (name === "help" || rest.some(isHelpFlag)) return ["help", toolName];
+  if (requestsHelp(name, rest)) return ["help", toolName];
   return [toolName, ...rest.slice(0, 1).filter((arg) => commands.includes(arg))];
 }
 
@@ -67,7 +76,7 @@ export async function main(argv: string[], invokedAs = ""): Promise<void> {
   const listing = name === "schema" || isHelpFlag(name) || (name === "help" && rest.length === 0);
   const target = name === "help" ? rest[0] : name;
   const tool = listing ? undefined : tools.get(target ?? "");
-  const help = name === "help" || rest.some(isHelpFlag);
+  const help = requestsHelp(name, rest);
   const command = ["swarmready", ...canonical(name, rest, listing, tool)].join(" ");
   try {
     requirePlatform();

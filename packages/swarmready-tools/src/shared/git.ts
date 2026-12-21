@@ -28,14 +28,42 @@ export function spawnGitSync(
       if (value !== undefined) env[key] = value;
     }
   }
-  const result = spawnSync("git", [...args], {
-    encoding: "utf8",
-    cwd: options.cwd,
-    env,
-    input: options.input,
-    maxBuffer: options.maxBuffer,
-    timeout: options.timeout,
-  });
+  // scriptc 0.5.2 requires an inline options literal and throws TypeError when
+  // spawnSync receives keys set to undefined.
+  const cwd = options.cwd ?? process.cwd();
+  const maxBuffer = options.maxBuffer ?? 1024 * 1024;
+  const result =
+    options.input !== undefined
+      ? options.timeout !== undefined
+        ? spawnSync("git", [...args], {
+            encoding: "utf8",
+            cwd,
+            env,
+            input: options.input,
+            maxBuffer,
+            timeout: options.timeout,
+          })
+        : spawnSync("git", [...args], {
+            encoding: "utf8",
+            cwd,
+            env,
+            input: options.input,
+            maxBuffer,
+          })
+      : options.timeout !== undefined
+        ? spawnSync("git", [...args], {
+            encoding: "utf8",
+            cwd,
+            env,
+            maxBuffer,
+            timeout: options.timeout,
+          })
+        : spawnSync("git", [...args], {
+            encoding: "utf8",
+            cwd,
+            env,
+            maxBuffer,
+          });
   const error = result.error as NodeJS.ErrnoException | undefined;
   const errorCode = error !== undefined && typeof error.code === "string" ? error.code : undefined;
   const errorMessage = error !== undefined && error.message !== "" ? error.message : undefined;
