@@ -67,6 +67,7 @@ const full = {
   DOCS_ONLY: "false",
   FAST: "success",
   TEST: "success",
+  TEST_MODE: "full",
   SHARDS: "success,success,success,success",
   NATIVE: "success",
   PACK: "success",
@@ -77,10 +78,8 @@ const reusedPush = {
   REUSED_RUN: "12345",
   VALIDATION_KEY: validKey,
   FAST: "skipped",
-  TEST: "skipped",
   NATIVE: "skipped",
   PACK: "skipped",
-  SHARDS: ",,,",
 };
 const reusedMergeGroup = {
   ...reusedPush,
@@ -98,6 +97,14 @@ void test("validate accepts only successful or explicitly inapplicable lanes", (
     [{ TOOLS: "false", NATIVE: "skipped", DOCS_ONLY: "true", PACK: "skipped" }, 0],
     [reusedPush, 0],
     [reusedMergeGroup, 0],
+    [{ TEST_MODE: "affected", VALIDATION_KEY: "" }, 0],
+    [{ TEST_MODE: "docs-only", VALIDATION_KEY: "" }, 0],
+    [{ TEST_MODE: "affected" }, 1],
+    [{ TEST_MODE: "" }, 1],
+    [{ ...reusedPush, TEST_MODE: "affected" }, 1],
+    [{ ...reusedMergeGroup, TEST_MODE: "docs-only" }, 1],
+    [{ GITHUB_EVENT_NAME: "push", TEST_MODE: "affected", VALIDATION_KEY: "" }, 1],
+    [{ GITHUB_EVENT_NAME: "merge_group", TEST_MODE: "affected", VALIDATION_KEY: "" }, 1],
     // Reuse is strictly forbidden on non-edited pull_request and other events.
     [{ ...reusedPush, GITHUB_EVENT_NAME: "pull_request" }, 1],
     [{ ...reusedPush, GITHUB_EVENT_NAME: "workflow_dispatch" }, 1],
@@ -118,7 +125,7 @@ void test("validate accepts only successful or explicitly inapplicable lanes", (
     [{ ...reusedMergeGroup, TEST: "failure" }, 1],
     [{ ...reusedMergeGroup, NATIVE: "failure" }, 1],
     [{ ...reusedMergeGroup, PACK: "failure" }, 1],
-    [{ ...reusedMergeGroup, TEST: "success" }, 1],
+    [{ ...reusedMergeGroup, TEST: "skipped" }, 1],
     [{ ...reusedMergeGroup, METADATA: "success" }, 1],
     [{ TOOLS: "", NATIVE: "skipped" }, 1],
     [{ DOCS_ONLY: "", PACK: "skipped" }, 1],
@@ -149,6 +156,8 @@ void test("pull request edits require valid metadata and prior validation", () =
     METADATA: "success",
     PRIOR: "true",
     PLAN: "skipped",
+    TEST: "skipped",
+    SHARDS: ",,,",
     REUSE: "",
     REUSED_RUN: "",
     VALIDATION_KEY: "",
@@ -283,17 +292,19 @@ function localImports(root: string, entry: string): string[] {
   return [...visited].sort();
 }
 
-void test("plan sparse-checkout and trustedProducerFiles cover validation-key.ts and all transitive local imports", (t) => {
+void test("planning uses the complete checkout and validation-key trusts its transitive inputs", (t) => {
   const checkout = workflow.jobs.plan?.steps?.find(
     (step) => step.uses?.startsWith("actions/checkout@") === true,
   );
-  const raw = checkout?.with?.["sparse-checkout"];
-  assert.ok(typeof raw === "string");
-  assert.equal(checkout?.with?.["sparse-checkout-cone-mode"], false);
-  const entries = raw
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "");
+  assert.ok(checkout?.with !== undefined);
+  assert.equal(checkout.with["sparse-checkout"], undefined);
+  assert.equal(checkout.with["fetch-depth"], 0);
+  assert.equal(checkout.with["persist-credentials"], false);
+  const testCheckout = workflow.jobs.test?.steps?.find(
+    (step) => step.uses?.startsWith("actions/checkout@") === true,
+  );
+  assert.ok(testCheckout);
+  assert.equal(testCheckout.with?.["sparse-checkout"], undefined);
 
   const root = fileURLToPath(new URL("..", import.meta.url));
   const closure = localImports(root, "tools/validation-key.ts");
@@ -301,19 +312,13 @@ void test("plan sparse-checkout and trustedProducerFiles cover validation-key.ts
   for (const file of [".github/workflows/validate.yml", ...closure]) {
     assert.ok(trustedProducerFiles.includes(file), `missing ${file} in trustedProducerFiles`);
   }
-  for (const file of new Set([
-    ".nvmrc",
-    "tools/tools-changed.sh",
-    ...toolchainInputFiles,
-    ...closure,
-  ])) {
-    assert.ok(entries.includes(file), `missing ${file} in validate.yml plan sparse-checkout`);
-  }
+  assert.ok(toolchainInputFiles.includes("tools/ci-plan.ts"));
+  assert.ok(toolchainInputFiles.includes("tools/module-graph.ts"));
 
-  // Copy ONLY the sparse-checkout files into an isolated scratch directory and execute probe.
-  const dir = mkdtempSync(join(tmpdir(), "validation-key-sparse-"));
+  // Execute the key probe with only its explicit toolchain and module inputs.
+  const dir = mkdtempSync(join(tmpdir(), "validation-key-inputs-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const file of entries) {
+  for (const file of new Set([...toolchainInputFiles, ...closure])) {
     const target = join(dir, file);
     mkdirSync(path.dirname(target), { recursive: true });
     copyFileSync(join(root, file), target);
@@ -344,6 +349,54 @@ void test("plan sparse-checkout and trustedProducerFiles cover validation-key.ts
   assert.equal(readFileSync(output, "utf8"), "reuse=false\nrun_id=\n");
   assert.doesNotMatch(probe.stderr, /ERR_MODULE_NOT_FOUND/u);
   assert.match(probe.stdout, /^::warning::Running full validation: gh api /u);
+});
+
+void test("only pull requests can select a partial plan and only full plans can upload a key", (t) => {
+  const job = workflow.jobs.plan;
+  assert.ok(job?.outputs !== undefined);
+  const plan = job.steps?.find((step) => step.id === "tests");
+  assert.ok(plan?.run !== undefined);
+  assert.match(job.if ?? "", /github.event.action != 'edited'/u);
+  assert.equal(job.outputs["test-mode"], "${{ steps.tests.outputs.mode }}");
+  assert.equal(job.outputs["test-files"], "${{ steps.tests.outputs.files }}");
+  assert.equal(
+    job.steps?.find((step) => step.id === "validation-key")?.if,
+    "steps.tests.outputs.mode == 'full'",
+  );
+  assert.equal(workflow.jobs.test?.if, undefined);
+  const shard = workflow.jobs.test?.steps?.find((step) => step.name === testShardStep);
+  assert.ok(shard?.env !== undefined);
+  assert.equal(shard.env.TEST_MODE, "${{ needs.plan.outputs.test-mode }}");
+  assert.equal(shard.env.TEST_FILES, "${{ needs.plan.outputs.test-files }}");
+  assert.match(
+    workflow.jobs.validate?.steps?.find((step) => step.name === prepareMarkerStep)?.if ?? "",
+    /&&\s+needs.plan.outputs.test-mode == 'full'\s+&&/u,
+  );
+  assert.equal(
+    workflow.jobs.validate?.steps?.find((step) => step.name === uploadMarkerStep)?.if,
+    "needs.plan.outputs.test-mode == 'full' && steps.marker.outputs.artifact != ''",
+  );
+  const dir = mkdtempSync(join(tmpdir(), "test-plan-event-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Run the workflow shell without a usable planner. These events must not invoke it.
+  for (const event of ["push", "merge_group"]) {
+    const output = join(dir, event);
+    const result = runCommand(
+      "env",
+      [
+        "PATH=/usr/bin:/bin",
+        "BASE_SHA=unusable",
+        `GITHUB_EVENT_NAME=${event}`,
+        `GITHUB_OUTPUT=${output}`,
+        "bash",
+        "-ec",
+        plan.run,
+      ],
+      dir,
+    );
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(readFileSync(output, "utf8"), "mode=full\n");
+  }
 });
 
 void test("validation-key CLI fails closed on invalid inputs and non-reusable events", (t) => {

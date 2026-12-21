@@ -27,28 +27,22 @@ jobs:
       validation-key: ${{ steps.validation-key.outputs.key || '' }}
       tools: ${{ steps.paths.outputs.tools }}
       docs-only: ${{ steps.paths.outputs.docs-only }}
+      test-mode: ${{ steps.tests.outputs.mode }}
+      test-files: ${{ steps.tests.outputs.files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-          sparse-checkout: |
-            .nvmrc
-            package.json
-            pnpm-lock.yaml
-            pnpm-workspace.yaml
-            .github/workflows/validate.yml
-            .github/actions/validation-setup/action.yml
-            .github/actions/validate/action.yml
-            .github/actions/private-terms/action.yml
-            tools/tools-changed.sh
-            tools/git.ts
-            tools/validation-key.ts
-          sparse-checkout-cone-mode: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: github.event_name == 'pull_request'
+      - name: Install dependencies for the affected plan
+        if: github.event_name == 'pull_request'
+        run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Classify changed paths
         id: paths
         env:
@@ -80,8 +74,19 @@ jobs:
             1) echo 'docs-only=false' >> "$GITHUB_OUTPUT" ;;
             *) exit "$status" ;;
           esac
+      - name: Plan test files
+        id: tests
+        env:
+          BASE_SHA: ${{ steps.paths.outputs.base-sha }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            node tools/ci-plan.ts "$BASE_SHA"
+          else
+            echo 'mode=full' >> "$GITHUB_OUTPUT"
+          fi
       - name: Compute validation key
         id: validation-key
+        if: steps.tests.outputs.mode == 'full'
         env:
           BASE_SHA: ${{ steps.paths.outputs.base-sha }}
           TOOLS: ${{ steps.paths.outputs.tools }}
@@ -159,7 +164,6 @@ jobs:
 
   test:
     needs: plan
-    if: needs.plan.outputs.reuse == 'false'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -182,17 +186,34 @@ jobs:
       - name: Run test shard
         run: |
           node packages/swarmready-tools/registry.ts
-          # The planner fails the job unless the four shards cover every test file exactly once.
+          selection=()
+          case "$GITHUB_EVENT_NAME:$TEST_MODE" in
+            *:full)
+              [[ -z $TEST_FILES ]]
+              ;;
+            pull_request:affected|pull_request:docs-only)
+              selection=(--files-json "$TEST_FILES")
+              ;;
+            *)
+              echo '::error::Invalid test plan for this event.'
+              exit 1
+              ;;
+          esac
+          # Every selected test file must land in exactly one shard.
           plan=$(mktemp)
           trap 'rm -f "$plan"' EXIT
-          node tools/test-shards.ts --null "$SHARD" 4 > "$plan"
+          node tools/test-shards.ts --null "$SHARD" 4 "${selection[@]}" > "$plan"
           mapfile -d '' -t files < "$plan"
           rm -f "$plan"
           trap - EXIT
-          pnpm exec node --import ./tools/test-isolation.ts --test "${files[@]}"
+          if (( ${#files[@]} > 0 )); then
+            pnpm exec node --import ./tools/test-isolation.ts --test "${files[@]}"
+          fi
         env:
           SWARMREADY_ACTIONLINT_IT: "1"
           SHARD: ${{ matrix.shard }}
+          TEST_MODE: ${{ needs.plan.outputs.test-mode }}
+          TEST_FILES: ${{ needs.plan.outputs.test-files }}
       - name: Mark shard complete
         id: complete
         env:
@@ -319,6 +340,7 @@ jobs:
           DOCS_ONLY: ${{ needs.plan.outputs.docs-only }}
           FAST: ${{ needs.fast-gates.result }}
           TEST: ${{ needs.test.result }}
+          TEST_MODE: ${{ needs.plan.outputs.test-mode }}
           SHARDS: ${{ format('{0},{1},{2},{3}', needs.test.outputs.shard-1, needs.test.outputs.shard-2, needs.test.outputs.shard-3, needs.test.outputs.shard-4) }}
           NATIVE: ${{ needs.native-smoke.result }}
           PACK: ${{ needs.pack-test.result }}
@@ -327,15 +349,18 @@ jobs:
                 $PLAN == skipped && $FAST == skipped && $TEST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
             exit 0
           fi
-          if [[ $EDITED == false && $METADATA == skipped && $PLAN == success ]]; then
+          if [[ $EDITED == false && $METADATA == skipped && $PLAN == success &&
+                $TEST == success && $SHARDS == success,success,success,success ]] &&
+             [[ $TEST_MODE == full ||
+                ( $GITHUB_EVENT_NAME == pull_request &&
+                  ( $TEST_MODE == affected || $TEST_MODE == docs-only ) && -z $VALIDATION_KEY ) ]]; then
             if [[ $REUSE == true && $REUSED_RUN =~ ^[1-9][0-9]*$ &&
                   $VALIDATION_KEY =~ ^[0-9a-f]{64}$ &&
                   ( $GITHUB_EVENT_NAME == push || $GITHUB_EVENT_NAME == merge_group ) &&
-                  $FAST == skipped && $TEST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
+                  $FAST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
               exit 0
             fi
-            if [[ $REUSE == false && $FAST == success && $TEST == success &&
-                  $SHARDS == success,success,success,success ]] &&
+            if [[ $REUSE == false && $FAST == success ]] &&
                [[ ( $TOOLS == true && $NATIVE == success ) || ( $TOOLS == false && $NATIVE == skipped ) ]] &&
                [[ ( $DOCS_ONLY == false && $PACK == success ) || ( $DOCS_ONLY == true && $PACK == skipped ) ]]; then
               exit 0
@@ -349,6 +374,7 @@ jobs:
           success() &&
           needs.plan.result == 'success' &&
           needs.plan.outputs.reuse == 'false' &&
+          needs.plan.outputs.test-mode == 'full' &&
           needs.plan.outputs.validation-key != '' &&
           (
             github.event_name == 'merge_group' ||
@@ -367,7 +393,7 @@ jobs:
           printf '%s\n' "$VALIDATION_KEY" > "$RUNNER_TEMP/validation-key/key.txt"
           echo "artifact=validation-key-$VALIDATION_KEY" >> "$GITHUB_OUTPUT"
       - name: Upload validation key marker
-        if: steps.marker.outputs.artifact != ''
+        if: needs.plan.outputs.test-mode == 'full' && steps.marker.outputs.artifact != ''
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

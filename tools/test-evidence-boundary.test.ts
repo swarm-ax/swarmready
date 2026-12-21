@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { parseSync, Visitor, type Node } from "oxc-parser";
 
 import { gitFiles, repositoryRoot } from "./git.ts";
+import { testOrSmokeSource } from "./test-shards.ts";
 
 const variable = "AGENT_EVIDENCE_ROOT_WITHIN";
 const fix =
@@ -117,10 +118,7 @@ void test("test and smoke spawns preserve the evidence boundary in fresh environ
   const files = gitFiles(root, ["--cached", "--others", "--exclude-standard"]);
   const problems = [...new Set(files)]
     .sort()
-    .filter(
-      (file) =>
-        /(?:\.test|(?:^|\/|-)smoke)\.[cm]?[jt]s$/u.test(file) && existsSync(join(root, file)),
-    )
+    .filter((file) => testOrSmokeSource.test(file) && existsSync(join(root, file)))
     .flatMap((file) => findings(file, readFileSync(join(root, file), "utf8")));
   assert.ok(problems.length === 0, "\n" + problems.join("\n"));
 });

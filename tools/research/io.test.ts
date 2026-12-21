@@ -14,12 +14,12 @@ void test("all research commands reject private report paths that resolve inside
   symlinkSync(root, linkedCheckout, "dir");
   const file = path.join(linkedCheckout, "private-research-report.json");
   const commands = {
-    measure: ["--repo", target.repo, "--commit", target.commit, "--config", ".oxlintrc.json"],
-    inventory: ["--repos", "repos.txt"],
-    gap: ["--findings", "findings.json"],
+    "measure.ts": ["--repo", target.repo, "--commit", target.commit, "--config", ".oxlintrc.json"],
+    "inventory.ts": ["--repos", "repos.txt"],
+    "gap.ts": ["--findings", "findings.json"],
   };
   for (const [command, args] of Object.entries(commands)) {
-    const script = path.join(root, "tools", "research", `${command}.ts`);
+    const script = path.join(root, "tools", "research", command);
     const result = runCommand(process.execPath, [script, ...args, "--out", file], dir);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Output is inside the swarmready checkout/u);
