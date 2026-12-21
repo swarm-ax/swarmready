@@ -14,7 +14,9 @@
   },
   "bin": {
     "swarmready": "./dist/cli.js",
-    "swarmready-evidence": "./dist/aliases/evidence.js"
+    "swarmready-agent-guard": "./dist/aliases/agent-guard.js",
+    "swarmready-evidence": "./dist/aliases/evidence.js",
+    "swarmready-hotspots": "./dist/aliases/hotspots.js"
   },
   "files": [
     "dist/",

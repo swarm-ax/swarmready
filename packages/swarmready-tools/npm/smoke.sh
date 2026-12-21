@@ -123,6 +123,19 @@ console.log(typeof r?.name === "string" ? r.name : "no JSON schema")')
       exit 1
     fi
   done
+  for tool in agent-guard hotspots; do
+    status=0
+    PATH=$path "node_modules/.bin/swarmready-$tool" --help --json >tool.json 2>messages || status=$?
+    got=$(TOOL=$tool node -e 'let r; try { r = require("./tool.json") } catch {}
+console.log(r?.ok === true && r?.data?.name === process.env.TOOL ? "ok" : "bad")')
+    notice=
+    if [ "$mode" = fallback ]; then notice="swarmready: native package unavailable, using $runtime dist/cli.js"; fi
+    if [ "$status" != 0 ] || [ "$got" != ok ] || [ "$(cat messages)" != "$notice" ]; then
+      echo "$mode swarmready-$tool --help --json: expected ok, exit 0 and stderr \"$notice\"; got $got, exit $status. Output:" >&2
+      cat tool.json messages >&2
+      exit 1
+    fi
+  done
   # Ignore the host's Git configuration: signing or hooks must not break the smoke.
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q -b main repo
   check_worktree contract
