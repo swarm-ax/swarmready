@@ -722,7 +722,9 @@ void test(
         JSON.stringify([[], [socket]]),
         root,
       ],
-      2000,
+      // Match the sibling scan test's startup headroom so CI shard load does
+      // not expire the deadline before the child connects to the silent socket.
+      5000,
     );
     assert.equal(result, undefined);
     assert.ok(queried);
