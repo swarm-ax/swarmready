@@ -46,7 +46,7 @@ interface WorkflowJob {
 }
 
 interface ValidateWorkflow {
-  on: { pull_request: { types: string[] } };
+  on: { pull_request: { types: string[] }; schedule?: { cron: string }[] };
   permissions?: Record<string, string>;
   jobs: Record<string, WorkflowJob | undefined>;
 }
@@ -85,6 +85,42 @@ const reusedMergeGroup = {
   ...reusedPush,
   GITHUB_EVENT_NAME: "merge_group",
 };
+const scheduled = { GITHUB_EVENT_NAME: "schedule", VALIDATION_KEY: "" };
+
+void test("the daily schedule plans all lanes without a base SHA", () => {
+  assert.deepEqual(workflow.on.schedule, [{ cron: "17 6 * * *" }]);
+  const plan = workflow.jobs.plan;
+  assert.ok(plan);
+  const paths = plan.steps?.find((step) => step.id === "paths")?.run;
+  const tests = plan.steps?.find((step) => step.id === "tests")?.run;
+  assert.ok(typeof paths === "string" && typeof tests === "string");
+  const scratch = mkdtempSync(join(tmpdir(), "swarmready-schedule-"));
+  try {
+    const output = join(scratch, "output");
+    for (const script of [paths, tests]) {
+      const result = runCommand(
+        "env",
+        [
+          "-u",
+          "BASE_SHA",
+          "GITHUB_EVENT_NAME=schedule",
+          `GITHUB_OUTPUT=${output}`,
+          "bash",
+          "-euc",
+          script,
+        ],
+        scratch,
+      );
+      assert.equal(result.status, 0, result.stderr);
+    }
+    assert.equal(
+      readFileSync(output, "utf8"),
+      "tools=true\ndocs-only=false\nbase-sha=\nmode=full\n",
+    );
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
 
 void test("validate accepts only successful or explicitly inapplicable lanes", () => {
   const gate = workflow.jobs.validate;
@@ -97,6 +133,11 @@ void test("validate accepts only successful or explicitly inapplicable lanes", (
     [{ TOOLS: "false", NATIVE: "skipped", DOCS_ONLY: "true", PACK: "skipped" }, 0],
     [reusedPush, 0],
     [reusedMergeGroup, 0],
+    [scheduled, 0],
+    [{ ...scheduled, TEST_MODE: "affected" }, 1],
+    [{ ...scheduled, TOOLS: "false", NATIVE: "skipped" }, 1],
+    [{ ...scheduled, DOCS_ONLY: "true", PACK: "skipped" }, 1],
+    [{ ...reusedPush, ...scheduled, VALIDATION_KEY: validKey }, 1],
     [{ TEST_MODE: "affected", VALIDATION_KEY: "" }, 0],
     [{ TEST_MODE: "docs-only", VALIDATION_KEY: "" }, 0],
     [{ TEST_MODE: "affected" }, 1],
@@ -361,7 +402,7 @@ void test("only pull requests can select a partial plan and only full plans can 
   assert.equal(job.outputs["test-files"], "${{ steps.tests.outputs.files }}");
   assert.equal(
     job.steps?.find((step) => step.id === "validation-key")?.if,
-    "steps.tests.outputs.mode == 'full'",
+    "github.event_name != 'schedule' && steps.tests.outputs.mode == 'full'",
   );
   assert.equal(workflow.jobs.test?.if, undefined);
   const shard = workflow.jobs.test?.steps?.find((step) => step.name === testShardStep);

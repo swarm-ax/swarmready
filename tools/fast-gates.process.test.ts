@@ -23,7 +23,8 @@ void test("fast gates run all checks, suppress success, and report failures with
       type: "module",
       scripts: {
         ...scripts,
-        "release-fragments": 'node -e "" --',
+        "release-fragments":
+          "node -e \"process.exit(process.argv[1] === '--base' && process.argv[2] === 'origin/main' ? 0 : 3)\" --",
         test: 'node -e "process.exit(99)"',
       },
     }),
@@ -38,7 +39,7 @@ void test("fast gates run all checks, suppress success, and report failures with
       type: "module",
       scripts: {
         ...scripts,
-        "release-fragments": 'node -e "" --',
+        "release-fragments": 'node -e "process.exit(3)" --',
         lint: 'node -e "process.exit(3)"',
       },
     }),
@@ -46,5 +47,6 @@ void test("fast gates run all checks, suppress success, and report failures with
   const red = await runCommandAsync(process.execPath, ["gates.ts", "--fast"], cwd);
   assert.notEqual(red.status, 0);
   assert.match(red.stderr, /lint/u);
+  assert.match(red.stderr, /pnpm release-fragments --base origin\/main/u);
   assert.doesNotMatch(red.stderr + red.stdout, /test.*skipped/u);
 });
