@@ -175,17 +175,23 @@ for (const invocation of invocations) {
   });
 
   void test(`${invocation.name}: redacts URL credentials before truncating in human and --json modes`, () => {
-    for (const command of [
-      "pkill -f http://user:s3cret@localhost/path",
-      `pkill -f http://user:s3cret${"a".repeat(80)}@localhost/path`,
-    ]) {
+    for (const [command, marker] of [
+      ["pkill -f http://user:s3cret@localhost/path", "<redacted-url>"],
+      [`pkill -f http://user:s3cret${"a".repeat(80)}@localhost/path`, "<redacted-url>"],
+      ["pkill -f http:\t//user:s3cret@localhost/path", "<redacted-url>"],
+      [`pkill -f http:\t//user:s3cret${"a".repeat(80)}@localhost/path`, "<redacted-url>"],
+      ['pkill -f "curl user:s3cret@localhost/path"', "<redacted>"],
+      [`pkill -f "curl user:s3cret${"a".repeat(80)}@localhost/path"`, "<redacted>"],
+      ["pkill -f user:p@ss@localhost/path", "<redacted>"],
+    ] as const) {
       const human = run(invocation, payload(command));
       assert.equal(human.status, 2);
       assert.equal(human.stdout, "");
       assert.equal(human.stderr.trim().split("\n").length, 1);
       assert.ok(!human.stderr.includes("s3cret"), human.stderr);
+      assert.ok(!human.stderr.includes("p@ss"), human.stderr);
       assert.ok(!human.stderr.includes("user:"), human.stderr);
-      assert.ok(human.stderr.includes("<redacted-url>"), human.stderr);
+      assert.ok(human.stderr.includes(marker), human.stderr);
 
       const json = run(invocation, payload(command), ["--json"]);
       assert.equal(json.status, 1);
@@ -199,10 +205,34 @@ for (const invocation of invocations) {
       assert.equal(env.data.verdict, "process");
       assert.equal(env.error.code, "AGENT_GUARD_BLOCKED");
       assert.ok(!env.data.segment.includes("s3cret"), env.data.segment);
+      assert.ok(!env.data.segment.includes("p@ss"), env.data.segment);
       assert.ok(!env.data.segment.includes("user:"), env.data.segment);
       assert.ok(!env.error.message.includes("s3cret"), env.error.message);
+      assert.ok(!env.error.message.includes("p@ss"), env.error.message);
       assert.ok(!env.error.message.includes("user:"), env.error.message);
-      assert.ok(env.data.segment.includes("<redacted-url>"), env.data.segment);
+      assert.ok(env.data.segment.includes(marker), env.data.segment);
+      assert.equal(human.stderr.trimEnd(), env.error.message);
+    }
+
+    const sshRemote = ["git", "github.com:org/repo"].join("@");
+    for (const [command, expected] of [
+      [`pkill -f ${sshRemote}`, sshRemote],
+      ["pkill -f host:8080", "host:8080"],
+      ["pkill -f localhost:8080/pkg@1.0.0", "localhost:8080/pkg@1.0.0"],
+    ] as const) {
+      const human = run(invocation, payload(command));
+      assert.equal(human.status, 2);
+      assert.ok(human.stderr.includes(expected), human.stderr);
+      assert.ok(!human.stderr.includes("<redacted"), human.stderr);
+
+      const json = run(invocation, payload(command), ["--json"]);
+      assert.equal(json.status, 1);
+      const env = JSON.parse(json.stdout) as {
+        data: { segment: string };
+        error: { message: string };
+      };
+      assert.ok(env.data.segment.includes(expected), env.data.segment);
+      assert.ok(!env.data.segment.includes("<redacted"), env.data.segment);
       assert.equal(human.stderr.trimEnd(), env.error.message);
     }
   });

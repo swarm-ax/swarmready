@@ -19,6 +19,14 @@ const messages = {
   poll: "Shared GitHub quota: run gh pr checks <pr> once, use your harness's PR status notifications, or run timeout <seconds> gh run watch <id> --exit-status.",
 };
 
+const schemeColonSpace = /([a-zA-Z][a-zA-Z0-9+.-]*:)[\p{C}\s]+(\/\/)/gu;
+const schemelessCredential = /[^\s"'`();|&/=:]+:[^\s"'`/?#;|]+@[^\s"'`/;|)]+/gu;
+
+function redactSegment(segment: string): string {
+  const normalized = sanitizeLegacyLine(segment).replace(schemeColonSpace, "$1$2");
+  return sanitizeLegacyLine(normalized).replace(schemelessCredential, "<redacted>");
+}
+
 function field(record: unknown, key: string): unknown {
   if (record === null || typeof record !== "object") return undefined;
   return (record as Record<string, unknown>)[key];
@@ -72,7 +80,7 @@ function runAgentGuard(): ToolResult {
     process.env.SWARMREADY_GITHUB_POLL === "user-requested",
   );
   if (verdict !== "allow") {
-    const clean = sanitizeLegacyLine(segment)
+    const clean = redactSegment(segment)
       .replaceAll(/[\p{C}\s]+/gu, " ")
       .trim();
     const chars = Array.from(clean);
