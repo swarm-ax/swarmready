@@ -110,6 +110,8 @@ void test("unbounded loaders fail closed even when the hidden dependency could b
     "import.meta.resolve(input);",
     "runCommand(process.execPath, [`${command}.ts`], root);",
     'const ext = ".ts"; spawnSync(process.execPath, [new URL(name + ext, import.meta.url).pathname]);',
+    'const ext = ".ts" as const; spawnSync(process.execPath, [name + ext]);',
+    "spawnSync(process.execPath, [new URL(name + extension, import.meta.url).pathname]);",
     'type Input = import("./missing.ts").Input;',
   ]) {
     const graph = buildModuleGraph(new Map(sources).set("tools/leaf.ts", source), { aliases });

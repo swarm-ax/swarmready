@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isBuiltin } from "node:module";
 import { posix } from "node:path";
 
-import { parseSync, Visitor } from "oxc-parser";
+import { parseSync, Visitor, type Node } from "oxc-parser";
 
 export const modulePath = /\.(?:ts|mts|js|mjs)$/u;
 
@@ -52,6 +52,18 @@ function aliasTargets(
     }
   }
   return targets;
+}
+
+function unwrapExpression(expression: Node | null | undefined): Node | null | undefined {
+  let node = expression;
+  while (
+    node?.type === "TSAsExpression" ||
+    node?.type === "TSSatisfiesExpression" ||
+    node?.type === "TSTypeAssertion" ||
+    node?.type === "TSNonNullExpression"
+  )
+    node = node.expression;
+  return node;
 }
 
 function moduleInputs(file: string, source: string, scanReferences: boolean) {
@@ -127,18 +139,19 @@ function moduleInputs(file: string, source: string, scanReferences: boolean) {
       if (typeof value === "string") reference(value);
     },
     VariableDeclarator({ id, init }) {
+      const value = unwrapExpression(init);
       if (
         id.type === "Identifier" &&
-        init?.type === "Literal" &&
-        typeof init.value === "string" &&
-        scriptExtension.test(init.value)
+        value?.type === "Literal" &&
+        typeof value.value === "string" &&
+        scriptExtension.test(value.value)
       )
         extensionBindings.add(id.name);
     },
     // A computed script path can hide a subprocess dependency in otherwise static code.
     TemplateLiteral({ quasis, expressions }) {
       const suffix = quasis.at(-1)?.value.raw ?? "";
-      const lastExpression = expressions.at(-1);
+      const lastExpression = unwrapExpression(expressions.at(-1));
       if (suffix === "" && lastExpression?.type === "Identifier")
         computedSuffixes.add(lastExpression.name);
       if (
@@ -150,11 +163,25 @@ function moduleInputs(file: string, source: string, scanReferences: boolean) {
     },
     BinaryExpression({ operator, right }) {
       if (operator !== "+") return;
-      if (right.type === "Identifier") computedSuffixes.add(right.name);
+      const value = unwrapExpression(right);
+      if (value?.type === "Identifier") computedSuffixes.add(value.name);
       if (
-        right.type === "Literal" &&
-        typeof right.value === "string" &&
-        scriptExtension.test(right.value)
+        value?.type === "Literal" &&
+        typeof value.value === "string" &&
+        scriptExtension.test(value.value)
+      )
+        opaque = true;
+    },
+    NewExpression({ callee, arguments: args }) {
+      const destination = unwrapExpression(args[0]);
+      const base = unwrapExpression(args[1]);
+      if (
+        callee.type === "Identifier" &&
+        callee.name === "URL" &&
+        destination?.type === "BinaryExpression" &&
+        destination.operator === "+" &&
+        base?.type === "MemberExpression" &&
+        base.object.type === "MetaProperty"
       )
         opaque = true;
     },
