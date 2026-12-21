@@ -63,10 +63,14 @@ function collapseSchemeSpace(text: string): string {
     const gapStart = cursor + 1;
     if (gapStart < slashes && cursor >= copied && text.charCodeAt(cursor) === 58) {
       let schemeStart = cursor;
-      while (schemeStart > copied && isAsciiSchemeChar(text.charCodeAt(schemeStart - 1))) {
+      let hasLetter = false;
+      while (schemeStart > copied) {
+        const code = text.charCodeAt(schemeStart - 1);
+        if (!isAsciiSchemeChar(code)) break;
+        if (isAsciiSchemeStart(code)) hasLetter = true;
         schemeStart -= 1;
       }
-      if (schemeStart < cursor && isAsciiSchemeStart(text.charCodeAt(schemeStart))) {
+      if (hasLetter) {
         parts.push(text.slice(copied, gapStart));
         copied = slashes;
       }
@@ -87,24 +91,22 @@ function isTokenDelimiter(code: number): boolean {
     code === 34 ||
     code === 39 ||
     code === 96 ||
-    code === 40 ||
-    code === 41 ||
-    code === 124 ||
-    code === 38
+    code === 124
   );
 }
 
 function hasSchemelessCredential(token: string): boolean {
-  const at = token.lastIndexOf("@");
-  if (at <= 0) return false;
-  const colon = token.indexOf(":");
-  if (colon <= 0 || colon >= at) return false;
+  const body = token.startsWith("//") ? token.slice(2) : token;
   let end = -1;
   for (const sep of ["/", "?", "#"]) {
-    const idx = token.indexOf(sep);
+    const idx = body.indexOf(sep);
     if (idx >= 0 && (end < 0 || idx < end)) end = idx;
   }
-  return end < 0 || end >= at;
+  const authority = end === -1 ? body : body.slice(0, end);
+  const at = authority.lastIndexOf("@");
+  if (at <= 0) return false;
+  const colon = authority.indexOf(":");
+  return colon > 0 && colon < at;
 }
 
 function redactSchemelessCredentials(text: string): string {

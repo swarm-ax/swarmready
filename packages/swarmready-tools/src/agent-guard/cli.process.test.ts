@@ -204,6 +204,18 @@ for (const invocation of invocations) {
       ["pkill -f 'a:b;c:d@host/path'", "<redacted>", ["a:b", "c:d"]],
       ["pkill -f 'user:s3cret@host;next'", "<redacted>", ["s3cret", "user:"]],
       ["pkill -f 'foo;user:s3cret@host'", "<redacted>", ["s3cret", "user:"]],
+      ["pkill -f 'user:sample&value@localhost/path'", "<redacted>", ["sample&value", "user:"]],
+      ["pkill -f 'user:a(b)@localhost/path'", "<redacted>", ["a(b)", "user:"]],
+      ["pkill -f 'user:a!b$c*d+e,f=g@localhost/path'", "<redacted>", ["a!b$c*d+e,f=g", "user:"]],
+      ["pkill -f 'user:samplepass@localhost/pkg@1.0.0'", "<redacted>", ["samplepass", "user:"]],
+      ["pkill -f '//user:samplepass@localhost/path'", "<redacted>", ["samplepass", "user:"]],
+      ["pkill -f 'user:samplepass@localhost?next=a@b'", "<redacted>", ["samplepass", "user:"]],
+      ["pkill -f 'user:samplepass@localhost#a@b'", "<redacted>", ["samplepass", "user:"]],
+      [
+        "pkill -f '.http:\t//user:samplepass@localhost/path'",
+        "<redacted>",
+        ["samplepass", "user:"],
+      ],
     ] as const) {
       const human = run(invocation, payload(command));
       assert.equal(human.status, 2);
