@@ -13,6 +13,7 @@ import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { readOptional } from "../shared/files.ts";
 import { shellQuote } from "../shared/output.ts";
 import {
+  absoluteSearchPath,
   flockProgram,
   gitProgramPath,
   inspectionPath,
@@ -57,6 +58,7 @@ function callerEnvironment() {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env))
     if (!key.startsWith("GIT_")) env[key] = value;
+  env.PATH = absoluteSearchPath(env.PATH ?? "");
   return env;
 }
 // No Git, SSH or credential call may prompt.
@@ -76,7 +78,7 @@ const transportSettings = {
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_NOSYSTEM: "1",
 };
-function environment(readConfig: boolean, ceiling?: string) {
+function environment(readConfig: boolean, ceiling?: string): NodeJS.ProcessEnv {
   const env = callerEnvironment();
   if (!readConfig) {
     env.XDG_CONFIG_HOME = "/dev/null";
@@ -172,11 +174,14 @@ export async function discoverGit(
 }
 
 function discoverUnconfirmed(caller: string, repo: string, args: string[]): Promise<Buffer> {
+  const env = environment(false);
+  if ((env.PATH ?? "") === "")
+    return Promise.reject(new Error("Unconfirmed Git lookup has no absolute PATH entries"));
   return run(
     shellProgram(),
     ["-c", 'exec git "$@"', "git", ...settings, ...checkoutSettings, "-C", repo, ...args],
     inspectionTimeout,
-    environment(false),
+    env,
     caller,
   );
 }

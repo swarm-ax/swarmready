@@ -47,6 +47,13 @@ export function gitProgramPath(program: GitProgram): string {
   return path;
 }
 
+export function absoluteSearchPath(path: string): string {
+  return path
+    .split(":")
+    .filter((dir) => isAbsolute(dir))
+    .join(":");
+}
+
 async function findProgram(name: string, path = process.env.PATH ?? "") {
   const { outside } = await import("./git.ts");
   return outside("program", name, path);
@@ -86,7 +93,7 @@ export async function withGitSelection<T>(run: () => T | Promise<T>): Promise<T>
     );
   let found: string;
   try {
-    found = await findProgram("git");
+    found = await findProgram("git", absoluteSearchPath(process.env.PATH ?? ""));
   } catch {
     throw new ToolError(
       "WORKTREE_DISCOVERY",
