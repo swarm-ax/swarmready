@@ -4,7 +4,9 @@
     "bin": "swarmready",
     "bins": {
       "swarmready": "bin/swarmready",
-      "swarmready-evidence": "bin/swarmready"
+      "swarmready-agent-guard": "bin/swarmready",
+      "swarmready-evidence": "bin/swarmready",
+      "swarmready-hotspots": "bin/swarmready"
     },
     "includeDist": true
   },

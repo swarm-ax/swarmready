@@ -5,7 +5,9 @@ set -eu
 unset -f node bun 2>/dev/null || true
 name=${0##*/}
 case $name in
+  swarmready-agent-guard) set -- agent-guard "$@" ;;
   swarmready-evidence) set -- evidence "$@" ;;
+  swarmready-hotspots) set -- hotspots "$@" ;;
 esac
 
 # Accept only a package root whose bin/<name> is the invoked file (-ef

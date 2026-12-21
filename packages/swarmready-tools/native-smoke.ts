@@ -20,8 +20,8 @@ import { evidenceSmoke } from "./evidence-smoke.ts";
 
 const cwd = import.meta.dirname;
 const dir = mkdtempSync(join(tmpdir(), "native-"));
-function run(command: string, args: string[], status = 0, at = cwd) {
-  const result = runCommand(command, args, at);
+function run(command: string, args: string[], status = 0, at = cwd, input?: string) {
+  const result = runCommand(command, args, at, input);
   const output = result.stdout + result.stderr;
   assert.equal(result.status, status, command + " " + args.join(" ") + "\n" + output);
   return result;
@@ -117,7 +117,95 @@ try {
     "native-config-probe.ts differs from Node. Reproduce: pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts",
   );
   rmSync(source, { recursive: true });
+  symlinkSync(bin, bin + "-agent-guard");
   symlinkSync(bin, bin + "-evidence");
+  symlinkSync(bin, bin + "-hotspots");
+  // Verify native readFileSync(0, "utf8") for agent-guard on piped stdin.
+  const allowPayload = JSON.stringify({
+    hook_event_name: "PreToolUse",
+    tool_name: "Bash",
+    tool_input: { command: "gh pr checks 12" },
+  });
+  const blockPayload = JSON.stringify({
+    hook_event_name: "PreToolUse",
+    tool_name: "Bash",
+    tool_input: { command: "pkill node" },
+  });
+  for (const [cmd, args] of [
+    [bin, ["agent-guard"]],
+    [bin + "-agent-guard", []],
+  ] as const) {
+    const allowed = run(cmd, [...args], 0, cwd, allowPayload);
+    assert.deepEqual([allowed.stdout, allowed.stderr], ["", ""]);
+    const blocked = run(cmd, [...args], 2, cwd, blockPayload);
+    assert.equal(blocked.stdout, "");
+    assert.match(blocked.stderr, /^Blocked "pkill node"\. Shared host:/u);
+  }
+  const blockedJson = run(bin, ["agent-guard", "--json"], 1, cwd, blockPayload);
+  assert.equal(blockedJson.stderr, "");
+  assert.equal(
+    (JSON.parse(blockedJson.stdout) as { error?: { code?: string } }).error?.code,
+    "AGENT_GUARD_BLOCKED",
+  );
+  // Verify native spawnSync stdin forwarding for hotspots via git check-attr --stdin.
+  const hotspotsRepo = join(dir, "hotspots-repo");
+  mkdirSync(hotspotsRepo);
+  run("git", ["init", "-q", "-b", "main", hotspotsRepo]);
+  writeFileSync(join(hotspotsRepo, ".gitattributes"), "generated.txt linguist-generated=true\n");
+  for (let i = 1; i <= 4; i += 1) {
+    writeFileSync(join(hotspotsRepo, "settings.json"), `{"v":${i}}\n`);
+    writeFileSync(join(hotspotsRepo, "generated.txt"), `${i}\n`);
+    run("git", ["add", "--all"], 0, hotspotsRepo);
+    run(
+      "env",
+      [
+        "GIT_AUTHOR_DATE=2026-01-04T0" + i + ":00:00Z",
+        "GIT_COMMITTER_DATE=2026-01-04T0" + i + ":00:00Z",
+        "git",
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=test@localhost",
+        "commit",
+        "-qm",
+        "c" + i,
+      ],
+      0,
+      hotspotsRepo,
+    );
+  }
+  for (const [cmd, args] of [
+    [bin, ["hotspots", "--ref", "main"]],
+    [bin + "-hotspots", ["--ref", "main"]],
+  ] as const) {
+    const found = run(cmd, [...args], 0, hotspotsRepo);
+    assert.equal(found.stderr, "");
+    assert.match(found.stdout, /"settings\.json": 4 commits within 48h\./u);
+    assert.equal(found.stdout.includes("generated.txt"), false);
+  }
+  const blocking = run(bin, ["hotspots", "--ref", "main", "--blocking"], 1, hotspotsRepo);
+  assert.equal(blocking.stderr, "");
+  assert.match(blocking.stdout, /"settings\.json": 4 commits within 48h\./u);
+  const quiet = run(
+    bin,
+    ["hotspots", "--ref", "main", "--min-touches", "5", "--blocking"],
+    0,
+    hotspotsRepo,
+  );
+  assert.deepEqual([quiet.stdout, quiet.stderr], ["", ""]);
+  const hotspotsJson = run(bin, ["hotspots", "--ref", "main", "--json"], 0, hotspotsRepo);
+  assert.equal(hotspotsJson.stderr, "");
+  const hotspotsData = JSON.parse(hotspotsJson.stdout) as {
+    ok: boolean;
+    command: string;
+    data: { findings: { path: string }[] };
+  };
+  assert.equal(hotspotsData.ok, true);
+  assert.equal(hotspotsData.command, "swarmready hotspots");
+  assert.deepEqual(
+    hotspotsData.data.findings.map((entry) => entry.path),
+    ["settings.json"],
+  );
   assert.equal(
     run(bin, ["worktree", "contract", "--json"]).stdout,
     run(process.execPath, ["src/cli.ts", "worktree", "contract", "--json"]).stdout,

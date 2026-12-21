@@ -12,7 +12,9 @@ sed 's#/proc/self/maps#/nonexistent/maps#g' "$launcher" > "$darwin_launcher"
 package() {
   mkdir -p "$1/bin" "$1/dist"
   cp "${2:-$launcher}" "$1/bin/swarmready"
+  cp "${2:-$launcher}" "$1/bin/swarmready-agent-guard"
   cp "${2:-$launcher}" "$1/bin/swarmready-evidence"
+  cp "${2:-$launcher}" "$1/bin/swarmready-hotspots"
   touch "$1/dist/cli.js"
 }
 fake() {
@@ -111,7 +113,7 @@ for runner in dash busybox bash; do
   package "$root"
   fake "$native"
   mkdir -p "$modules/.bin"
-  for name in swarmready swarmready-evidence; do
+  for name in swarmready swarmready-agent-guard swarmready-evidence swarmready-hotspots; do
     ln -s "../@swarm-ax/swarmready-tools/bin/$name" "$modules/.bin/$name"
   done
   bin=$modules/.bin/swarmready
@@ -123,6 +125,11 @@ for runner in dash busybox bash; do
   printf '%s\0' swarmready "${args[@]}" | cmp - "$tmp/out"
   PATH=$tmp/empty "${shell[@]}" "$bin-evidence" schema --json > "$tmp/out"
   printf '%s\0' swarmready evidence schema --json | cmp - "$tmp/out"
+  for alias in agent-guard hotspots; do
+    PATH=$tmp/empty "${shell[@]}" "$bin-$alias" --help --json > "$tmp/out" 2>"$tmp/err"
+    test ! -s "$tmp/err"
+    printf '%s\0' swarmready "$alias" --help --json | cmp - "$tmp/out"
+  done
   rc=0
   FAKE_EXIT=42 PATH=$tmp/empty "${shell[@]}" "$bin" x >/dev/null || rc=$?
   test "$rc" = 42
@@ -209,6 +216,12 @@ for runner in dash busybox bash; do
       test "$(cat "$tmp/err")" = 'swarmready: worktree on macOS runs on Node; install Node'
     done
   done
+  # Aliases run the native binary on macOS even for worktree arguments.
+  for alias in agent-guard evidence hotspots; do
+    PATH=$tmp/node "${shell[@]}" "$dbin-$alias" worktree inventory --json > "$tmp/out" 2>"$tmp/err"
+    test ! -s "$tmp/err"
+    printf '%s\0' swarmready "$alias" worktree inventory --json | cmp - "$tmp/out"
+  done
   rm "$dnative"
   PATH=$tmp/node "${shell[@]}" "$dbin" worktree contract > "$tmp/out" 2>"$tmp/err"
   printf '%s\0' node "$droot/dist/cli.js" worktree contract | cmp - "$tmp/out"
@@ -250,9 +263,12 @@ for runner in dash busybox bash; do
   PATH=$tmp/nodejs "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err"
   test ! -s "$tmp/err"
   printf '%s\0' node "$root/dist/cli.js" worktree retire | cmp - "$tmp/out"
-  # The alias never routes, because main.ts prepends evidence.
-  PATH=$tmp/node "${shell[@]}" "$bin-evidence" worktree retire > "$tmp/out"
-  printf '%s\0' swarmready evidence worktree retire | cmp - "$tmp/out"
+  # Aliases never route, because main.ts prepends the tool name.
+  for alias in agent-guard evidence hotspots; do
+    PATH=$tmp/node "${shell[@]}" "$bin-$alias" worktree retire > "$tmp/out" 2>"$tmp/err"
+    test ! -s "$tmp/err"
+    printf '%s\0' swarmready "$alias" worktree retire | cmp - "$tmp/out"
+  done
   # Bun named node and Node.js 20 reach the native build with the package root.
   for runtime in bun old; do
     FAKE_RUNTIME=$runtime PATH=$tmp/node "${shell[@]}" "$bin" worktree retire > "$tmp/out"
