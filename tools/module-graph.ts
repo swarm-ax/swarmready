@@ -17,6 +17,7 @@ type ModuleGraphOptions = {
 export type ModuleGraph = {
   importers: ReadonlyMap<string, ReadonlySet<string>>;
   opaque: ReadonlySet<string>;
+  opaqueProcessTests: ReadonlySet<string>;
   unbounded: boolean;
 };
 
@@ -199,6 +200,7 @@ export function buildModuleGraph(
 ): ModuleGraph {
   const importers = new Map<string, Set<string>>();
   const opaque = new Set<string>();
+  const opaqueProcessTests = new Set<string>();
   const byName = new Map<string, string[]>();
   let unbounded = false;
 
@@ -213,6 +215,8 @@ export function buildModuleGraph(
   }
   for (const [file, source] of sources) {
     if (!modulePath.test(file)) continue;
+    // A process test can launch a script through arbitrary code in a helper or a child.
+    if (file.endsWith(".process.test.ts")) opaqueProcessTests.add(file);
     const inputs = moduleInputs(file, source, options.scanReferences?.(file) ?? true);
     const dependencies = new Set(options.implicit?.(file));
     const aliases = options.aliases?.(file);
@@ -252,5 +256,5 @@ export function buildModuleGraph(
         unbounded = true;
     }
   }
-  return { importers, opaque, unbounded };
+  return { importers, opaque, opaqueProcessTests, unbounded };
 }

@@ -47,7 +47,7 @@ void test("selects the exact reverse closure including child CLI, aliases and li
   assert.deepEqual(selectTests(["tools/leaf.ts"], known, tests, graph), expected);
   assert.deepEqual(selectTests([isolated], known, tests, graph), {
     mode: "affected",
-    files: [isolated],
+    files: [processTest, isolated],
   });
   const reversed = buildModuleGraph(new Map([...sources].reverse()), { aliases });
   assert.deepEqual(
@@ -63,6 +63,34 @@ void test("selects the exact reverse closure including child CLI, aliases and li
     selectTests(["tools/leaf.ts", "tools/barrel.ts"], known, tests, graph),
     expected,
   );
+});
+
+void test("code changes include process tests whose script path is opaque", () => {
+  for (const invocation of [
+    'const script = path.format({ dir: import.meta.dirname, name: "cli", ext: ".mts" }); spawnSync(process.execPath, [script]);',
+    "const script = process.env.TEST_ENTRY; spawnSync(process.execPath, [script]);",
+    "const command = process.env.TEST_ENTRY; runCli(command);",
+  ]) {
+    const graph = buildModuleGraph(
+      new Map(sources)
+        .set(focus, 'import "./cli.mts";')
+        .set(
+          processTest,
+          'import path from "node:path"; import { spawnSync } from "node:child_process"; ' +
+            invocation,
+        ),
+      { aliases },
+    );
+    assert.deepEqual(
+      selectTests(["tools/cli.mts"], known, tests, graph),
+      { mode: "affected", files: [processTest, focus] },
+      invocation,
+    );
+    assert.deepEqual(selectTests(["docs/note.md"], known, tests, graph), {
+      mode: "docs-only",
+      files: [docs, release],
+    });
+  }
 });
 
 void test("selects docs and release consumers only for a pure documentation change", () => {

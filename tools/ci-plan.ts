@@ -120,6 +120,7 @@ export function selectTests(
     return full;
 
   const affected = new Set(changed);
+  if (!docsOnly) for (const file of graph.opaqueProcessTests) affected.add(file);
   if (changed.some((file) => testOrSmokeSource.test(file)))
     affected.add("tools/test-evidence-boundary.test.ts");
   for (const file of affected)
