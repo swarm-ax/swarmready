@@ -1070,10 +1070,13 @@ void test("WL-unreadable-git-identity keeps every registration without Git on PA
     if (path === undefined) delete process.env.PATH;
     else process.env.PATH = path;
   });
-  // A relative entry makes the selection depend on the working directory.
+  // A relative-only PATH never confirms a cwd-dependent Git executable.
   const bin = fs.mkdtempSync(join(tmpdir(), "identity-path-"));
   t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
-  fs.writeFileSync(join(bin, "git"), "#!/bin/sh\n", { mode: 0o755 });
+  const marker = join(bin, "ran");
+  fs.writeFileSync(join(bin, "git"), "#!/bin/sh\ntouch " + shellQuote(marker) + "\n", {
+    mode: 0o755,
+  });
   process.env.PATH = relative(process.cwd(), bin) + ":" + join(bin, "missing");
   assert.equal(await testGitPath(), undefined);
   const result = await withTestGit((git) =>
@@ -1081,6 +1084,40 @@ void test("WL-unreadable-git-identity keeps every registration without Git on PA
   );
   assert.match(String(result.error), /Unconfirmed Git executable/u);
   assert.deepEqual(parseBatch(result, 1), { ok: false, open: undefined });
+  assert.equal(fs.existsSync(marker), false);
+});
+
+void test("WL-unreadable-git-identity skips relative ./node_modules/.bin before absolute Git", async (t) => {
+  const savedPath = process.env.PATH;
+  const savedCwd = process.cwd();
+  t.after(() => {
+    process.chdir(savedCwd);
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  });
+  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "identity-node-bin-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const nodeBin = join(root, "node_modules", ".bin");
+  const absBin = join(root, "abs-bin");
+  fs.mkdirSync(nodeBin, { recursive: true });
+  fs.mkdirSync(absBin, { recursive: true });
+  const trapMarker = join(root, "trap-ran");
+  fs.writeFileSync(join(nodeBin, "git"), "#!/bin/sh\ntouch " + shellQuote(trapMarker) + "\n", {
+    mode: 0o755,
+  });
+  const realGit = join(absBin, "git");
+  fs.writeFileSync(realGit, "#!/bin/sh\nexec " + shellQuote(program) + ' "$@"\n', {
+    mode: 0o755,
+  });
+  process.chdir(root);
+  // Relative-only ./node_modules/.bin fails closed without executing it.
+  process.env.PATH = "./node_modules/.bin";
+  assert.equal(await testGitPath(), undefined);
+  assert.equal(fs.existsSync(trapMarker), false);
+  // Relative ./node_modules/.bin before an absolute directory skips the relative entry.
+  process.env.PATH = "./node_modules/.bin:" + absBin;
+  assert.equal(await testGitPath(), realGit);
+  assert.equal(fs.existsSync(trapMarker), false);
 });
 
 void test("WL-unreadable-git-identity bounds a child that ignores SIGTERM", async (t) => {
@@ -1218,15 +1255,15 @@ void test("WL-unreadable-git-identity matches the tool's Git or keeps every regi
   try {
     const rows: [label: string, entries: string[], selected?: string][] = [
       ["empty PATH", [""]],
-      ["leading colon", ["", two]],
+      ["leading colon", ["", two], two],
       ["trailing colon after a miss", [missing, ""]],
       ["trailing colon after Git", [two, ""], two],
-      ["double colon before Git", [missing, "", two]],
+      ["double colon before Git", [missing, "", two], two],
       ["double colon after Git", [two, "", one], two],
-      ["dot entry", [".", two]],
-      ["relative bin", ["bin", two]],
-      ["tilde entry", ["~", two]],
-      ["relative miss before Git", ["absent", two]],
+      ["dot entry", [".", two], two],
+      ["relative bin", ["bin", two], two],
+      ["tilde entry", ["~", two], two],
+      ["relative miss before Git", ["absent", two], two],
       ["relative entry after Git", [two, "bin"], two],
       ["non-directory entry", [pathEntry("file"), two], two],
       ["unreadable directory", [blocked, two], process.getuid?.() === 0 ? blocked : two],

@@ -150,11 +150,11 @@ timeout, or invalid UTF-8 in any registered path keeps every registration, and
 check keeps every registration: it needs Node.js 22.17.0 or later and rejects
 the native build, Bun and Deno, even behind a `node` name. A real Node.js named
 `nodejs` passes.
-Inventory and the child use the same absolute Git executable. A relative or
-empty `PATH` entry before the first executable `git` in an absolute entry
-leaves the Git selection unconfirmed. Inventory can list the checkouts and
-keeps every registration. Put an absolute directory containing an executable
-`git` before any relative or empty entries to confirm identity.
+Inventory and the child use the same absolute Git executable. Git selection
+skips relative and empty `PATH` entries (such as `./node_modules/.bin`) and
+uses the first executable `git` in an absolute `PATH` directory. If no
+absolute `PATH` directory contains an executable `git`, the Git selection
+remains unconfirmed; inventory keeps every registration.
 
 Use `swarmready worktree contract --json` to read the version, capabilities,
 reason codes and invalid UTF-8 encoding. Inventory returns one row per Git
