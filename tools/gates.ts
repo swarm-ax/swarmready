@@ -9,6 +9,8 @@ import { killActiveCommandGroups, repositoryRoot, runCommandAsync } from "./git.
 
 let activeLogDir: string | undefined;
 const cheapGates = ["format:check", "lint", "check"];
+const fastGates = [...cheapGates, "check:native", "release-fragments"];
+const fragmentArgs = ["--base", "origin/main"];
 const lineLimit = 40;
 const gateOutputLimit = 4 * 1024 * 1024;
 const logPrefix = "swarmready-gates-";
@@ -73,7 +75,7 @@ async function main(): Promise<void> {
         "--silent",
         "run",
         check,
-        ...(check === "release-fragments" ? ["--base", "origin/main"] : []),
+        ...(check === "release-fragments" ? fragmentArgs : []),
       ].slice(env.length === 0 ? 1 : 0),
       root,
       {
@@ -83,7 +85,7 @@ async function main(): Promise<void> {
     )),
   });
 
-  const checks = fast ? [...cheapGates, "check:native", "release-fragments"] : cheapGates;
+  const checks = fast ? fastGates : cheapGates;
   const results = await Promise.all(checks.map((check) => run(check)));
   let logDir: string | undefined;
   if (!fast && results.every(({ status }) => status === 0)) {
@@ -145,13 +147,15 @@ async function reportResults(
     }
 
     exitCode = Math.max(exitCode, executionError ? 2 : 1);
+    const rerun =
+      check === "release-fragments" ? `pnpm ${check} ${fragmentArgs.join(" ")}` : `pnpm ${check}`;
     if (timedOut) {
       printReport(
         {
           check,
           severity: "error",
-          problem: `Timed out after ${timeout} ms. Investigate the stalled command with pnpm ${check}.`,
-          ...(json ? { next: `pnpm ${check}` } : {}),
+          problem: `Timed out after ${timeout} ms. Investigate the stalled command with ${rerun}.`,
+          ...(json ? { next: rerun } : {}),
         },
         json,
       );
@@ -165,7 +169,7 @@ async function reportResults(
       log = path.join(logDir, `${check.replaceAll(":", "-")}.log`);
       await writeFile(log, output);
     }
-    const next = check === "format:check" && !executionError ? "pnpm format" : `pnpm ${check}`;
+    const next = check === "format:check" && !executionError ? "pnpm format" : rerun;
     commands.push(next);
     printReport(
       {

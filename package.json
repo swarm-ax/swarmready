@@ -18,7 +18,7 @@
     "build": "pnpm --filter \"./packages/*\" run build",
     "presets:generate": "node tools/presets.ts",
     "test:pack": "SWARMREADY_PACK_IT=1 node --import ./tools/test-isolation.ts --test tools/pack.process.test.ts tools/tools-pack.process.test.ts",
-    "precommit": "node tools/release-fragments.ts --base origin/main && pnpm format:check && pnpm check && pnpm check:native && pnpm lint && pnpm test && pnpm test:pack",
+    "precommit": "pnpm check:fast-gates && pnpm test && pnpm test:pack",
     "check:native": "node packages/swarmready-tools/registry.ts && node packages/swarmready-tools/check-native.ts",
     "check:fast-gates": "node tools/gates.ts --fast",
     "release-fragments": "node tools/release-fragments.ts"

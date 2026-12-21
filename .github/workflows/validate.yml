@@ -5,9 +5,11 @@ on:
   pull_request:
     types: [opened, reopened, synchronize, edited]
   merge_group:
+  schedule:
+    - cron: "17 6 * * *"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && format('main-{0}', github.run_id) || github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.event.action == 'edited' && 'metadata' || 'full') || format('merge-group-{0}', github.ref) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && format('main-{0}', github.run_id) || github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.event.action == 'edited' && 'metadata' || 'full') || github.event_name == 'schedule' && format('schedule-{0}', github.run_id) || format('merge-group-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -51,8 +53,9 @@ jobs:
           if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
             BASE_SHA=$(git rev-parse HEAD^1)
           fi
-          # An unavailable push base requires the full suite.
-          if [[ $GITHUB_EVENT_NAME == push ]] && ! git cat-file -e "${BASE_SHA}^{commit}"; then
+          # Scheduled runs and pushes without a usable base require all lanes.
+          if [[ $GITHUB_EVENT_NAME == schedule ]] ||
+             { [[ $GITHUB_EVENT_NAME == push ]] && ! git cat-file -e "${BASE_SHA}^{commit}"; }; then
             {
               echo 'tools=true'
               echo 'docs-only=false'
@@ -86,7 +89,7 @@ jobs:
           fi
       - name: Compute validation key
         id: validation-key
-        if: steps.tests.outputs.mode == 'full'
+        if: github.event_name != 'schedule' && steps.tests.outputs.mode == 'full'
         env:
           BASE_SHA: ${{ steps.paths.outputs.base-sha }}
           TOOLS: ${{ steps.paths.outputs.tools }}
@@ -361,6 +364,8 @@ jobs:
               exit 0
             fi
             if [[ $REUSE == false && $FAST == success ]] &&
+               [[ $GITHUB_EVENT_NAME != schedule ||
+                  ( $TOOLS == true && $DOCS_ONLY == false && -z $VALIDATION_KEY && -z $REUSED_RUN ) ]] &&
                [[ ( $TOOLS == true && $NATIVE == success ) || ( $TOOLS == false && $NATIVE == skipped ) ]] &&
                [[ ( $DOCS_ONLY == false && $PACK == success ) || ( $DOCS_ONLY == true && $PACK == skipped ) ]]; then
               exit 0
