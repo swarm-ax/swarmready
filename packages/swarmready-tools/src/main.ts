@@ -2,8 +2,11 @@ import { registry } from "./registry.generated.ts";
 import {
   emit,
   envelope,
+  exitStatus,
   requirePlatform,
   resultEnvelope,
+  sanitizeLegacyLine,
+  sanitizeLine,
   ToolError,
   toolError,
   ToolResult,
@@ -23,12 +26,41 @@ interface Tool {
 
 const prefix = "swarmready-";
 
+function isHelpFlag(arg: string): boolean {
+  return arg === "--help" || arg === "-h";
+}
+
+function requestsHelp(name: string, rest: string[]): boolean {
+  if (name === "help" || rest[0] === "-h") return true;
+  for (const arg of rest) {
+    if (arg === "--") return false;
+    if (arg === "--help") return true;
+  }
+  return false;
+}
+
+function emitHumanToolResult(command: string, data: ToolResult): void {
+  if (data.error !== null && data.stderr.length === 0) {
+    emit(resultEnvelope(command, data), false, data.rawHumanError);
+    if (data.exitCode !== undefined) process.exitCode = data.exitCode;
+    return;
+  }
+  for (const warning of data.warnings)
+    console.error(sanitizeLine(warning.code + " " + warning.message));
+  for (const entry of data.stderr) console.error(sanitizeLegacyLine(entry));
+  if (!data.silent && data.human !== null) {
+    for (const entry of data.human.split("\n")) console.log(sanitizeLine(entry));
+  }
+  if (data.exitCode !== undefined) process.exitCode = data.exitCode;
+  else if (data.error !== null) process.exitCode = exitStatus(data.error.code);
+}
+
 // The command field names the canonical invocation, never an alias.
 function canonical(name: string, rest: string[], listing: boolean, tool?: Tool): string[] {
   if (listing) return [name === "schema" ? "schema" : "help"];
   if (tool === undefined) return [];
   const { name: toolName, commands } = tool.schema;
-  if (name === "help" || rest.includes("--help")) return ["help", toolName];
+  if (requestsHelp(name, rest)) return ["help", toolName];
   return [toolName, ...rest.slice(0, 1).filter((arg) => commands.includes(arg))];
 }
 
@@ -42,10 +74,10 @@ export async function main(argv: string[], invokedAs = ""): Promise<void> {
   const alias = invokedAs.startsWith(prefix) ? invokedAs.slice(prefix.length) : "";
   if (tools.has(alias)) args.unshift(alias);
   const [name = "help", ...rest] = args;
-  const listing = name === "schema" || name === "--help" || (name === "help" && rest.length === 0);
+  const listing = name === "schema" || isHelpFlag(name) || (name === "help" && rest.length === 0);
   const target = name === "help" ? rest[0] : name;
   const tool = listing ? undefined : tools.get(target ?? "");
-  const help = name === "help" || rest.includes("--help");
+  const help = requestsHelp(name, rest);
   const command = ["swarmready", ...canonical(name, rest, listing, tool)].join(" ");
   try {
     requirePlatform();
@@ -65,11 +97,8 @@ export async function main(argv: string[], invokedAs = ""): Promise<void> {
     } else {
       const data = help ? tool.schema : await tool.run(rest, json);
       if (data instanceof ToolResult) {
-        const output = json || data.error !== null ? data.data : data.human.split("\n");
-        if (data.error === null && Array.isArray(output) && !json) {
-          for (const [i, line] of output.entries())
-            emit(envelope(command, line, null, i === 0 ? data.warnings : []), false);
-        } else emit(resultEnvelope(command, data), json);
+        if (json) emit(resultEnvelope(command, data), true);
+        else emitHumanToolResult(command, data);
       } else if (!json && Array.isArray(data)) {
         for (const line of data as unknown[]) emit(envelope(command, line), false);
       } else emit(resultEnvelope(command, data), json);

@@ -1,4 +1,80 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+
+export interface SpawnGitOptions {
+  cwd?: string | undefined;
+  env?: Record<string, string> | undefined;
+  input?: string | undefined;
+  maxBuffer?: number | undefined;
+  timeout?: number | undefined;
+}
+
+export interface SpawnGitResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  errorCode?: string | undefined;
+  errorMessage?: string | undefined;
+}
+
+export function spawnGitSync(
+  args: readonly string[],
+  options: SpawnGitOptions = {},
+): SpawnGitResult {
+  const env: Record<string, string> = {};
+  if (options.env !== undefined) {
+    for (const [key, value] of Object.entries(options.env)) env[key] = value;
+  } else {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined) env[key] = value;
+    }
+  }
+  // scriptc 0.5.2 requires an inline options literal and throws TypeError when
+  // spawnSync receives keys set to undefined.
+  const cwd = options.cwd ?? process.cwd();
+  const maxBuffer = options.maxBuffer ?? 1024 * 1024;
+  const result =
+    options.input !== undefined
+      ? options.timeout !== undefined
+        ? spawnSync("git", [...args], {
+            encoding: "utf8",
+            cwd,
+            env,
+            input: options.input,
+            maxBuffer,
+            timeout: options.timeout,
+          })
+        : spawnSync("git", [...args], {
+            encoding: "utf8",
+            cwd,
+            env,
+            input: options.input,
+            maxBuffer,
+          })
+      : options.timeout !== undefined
+        ? spawnSync("git", [...args], {
+            encoding: "utf8",
+            cwd,
+            env,
+            maxBuffer,
+            timeout: options.timeout,
+          })
+        : spawnSync("git", [...args], {
+            encoding: "utf8",
+            cwd,
+            env,
+            maxBuffer,
+          });
+  const error = result.error as NodeJS.ErrnoException | undefined;
+  const errorCode = error !== undefined && typeof error.code === "string" ? error.code : undefined;
+  const errorMessage = error !== undefined && error.message !== "" ? error.message : undefined;
+  return {
+    status: result.status,
+    stdout: typeof result.stdout === "string" ? result.stdout : "",
+    stderr: typeof result.stderr === "string" ? result.stderr : "",
+    errorCode,
+    errorMessage,
+  };
+}
 
 export function gitContext(cwd: string): {
   topLevel: string;

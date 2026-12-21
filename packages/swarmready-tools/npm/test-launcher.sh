@@ -65,6 +65,10 @@ retire_cases=(
   'native worktree --json'
   'native help worktree retire'
   'native --help worktree retire'
+  'native worktree -h'
+  'native worktree -h retire'
+  'native --json worktree --json -h'
+  'node worktree retire -h'
   'native worktree --help retire'
   'native worktree retire --help'
   'native worktree retire --json x --help'
@@ -136,14 +140,14 @@ for runner in dash busybox bash; do
   fake "$dnative"
   dbin=$droot/bin/swarmready
   for args in 'worktree inventory --json' '--json worktree inventory' 'worktree' \
-    'worktree contract --json'; do
+    'worktree contract --json' 'worktree inventory --repo-dir -h'; do
     read -r -a words <<< "$args"
     PATH=$tmp/node "${shell[@]}" "$dbin" "${words[@]}" > "$tmp/out" 2>"$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' node "$droot/dist/cli.js" "${words[@]}" | cmp - "$tmp/out"
   done
-  for args in 'evidence schema' 'worktree --help' 'worktree inventory --help' \
-    'help worktree' '--json evidence worktree'; do
+  for args in 'evidence schema' 'worktree --help' 'worktree -h' '--json worktree -h' \
+    'worktree inventory --help' 'help worktree' '--json evidence worktree'; do
     read -r -a words <<< "$args"
     PATH=$tmp/node "${shell[@]}" "$dbin" "${words[@]}" > "$tmp/out" 2>"$tmp/err"
     test ! -s "$tmp/err"
@@ -181,13 +185,29 @@ for runner in dash busybox bash; do
       grep -q "worktree $cmd needs Node.js 22.17.0 or later on PATH; found no node" "$tmp/err"
     done
   done
-  # Without Node, the other worktree commands never run Bun or the native build.
+  # Without Node, worktree -h matches worktree --help on the native binary.
   for dir in bun empty; do
-    rc=0
-    PATH=$tmp/$dir "${shell[@]}" "$dbin" worktree contract > "$tmp/out" 2>"$tmp/err" || rc=$?
-    test "$rc" = 127
-    test ! -s "$tmp/out"
-    test "$(cat "$tmp/err")" = 'swarmready: worktree on macOS runs on Node; install Node'
+    PATH=$tmp/$dir "${shell[@]}" "$dbin" worktree --help > "$tmp/help_out" 2>"$tmp/help_err"
+    test ! -s "$tmp/help_err"
+    printf '%s\0' swarmready worktree --help | cmp - "$tmp/help_out"
+    PATH=$tmp/$dir "${shell[@]}" "$dbin" worktree -h > "$tmp/out" 2>"$tmp/err"
+    test ! -s "$tmp/err"
+    printf '%s\0' swarmready worktree -h | cmp - "$tmp/out"
+    PATH=$tmp/$dir "${shell[@]}" "$dbin" --json worktree -h > "$tmp/out" 2>"$tmp/err"
+    test ! -s "$tmp/err"
+    printf '%s\0' swarmready --json worktree -h | cmp - "$tmp/out"
+  done
+  # Without Node, the other worktree commands (including -h as a flag value)
+  # never run Bun or the native build.
+  for dir in bun empty; do
+    for args in 'worktree contract' 'worktree inventory --repo-dir -h'; do
+      read -r -a words <<< "$args"
+      rc=0
+      PATH=$tmp/$dir "${shell[@]}" "$dbin" "${words[@]}" > "$tmp/out" 2>"$tmp/err" || rc=$?
+      test "$rc" = 127
+      test ! -s "$tmp/out"
+      test "$(cat "$tmp/err")" = 'swarmready: worktree on macOS runs on Node; install Node'
+    done
   done
   rm "$dnative"
   PATH=$tmp/node "${shell[@]}" "$dbin" worktree contract > "$tmp/out" 2>"$tmp/err"

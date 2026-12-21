@@ -1,5 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 
+import { hasUserinfo } from "./evidence-set.ts";
+
 export class ToolError extends Error {
   readonly code: string;
   readonly nextAction: string;
@@ -28,21 +30,37 @@ export interface Warning {
   code: string;
   message: string;
 }
+export interface ToolResultOptions {
+  silent?: boolean | undefined;
+  stderr?: readonly string[] | undefined;
+  exitCode?: 0 | 1 | 2 | undefined;
+  rawHumanError?: boolean | undefined;
+}
+
 export class ToolResult {
   data: unknown;
-  human: string;
+  human: string | null;
   error: ToolError | null;
   warnings: Warning[];
+  silent: boolean;
+  stderr: readonly string[];
+  exitCode: 0 | 1 | 2 | undefined;
+  rawHumanError: boolean;
   constructor(
     data: unknown,
-    human: string,
+    human: string | null = null,
     error: ToolError | null = null,
     warnings: Warning[] = [],
+    options?: ToolResultOptions,
   ) {
     this.data = data;
     this.human = human;
     this.error = error;
     this.warnings = warnings;
+    this.silent = options?.silent ?? false;
+    this.stderr = options?.stderr ?? [];
+    this.exitCode = options?.exitCode;
+    this.rawHumanError = options?.rawHumanError ?? false;
   }
 }
 
@@ -64,7 +82,7 @@ export function envelope(
     schema: 1 as const,
     ok: error === null,
     command,
-    data,
+    data: data === undefined ? null : data,
     warnings: warnings.map(({ code, message }) => ({ code, message })),
     error:
       error === null
@@ -99,19 +117,33 @@ export function exitStatus(code: string): 1 | 2 {
   return /(?:^|_)(?:USAGE|CONFIG)$/u.test(code) ? 2 : 1;
 }
 
-function line(text: string): string {
+const urlWithUserinfo = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^/\s?#]*@[^\s]*/giu;
+
+export function sanitizeLine(text: string): string {
   return stripVTControlCharacters(text).replace(/[\r\n]+/gu, " ");
 }
 
-export function emit(result: Envelope, json: boolean): void {
+export function sanitizeLegacyLine(text: string): string {
+  const withoutControls = stripVTControlCharacters(text).replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
+  const redacted = hasUserinfo(withoutControls)
+    ? withoutControls.replace(urlWithUserinfo, "<redacted-url>")
+    : withoutControls;
+  return hasUserinfo(redacted) ? "<redacted>" : redacted;
+}
+
+export function emit(result: Envelope, json: boolean, rawHumanError = false): void {
   const { error, data } = result;
   if (json) console.log(JSON.stringify(result));
   else {
     for (const warning of result.warnings)
-      console.error(line(warning.code + " " + warning.message));
+      console.error(sanitizeLine(warning.code + " " + warning.message));
     if (error !== null)
-      console.error(line([error.code, error.message, error.nextAction].join(" ")));
-    else console.log(line(typeof data === "string" ? data : JSON.stringify(data)));
+      console.error(
+        rawHumanError
+          ? sanitizeLegacyLine(error.message)
+          : sanitizeLine([error.code, error.message, error.nextAction].join(" ")),
+      );
+    else console.log(sanitizeLine(typeof data === "string" ? data : JSON.stringify(data)));
   }
   if (error !== null) process.exitCode = exitStatus(error.code);
 }
