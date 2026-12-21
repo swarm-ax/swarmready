@@ -120,6 +120,10 @@ export function exitStatus(code: string): 1 | 2 {
 const urlWithUserinfo = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^/\s?#]*@[^\s]*/giu;
 
 export function sanitizeLine(text: string): string {
+  return stripVTControlCharacters(text).replace(/[\r\n]+/gu, " ");
+}
+
+export function sanitizeLegacyLine(text: string): string {
   const withoutControls = stripVTControlCharacters(text).replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
   const redacted = hasUserinfo(withoutControls)
     ? withoutControls.replace(urlWithUserinfo, "<redacted-url>")
@@ -135,9 +139,9 @@ export function emit(result: Envelope, json: boolean, rawHumanError = false): vo
       console.error(sanitizeLine(warning.code + " " + warning.message));
     if (error !== null)
       console.error(
-        sanitizeLine(
-          rawHumanError ? error.message : [error.code, error.message, error.nextAction].join(" "),
-        ),
+        rawHumanError
+          ? sanitizeLegacyLine(error.message)
+          : sanitizeLine([error.code, error.message, error.nextAction].join(" ")),
       );
     else console.log(sanitizeLine(typeof data === "string" ? data : JSON.stringify(data)));
   }

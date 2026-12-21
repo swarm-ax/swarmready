@@ -30,8 +30,8 @@ fi
 # worktree retire, setup, resource, and recover run only under Node.js (see
 # src/worktree/runtime.ts). Mirror main.ts: drop every --json, serve help
 # natively, and route only when the first two arguments match and no argument
-# is exactly --help. worktree marks any other worktree command without --help,
-# for macOS below.
+# is exactly --help (or the second argument is -h). worktree marks any other
+# worktree command without help, for macOS below.
 node_cmd=
 worktree=
 n=0
@@ -47,6 +47,11 @@ for arg do
   n=$((n + 1))
   case $n:$arg in
     1:worktree) worktree=1 ;;
+    2:-h)
+      node_cmd=
+      worktree=
+      break
+      ;;
     2:retire | 2:setup | 2:resource | 2:recover) node_cmd=$arg ;;
     1:*) break ;;
   esac

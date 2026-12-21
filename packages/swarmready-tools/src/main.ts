@@ -5,6 +5,7 @@ import {
   exitStatus,
   requirePlatform,
   resultEnvelope,
+  sanitizeLegacyLine,
   sanitizeLine,
   ToolError,
   toolError,
@@ -46,7 +47,7 @@ function emitHumanToolResult(command: string, data: ToolResult): void {
   }
   for (const warning of data.warnings)
     console.error(sanitizeLine(warning.code + " " + warning.message));
-  for (const entry of data.stderr) console.error(sanitizeLine(entry));
+  for (const entry of data.stderr) console.error(sanitizeLegacyLine(entry));
   if (!data.silent && data.human !== null) {
     for (const entry of data.human.split("\n")) console.log(sanitizeLine(entry));
   }

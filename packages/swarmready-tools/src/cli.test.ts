@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { runCommand } from "../../../tools/git.ts";
 import { pruneEntry } from "./evidence/prune-entry.ts";
 import { gitContext, spawnGitSync, ToolError } from "./shared/index.ts";
-import { envelope, sanitizeLine, toolError } from "./shared/output.ts";
+import { envelope, sanitizeLegacyLine, sanitizeLine, toolError } from "./shared/output.ts";
 import { codes } from "./tools/evidence.ts";
 
 function cli(...args: string[]) {
@@ -320,8 +320,30 @@ void test("ToolResult optional fields preserve legacy human output and standard 
     }
   }
 
+  // Existing sanitizeLine matches origin/main: strips VT codes and collapses CR/LF,
+  // preserving literal \t, \u2028, and \u2029 (e.g. repo\t@fixture, evidence extract paths).
+  assert.equal(sanitizeLine("repo\t@fixture\r\n\u001b[31mnext"), "repo\t@fixture next");
+  assert.equal(sanitizeLine("/tmp/a\tb\u2028c\u2029d"), "/tmp/a\tb\u2028c\u2029d");
+
+  const existingHuman = runToolResult(
+    ["evidence"],
+    "new ToolResult({ ok: true }, '/tmp/a\\tb\\u2028c\\u2029d', null, [{ code: 'W', message: 'repo\\t@fixture' }])",
+  );
+  assert.deepEqual(
+    [existingHuman.status, existingHuman.stdout, existingHuman.stderr],
+    [0, "/tmp/a\tb\u2028c\u2029d\n", "W repo\t@fixture\n"],
+  );
+  const existingErr = runToolResult(
+    ["evidence"],
+    "new ToolResult({ ok: false }, null, new ToolError('WORKTREE_ERR', 'Check repo\\t@fixture', 'Run git -C repo\\t@fixture status'))",
+  );
+  assert.deepEqual(
+    [existingErr.status, existingErr.stdout, existingErr.stderr],
+    [1, "", "WORKTREE_ERR Check repo\t@fixture Run git -C repo\t@fixture status\n"],
+  );
+
   // Control char inside URL authority still triggers full redaction fallback.
-  const ctrlUrl = sanitizeLine("http://user:s3cret\x07@localhost/path");
+  const ctrlUrl = sanitizeLegacyLine("http://user:s3cret\x07@localhost/path");
   assert.ok(!ctrlUrl.includes("s3cret"), ctrlUrl);
   assert.equal(ctrlUrl, "<redacted>");
 
