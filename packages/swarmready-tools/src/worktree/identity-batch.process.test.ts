@@ -15,7 +15,13 @@ import {
   type SpawnSyncReturns,
 } from "../test/worktree-process.ts";
 import { nodeProgram, requireProgram } from "./git-program.ts";
-import { inspectGit, superviseNode } from "./git.ts";
+import {
+  discoverGit,
+  inspectGit,
+  inspectRemote,
+  pinnedGitEnvironment,
+  superviseNode,
+} from "./git.ts";
 import {
   classifyAll,
   lookupIdentities,
@@ -1074,7 +1080,7 @@ void test("WL-unreadable-git-identity keeps every registration without Git on PA
   const bin = fs.mkdtempSync(join(tmpdir(), "identity-path-"));
   t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
   const marker = join(bin, "ran");
-  fs.writeFileSync(join(bin, "git"), "#!/bin/sh\ntouch " + shellQuote(marker) + "\n", {
+  fs.writeFileSync(join(bin, "git"), "#!/bin/sh\n: > " + shellQuote(marker) + "\n", {
     mode: 0o755,
   });
   process.env.PATH = relative(process.cwd(), bin) + ":" + join(bin, "missing");
@@ -1102,22 +1108,47 @@ void test("WL-unreadable-git-identity skips relative ./node_modules/.bin before 
   fs.mkdirSync(nodeBin, { recursive: true });
   fs.mkdirSync(absBin, { recursive: true });
   const trapMarker = join(root, "trap-ran");
-  fs.writeFileSync(join(nodeBin, "git"), "#!/bin/sh\ntouch " + shellQuote(trapMarker) + "\n", {
+  fs.writeFileSync(join(nodeBin, "git"), "#!/bin/sh\n: > " + shellQuote(trapMarker) + "\n", {
     mode: 0o755,
   });
+  const pathLog = join(root, "child-paths");
   const realGit = join(absBin, "git");
-  fs.writeFileSync(realGit, "#!/bin/sh\nexec " + shellQuote(program) + ' "$@"\n', {
-    mode: 0o755,
-  });
+  fs.writeFileSync(
+    realGit,
+    "#!/bin/sh\nprintf '%s\\n' \"${PATH-}\" >> " +
+      shellQuote(pathLog) +
+      "\nexec " +
+      shellQuote(program) +
+      ' "$@"\n',
+    { mode: 0o755 },
+  );
   process.chdir(root);
-  // Relative-only ./node_modules/.bin fails closed without executing it.
-  process.env.PATH = "./node_modules/.bin";
-  assert.equal(await testGitPath(), undefined);
-  assert.equal(fs.existsSync(trapMarker), false);
-  // Relative ./node_modules/.bin before an absolute directory skips the relative entry.
+  // Relative-only ./node_modules/.bin and empty PATH fail closed without executing the trap.
+  for (const unsafePath of ["./node_modules/.bin", ""]) {
+    process.env.PATH = unsafePath;
+    assert.equal(await testGitPath(), undefined);
+    await assert.rejects(
+      discoverGit(undefined, root, root, "registrations"),
+      /no absolute PATH entries/u,
+    );
+    assert.equal(fs.existsSync(trapMarker), false);
+    assert.equal(fs.existsSync(pathLog), false);
+  }
+  // Relative ./node_modules/.bin before an absolute directory skips the relative entry
+  // during both lookup and subsequent Git subprocess execution.
   process.env.PATH = "./node_modules/.bin:" + absBin;
   assert.equal(await testGitPath(), realGit);
+  assert.equal(pinnedGitEnvironment().PATH, absBin);
+  await withTestGit(async (git) => {
+    const selected = requireProgram(git);
+    await inspectGit(selected, root, ["--version"]);
+    await inspectRemote(selected, root, ["--version"], 2000);
+  });
+  await assert.rejects(discoverGit(undefined, root, root, "registrations"));
   assert.equal(fs.existsSync(trapMarker), false);
+  const childPaths = fs.readFileSync(pathLog, "utf8").trimEnd().split("\n");
+  assert.equal(childPaths.length, 3);
+  assert.ok(childPaths.every((entry) => entry === absBin));
 });
 
 void test("WL-unreadable-git-identity bounds a child that ignores SIGTERM", async (t) => {
@@ -1311,25 +1342,17 @@ void test("WL-unreadable-git-identity matches the tool's Git or keeps every regi
             );
             assert.deepEqual(batch, { ok: false, open: undefined });
             assert.equal(fs.existsSync(log), false);
-            const rows = await inventory({
-              repo: b,
-              cwd: repo,
-              defaultBranch: "main",
-              refs: [],
-              patterns: [],
-            });
-            assert.deepEqual(
-              rows.map(({ verdict }) => verdict),
-              ["keep", "keep", "keep"],
+            await assert.rejects(
+              inventory({
+                repo: b,
+                cwd: repo,
+                defaultBranch: "main",
+                refs: [],
+                patterns: [],
+              }),
+              { code: "WORKTREE_DISCOVERY" },
             );
-            for (const peer of [a, b])
-              assert.equal(
-                rows.find((row) => row.path === peer)?.reason,
-                "unreadable-git-identity",
-              );
-            const runs = fs.readFileSync(log, "utf8").trimEnd().split("\n");
-            assert.equal(runs.length, 2);
-            assert.ok(runs.every((run) => !run.startsWith(b + "/")));
+            assert.equal(fs.existsSync(log), false);
             return;
           }
           const { dir, found } = await withTestGit(async (git) => ({

@@ -47,7 +47,7 @@ export function gitProgramPath(program: GitProgram): string {
   return path;
 }
 
-function absoluteSearchPath(path: string): string {
+export function absoluteSearchPath(path: string): string {
   return path
     .split(":")
     .filter((dir) => isAbsolute(dir))

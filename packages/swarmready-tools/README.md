@@ -151,10 +151,14 @@ check keeps every registration: it needs Node.js 22.17.0 or later and rejects
 the native build, Bun and Deno, even behind a `node` name. A real Node.js named
 `nodejs` passes.
 Inventory and the child use the same absolute Git executable. Git selection
-skips relative and empty `PATH` entries (such as `./node_modules/.bin`) and
-uses the first executable `git` in an absolute `PATH` directory. If no
-absolute `PATH` directory contains an executable `git`, the Git selection
-remains unconfirmed; inventory keeps every registration.
+and Git subprocess environments skip relative and empty `PATH` entries (such
+as `./node_modules/.bin`), resolving the first executable `git` in an
+absolute `PATH` directory. If no absolute `PATH` directory contains an
+executable `git`, the Git selection remains unconfirmed: discovery falls back
+to `git` using only the filtered absolute `PATH` entries (failing closed with
+`WORKTREE_DISCOVERY` without invoking `git` when no absolute entries remain
+or when no `git` is found there), and otherwise inventory keeps every
+registration.
 
 Use `swarmready worktree contract --json` to read the version, capabilities,
 reason codes and invalid UTF-8 encoding. Inventory returns one row per Git
