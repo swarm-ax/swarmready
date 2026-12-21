@@ -216,6 +216,11 @@ for (const invocation of invocations) {
         "<redacted>",
         ["samplepass", "user:"],
       ],
+      [
+        'pkill -f "curl (//)?(user:samplepass@localhost/path)"',
+        "<redacted>",
+        ["samplepass", "user:"],
+      ],
     ] as const) {
       const human = run(invocation, payload(command));
       assert.equal(human.status, 2);
@@ -272,6 +277,19 @@ for (const invocation of invocations) {
     assert.equal(result.status, 2);
     assert.equal(result.stdout, "");
     assert.ok(result.stderr.includes('…"'), result.stderr);
+  });
+
+  void test(`${invocation.name}: stays linear on 64000-character @-heavy arguments`, () => {
+    const noColon = run(invocation, payload(`pkill -f ${"a@".repeat(32_000)}`), [], "", 2000);
+    assert.equal(noColon.status, 2);
+    assert.equal(noColon.stdout, "");
+    assert.ok(noColon.stderr.includes('…"'), noColon.stderr);
+
+    const withColon = run(invocation, payload(`pkill -f a:b${"@".repeat(32_000)}`), [], "", 2000);
+    assert.equal(withColon.status, 2);
+    assert.equal(withColon.stdout, "");
+    assert.ok(withColon.stderr.includes("<redacted>"), withColon.stderr);
+    assert.ok(!withColon.stderr.includes("a:b"), withColon.stderr);
   });
 }
 

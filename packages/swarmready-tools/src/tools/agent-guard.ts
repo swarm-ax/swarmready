@@ -95,18 +95,52 @@ function isTokenDelimiter(code: number): boolean {
   );
 }
 
+function isUserinfoChar(code: number): boolean {
+  // RFC 3986 Section 3.2.1: unreserved / pct-encoded / sub-delims / ":"
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 46 ||
+    code === 95 ||
+    code === 126 ||
+    code === 37 ||
+    code === 33 ||
+    code === 36 ||
+    code === 38 ||
+    code === 39 ||
+    code === 40 ||
+    code === 41 ||
+    code === 42 ||
+    code === 43 ||
+    code === 44 ||
+    code === 59 ||
+    code === 61 ||
+    code === 58
+  );
+}
+
 function hasSchemelessCredential(token: string): boolean {
-  const body = token.startsWith("//") ? token.slice(2) : token;
-  let end = -1;
-  for (const sep of ["/", "?", "#"]) {
-    const idx = body.indexOf(sep);
-    if (idx >= 0 && (end < 0 || idx < end)) end = idx;
+  // Disjoint backward scans over [floor, at) keep total work O(n).
+  let pos = 0;
+  let floor = 0;
+  while (pos < token.length) {
+    const at = token.indexOf("@", pos);
+    if (at === -1) return false;
+    let start = at;
+    let firstColon = -1;
+    while (start > floor) {
+      const code = token.charCodeAt(start - 1);
+      if (!isUserinfoChar(code)) break;
+      if (code === 58) firstColon = start - 1;
+      start -= 1;
+    }
+    if (firstColon > start) return true;
+    floor = at + 1;
+    pos = at + 1;
   }
-  const authority = end === -1 ? body : body.slice(0, end);
-  const at = authority.lastIndexOf("@");
-  if (at <= 0) return false;
-  const colon = authority.indexOf(":");
-  return colon > 0 && colon < at;
+  return false;
 }
 
 function redactSchemelessCredentials(text: string): string {
