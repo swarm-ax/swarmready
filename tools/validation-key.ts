@@ -32,6 +32,11 @@ export const trustedProducerFiles: readonly string[] = [
   ".github/actions/private-terms/action.yml",
   "tools/tools-changed.sh",
   "tools/validation-key.ts",
+  "tools/ci-plan.ts",
+  "tools/module-graph.ts",
+  "tools/test-shards.ts",
+  "tools/test-weights.json",
+  "tools/test-isolation.ts",
   "tools/git.ts",
 ];
 
@@ -46,6 +51,7 @@ export const toolchainInputFiles: readonly string[] = [
 
 export const planRequiredSteps: readonly string[] = [
   "Classify changed paths",
+  "Plan test files",
   "Compute validation key",
 ];
 

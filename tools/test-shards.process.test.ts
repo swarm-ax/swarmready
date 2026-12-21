@@ -42,7 +42,7 @@ void test("validate runs every workspace test file in exactly one weighted Node 
   const { job, command } = shardJob();
   assert.match(
     command,
-    /^pnpm exec node |\npnpm exec node /mu,
+    /^\s*pnpm exec node /mu,
     "Use pnpm exec so test subprocesses can find workspace binaries.",
   );
   const planned = /node tools\/test-shards\.ts --null "\$SHARD" (?<total>\d+)/u.exec(command);
@@ -81,6 +81,37 @@ void test("validate runs every workspace test file in exactly one weighted Node 
       shard.map(weigh).sort((a, b) => b - a),
       "List the heaviest files first.",
     );
+});
+
+void test("partial workspace test files are also assigned exactly once, with empty shard output", () => {
+  const selection = listTestFiles().slice(0, 2);
+  const byShard = [1, 2, 3, 4].map((shard) => {
+    const result = runCommand(
+      process.execPath,
+      [
+        "tools/test-shards.ts",
+        "--null",
+        String(shard),
+        "4",
+        "--files-json",
+        JSON.stringify(selection),
+      ],
+      process.cwd(),
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.split("\0").filter(Boolean);
+  });
+  assert.deepEqual(byShard.flat().sort(), selection);
+  assert.equal(byShard.filter((files) => files.length === 0).length, 2);
+  for (const bad of [[], ["tools/missing.test.ts"], [selection[0], selection[0]], "not an array"]) {
+    const result = runCommand(
+      process.execPath,
+      ["tools/test-shards.ts", "--null", "1", "4", "--files-json", JSON.stringify(bad)],
+      process.cwd(),
+    );
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+  }
 });
 
 void test("shard plan is deterministic and runs files that have no measured weight", () => {

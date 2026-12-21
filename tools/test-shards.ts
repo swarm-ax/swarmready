@@ -2,6 +2,7 @@ import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export const testPatterns = ["tools/**/*.test.ts", "packages/**/*.test.ts"];
+export const testOrSmokeSource = /(?:\.test|(?:^|\/|-)smoke)\.[cm]?[jt]s$/u;
 
 export type TestWeights = { fallback: number; files: Record<string, number> };
 
@@ -80,15 +81,33 @@ function main(): void {
   const [shardArg, totalArg, ...rest] = nullSeparated ? args.slice(1) : args;
   const shard = Number(shardArg);
   const total = Number(totalArg);
-  if (rest.length > 0 || !Number.isSafeInteger(shard) || !Number.isSafeInteger(total)) {
-    throw new Error("Run node tools/test-shards.ts [--null] <shard> <total>.");
+  const [option, json] = rest;
+  const partial = rest.length === 2 && option === "--files-json" && json !== undefined;
+  if (
+    (rest.length > 0 && !partial) ||
+    !Number.isSafeInteger(shard) ||
+    !Number.isSafeInteger(total)
+  ) {
+    throw new Error(
+      "Run node tools/test-shards.ts [--null] <shard> <total> [--files-json <files>].",
+    );
   }
   if (shard < 1 || shard > total) throw new Error(`Pass a shard from 1 to ${total}.`);
   const files = listTestFiles();
   if (files.length === 0) throw new Error("Run from the repository root; no test files matched.");
-  const selected = planShards(files, readTestWeights(), total)[shard - 1] ?? [];
-  if (selected.length === 0)
+  const selection: unknown = partial ? JSON.parse(json) : files;
+  const known = new Set(files);
+  if (
+    !Array.isArray(selection) ||
+    selection.length === 0 ||
+    !selection.every((file: unknown): file is string => typeof file === "string" && known.has(file))
+  )
+    throw new Error("Pass a nonempty JSON array of known test files to --files-json.");
+  const selected = planShards(selection as string[], readTestWeights(), total)[shard - 1] ?? [];
+  if (selected.length === 0) {
+    if (partial) return;
     throw new Error(`Shard ${shard}/${total} has no test files. Lower the shard total.`);
+  }
   const separator = nullSeparated ? "\0" : "\n";
   process.stdout.write(selected.join(separator) + separator);
 }

@@ -1,5 +1,7 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import { availableParallelism, cpus } from "node:os";
+
+import { testPatterns } from "./test-shards.ts";
 
 export function testConcurrency(
   override: string | undefined,
@@ -15,7 +17,22 @@ export function testConcurrency(
   return override ?? (hostCpus > 12 ? String(Math.max(1, Math.min(capacity - 1, 8))) : undefined);
 }
 
-function main() {
+async function main() {
+  let files = process.argv.slice(2);
+  const offset = testPatterns.every((pattern, index) => files[index] === pattern)
+    ? testPatterns.length
+    : 0;
+  if (files[offset] === "--affected") {
+    const [base = "origin/main", ...rest] = files.slice(offset + 1);
+    if (rest.length > 0 || base.startsWith("-"))
+      throw new Error("Run pnpm test --affected [baseRef].");
+    const { planFromGit } = await import("./ci-plan.ts");
+    const plan = planFromGit(process.cwd(), base, true);
+    writeSync(1, `Test plan: ${plan.mode} (${plan.files.length} files)\n`);
+    if (plan.files.length === 0)
+      throw new Error("Run from the repository root; no test files matched.");
+    files = plan.files;
+  }
   let capacity = availableParallelism();
   try {
     const [quota, period] = readFileSync("/sys/fs/cgroup/cpu.max", "utf8").trim().split(/\s+/u);
@@ -32,10 +49,6 @@ function main() {
   const args = ["--import", "./tools/test-isolation.ts", "--test"];
   if (concurrency !== undefined) args.push(`--test-concurrency=${concurrency}`);
   if (process.execve === undefined) throw new Error("Node.js does not support process.execve.");
-  process.execve(
-    process.execPath,
-    [process.execPath, ...args, ...process.argv.slice(2)],
-    process.env,
-  );
+  process.execve(process.execPath, [process.execPath, ...args, ...files], process.env);
 }
-if (import.meta.main) main();
+if (import.meta.main) await main();
