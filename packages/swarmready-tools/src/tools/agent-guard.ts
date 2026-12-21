@@ -19,12 +19,119 @@ const messages = {
   poll: "Shared GitHub quota: run gh pr checks <pr> once, use your harness's PR status notifications, or run timeout <seconds> gh run watch <id> --exit-status.",
 };
 
-const schemeColonSpace = /([a-zA-Z][a-zA-Z0-9+.-]*:)[\p{C}\s]+(\/\/)/gu;
-const schemelessCredential = /[^\s"'`();|&/=:]+:[^\s"'`/?#;|]+@[^\s"'`/;|)]+/gu;
+const controlOrSpace = /^[\p{C}\s]$/u;
+
+function isAsciiSchemeStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiSchemeChar(code: number): boolean {
+  return (
+    isAsciiSchemeStart(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 ||
+    code === 45 ||
+    code === 46
+  );
+}
+
+function stepBackControlOrSpace(text: string, index: number): number {
+  if (index < 0) return -1;
+  const code = text.charCodeAt(index);
+  if (code >= 0xdc00 && code <= 0xdfff && index > 0) {
+    const high = text.charCodeAt(index - 1);
+    if (high >= 0xd800 && high <= 0xdbff) {
+      return controlOrSpace.test(text.slice(index - 1, index + 1)) ? index - 2 : -1;
+    }
+  }
+  return controlOrSpace.test(text.charAt(index)) ? index - 1 : -1;
+}
+
+function collapseSchemeSpace(text: string): string {
+  const parts: string[] = [];
+  let copied = 0;
+  let search = 0;
+  for (;;) {
+    const slashes = text.indexOf("//", search);
+    if (slashes < 0) break;
+    let cursor = slashes - 1;
+    while (cursor >= copied) {
+      const next = stepBackControlOrSpace(text, cursor);
+      if (next === -1) break;
+      cursor = next;
+    }
+    const gapStart = cursor + 1;
+    if (gapStart < slashes && cursor >= copied && text.charCodeAt(cursor) === 58) {
+      let schemeStart = cursor;
+      while (schemeStart > copied && isAsciiSchemeChar(text.charCodeAt(schemeStart - 1))) {
+        schemeStart -= 1;
+      }
+      if (schemeStart < cursor && isAsciiSchemeStart(text.charCodeAt(schemeStart))) {
+        parts.push(text.slice(copied, gapStart));
+        copied = slashes;
+      }
+    }
+    search = slashes + 2;
+  }
+  if (parts.length === 0) return text;
+  parts.push(text.slice(copied));
+  return parts.join("");
+}
+
+function isTokenDelimiter(code: number): boolean {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 34 ||
+    code === 39 ||
+    code === 96 ||
+    code === 40 ||
+    code === 41 ||
+    code === 124 ||
+    code === 38
+  );
+}
+
+function hasSchemelessCredential(token: string): boolean {
+  const at = token.lastIndexOf("@");
+  if (at <= 0) return false;
+  const colon = token.indexOf(":");
+  if (colon <= 0 || colon >= at) return false;
+  let end = -1;
+  for (const sep of ["/", "?", "#"]) {
+    const idx = token.indexOf(sep);
+    if (idx >= 0 && (end < 0 || idx < end)) end = idx;
+  }
+  return end < 0 || end >= at;
+}
+
+function redactSchemelessCredentials(text: string): string {
+  if (!text.includes("@") || !text.includes(":")) return text;
+  let out = "";
+  let copied = 0;
+  let start = 0;
+  const len = text.length;
+  while (start < len) {
+    while (start < len && isTokenDelimiter(text.charCodeAt(start))) start += 1;
+    if (start >= len) break;
+    let end = start;
+    while (end < len && !isTokenDelimiter(text.charCodeAt(end))) end += 1;
+    if (hasSchemelessCredential(text.slice(start, end))) {
+      out += text.slice(copied, start) + "<redacted>";
+      copied = end;
+    }
+    start = end;
+  }
+  return copied === 0 ? text : out + text.slice(copied);
+}
 
 function redactSegment(segment: string): string {
-  const normalized = sanitizeLegacyLine(segment).replace(schemeColonSpace, "$1$2");
-  return sanitizeLegacyLine(normalized).replace(schemelessCredential, "<redacted>");
+  const first = sanitizeLegacyLine(segment);
+  const normalized = collapseSchemeSpace(first);
+  const sanitized = normalized === first ? first : sanitizeLegacyLine(normalized);
+  return redactSchemelessCredentials(sanitized);
 }
 
 function field(record: unknown, key: string): unknown {

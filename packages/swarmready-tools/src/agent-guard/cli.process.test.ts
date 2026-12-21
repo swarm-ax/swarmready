@@ -24,6 +24,7 @@ function run(
   input: string,
   extraArgs: readonly string[] = [],
   pollOverride = "",
+  timeout?: number,
 ) {
   const result = spawnSync(
     process.execPath,
@@ -32,6 +33,7 @@ function run(
       encoding: "utf8",
       input,
       env: { ...process.env, SWARMREADY_GITHUB_POLL: pollOverride },
+      ...(timeout === undefined ? {} : { timeout }),
     },
   );
   assert.equal(result.error, undefined);
@@ -175,22 +177,39 @@ for (const invocation of invocations) {
   });
 
   void test(`${invocation.name}: redacts URL credentials before truncating in human and --json modes`, () => {
-    for (const [command, marker] of [
-      ["pkill -f http://user:s3cret@localhost/path", "<redacted-url>"],
-      [`pkill -f http://user:s3cret${"a".repeat(80)}@localhost/path`, "<redacted-url>"],
-      ["pkill -f http:\t//user:s3cret@localhost/path", "<redacted-url>"],
-      [`pkill -f http:\t//user:s3cret${"a".repeat(80)}@localhost/path`, "<redacted-url>"],
-      ['pkill -f "curl user:s3cret@localhost/path"', "<redacted>"],
-      [`pkill -f "curl user:s3cret${"a".repeat(80)}@localhost/path"`, "<redacted>"],
-      ["pkill -f user:p@ss@localhost/path", "<redacted>"],
+    for (const [command, marker, leaked] of [
+      ["pkill -f http://user:s3cret@localhost/path", "<redacted-url>", ["s3cret", "user:"]],
+      [
+        `pkill -f http://user:s3cret${"a".repeat(80)}@localhost/path`,
+        "<redacted-url>",
+        ["s3cret", "user:"],
+      ],
+      ["pkill -f http:\t//user:s3cret@localhost/path", "<redacted-url>", ["s3cret", "user:"]],
+      [
+        `pkill -f http:\t//user:s3cret${"a".repeat(80)}@localhost/path`,
+        "<redacted-url>",
+        ["s3cret", "user:"],
+      ],
+      ['pkill -f "https:\n//user:s3cret@localhost/path"', "<redacted-url>", ["s3cret", "user:"]],
+      ['pkill -f "curl user:s3cret@localhost/path"', "<redacted>", ["s3cret", "user:"]],
+      [
+        `pkill -f "curl user:s3cret${"a".repeat(80)}@localhost/path"`,
+        "<redacted>",
+        ["s3cret", "user:"],
+      ],
+      ["pkill -f user:p@ss@localhost/path", "<redacted>", ["p@ss", "user:"]],
+      ["pkill -f 'user:a;b@localhost/path'", "<redacted>", ["a;b", "user:"]],
+      ["pkill -f user:a\\;b@localhost/path", "<redacted>", ["a;b", "user:"]],
+      ['pkill -f "curl user:a;b@localhost/path"', "<redacted>", ["a;b", "user:"]],
+      ["pkill -f 'a:b;c:d@host/path'", "<redacted>", ["a:b", "c:d"]],
+      ["pkill -f 'user:s3cret@host;next'", "<redacted>", ["s3cret", "user:"]],
+      ["pkill -f 'foo;user:s3cret@host'", "<redacted>", ["s3cret", "user:"]],
     ] as const) {
       const human = run(invocation, payload(command));
       assert.equal(human.status, 2);
       assert.equal(human.stdout, "");
       assert.equal(human.stderr.trim().split("\n").length, 1);
-      assert.ok(!human.stderr.includes("s3cret"), human.stderr);
-      assert.ok(!human.stderr.includes("p@ss"), human.stderr);
-      assert.ok(!human.stderr.includes("user:"), human.stderr);
+      for (const secret of leaked) assert.ok(!human.stderr.includes(secret), human.stderr);
       assert.ok(human.stderr.includes(marker), human.stderr);
 
       const json = run(invocation, payload(command), ["--json"]);
@@ -204,12 +223,10 @@ for (const invocation of invocations) {
       assert.equal(env.ok, false);
       assert.equal(env.data.verdict, "process");
       assert.equal(env.error.code, "AGENT_GUARD_BLOCKED");
-      assert.ok(!env.data.segment.includes("s3cret"), env.data.segment);
-      assert.ok(!env.data.segment.includes("p@ss"), env.data.segment);
-      assert.ok(!env.data.segment.includes("user:"), env.data.segment);
-      assert.ok(!env.error.message.includes("s3cret"), env.error.message);
-      assert.ok(!env.error.message.includes("p@ss"), env.error.message);
-      assert.ok(!env.error.message.includes("user:"), env.error.message);
+      for (const secret of leaked) {
+        assert.ok(!env.data.segment.includes(secret), env.data.segment);
+        assert.ok(!env.error.message.includes(secret), env.error.message);
+      }
       assert.ok(env.data.segment.includes(marker), env.data.segment);
       assert.equal(human.stderr.trimEnd(), env.error.message);
     }
@@ -235,6 +252,14 @@ for (const invocation of invocations) {
       assert.ok(!env.data.segment.includes("<redacted"), env.data.segment);
       assert.equal(human.stderr.trimEnd(), env.error.message);
     }
+  });
+
+  void test(`${invocation.name}: stays linear on a 64000-character argument without colons`, () => {
+    // Subprocess timeout guards against quadratic backtracking without a flaky wall-clock assertion.
+    const result = run(invocation, payload(`pkill -f ${"a".repeat(64_000)}`), [], "", 2000);
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, "");
+    assert.ok(result.stderr.includes('…"'), result.stderr);
   });
 }
 
