@@ -1663,6 +1663,13 @@ void test("an executable --config fails closed and names both alternatives", asy
     assertSetupError(cwd, unexecutable(file), "--config", file);
   }
   assertSetupError(cwd, unexecutable("tools/lint.mjs"), "--config", "tools/lint.mjs");
+  for (const file of ["oxlint.config.ts/", "oxlint.config.ts/."]) {
+    assertSetupError(cwd, unexecutable(file), "--config", file);
+  }
+  for (const file of ["oxlint.policy.json/", "oxlint.policy.jsonc/", "oxlint.config.tsx/."]) {
+    const message = `${JSON.stringify(file)} must be a repository-relative .json or .jsonc path. Use a tracked config inside the checkout.`;
+    assertSetupError(cwd, message, "--config", file);
+  }
 });
 
 void test("an omitted --config names the executable root config instead of a missing JSON", async (t) => {
@@ -1718,6 +1725,33 @@ void test("adding a root or nested executable config needs a content-bound excep
   // Editing the file afterwards voids the approval.
   await commit(cwd, { [nested]: "export default { rules: {} };\n" });
   assertExecutableRegressions(cwd, [nested]);
+});
+
+void test("an exception is bound to the reviewed Git mode as well as the blob", async (t) => {
+  const file = "oxlint.config.ts";
+  const policy = "oxlint.policy.json";
+  const cwd = await repository(t, { [policy]: {} });
+  await commit(cwd, { [file]: executableSource });
+  const { data } = envelope(cwd, [alias], "--base", "main", "--config", policy);
+  const change = data.regressions[0]?.change;
+  assert.ok(change !== undefined);
+  const oid = runCommand("git", ["rev-parse", `HEAD:${file}`], cwd).stdout.trim();
+  assert.deepEqual(change, ["executable-config", file, "100644", oid]);
+  const fragment = `.swarmready/config-ratchet/${file}/loader.json`;
+  await commit(cwd, { [fragment]: { change, reason: "Owners reviewed this file." } });
+  const approved = applied(fragment, change, "Owners reviewed this file.");
+  assert.deepEqual(check(cwd, "--config", policy), approved);
+
+  for (const mode of ["100755", "120000"]) {
+    git(cwd, "update-index", "--cacheinfo", `${mode},${oid},${file}`);
+    git(cwd, "commit", "-qm", mode);
+    assert.equal(runCommand("git", ["rev-parse", `HEAD:${file}`], cwd).stdout.trim(), oid);
+    assertExecutableRegressions(cwd, [file], "--config", policy);
+  }
+
+  git(cwd, "update-index", "--cacheinfo", `100644,${oid},${file}`);
+  git(cwd, "commit", "-qm", "restore");
+  assert.deepEqual(check(cwd, "--config", policy), approved);
 });
 
 void test("modifying, renaming into, or retyping an executable config fails closed", async (t) => {

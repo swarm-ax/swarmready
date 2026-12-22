@@ -177,7 +177,7 @@ function applicableConfig(configs: Nested, directory: string, root: Config): Con
   return root;
 }
 
-/** Executable configs that HEAD adds or modifies. Each approval is bound to the reviewed blob. */
+/** Executable configs that HEAD adds or modifies. Each approval is bound to the reviewed mode and blob. */
 function* executableConfigs(
   head: string,
   changed: Set<string>,
@@ -185,8 +185,8 @@ function* executableConfigs(
   const paths = new Set([...changed].filter((file) => executableName.test(file)));
   if (paths.size === 0) return;
   // A deleted path has no HEAD entry, so migrating to JSON needs no approval.
-  for (const [file, { oid }] of treeEntries(head, paths, false)) {
-    const change: Change = ["executable-config", file, oid];
+  for (const [file, { mode, oid }] of treeEntries(head, paths, false)) {
+    const change: Change = ["executable-config", file, mode, oid];
     yield [file, new Map([[canonicalJson(change), change]])];
   }
 }
@@ -255,7 +255,13 @@ function parse(args: string[]): Options | undefined {
     throw new UsageError(redactUrls(error instanceof Error ? error.message : String(error)));
   }
   if (base === undefined || base === "") throw new UsageError(usage);
-  if (config !== undefined && executableExtension.test(config)) throw unexecutable(config);
+  // Oxlint also loads `file.ts/` and `file.ts/.`; normalize() keeps at most one trailing slash.
+  if (
+    config !== undefined &&
+    executableExtension.test(posix.normalize(config).replace(/\/$/u, ""))
+  ) {
+    throw unexecutable(config);
+  }
   return { base, config: repositoryPath(config ?? defaultConfig), explicit: config !== undefined };
 }
 

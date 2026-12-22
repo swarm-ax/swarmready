@@ -37,7 +37,7 @@ export type Change =
   | ["lint-flag-added" | "lint-flag-removed", flag: string, value: string | null]
   | ["protected", rule: string, files?: string[], excludeFiles?: string[]]
   | ["setting", setting: TypeOption]
-  | ["executable-config", file: string, oid: string];
+  | ["executable-config", file: string, mode: string, oid: string];
 
 function scopeOf({ files, excludeFiles }: Override): Scope {
   return [files, excludeFiles];

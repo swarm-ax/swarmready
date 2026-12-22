@@ -194,7 +194,7 @@ The check accepts Oxlint's severity aliases and JSON comments and follows tracke
 1. Keep the config in `.oxlintrc.json` or `.oxlintrc.jsonc`.
 2. Keep `oxlint.config.ts` as a loader for a tracked JSON policy, and ratchet the JSON.
 
-For the second setup, put every rule, override, plugin, and ignore pattern in `oxlint.policy.json`. The check sees only that file, so anything the TypeScript file adds, including an imported preset, relies on review.
+For the second setup, put every rule, override, plugin, and ignore pattern in `oxlint.policy.json`. The loader requires a flat policy with no `extends` entries: `defineConfig` expects config objects in `extends`, so Oxlint 1.97.0 rejects the path strings that JSON holds. The check sees only that file, so anything the TypeScript file adds, including an imported preset, relies on review.
 
 ```ts
 import { defineConfig, type OxlintConfig } from "oxlint";
@@ -214,9 +214,11 @@ Require code owner review for the loader, and add an entry for any other module 
 oxlint.config.* @your-org/policy-owners
 ```
 
+In branch protection, require code owner review and enable **Dismiss stale pull request approvals when new commits are pushed**. A later commit can edit the config and replace its exception fragment so that the check exits `0` again; dismissal makes the owner review that diff.
+
 The check exits `2` when `--config` names a `.ts`, `.mts`, `.cts`, `.js`, `.mjs`, or `.cjs` file, or when you omit `--config`, `HEAD` has no `.oxlintrc.json`, and it has a root `oxlint.config.*` with one of those extensions.
 
-A PR that adds, modifies, or renames a tracked `oxlint.config.*` with one of those extensions, at any depth, gets one regression per file and exits `1`. This includes the PR that first adds the loader. Approve it with an [exception fragment](#exception-fragments) under `.swarmready/config-ratchet/<path>/`. The change records the file's Git object ID, so a later edit needs a new approval. Untouched and deleted files pass.
+A PR that adds, modifies, or renames a tracked `oxlint.config.*` with one of those extensions, at any depth, gets one regression per file and exits `1`. This includes the PR that first adds the loader. Approve it with an [exception fragment](#exception-fragments) under `.swarmready/config-ratchet/<path>/`. The change records the file's Git mode and object ID, so a later edit, mode change, or conversion to a symlink needs a new approval. Untouched and deleted files pass.
 
 ### Exception fragments
 
