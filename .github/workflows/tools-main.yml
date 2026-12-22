@@ -2,6 +2,17 @@ name: Tools on main
 on:
   push:
     branches: [main]
+  # Main is the only place where pull requests and merge groups get macOS
+  # runtime smokes. A daily run retests the main head when no merge did.
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+# Each push tests its own commit, so a later merge never cancels or replaces a
+# queued macOS run. Scheduled and manual runs share one group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || 'periodic' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -21,7 +32,16 @@ jobs:
         id: paths
         env:
           BASE_SHA: ${{ github.event.before }}
-        run: bash -e tools/tools-changed.sh
+        run: |
+          if [[ $GITHUB_REF != refs/heads/main ]]; then
+            echo "::error::Tools on main validates main only. Run gh workflow run tools-main.yml --ref main."
+            exit 1
+          fi
+          if [[ $GITHUB_EVENT_NAME != push ]]; then
+            echo 'tools=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bash -e tools/tools-changed.sh
 
   # The merge group already built and tested the Linux targets of this exact
   # commit. tools-reuse.ts verifies that run and otherwise selects the full matrix.

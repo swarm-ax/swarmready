@@ -3,12 +3,14 @@
 Run **Tools release** with `mode=dry-run` on main before setup. It builds
 five executables, rehearses six packages and tests both commands with
 and without the native dependency. Pull requests touching the tools package
-or workflow run the same checks. Neither path can publish.
+or workflow run the same build and the Linux tests; macOS tests run on main.
+Neither path can publish.
 
 On main, **Tools on main** looks for the merge-group run of **Tools release**
 that tested the same commit. If that run passed every Linux build and test
 job, main builds and tests only macOS. Otherwise, including when GitHub
-cannot be queried, main builds and tests every target. Tag releases always
+cannot be queried, main builds and tests every target. A daily and a manual
+run of **Tools on main** repeat this for the main head. Tag releases always
 build and verify every target.
 
 On Intel Macs, the npm wrapper runs `dist/cli.js` with an installed

@@ -10,13 +10,18 @@ import { parse } from "yaml";
 import { runCommand } from "./git.ts";
 
 interface Job {
+  name?: string;
   needs?: string | string[];
   if?: string;
+  "runs-on"?: string;
   uses?: string;
   with?: Record<string, string>;
   permissions?: Record<string, string>;
-  strategy?: { "fail-fast": string | boolean; matrix: { os: string; node: string[] } };
+  strategy?: { "fail-fast": string | boolean; matrix: { os: string[]; node: string[] } };
   steps: {
+    name?: string;
+    uses?: string;
+    with?: Record<string, string>;
     run?: string;
     id?: string;
     if?: string;
@@ -31,7 +36,7 @@ function readWorkflow(name: string) {
   ) as {
     on: Record<string, unknown>;
     env: Record<string, string>;
-    concurrency?: Record<string, string>;
+    concurrency?: Record<string, string | boolean>;
     permissions: Record<string, string>;
     jobs: Partial<Record<string, Job>>;
   };
@@ -98,7 +103,11 @@ await test("tag pushes and dispatch dry-runs have a successful changes ancestor 
     ),
   );
   assert.equal(buildWorkflow.env.TOOLS_VALIDATION, workflow.env.TOOLS_VALIDATION);
-  for (const job of [buildWorkflow.jobs.build, matrixWorkflow.jobs.smoke]) {
+  for (const job of [
+    buildWorkflow.jobs.build,
+    matrixWorkflow.jobs.smoke,
+    matrixWorkflow.jobs["smoke-macos"],
+  ]) {
     assert.ok(job !== undefined);
     const retried = job.steps.filter((step) => step["continue-on-error"] !== undefined);
     assert.ok(retried.length > 0);
@@ -138,17 +147,13 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
   assert.ok(gate !== undefined);
   assert.deepEqual(gate.needs, ["changes", "build", "matrix"]);
   assert.match(gate.if ?? "", /^always\(\)/u);
+  // Pull requests skip the scarce macOS runners; tag pushes and dispatches still require them.
   assert.equal(
     workflow.jobs.matrix?.with?.["linux-only"],
-    "${{ github.event_name == 'merge_group' }}",
+    "${{ github.event_name == 'merge_group' || github.event_name == 'pull_request' }}",
   );
-  const macOS = gate.steps[3];
-  assert.ok(macOS !== undefined);
-  assert.equal(
-    macOS.if,
-    "github.event_name == 'pull_request' && needs.changes.outputs.tools == 'true'",
-  );
-  assert.match(macOS.run ?? "", /node tools\/tools-matrix\.ts require-macos\s*$/u);
+  assert.equal(gate.steps.length, 1);
+  assert.equal(gate.permissions, undefined);
 });
 
 await test("draft tools-gate fails even when path detection reports no tools changes", () => {
@@ -275,13 +280,37 @@ await test("tools path detection compares the event base to HEAD, including rena
   const mainBuild = mainWorkflow.jobs.build;
   assert.ok(mainPaths !== undefined && mainBuild !== undefined);
   assert.equal(mainPaths.env?.BASE_SHA, "${{ github.event.before }}");
-  assert.equal(mainPaths.run, "bash -e tools/tools-changed.sh");
+  assert.match(mainPaths.run ?? "", /\n\s*bash -e tools\/tools-changed\.sh\s*$/u);
+  const output = join(dir, "output");
+  for (const [event, ref, status, written] of [
+    ["schedule", "refs/heads/main", 0, "tools=true\n"],
+    ["workflow_dispatch", "refs/heads/main", 0, "tools=true\n"],
+    ["workflow_dispatch", "refs/heads/topic", 1, ""],
+  ] as const) {
+    writeFileSync(output, "");
+    const result = runCommand(
+      "env",
+      [
+        `GITHUB_EVENT_NAME=${event}`,
+        `GITHUB_REF=${ref}`,
+        `GITHUB_OUTPUT=${output}`,
+        "bash",
+        "-e",
+        "-c",
+        mainPaths.run ?? "",
+      ],
+      dir,
+    );
+    assert.equal(result.status, status, `${event} ${ref}: ${result.stdout}${result.stderr}`);
+    assert.equal(readFileSync(output, "utf8"), written);
+    if (status === 1)
+      assert.match(result.stdout, /::error::.*gh workflow run tools-main\.yml --ref main/u);
+  }
   assert.deepEqual(mainBuild.needs, ["changes", "reuse"]);
   assert.equal(
     mainBuild.if,
     "!cancelled() && needs.changes.result == 'success' && needs.changes.outputs.tools == 'true'",
   );
-  const output = join(dir, "output");
   function detect(base: string, expected: string, ...extraPaths: string[]) {
     writeFileSync(output, "");
     const result = runCommand(
@@ -312,53 +341,75 @@ await test("tools path detection compares the event base to HEAD, including rena
   detect("missing-base", "");
 });
 
-await test("merge groups select only Linux and pull requests reject missing, skipped, or failed macOS legs", () => {
-  const matrix = matrixWorkflow.jobs.smoke?.strategy?.matrix;
-  assert.ok(matrix !== undefined);
-  const lists = [...matrix.os.matchAll(/'(\[[^']+\])'/gu)].map(
-    (match) => JSON.parse(match[1] ?? "[]") as string[],
+await test("one macOS job runs every runtime and fails when any runtime fails", () => {
+  const { smoke, "smoke-macos": macOS } = matrixWorkflow.jobs;
+  assert.ok(smoke?.strategy !== undefined && macOS !== undefined);
+  assert.deepEqual(Object.keys(matrixWorkflow.jobs).sort(), ["smoke", "smoke-macos"]);
+  assert.deepEqual(smoke.strategy.matrix.os, ["ubuntu-24.04", "ubuntu-24.04-arm"]);
+  assert.deepEqual(smoke.strategy.matrix.node, ["24.17.0", "26.15.0", "bun"]);
+  assert.equal(smoke.if, "${{ !inputs.macos-only }}");
+  assert.equal(macOS.if, "${{ !inputs.linux-only }}");
+  assert.equal(macOS.name, "macos-15");
+  assert.equal(macOS["runs-on"], "macos-15");
+  assert.equal(
+    macOS.steps.filter((step) => step.uses?.includes("download-artifact") === true).length,
+    2,
   );
-  const [linux, macOSOnly, full] = lists;
-  assert.deepEqual(linux, ["ubuntu-24.04", "ubuntu-24.04-arm"]);
-  assert.deepEqual(full, [...linux, "macos-15"]);
-  assert.deepEqual(macOSOnly, ["macos-15"]);
-  assert.match(matrix.os, /inputs\.linux-only && '\[[^']+\]' \|\| inputs\.macos-only && /u);
-  const macOS = full.filter((os) => os.startsWith("macos-"));
-  const jobs = macOS.flatMap((os) =>
-    matrix.node.map((runtime) => ({
-      id: 1,
-      name: `matrix / ${os} / ${runtime}`,
-      status: "completed",
-      conclusion: "success",
-    })),
-  );
-  const [first, ...rest] = jobs;
-  assert.ok(first !== undefined);
-  for (const [sample, expected] of [
-    [jobs, 0],
-    [rest, 1],
-    [[...jobs, { ...first, id: 2, conclusion: "skipped" }], 1],
-    [[...jobs, { ...first, id: 2, conclusion: "failure" }], 1],
-  ] as const) {
-    const result = runMatrix("require-macos", sample);
-    assert.equal(result.status, expected, result.stderr);
-    if (expected === 1) assert.match(result.stderr, /gh run rerun 321 --failed/u);
-  }
-});
 
-function runMatrix(mode: string, jobs: readonly object[]) {
-  return runCommand(
-    "env",
-    [
-      "GITHUB_RUN_ID=321",
-      process.execPath,
-      fileURLToPath(new URL("./tools-matrix.ts", import.meta.url)),
-      mode,
-    ],
-    process.cwd(),
-    JSON.stringify([{ jobs }]),
+  const smokes = macOS.steps.flatMap((step, index) =>
+    step.name?.startsWith("Run both bins") === true ? [{ step, index }] : [],
   );
-}
+  assert.deepEqual(
+    smokes.map(({ step }) => [step.name, step.env?.RUNTIME]),
+    [
+      ["Run both bins on Node.js 24.17.0", "node"],
+      ["Run both bins on Node.js 26.15.0", "node"],
+      ["Run both bins on Bun", "bun"],
+    ],
+  );
+  // The sources go once, before the first runtime.
+  const removal = macOS.steps.findIndex(
+    (step) => step.run === "rm -rf packages/swarmready-tools/src",
+  );
+  assert.ok(removal >= 0 && removal < (smokes[0]?.index ?? -1));
+  assert.equal(macOS.steps.filter((step) => step.run?.includes("rm -rf") === true).length, 1);
+  const [node24, node26, bun] = smokes;
+  assert.ok(node24 !== undefined && node26 !== undefined && bun !== undefined);
+  assert.ok(new Set(smokes.map(({ step }) => step.run)).size === 1);
+  assert.match(node24.step.run ?? "", /smoke\.sh" npm .*\n.*\n\s*sh "\$TOOLS\/smoke\.sh" pnpm /u);
+  assert.match(node24.step.run ?? "", /exit "\$failed"\s*$/u);
+
+  // Each runtime selects its own Node.js before it runs.
+  const nodeBefore = (index: number) =>
+    macOS.steps
+      .slice(0, index)
+      .findLast((step) => step.uses?.startsWith("actions/setup-node@") === true)?.with?.[
+      "node-version"
+    ];
+  assert.equal(nodeBefore(node24.index), "24.17.0");
+  assert.equal(nodeBefore(node26.index), "26.15.0");
+  assert.equal(nodeBefore(bun.index), "26.15.0");
+  const bunSetup = macOS.steps.findIndex(
+    (step) => step.uses?.startsWith("oven-sh/setup-bun@") === true,
+  );
+  assert.ok(node26.index < bunSetup && bunSetup < bun.index);
+
+  // A failed runtime never hides the next one, and no smoke can fail without failing the job.
+  for (const { step } of smokes) assert.equal(step["continue-on-error"], undefined, step.name);
+  assert.equal(node24.step.if, undefined);
+  for (const step of macOS.steps.slice(node24.index + 1)) {
+    assert.match(step.if ?? "", /^\$\{\{ !cancelled\(\) /u, step.name ?? step.id);
+  }
+  assert.match(
+    node26.step.if ?? "",
+    /steps\.macos-node-26\.outcome == 'success' \|\| steps\.macos-node-26-retry\.outcome == 'success'/u,
+  );
+  assert.match(
+    bun.step.if ?? "",
+    /steps\.macos-bun\.outcome == 'success' \|\| steps\.macos-bun-retry\.outcome == 'success'/u,
+  );
+  assert.match(bun.step.if ?? "", /steps\.macos-node-26\.outcome == 'success'/u);
+});
 
 // Evaluates the Actions expression subset of a job condition whose only need is matrix.
 function runsAfterMatrix(condition: string, matrix: string) {
@@ -427,6 +478,13 @@ const reporterRows = [
 
 await test("main keeps all matrix legs and runs the reporter for every matrix result except success or skipped", () => {
   assert.deepEqual(mainWorkflow.on.push, { branches: ["main"] });
+  assert.deepEqual(mainWorkflow.on.schedule, [{ cron: "17 4 * * *" }]);
+  assert.equal(mainWorkflow.on.workflow_dispatch, null);
+  // Distinct pushes never share a group, so a later merge cannot cancel a queued macOS job.
+  assert.deepEqual(mainWorkflow.concurrency, {
+    group: "${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || 'periodic' }}",
+    "cancel-in-progress": false,
+  });
   assert.deepEqual(mainWorkflow.permissions, { contents: "read" });
   const mainMatrix = mainWorkflow.jobs.matrix;
   assert.ok(mainMatrix !== undefined);
@@ -436,7 +494,7 @@ await test("main keeps all matrix legs and runs the reporter for every matrix re
   assert.deepEqual(mainMatrix.needs, ["reuse", "build"]);
   assert.equal(
     matrixWorkflow.jobs.smoke?.strategy?.["fail-fast"],
-    "${{ github.ref != 'refs/heads/main' || github.event_name != 'push' }}",
+    "${{ github.ref != 'refs/heads/main' }}",
   );
   const reporter = mainWorkflow.jobs["report-macos"];
   assert.ok(reporter !== undefined);

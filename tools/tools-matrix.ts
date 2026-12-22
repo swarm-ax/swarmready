@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { runCommand } from "./git.ts";
@@ -36,9 +36,6 @@ interface Issue extends IssueMessage {
   pull_request?: object;
 }
 
-// One macOS image runs the three runtimes from tools-matrix.yml.
-const expectedMacOSLegs = 3;
-
 function macOSJobs(pages: JobPages) {
   const current = new Map<string, Job>();
   for (const { jobs } of pages) {
@@ -50,14 +47,6 @@ function macOSJobs(pages: JobPages) {
     }
   }
   return [...current.values()];
-}
-
-function requireMacOS(pages: JobPages) {
-  const jobs = macOSJobs(pages);
-  return (
-    jobs.length === expectedMacOSLegs &&
-    jobs.every((job) => job.status === "completed" && job.conclusion === "success")
-  );
 }
 
 const issueTitle = "macOS tools validation failed on main";
@@ -176,19 +165,10 @@ function reportMacOS() {
 
 if (import.meta.main) {
   try {
-    if (process.argv[2] === "require-macos") {
-      const pages = JSON.parse(readFileSync(0, "utf8")) as JobPages;
-      if (!requireMacOS(pages)) {
-        throw new Error(
-          `Expected ${expectedMacOSLegs} successful macOS jobs. Inspect the matrix, then run gh run rerun ${environment("GITHUB_RUN_ID")} --failed.`,
-        );
-      }
-    } else if (process.argv[2] === "report-macos") {
+    if (process.argv[2] === "report-macos") {
       reportMacOS();
     } else {
-      throw new Error(
-        "Use require-macos with Actions jobs JSON on stdin, or report-macos in the main workflow.",
-      );
+      throw new Error("Use report-macos in the main workflow.");
     }
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
