@@ -88,6 +88,9 @@ function edit(name: string, change: (job: Job) => Job) {
 }
 
 const leg = `matrix / ${linuxImages[0]} / ${runtimes[0]}`;
+const nativeX64 = "build / native (linux-x64)";
+const nativeArm64 = "build / native (linux-arm64)";
+const packageJob = "build / package";
 
 function legJob() {
   const job = verifiedJobs().find((candidate) => candidate.name === leg);
@@ -108,7 +111,14 @@ await test("the expected jobs match the merge-group Linux legs and the workflow 
   const names = (job: WorkflowJob | undefined) => (job?.steps ?? []).map((step) => step.name);
   const stepsOf = new Map([
     ["changes", names(release.jobs.changes)],
-    ["build / build", names(build.jobs.build)],
+    ...["linux-x64", "linux-arm64"].map(
+      (target) =>
+        [
+          `build / ${build.jobs.native?.name?.replace("${{ matrix.target }}", target)}`,
+          names(build.jobs.native),
+        ] as const,
+    ),
+    [packageJob, names(build.jobs.package)],
     ["tools-gate", names(release.jobs["tools-gate"])],
     ...linuxImages.flatMap((os) =>
       runtimes.map((runtime) => [`matrix / ${os} / ${runtime}`, names(smoke)] as const),
@@ -166,15 +176,15 @@ for (const [name, change, reason] of runRows) {
 
 const jobRows: [string, Job[], RegExp][] = [
   ["a missing Linux leg", verifiedJobs().filter((job) => job.name !== leg), /no matrix \//u],
-  ["a missing build", verifiedJobs().filter((job) => job.name !== "build / build"), /no build/u],
+  ["a missing ARM64 build", verifiedJobs().filter((job) => job.name !== nativeArm64), /no build/u],
   ["a missing gate", verifiedJobs().filter((job) => job.name !== "tools-gate"), /no tools-gate/u],
   ["a failed leg", edit(leg, (job) => ({ ...job, conclusion: "failure" })), /failure/u],
-  ["a skipped build", edit("build / build", (job) => ({ ...job, conclusion: "skipped" })), /skip/u],
+  ["a skipped build", edit(nativeX64, (job) => ({ ...job, conclusion: "skipped" })), /skip/u],
   ["a running gate", edit("tools-gate", (job) => ({ ...job, status: "queued" })), /queued/u],
   ["a job without steps", edit(leg, (job) => ({ ...job, steps: [] })), /no steps/u],
   [
     "a skipped native build step",
-    edit("build / build", (job) => ({
+    edit(nativeX64, (job) => ({
       ...job,
       steps: (job.steps ?? []).map((step) =>
         step.name === "Build native targets" ? { ...step, conclusion: "skipped" } : step,
@@ -184,7 +194,7 @@ const jobRows: [string, Job[], RegExp][] = [
   ],
   [
     "a missing rehearsal step",
-    edit("build / build", (job) => ({
+    edit(packageJob, (job) => ({
       ...job,
       steps: (job.steps ?? []).filter(
         (step) => step.name !== "Rehearse and compare packed executables",

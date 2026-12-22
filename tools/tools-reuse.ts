@@ -21,13 +21,11 @@ export const requiredJobs: ReadonlyMap<string, readonly string[]> = new Map<
   readonly string[]
 >([
   ["changes", ["Select tools validation against the event base"]],
+  ["build / native (linux-x64)", ["Build native targets"]],
+  ["build / native (linux-arm64)", ["Build native targets"]],
   [
-    "build / build",
-    [
-      "Test launcher layouts and static shells",
-      "Build native targets",
-      "Rehearse and compare packed executables",
-    ],
+    "build / package",
+    ["Test launcher layouts and static shells", "Rehearse and compare packed executables"],
   ],
   ...linuxImages.flatMap((os) =>
     runtimes.map((runtime) => [`matrix / ${os} / ${runtime}`, [legStep]] as const),

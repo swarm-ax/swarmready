@@ -20,10 +20,38 @@ import release
 
 
 class NativeBuild(unittest.TestCase):
+    def test_conflicting_target_is_rejected_before_install(self):
+        for target, linux_only, macos_only in (
+            ("darwin-arm64", "true", "false"),
+            ("linux-x64", "false", "true"),
+            ("linux-arm64", "false", "true"),
+        ):
+            with self.subTest(target=target), TemporaryDirectory() as cwd:
+                result = subprocess.run(
+                    ["bash", str(release.root / "build.sh")], cwd=cwd,
+                    env={key: value for key, value in os.environ.items() if key != "SHARED"} | {
+                        "TOOLS_LINUX_ONLY": linux_only, "TOOLS_MACOS_ONLY": macos_only,
+                        "TOOLS_BUILD_TARGET": target,
+                    },
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"TOOLS_BUILD_TARGET={target} conflicts with", result.stderr)
+
     def test_parallel_builds_use_isolated_caches_and_wait_for_failures(self):
-        for linux_only, macos_only, failing in ((False, False, False), (True, False, False),
-                                                (False, True, False), (True, False, True)):
-            with self.subTest(linux_only=linux_only, macos_only=macos_only, failing=failing), \
+        cases = (
+            ("", False, False, "", "2.34"),
+            ("", True, False, "", "2.34"),
+            ("", False, True, "", "2.34"),
+            ("linux-x64", False, False, "", "2.34"),
+            ("linux-arm64", True, False, "", "2.34"),
+            ("darwin-arm64", False, False, "", "2.34"),
+            ("linux-x64", True, False, "swarmready-tools-linux-x64-gnu", "2.34"),
+            ("linux-arm64", False, False, "", "2.35"),
+        )
+        for target, linux_only, macos_only, failing, glibc in cases:
+            with self.subTest(target=target, linux_only=linux_only, macos_only=macos_only,
+                              failing=failing, glibc=glibc), \
                     TemporaryDirectory() as cwd:
                 folder = Path(cwd)
                 bin_dir = folder / "bin"
@@ -31,10 +59,14 @@ class NativeBuild(unittest.TestCase):
                 (folder / "packages/swarmready-tools").mkdir(parents=True)
                 expected = release.packages[1:]
                 for package in expected:
-                    target = release.executable(package).removeprefix("swarmready-tools-")
-                    runtime = folder / "engine/tooling/cross/node_modules/@scriptc" / f"runtime-{target}"
+                    abi = release.executable(package).removeprefix("swarmready-tools-")
+                    runtime = folder / "engine/tooling/cross/node_modules/@scriptc" / f"runtime-{abi}"
                     runtime.mkdir(parents=True)
                     (runtime / "runtime-pack.json").touch()
+                    for name in ("cache", "zig"):
+                        directory = folder / "persistent-cache" / abi / name
+                        directory.mkdir(parents=True)
+                        directory.chmod(0o755)
 
                 commands = {
                     "pnpm": """#!/usr/bin/env python3
@@ -42,11 +74,14 @@ import fcntl, json, os, sys, time
 from pathlib import Path
 
 if sys.argv[1:3] != ["exec", "scriptc"]:
+    if sys.argv[-1] == "check:native":
+        Path("coverage").touch()
     sys.exit(0)
 output = Path(sys.argv[-1])
 root = output.parent
 keys = ("SCRIPTC_STATE_DIR", "SCRIPTC_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR",
         "SCRIPTC_CHECKER_SERVER", "SCRIPTC_CODEGEN_SERVER")
+assert all(Path(os.environ[key]).stat().st_mode & 0o777 == 0o700 for key in keys[:3])
 with (root / "lock").open("w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     active = root / (output.name + ".active")
@@ -73,7 +108,7 @@ case "$1" in
   *darwin-arm64) echo 'Mach-O arm64' ;;
 esac
 """,
-                    "objdump": "#!/bin/bash\ntest -f \"$2\" && echo GLIBC_2.34\n",
+                    "readelf": '#!/bin/bash\ntest -f "$2" && echo "GLIBC_$GLIBC_VERSION"\n',
                 }
                 for name, script in commands.items():
                     command = bin_dir / name
@@ -85,25 +120,39 @@ esac
                                              "PATH": f"{bin_dir}:{os.environ['PATH']}",
                                              "TOOLS_LINUX_ONLY": str(linux_only).lower(),
                                              "TOOLS_MACOS_ONLY": str(macos_only).lower(),
-                                             "CONCURRENT": "1" if macos_only else "2",
-                                             "FAIL_TARGET": "swarmready-tools-linux-x64-gnu" if failing else ""},
+                                             "TOOLS_BUILD_TARGET": target,
+                                             "TOOLS_COMPILER_CACHE": str(folder / "persistent-cache"),
+                                             "CONCURRENT": "1" if macos_only or target == "darwin-arm64" else "2",
+                                             "FAIL_TARGET": failing, "GLIBC_VERSION": glibc},
                                         capture_output=True, text=True, timeout=15)
                 self.assertFalse(list(folder.glob("*.active")))
+                self.assertEqual((folder / "coverage").is_file(),
+                                 not macos_only and target in ("", "linux-x64"))
                 if failing:
                     self.assertEqual(result.returncode, 42, result.stderr)
                     self.assertTrue((folder / "swarmready-tools-linux-x64-musl").is_file())
-                    return
+                    continue
+                if glibc == "2.35":
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("linux-arm64-gnu requires GLIBC_2.35", result.stderr)
+                    continue
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 if linux_only:
                     expected = [p for p in expected if p["os"] == ["linux"]]
                 if macos_only:
                     expected = [p for p in expected if p["os"] == ["darwin"]]
                 records = sorted(folder.glob("*.env"))
+                if target:
+                    expected = [p for p in expected if release.executable(p).startswith(f"swarmready-tools-{target}")]
                 self.assertEqual({p.stem for p in records}, {release.executable(p) for p in expected})
                 directories = set()
                 for record in records:
                     state, cache, zig, checker, codegen = json.loads(record.read_text())
                     self.assertEqual((checker, codegen), ("0", "0"))
+                    self.assertFalse(Path(state).exists())
+                    self.assertTrue(all(Path(d).is_relative_to(folder / "persistent-cache") and
+                                        Path(d).is_dir() for d in (cache, zig)))
+                    self.assertEqual(Path(cache).stat().st_mode & 0o777, 0o700)
                     for directory in (state, cache, zig):
                         self.assertTrue(Path(directory).is_absolute())
                         self.assertNotIn(directory, directories)
