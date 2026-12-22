@@ -45,7 +45,7 @@
     "check:native": "node registry.ts && node check-native.ts"
   },
   "devDependencies": {
-    "ajv": "8.18.0",
+    "ajv": "8.20.0",
     "scriptc": "0.5.2"
   },
   "engines": {
