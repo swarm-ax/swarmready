@@ -18,6 +18,7 @@ const sharedInputs = [
   "pnpm-lock.yaml",
   "pnpm-workspace.yaml",
   "rules",
+  "templates",
   "tools",
   "tsconfig.json",
 ];

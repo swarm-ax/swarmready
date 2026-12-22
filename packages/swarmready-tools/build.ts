@@ -15,13 +15,21 @@ if (process.argv.includes("--clean")) {
       "export declare function loadEvidenceConfig(options?: StoreConfig): StoreConfig;\n" +
       "export declare function runEvidenceCli(argv: readonly string[], options?: EvidenceCliOptions): Promise<EvidenceCliResult>;\n",
   );
-  await mkdir(".pack", { recursive: true });
+  const recovery = await readFile("src/ci-recovery/types.ts", "utf8");
+  await writeFile(
+    "dist/ci-recovery/index.d.ts",
+    recovery +
+      "\nexport declare function classifyFailure(sample: FailureSample, extraSignatures?: readonly FailureSignature[]): FailureResult;\n" +
+      "export declare function parseSignatures(input: unknown): FailureSignature[];\n",
+  );
+  await mkdir(".pack/templates", { recursive: true });
   await writeFile(
     ".pack/package.json",
     JSON.stringify(stripPackageManifest(manifest), null, 2) + "\n",
   );
   await cp("dist", ".pack/dist", { recursive: true });
   await cp("skills", ".pack/skills", { recursive: true });
+  await cp("../../templates/workflows/ci-recovery.yml", ".pack/templates/ci-recovery.yml");
   await cp("../../LICENSE", ".pack/LICENSE");
   await cp("README.md", ".pack/README.md");
 }

@@ -1,0 +1,10 @@
+diff --git a/pnpm11.expected b/pnpm11.actual
+index 6f333a2..de2c096 100644
+--- a/pnpm11.expected
++++ b/pnpm11.actual
+@@ -1,4 +1,4 @@
+-install failed, retrying twice
++install failed, retrying once
+ [ERR_PNPM_FETCH_503] GET http://127.0.0.1:18930/example-package: Service Unavailable - 503
+
+ This error happened while installing a direct dependency of <scratch>/pnpm-proj-11.5.2-503

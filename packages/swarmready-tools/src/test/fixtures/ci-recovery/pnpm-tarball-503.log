@@ -1,0 +1,5 @@
+Progress: resolved 1, reused 0, downloaded 0, added 0
+Error: ERR_PNPM_TARBALL_HTTP_STATUS
+
+  × installing dependencies
+  ╰─▶ Tarball server returned HTTP 503 for https://registry.example.invalid/example-package/-/example-package-1.502.0.tgz

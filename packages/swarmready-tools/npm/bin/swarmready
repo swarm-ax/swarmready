@@ -6,6 +6,7 @@ unset -f node bun 2>/dev/null || true
 name=${0##*/}
 case $name in
   swarmready-agent-guard) set -- agent-guard "$@" ;;
+  swarmready-ci-classify) set -- ci-classify "$@" ;;
   swarmready-evidence) set -- evidence "$@" ;;
   swarmready-hotspots) set -- hotspots "$@" ;;
 esac

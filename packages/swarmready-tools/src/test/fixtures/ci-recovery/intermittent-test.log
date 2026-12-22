@@ -1,0 +1,6 @@
+2026-01-01T00:00:00.0000000Z ##[group]Run example-command
+2026-01-01T00:00:00.0100000Z ##[endgroup]
+2026-01-01T00:00:02.0000000Z FAIL checkout tests (initial attempt)
+2026-01-01T00:00:02.1000000Z PASS checkout tests (isolated test retry)
+2026-01-01T00:00:02.2000000Z SWARMREADY_INTERMITTENT_TEST checkout.test.ts::loads-cart
+2026-01-01T00:00:02.3000000Z ##[error]Process completed with exit code 1.

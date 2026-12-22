@@ -269,6 +269,7 @@ await test("tools path detection compares the event base to HEAD, including rena
     "tools/tools-changed.sh",
     "tools/tools-matrix.ts",
     "tools/tools-reuse.ts",
+    "templates/workflows/ci-recovery.yml",
     '"$@"',
   ]);
   assert.match(step.run, /bash -e tools\/tools-changed\.sh\s*$/u);
@@ -334,10 +335,15 @@ await test("tools path detection compares the event base to HEAD, including rena
   const moved = commit("move tool out of package");
   detect(docs, "tools=true\n");
   writeFileSync(join(dir, "README.md"), "More documentation\n");
-  commit("more docs");
+  const moreDocs = commit("more docs");
   detect(base, "tools=true\n");
   detect(moved, "tools=false\n");
   detect(moved, "tools=true\n", "README.md");
+  // The published ci-recovery template ships in the package, so a template-only change builds it.
+  mkdirSync(join(dir, "templates/workflows"), { recursive: true });
+  writeFileSync(join(dir, "templates/workflows/ci-recovery.yml"), "name: CI recovery\n");
+  commit("template only");
+  detect(moreDocs, "tools=true\n");
   detect("missing-base", "");
 });
 

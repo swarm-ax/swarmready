@@ -15,12 +15,14 @@
   "bin": {
     "swarmready": "./dist/cli.js",
     "swarmready-agent-guard": "./dist/aliases/agent-guard.js",
+    "swarmready-ci-classify": "./dist/aliases/ci-classify.js",
     "swarmready-evidence": "./dist/aliases/evidence.js",
     "swarmready-hotspots": "./dist/aliases/hotspots.js"
   },
   "files": [
     "dist/",
-    "skills/"
+    "skills/",
+    "templates/"
   ],
   "os": [
     "linux",
@@ -28,6 +30,7 @@
   ],
   "type": "module",
   "exports": {
+    "./ci-recovery": "./dist/ci-recovery/index.js",
     "./evidence": "./dist/evidence/index.js",
     "./package.json": "./package.json"
   },
