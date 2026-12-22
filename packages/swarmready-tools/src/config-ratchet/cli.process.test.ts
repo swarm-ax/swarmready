@@ -1427,6 +1427,20 @@ void test("help never collides with a flag value", async (t) => {
       assert.equal(help.status, 0, name);
       assert.equal(help.command, "swarmready help config-ratchet");
     }
+    const json = envelope(cwd, command, "--json", "--help");
+    assert.equal(json.status, 0, name);
+    assert.equal(json.command, "swarmready help config-ratchet");
+    // A help flag in a value position is a usage error, not a help request.
+    for (const args of [
+      ["--base", "--help"],
+      ["--base", "main", "--config", "--help"],
+      ["--base", "-h"],
+    ]) {
+      const result = envelope(cwd, command, ...args);
+      assert.equal(result.status, 2, `${name} ${args.join(" ")}`);
+      assert.equal(result.error?.code, "CONFIG_RATCHET_USAGE");
+      assert.equal(result.command, "swarmready config-ratchet");
+    }
     assert.deepEqual(runCommand(process.execPath, [...command, "--base", "main", "-h"], cwd), {
       status: 0,
       stdout:

@@ -2,7 +2,10 @@ import { hasUserinfo } from "../shared/evidence-set.ts";
 
 // posix.normalize turns https://user:password@host into https:/user:password@host,
 // so accept any number of slashes after the scheme.
-const authority = /(?<![a-z0-9+.-])([a-z0-9+.-]*):[\\/]+([^/?#]*)@\S*/giu;
+const schemePrefix = /(?<![a-z0-9+.-])([a-z0-9+.-]*):[\t\n\r]*[\\/]+/giu;
+const authority = /[^/?#]*/uy;
+const tokenRest = /\S*/uy;
+const hostAndPort = /^(?:\[[^\]]*\]|[^:]*)(?::\d*)?$/u;
 const jsonString = /"[^"\\]*(?:\\.[^"\\]*)*"/gu;
 
 export const redactedUrl = "<redacted-url>";
@@ -10,9 +13,25 @@ export const redactedUrl = "<redacted-url>";
 /** Replace each URL that carries credentials, with the same test as hasUserinfo. */
 export function redactUrls(text: string): string {
   if (!text.includes("@")) return text;
-  return text.replaceAll(authority, (match: string, scheme: string, userinfo: string) =>
-    userinfo.includes(":") || /(?:https?|ftps?)$/iu.test(scheme) ? redactedUrl : match,
-  );
+  let result = "";
+  let copied = 0;
+  for (const match of text.matchAll(schemePrefix)) {
+    if (match.index < copied) continue;
+    const start = match.index + match[0].length;
+    authority.lastIndex = start;
+    let host = authority.exec(text)?.[0] ?? "";
+    // A space after a host and port starts prose. Anywhere else it can be part of a password.
+    const space = host.indexOf(" ");
+    if (space !== -1 && hostAndPort.test(host.slice(0, space))) host = host.slice(0, space);
+    const at = host.lastIndexOf("@");
+    if (at === -1) continue;
+    if (!host.slice(0, at).includes(":") && !/(?:https?|ftps?)$/iu.test(match[1] ?? "")) continue;
+    tokenRest.lastIndex = start + at + 1;
+    tokenRest.exec(text);
+    result += text.slice(copied, match.index) + redactedUrl;
+    copied = tokenRest.lastIndex;
+  }
+  return result + text.slice(copied);
 }
 
 function redactLiteral(literal: string): string {

@@ -20,6 +20,16 @@ void test("redacts every URL form that carries credentials", () => {
     ["a://b://user:s3cret@host", "a://<redacted-url>"],
     ["https://user:s3\ncr\u0007et@host/x", "<redacted-url>"],
     ["http://a\\b:s3cret@host/x", "<redacted-url>"],
+    ["https://user:pass@host/path", "<redacted-url>"],
+    ["https://user:s3cret%20word@host/path", "<redacted-url>"],
+    ["https://user:s3cret word@host/path", "<redacted-url>"],
+    ["https://user:s3cret\n@host/path", "<redacted-url>"],
+    ["https://user:s3cret\t@host/path", "<redacted-url>"],
+    ["https://user:s3cret\u0007@host/path", "<redacted-url>"],
+    ["https://user\n:pass@host/path", "<redacted-url>"],
+    ["http:\t//user:pass@host/path", "<redacted-url>"],
+    ["https://token@host then a@b", "<redacted-url> then a@b"],
+    ["https://example.org and https://u:p@h/x", "https://example.org and <redacted-url>"],
   ] as const) {
     const redacted = redactUrls(text);
     assert.equal(redacted, expected);
@@ -35,6 +45,12 @@ void test("keeps paths and URLs without credentials", () => {
     "https://host/@scope/pkg?user:x@y",
     "a:b@c",
     "C:\\work\\@scope\\x",
+    "See https://example.org for @scope/pkg",
+    "See https://example.org (owner @team)",
+    "See https://example.org then contact user@host",
+    "https://example.org/path @scope/pkg",
+    "http://localhost:8080 for @scope/pkg",
+    "http://[::1]:8080 for @scope/pkg",
   ])
     assert.equal(redactUrls(text), text);
 });
@@ -56,4 +72,6 @@ void test("an error line collapses whitespace and shows other controls", () => {
 void test("redaction is linear in the input", () => {
   for (const unit of ["a", "a:", "a:/", "a://b", "@", "a:b@", '"', "\\"])
     assert.equal(typeof redactUrls(unit.repeat(100_000) + "@"), "string");
+  for (const head of ["@ https://", "@ https://u:", "@ https://["])
+    assert.equal(typeof redactUrls(head + "a ".repeat(32_000)), "string");
 });

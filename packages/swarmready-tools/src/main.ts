@@ -30,11 +30,18 @@ function isHelpFlag(arg: string): boolean {
   return arg === "--help" || arg === "-h";
 }
 
-function requestsHelp(name: string, rest: string[]): boolean {
+// A schema flag with a placeholder, such as "--base REF", takes the next argument as its value.
+function requestsHelp(name: string, rest: string[], flags: string[] = []): boolean {
   if (name === "help" || rest[0] === "-h") return true;
+  let value = false;
   for (const arg of rest) {
+    if (value) {
+      value = false;
+      continue;
+    }
     if (arg === "--") return false;
     if (arg === "--help") return true;
+    value = flags.some((flag) => flag.startsWith(arg + " "));
   }
   return false;
 }
@@ -60,7 +67,7 @@ function canonical(name: string, rest: string[], listing: boolean, tool?: Tool):
   if (listing) return [name === "schema" ? "schema" : "help"];
   if (tool === undefined) return [];
   const { name: toolName, commands } = tool.schema;
-  if (requestsHelp(name, rest)) return ["help", toolName];
+  if (requestsHelp(name, rest, tool.schema.flags)) return ["help", toolName];
   return [toolName, ...rest.slice(0, 1).filter((arg) => commands.includes(arg))];
 }
 
@@ -77,7 +84,7 @@ export async function main(argv: string[], invokedAs = ""): Promise<void> {
   const listing = name === "schema" || isHelpFlag(name) || (name === "help" && rest.length === 0);
   const target = name === "help" ? rest[0] : name;
   const tool = listing ? undefined : tools.get(target ?? "");
-  const help = requestsHelp(name, rest);
+  const help = requestsHelp(name, rest, tool?.schema.flags);
   const command = ["swarmready", ...canonical(name, rest, listing, tool)].join(" ");
   try {
     requirePlatform();
