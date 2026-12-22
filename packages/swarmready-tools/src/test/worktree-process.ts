@@ -1,5 +1,18 @@
-import { spawn as launch, type SpawnOptions } from "node:child_process";
-import { accessSync, constants, readFileSync, realpathSync, statfsSync, statSync } from "node:fs";
+import { execFileSync, spawn as launch, type SpawnOptions } from "node:child_process";
+import {
+  accessSync,
+  constants,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statfsSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -48,6 +61,91 @@ export function lockFixtureRoot(): string {
   const temp = tmpdir();
   const root = realpathSync(temp);
   return isTmpPath(temp) || isTmpPath(root) ? persistentFixtureRoot() : root;
+}
+
+interface GitTemplate {
+  initArgs?: readonly string[];
+  commit?: {
+    message: string;
+    email?: string;
+    files?: Readonly<
+      Record<string, string | { content: string; mode: number } | { symlink: string }>
+    >;
+  };
+}
+
+export const missingAdminGitTemplate = {
+  commit: {
+    message: "initial",
+    files: {
+      "dir/file": "hello",
+      exec: { content: "run", mode: 0o755 },
+      ".gitignore": "*.tmp\n.env\ncache/\n",
+      ".gitattributes": "lines text eol=crlf\n",
+      lines: "hello\n",
+      link: { symlink: "dir/file" },
+    },
+  },
+} as const satisfies GitTemplate;
+
+const gitTemplates = new WeakMap<GitTemplate, string>();
+let gitTemplateRoot: string | undefined;
+
+function initializeGitTemplate(
+  directory: string,
+  { initArgs = ["-b", "main"], commit }: GitTemplate,
+) {
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: directory, env, stdio: ["ignore", "pipe", "pipe"] });
+  git("init", "-q", ...initArgs);
+  if (commit === undefined) return;
+  for (const [name, entry] of Object.entries(commit.files ?? {})) {
+    const path = join(directory, name);
+    mkdirSync(dirname(path), { recursive: true });
+    if (typeof entry === "string") writeFileSync(path, entry);
+    else if ("symlink" in entry) symlinkSync(entry.symlink, path);
+    else writeFileSync(path, entry.content, { mode: entry.mode });
+  }
+  if (commit.files !== undefined) git("add", ".");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    `user.email=${commit.email ?? "fixture@localhost"}`,
+    "commit",
+    "--allow-empty",
+    "-qm",
+    commit.message,
+  );
+}
+
+// Reuse a module-level template definition. The test registers cleanup for
+// its absent destination before restoring it. Add remotes and linked worktrees
+// to the restored copy, since their configuration can record absolute paths.
+export function restoreGitTemplate(destination: string, template: GitTemplate): void {
+  let source = gitTemplates.get(template);
+  if (source === undefined) {
+    if (gitTemplateRoot === undefined) {
+      const root = mkdtempSync(join(tmpdir(), "swarmready-git-templates-"));
+      process.once("exit", () => rmSync(root, { recursive: true, force: true }));
+      gitTemplateRoot = root;
+    }
+    source = mkdtempSync(join(gitTemplateRoot, "repo-"));
+    try {
+      initializeGitTemplate(source, template);
+    } catch (error) {
+      rmSync(source, { recursive: true, force: true });
+      throw error;
+    }
+    gitTemplates.set(template, source);
+  }
+  cpSync(source, destination, {
+    recursive: true,
+    verbatimSymlinks: true,
+    force: false,
+    errorOnExist: true,
+  });
 }
 
 function cpuCapacity(): number {

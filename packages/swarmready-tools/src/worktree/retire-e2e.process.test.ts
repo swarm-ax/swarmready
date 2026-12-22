@@ -20,7 +20,11 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { createEvidenceStore } from "../evidence/create.ts";
-import { childProcess, persistentFixtureRoot } from "../test/worktree-process.ts";
+import {
+  childProcess,
+  persistentFixtureRoot,
+  restoreGitTemplate,
+} from "../test/worktree-process.ts";
 import {
   adminAdmissionKey,
   admissionLockFilename,
@@ -53,6 +57,10 @@ import { StalledWitnessError } from "./stall-witness.ts";
 
 const cliPath = join(import.meta.dirname, "../cli.ts");
 const { execFileSync, spawnSync } = childProcess;
+const repoTemplate = {
+  commit: { message: "init", email: "test@localhost", files: { "README.md": "hello\n" } },
+};
+const remoteTemplate = { initArgs: ["--bare", "-b", "main"] };
 
 const baseEnv: NodeJS.ProcessEnv = {
   ...process.env,
@@ -139,21 +147,8 @@ function makeFixture(t: TestContext): RepoFixture {
   const git = (cwd: string, ...args: string[]): string =>
     execFileSync("git", args, { cwd, env: baseEnv, encoding: "utf8" }).trim();
 
-  git(root, "init", "--bare", "-q", "-b", "main", remote);
-  git(root, "init", "-q", "-b", "main", repo);
-  writeFileSync(join(repo, "README.md"), "hello\n");
-  git(repo, "add", "README.md");
-  git(
-    repo,
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=test@localhost",
-    "commit",
-    "-q",
-    "-m",
-    "init",
-  );
+  restoreGitTemplate(remote, remoteTemplate);
+  restoreGitTemplate(repo, repoTemplate);
   git(repo, "remote", "add", "origin", remote);
   git(repo, "push", "-q", "-u", "origin", "main");
   const head = git(repo, "rev-parse", "HEAD");

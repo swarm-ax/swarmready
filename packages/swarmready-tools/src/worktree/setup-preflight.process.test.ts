@@ -16,7 +16,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { execFileSync, persistentFixtureRoot } from "../test/worktree-process.ts";
+import {
+  execFileSync,
+  persistentFixtureRoot,
+  restoreGitTemplate,
+} from "../test/worktree-process.ts";
 import { loadSetupConfig, parseSetupConfig, type ProjectWorktreeConfig } from "./setup-config.ts";
 import { canonicalizePath, preflightSetup, type SetupPreflightOptions } from "./setup-preflight.ts";
 
@@ -112,13 +116,15 @@ function git(args: string[], cwd?: string): void {
   });
 }
 
+const repoTemplate = {
+  initArgs: [],
+  commit: { message: "init", files: { "README.md": "hello\n" } },
+};
+
 function createRepoWithWorktree(dir: string): { primary: string; target: string } {
   const primary = join(dir, "primary");
   const target = join(dir, "wt-1");
-  git(["init", "-q", primary]);
-  writeFileSync(join(primary, "README.md"), "hello\n");
-  git(["add", "README.md"], primary);
-  git(["commit", "-qm", "init"], primary);
+  restoreGitTemplate(primary, repoTemplate);
   git(["worktree", "add", "-q", "-b", "wt-1", target], primary);
   mkdirSync(join(primary, "config"), { recursive: true });
   writeFileSync(join(primary, ".env.local"), "SECRET_ENV=primary-val\n");

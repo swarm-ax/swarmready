@@ -17,10 +17,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { suite, test, type TestContext } from "node:test";
 
-import { execChild, execFileSync, fixtureConcurrency } from "../test/worktree-process.ts";
+import {
+  execChild,
+  execFileSync,
+  fixtureConcurrency,
+  restoreGitTemplate,
+} from "../test/worktree-process.ts";
 
 // These fixtures drive only the CLI, so they also run against older trees.
 const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+const repoTemplate = { commit: { message: "Initial" } };
+
 interface Row {
   id: string;
   path: string;
@@ -39,22 +46,11 @@ function fixture(t: TestContext, setup: string[] = []) {
   const repo = join(root, "repo");
   const topic = join(root, "harness", "child");
   const other = join(root, "other");
-  mkdirSync(repo);
   const git = (...args: string[]) =>
     execFileSync("git", args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] })
       .toString()
       .trim();
-  git("init", "-b", "main");
-  git(
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=fixture@localhost",
-    "commit",
-    "--allow-empty",
-    "-m",
-    "Initial",
-  );
+  restoreGitTemplate(repo, repoTemplate);
   git(...setup, "worktree", "add", "--detach", topic);
   git(...setup, "worktree", "add", "--detach", other);
   const admin = git("-C", other, "rev-parse", "--absolute-git-dir");

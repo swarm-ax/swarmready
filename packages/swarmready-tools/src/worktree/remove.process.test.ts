@@ -17,7 +17,12 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { childProcess, execFileSync, testGitPath } from "../test/worktree-process.ts";
+import {
+  childProcess,
+  execFileSync,
+  restoreGitTemplate,
+  testGitPath,
+} from "../test/worktree-process.ts";
 import {
   adminAdmissionKey,
   createLinuxAdmissionProvider,
@@ -68,6 +73,8 @@ function nonTmpRoot(): string {
   throw new Error("No writable local directory outside /tmp available for tests.");
 }
 
+const repoTemplate = { commit: { message: "init", files: { "tracked.txt": "hello world\n" } } };
+
 function makeFixture(t: TestContext) {
   const root = realpathSync(mkdtempSync(join(nonTmpRoot(), "w6s5-remove-")));
   t.after(() => {
@@ -88,7 +95,6 @@ function makeFixture(t: TestContext) {
   const repo = join(root, "repo");
   const lockDir = join(root, "locks");
   const journalDir = join(root, "journal");
-  mkdirSync(repo, { mode: 0o700 });
   mkdirSync(lockDir, { mode: 0o700 });
   mkdirSync(journalDir, { mode: 0o700 });
 
@@ -97,10 +103,7 @@ function makeFixture(t: TestContext) {
       .toString()
       .trim();
 
-  git(repo, "init", "-b", "main");
-  writeFileSync(join(repo, "tracked.txt"), "hello world\n");
-  git(repo, "add", "tracked.txt");
-  git(repo, "-c", "user.name=Test", "-c", "user.email=fixture@localhost", "commit", "-m", "init");
+  restoreGitTemplate(repo, repoTemplate);
 
   const common = realpathSync(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"));
   const head = git(repo, "rev-parse", "HEAD");

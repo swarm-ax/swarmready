@@ -17,7 +17,13 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { childProcess, execFileSync, testGitPath, withTestGit } from "../test/worktree-process.ts";
+import {
+  childProcess,
+  execFileSync,
+  restoreGitTemplate,
+  testGitPath,
+  withTestGit,
+} from "../test/worktree-process.ts";
 import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { parseGitIndex } from "./git-index.ts";
 import { withGitSelection } from "./git-program.ts";
@@ -65,7 +71,14 @@ function agedTree(rootPath: string, ms = Date.now() - 48 * 3600 * 1000) {
   utimesSync(rootPath, at, at);
 }
 
-function makeFixture(t: TestContext, extraInitArgs: string[] = []) {
+const repoCommit = {
+  message: "initial",
+  files: { "tracked.txt": "hello world\n", ".gitignore": ".env\ncache/\n" },
+};
+const repoTemplate = { commit: repoCommit };
+const sha256Template = { initArgs: ["-b", "main", "--object-format=sha256"], commit: repoCommit };
+
+function makeFixture(t: TestContext, template = repoTemplate) {
   const root = realpathSync(mkdtempSync(join(nonTmpRoot(), "s4-step6-")));
   t.after(() => {
     const restore = (p: string) => {
@@ -86,7 +99,6 @@ function makeFixture(t: TestContext, extraInitArgs: string[] = []) {
   const lockDir = join(root, "locks");
   const journalDir = join(root, "journal");
   const configDir = join(root, "config");
-  mkdirSync(repo);
   mkdirSync(lockDir, { mode: 0o700 });
   mkdirSync(journalDir, { mode: 0o700 });
   mkdirSync(configDir, { mode: 0o700 });
@@ -94,20 +106,7 @@ function makeFixture(t: TestContext, extraInitArgs: string[] = []) {
     execFileSync("git", args, { cwd, env: baseEnv, stdio: ["ignore", "pipe", "pipe"] })
       .toString()
       .trim();
-  git(repo, "init", "-b", "main", ...extraInitArgs);
-  writeFileSync(join(repo, "tracked.txt"), "hello world\n");
-  writeFileSync(join(repo, ".gitignore"), ".env\ncache/\n");
-  git(repo, "add", "tracked.txt", ".gitignore");
-  git(
-    repo,
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=fixture@localhost",
-    "commit",
-    "-m",
-    "initial",
-  );
+  restoreGitTemplate(repo, template);
   const head = git(repo, "rev-parse", "HEAD");
   const common = realpathSync(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"));
   const cfgPath = join(configDir, "worktree.json");
@@ -145,7 +144,7 @@ void test("Step 6.2 index parser: supports SHA-1 and SHA-256 indexes, v2/v4, and
   assert.equal(split.ok, false);
 
   // SHA-256 repository index
-  const sha256Fix = makeFixture(t, ["--object-format=sha256"]);
+  const sha256Fix = makeFixture(t, sha256Template);
   const idx256 = parseGitIndex(readFileSync(join(sha256Fix.common, "index")), 32);
   assert.equal(idx256.ok, true);
   assert.ok(idx256.entries.some((e) => e.path === "tracked.txt"));

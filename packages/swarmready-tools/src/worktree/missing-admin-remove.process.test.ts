@@ -20,7 +20,13 @@ import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { execFileSync, withTestGit, lockFixtureRoot } from "../test/worktree-process.ts";
+import {
+  execFileSync,
+  lockFixtureRoot,
+  missingAdminGitTemplate,
+  restoreGitTemplate,
+  withTestGit,
+} from "../test/worktree-process.ts";
 import {
   adminAdmissionKey,
   createLinuxAdmissionProvider,
@@ -39,6 +45,8 @@ import { revalidateCandidates } from "./revalidation.ts";
 import { sealCandidate } from "./seal.ts";
 import { createLinuxStallWitness } from "./stall-witness.ts";
 
+const remoteTemplate = { initArgs: ["--bare"] };
+
 async function fixture(t: TestContext, variant = "attached") {
   const root = mkdtempSync(join(lockFixtureRoot(), "w8-core-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -50,8 +58,7 @@ async function fixture(t: TestContext, variant = "attached") {
     journalDir = join(root, "journal"),
     witnessDir = join(root, "witness"),
     userConfigPath = join(root, "user.json");
-  for (const dir of [repo, lockDir, journalDir, witnessDir, outside])
-    mkdirSync(dir, { mode: 0o700 });
+  for (const dir of [lockDir, journalDir, witnessDir, outside]) mkdirSync(dir, { mode: 0o700 });
   writeFileSync(userConfigPath, JSON.stringify({ retire: "auto", autoRetireEnabled: true }), {
     mode: 0o600,
   });
@@ -63,28 +70,10 @@ async function fixture(t: TestContext, variant = "attached") {
     })
       .toString()
       .trim();
-  git(repo, "init", "-b", "main");
-  mkdirSync(join(repo, "dir"));
-  writeFileSync(join(repo, "dir/file"), "hello");
-  writeFileSync(join(repo, "exec"), "run", { mode: 0o755 });
-  writeFileSync(join(repo, ".gitignore"), "*.tmp\n.env\ncache/\n");
-  writeFileSync(join(repo, ".gitattributes"), "lines text eol=crlf\n");
-  writeFileSync(join(repo, "lines"), "hello\n");
-  symlinkSync("dir/file", join(repo, "link"));
-  git(repo, "add", ".");
-  git(
-    repo,
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=fixture@localhost",
-    "commit",
-    "-m",
-    "initial",
-  );
+  restoreGitTemplate(repo, missingAdminGitTemplate);
   const head = git(repo, "rev-parse", "HEAD");
   const remote = join(root, "remote.git");
-  git(repo, "init", "--bare", remote);
+  restoreGitTemplate(remote, remoteTemplate);
   git(repo, "remote", "add", "origin", remote);
   git(repo, "push", "origin", "main");
   git(
