@@ -176,26 +176,38 @@ function field(record: unknown, key: string): unknown {
   return (record as Record<string, unknown>)[key];
 }
 
-export function run(): Promise<unknown> {
-  return Promise.resolve(runAgentGuard());
+function invalidPayload(): ToolResult {
+  return new ToolResult(
+    null,
+    null,
+    new ToolError(
+      "AGENT_GUARD_USAGE",
+      "Agent command guard: pass the PreToolUse JSON payload on stdin.",
+      "Pass the PreToolUse JSON payload on stdin.",
+    ),
+    [],
+    { exitCode: 2, rawHumanError: true },
+  );
 }
 
-function runAgentGuard(): ToolResult {
+export function run(): Promise<unknown> {
+  let input: string;
+  try {
+    input = readFileSync(0, "utf8");
+  } catch {
+    return Promise.resolve(invalidPayload());
+  }
+  return Promise.resolve(
+    evaluateAgentGuard(input, process.env.SWARMREADY_GITHUB_POLL === "user-requested"),
+  );
+}
+
+export function evaluateAgentGuard(input: string, pollAllowed: boolean): ToolResult {
   let payload: unknown;
   try {
-    payload = JSON.parse(readFileSync(0, "utf8"));
+    payload = JSON.parse(input);
   } catch {
-    return new ToolResult(
-      null,
-      null,
-      new ToolError(
-        "AGENT_GUARD_USAGE",
-        "Agent command guard: pass the PreToolUse JSON payload on stdin.",
-        "Pass the PreToolUse JSON payload on stdin.",
-      ),
-      [],
-      { exitCode: 2, rawHumanError: true },
-    );
+    return invalidPayload();
   }
 
   if (field(payload, "hook_event_name") !== "PreToolUse") {
@@ -219,10 +231,7 @@ function runAgentGuard(): ToolResult {
     );
   }
 
-  const { verdict, segment } = guardDetail(
-    command,
-    process.env.SWARMREADY_GITHUB_POLL === "user-requested",
-  );
+  const { verdict, segment } = guardDetail(command, pollAllowed);
   if (verdict !== "allow") {
     const clean = redactSegment(segment)
       .replaceAll(/[\p{C}\s]+/gu, " ")
