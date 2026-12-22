@@ -146,6 +146,7 @@ process.stdout.write(JSON.stringify(result));
       "env",
       [
         "-i",
+        `AGENT_EVIDENCE_ROOT_WITHIN=${dir}`,
         ...Object.entries(environment).map(([name, value]) => `${name}=${value}`),
         process.execPath,
         fileURLToPath(new URL("./tools-reuse.ts", import.meta.url)),
