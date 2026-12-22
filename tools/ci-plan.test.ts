@@ -14,6 +14,7 @@ const isolated = "tools/isolated.test.ts";
 const docs = "tools/docs/docs-links.test.ts";
 const release = "tools/release-fragments.test.ts";
 const tests = [isolated, release, processTest, docs, focus];
+const fixtureWeights = { fallback: 1, files: {} };
 const sources = new Map([
   ["tools/leaf.ts", "export const value = 1;"],
   ["tools/barrel.ts", 'export { value } from "./leaf.js";'],
@@ -44,8 +45,8 @@ const known = new Set([
 void test("selects the exact reverse closure including child CLI, aliases and literal dynamic imports", () => {
   const expected = { mode: "affected", files: [processTest, focus] };
   const graph = buildModuleGraph(sources, { aliases });
-  assert.deepEqual(selectTests(["tools/leaf.ts"], known, tests, graph), expected);
-  assert.deepEqual(selectTests([isolated], known, tests, graph), {
+  assert.deepEqual(selectTests(["tools/leaf.ts"], known, tests, graph, fixtureWeights), expected);
+  assert.deepEqual(selectTests([isolated], known, tests, graph, fixtureWeights), {
     mode: "affected",
     files: [processTest, isolated],
   });
@@ -56,11 +57,12 @@ void test("selects the exact reverse closure including child CLI, aliases and li
       known,
       [...tests].reverse(),
       reversed,
+      fixtureWeights,
     ),
     expected,
   );
   assert.deepEqual(
-    selectTests(["tools/leaf.ts", "tools/barrel.ts"], known, tests, graph),
+    selectTests(["tools/leaf.ts", "tools/barrel.ts"], known, tests, graph, fixtureWeights),
     expected,
   );
 });
@@ -82,29 +84,50 @@ void test("code changes include process tests whose script path is opaque", () =
       { aliases },
     );
     assert.deepEqual(
-      selectTests(["tools/cli.mts"], known, tests, graph),
+      selectTests(["tools/cli.mts"], known, tests, graph, fixtureWeights),
       { mode: "affected", files: [processTest, focus] },
       invocation,
     );
-    assert.deepEqual(selectTests(["docs/note.md"], known, tests, graph), {
+    assert.deepEqual(selectTests(["docs/note.md"], known, tests, graph, fixtureWeights), {
       mode: "docs-only",
       files: [docs, release],
     });
   }
 });
 
-void test("selects docs and release consumers only for a pure documentation change", () => {
+void test("selects docs and release consumers for pure and mixed documentation changes", () => {
+  const weights = { fallback: 1, files: { [focus]: 3 } };
   const graph = buildModuleGraph(
     new Map(sources).set("README.md", "").set(isolated, 'writeFileSync("README.md", "fixture");'),
     { aliases },
   );
   for (const change of ["docs/note.md", "changes/note.md", "README.md"]) {
-    assert.deepEqual(selectTests([change], known, tests, graph), {
+    assert.deepEqual(selectTests([change], known, tests, graph, weights), {
       mode: "docs-only",
       files: [docs, release],
     });
-    assert.equal(selectTests([change, isolated], known, tests, graph).mode, "full");
+    assert.deepEqual(selectTests([change, isolated], known, tests, graph, weights), {
+      mode: "affected",
+      files: [processTest, docs, isolated, release],
+    });
   }
+});
+
+void test("promotes a partial plan only above 75 percent of the current suite weight", () => {
+  const graph = buildModuleGraph(sources, { aliases });
+  const atThreshold = {
+    fallback: 1,
+    files: { [focus]: 8, ["tools/removed.test.ts"]: 100 },
+  };
+  const changed = ["tools/leaf.ts"];
+  assert.deepEqual(selectTests(changed, known, tests, graph, atThreshold), {
+    mode: "affected",
+    files: [processTest, focus],
+  });
+  assert.deepEqual(
+    selectTests(changed, known, tests, graph, { ...atThreshold, files: { [focus]: 9 } }),
+    { mode: "full", files: [...tests].sort() },
+  );
 });
 
 void test("unknown, empty, workflow, shared configuration and fixture inputs run the full suite", () => {
@@ -118,7 +141,7 @@ void test("unknown, empty, workflow, shared configuration and fixture inputs run
       .map((file) => [file]),
   ]) {
     assert.deepEqual(
-      selectTests(changed, known, tests, graph),
+      selectTests(changed, known, tests, graph, fixtureWeights),
       { mode: "full", files: [...tests].sort() },
       changed.join(", "),
     );
@@ -144,8 +167,12 @@ void test("unbounded loaders fail closed even when the hidden dependency could b
   ]) {
     const graph = buildModuleGraph(new Map(sources).set("tools/leaf.ts", source), { aliases });
     assert.ok(graph.opaque.has("tools/leaf.ts"), source);
-    assert.equal(selectTests(["tools/leaf.ts"], known, tests, graph).mode, "full", source);
-    assert.equal(selectTests([isolated], known, tests, graph).mode, "full", source);
+    assert.equal(
+      selectTests(["tools/leaf.ts"], known, tests, graph, fixtureWeights).mode,
+      "full",
+      source,
+    );
+    assert.equal(selectTests([isolated], known, tests, graph, fixtureWeights).mode, "full", source);
   }
 });
 
@@ -196,6 +223,7 @@ void test("local planning includes committed, staged, untracked and unstaged pat
 
 void test("repository process edges cover CLI scripts, generated registries and package builds", () => {
   const plan = (file: string) => planTests(process.cwd(), [file]);
+  assert.equal(plan("README.md").mode, "docs-only");
   for (const [doc, consumer] of [
     ["docs/evidence-store.md", "packages/swarmready-tools/src/cli.test.ts"],
     ["docs/tools-release.md", "tools/tools-gate.process.test.ts"],

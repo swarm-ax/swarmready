@@ -193,5 +193,5 @@ jobs:
         with:
           name: tools
           path: assets/
-          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 1 }}
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/tools-v') && 7 || 1 }}
           if-no-files-found: error

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { appendFileSync, lstatSync, readFileSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { basename, dirname, join, posix } from "node:path";
@@ -5,7 +6,13 @@ import { pathToFileURL } from "node:url";
 
 import { gitFiles, runCommand } from "./git.ts";
 import { buildModuleGraph, modulePath, type ModuleGraph } from "./module-graph.ts";
-import { listTestFiles, testOrSmokeSource } from "./test-shards.ts";
+import {
+  listTestFiles,
+  readTestWeights,
+  shardLoads,
+  testOrSmokeSource,
+  type TestWeights,
+} from "./test-shards.ts";
 
 export type TestPlan = {
   mode: "full" | "affected" | "docs-only";
@@ -21,7 +28,7 @@ const docsTest = /(?:\/docs(?:\/|-)|\/release-fragments[.-]|^tools\/check\.proce
 
 // These existing loaders have bounded inputs. An edit invalidates the audit and
 // selects the full suite; the graph still records their known input edges.
-const bounded = new Map([
+export const boundedAuditPins: ReadonlyMap<string, string> = new Map([
   // The native check, schema and YAML loaders resolve pinned external packages.
   [
     "packages/swarmready-tools/check-native.ts",
@@ -50,7 +57,7 @@ const bounded = new Map([
   // The harnesses inject stub builtins or reload the explicit git-program path.
   [
     "packages/swarmready-tools/src/worktree/identity-batch.process.test.ts",
-    "0d407310419dee12e84b3b2057ca5e130ac5043c86331151fc70a8517aaa7f2e",
+    "85a4264748a2a4557f976ac02a8b38699cf7753d39336b314ca743f89d071a92",
   ],
   [
     "packages/swarmready-tools/src/worktree/publication.process.test.ts",
@@ -64,7 +71,7 @@ const bounded = new Map([
   // shared preloads, or inputs in the research target checkout.
   [
     "packages/swarmready-tools/src/worktree/retire-e2e.process.test.ts",
-    "2415122b20d94e10e6a5450cc5c50e9b885c7b724d2b8c284fc52fd1aa68c943",
+    "326d678979f58087c79959209d347b4ec09851312f3ad631a15c23efeda896bd",
   ],
   [
     "packages/swarmready-tools/src/worktree/retire.process.test.ts",
@@ -96,6 +103,26 @@ const bounded = new Map([
   ],
 ]);
 
+export function checkAuditDrift(root: string): string[] {
+  const errors: string[] = [];
+  for (const [file, expected] of boundedAuditPins) {
+    const pathname = join(root, file);
+    const diagnostic = `${file}:1: swarmready-check(audit-drift):`;
+    if (lstatSync(pathname, { throwIfNoEntry: false })?.isFile() !== true) {
+      errors.push(
+        `${diagnostic} restore the audited file or update its path in tools/ci-plan.ts after re-auditing its inputs.`,
+      );
+      continue;
+    }
+    const actual = createHash("sha256").update(readFileSync(pathname)).digest("hex");
+    if (actual !== expected)
+      errors.push(
+        `${diagnostic} review the file's inputs and refresh its tools/ci-plan.ts pin to ${actual}.`,
+      );
+  }
+  return errors;
+}
+
 const toolsPackage = "packages/swarmready-tools";
 const lintPackage = "packages/swarmready";
 const workspaceSource = /^(?:tools|packages)\//u;
@@ -105,6 +132,7 @@ export function selectTests(
   known: ReadonlySet<string>,
   tests: readonly string[],
   graph: ModuleGraph,
+  weights: TestWeights,
 ): TestPlan {
   const full: TestPlan = { mode: "full", files: [...tests].sort() };
   if (changed.length === 0 || graph.unbounded) return full;
@@ -116,7 +144,11 @@ export function selectTests(
   )
     return full;
   const docsOnly = changed.every((file) => docsPath.test(file));
-  if (!docsOnly && changed.some((file) => !workspaceSource.test(file) || !modulePath.test(file)))
+  if (
+    changed.some(
+      (file) => !docsPath.test(file) && (!workspaceSource.test(file) || !modulePath.test(file)),
+    )
+  )
     return full;
 
   const affected = new Set(changed);
@@ -126,12 +158,13 @@ export function selectTests(
   for (const file of affected)
     for (const importer of graph.importers.get(file) ?? []) affected.add(importer);
 
+  const docsChanged = changed.some((file) => docsPath.test(file));
   const files = tests
-    .filter((file) => affected.has(file) || (docsOnly && docsTest.test(file)))
+    .filter((file) => affected.has(file) || (docsChanged && docsTest.test(file)))
     .sort();
-  return files.length === 0 || files.length === tests.length
-    ? full
-    : { mode: docsOnly ? "docs-only" : "affected", files };
+  const [selected = 0, total = 0] = shardLoads([files, tests], weights);
+  if (files.length === 0 || selected > total * 0.75) return full;
+  return { mode: docsOnly ? "docs-only" : "affected", files };
 }
 
 function implicitInputs(file: string, files: readonly string[]): string[] {
@@ -288,7 +321,7 @@ function repoGraph(root: string, known: ReadonlySet<string>): ModuleGraph {
     external: (specifier, file) => externalModule(root, specifier, file),
     implicit: (file) => implicitInputs(file, files),
     scanReferences: (file) => file !== "tools/ci-plan.ts",
-    bounded,
+    bounded: boundedAuditPins,
   });
 }
 
@@ -304,7 +337,7 @@ export function planTests(root: string, changed: readonly string[]): TestPlan {
       }),
     );
     if (tests.some((test) => !known.has(test))) return full;
-    return selectTests(changed, known, tests, repoGraph(root, known));
+    return selectTests(changed, known, tests, repoGraph(root, known), readTestWeights());
   } catch {
     return full;
   }

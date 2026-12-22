@@ -13,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
+import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import {
@@ -176,6 +176,21 @@ function cpuCapacity(): number {
     current = dirname(current);
   }
   return capacity;
+}
+
+export function adaptiveTestTimeout(baseMs: number): number {
+  let pressure: string;
+  try {
+    pressure = readFileSync("/proc/pressure/cpu", "utf8");
+  } catch {
+    return baseMs;
+  }
+  const stalled = Number(/^some avg10=(\d+(?:\.\d+)?)\s/mu.exec(pressure)?.[1]);
+  const [load = 0] = loadavg();
+  // Load also includes I/O wait on Linux. Require recent CPU stalls and a
+  // runnable load above the available capacity before giving fixtures more time.
+  if (!(stalled >= 10 && stalled <= 100 && load > cpuCapacity())) return baseMs;
+  return baseMs + Math.floor(baseMs * Math.min(stalled / 50, 1));
 }
 
 // Tests in one file that own their fixtures run concurrently only when the host

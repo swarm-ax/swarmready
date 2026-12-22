@@ -1,6 +1,7 @@
 import { lstat, readFile, readdir, readlink } from "node:fs/promises";
 import path from "node:path";
 
+import { checkAuditDrift } from "./ci-plan.ts";
 import { parseOptions, printReport, reportCliError, singleLine } from "./diagnostic.ts";
 import { readMarkdown, resolveDocLink } from "./docs/markdown.ts";
 import {
@@ -62,14 +63,22 @@ async function main(): Promise<void> {
   ) as { version: string };
   const documentationErrors = await checkDocumentation(root, manifest.version);
   const policyErrors = await checkPolicyCatalog(root);
-  const categories = [errors, presetErrors, privacyErrors, documentationErrors, policyErrors];
+  const auditErrors = checkAuditDrift(root);
+  const categories = [
+    errors,
+    presetErrors,
+    privacyErrors,
+    documentationErrors,
+    policyErrors,
+    auditErrors,
+  ];
   const count = categories.reduce((total, category) => total + category.length, 0);
   if (count === 0) {
     if (values.json === true) console.log(JSON.stringify({ check: "repository", severity: "ok" }));
     return;
   }
 
-  const singleError = errors[0] ?? presetErrors[0] ?? documentationErrors[0];
+  const singleError = errors[0] ?? presetErrors[0] ?? documentationErrors[0] ?? auditErrors[0];
   if (count === 1 && singleError !== undefined && values.json !== true) {
     console.error(singleLine(singleError));
     process.exitCode = 1;

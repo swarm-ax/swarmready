@@ -180,7 +180,7 @@ await test("native builds fan out by target and publish one tools artifact after
   assert.deepEqual(pack.steps.at(-1)?.with, {
     name: "tools",
     path: "assets/",
-    "retention-days": "${{ startsWith(github.ref, 'refs/tags/') && 90 || 1 }}",
+    "retention-days": "${{ startsWith(github.ref, 'refs/tags/tools-v') && 7 || 1 }}",
     "if-no-files-found": "error",
   });
 });
