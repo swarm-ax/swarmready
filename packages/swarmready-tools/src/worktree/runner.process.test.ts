@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { childProcess } from "../test/worktree-process.ts";
+import { adaptiveTestTimeout, childProcess } from "../test/worktree-process.ts";
 import {
   shellProgram,
   runtimeProgram,
@@ -75,7 +75,7 @@ for (const native of [true, false]) {
         " adapter with " +
         (escaped ? "setsid" : "group") +
         " writer",
-      { skip: process.platform !== "linux", timeout: 10000 },
+      { skip: process.platform !== "linux", timeout: adaptiveTestTimeout(10000) },
       async (t) => {
         const root = mkdtempSync(join(tmpdir(), "adapter-"));
         const ready = join(root, "ready");

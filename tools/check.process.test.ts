@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { boundedAuditPins } from "./ci-plan.ts";
 import { runCommand } from "./git.ts";
 import { syncPresets } from "./presets.ts";
 
@@ -106,6 +107,12 @@ await test("CLI reports duplicate case anchors, cross-document targets, and a mo
   const repo = await mkdtemp(path.join(os.tmpdir(), "swarmready-cases-"));
   t.after(() => rm(repo, { recursive: true, force: true }));
   await cp(new URL(".", import.meta.url), path.join(repo, "tools"), { recursive: true });
+  for (const file of boundedAuditPins.keys()) {
+    if (file.startsWith("tools/")) continue;
+    const destination = path.join(repo, file);
+    await mkdir(path.dirname(destination), { recursive: true });
+    await cp(new URL(`../${file}`, import.meta.url), destination);
+  }
   await symlink(
     fileURLToPath(new URL("../node_modules", import.meta.url)),
     path.join(repo, "node_modules"),
@@ -138,6 +145,21 @@ await test("CLI reports duplicate case anchors, cross-document targets, and a mo
       cwd: repo,
       encoding: "utf8",
     });
+
+  await t.test("rejects a stale audit pin through the repository check", async () => {
+    const pinned = path.join(repo, "tools/schema/oxlint.ts");
+    const original = await readFile(pinned, "utf8");
+    await writeFile(path.join(repo, catalog), caseBlock);
+    await writeFile(pinned, original + "\n// Change a pinned input.\n");
+    try {
+      const drift = check();
+      assert.equal(drift.status, 1, drift.stderr + drift.stdout);
+      assert.match(drift.stderr, /tools\/schema\/oxlint\.ts:1: swarmready-check\(audit-drift\)/u);
+      assert.match(drift.stderr, /tools\/ci-plan\.ts/u);
+    } finally {
+      await writeFile(pinned, original);
+    }
+  });
 
   await t.test("rejects a duplicate anchor through the CLI", async () => {
     await writeFile(path.join(repo, catalog), caseBlock.repeat(2));

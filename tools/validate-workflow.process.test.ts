@@ -514,7 +514,7 @@ void test("only pull requests can select a partial plan and only full plans can 
   const dir = mkdtempSync(join(tmpdir(), "test-plan-event-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // Run the workflow shell without a usable planner. These events must not invoke it.
-  for (const event of ["push", "merge_group"]) {
+  for (const event of ["push", "merge_group", "schedule"]) {
     const output = join(dir, event);
     const result = runCommand(
       "env",
