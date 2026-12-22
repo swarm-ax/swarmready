@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -24,7 +25,7 @@ function makeTempDir(
   prefix: string,
   base = tmpdir(),
 ): string {
-  const dir = mkdtempSync(join(base, prefix));
+  const dir = realpathSync(mkdtempSync(join(base, prefix)));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

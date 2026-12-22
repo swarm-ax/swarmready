@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -39,7 +40,7 @@ function makeWorkDir(
   prefix: string,
   base = tmpdir(),
 ): string {
-  const dir = mkdtempSync(join(base, prefix));
+  const dir = realpathSync(mkdtempSync(join(base, prefix)));
   t.after(() => {
     try {
       chmodSync(dir, 0o700);
