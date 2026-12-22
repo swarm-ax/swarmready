@@ -13,12 +13,26 @@ import {
   readBlob,
   repositoryRoot,
   revisions,
+  treeEntries,
 } from "./git.ts";
 import { errorLine, jsonLine, redactedUrl, redactJson, redactUrls } from "./text.ts";
 
 const name = "swarmready-config-ratchet";
 const usage = `Usage: ${name} --base <target-ref> [--config <repo-relative-json-path>]`;
 const help = `Run ${name} --help for options.`;
+const defaultConfig = ".oxlintrc.json";
+// Oxlint discovers these names case-sensitively.
+const executableExtension = /\.[cm]?[jt]s$/u;
+const executableName = /(?:^|\/)oxlint\.config\.[cm]?[jt]s$/u;
+const rootExecutables = ["ts", "mts", "cts", "js", "mjs", "cjs"].map(
+  (extension) => `oxlint.config.${extension}`,
+);
+
+function unexecutable(file: string): Error {
+  return new Error(
+    `${JSON.stringify(file)}: ${name} does not execute JS/TS configs from untrusted revisions. Migrate to .oxlintrc.json or .oxlintrc.jsonc, or keep the static policy in a tracked JSON file that oxlint.config.ts imports, pass --config <policy.json>, and protect oxlint.config.ts with CODEOWNERS.`,
+  );
+}
 
 interface Applied {
   fragment: unknown;
@@ -163,12 +177,32 @@ function applicableConfig(configs: Nested, directory: string, root: Config): Con
   return root;
 }
 
-function ratchet(baseRef: string, config: string, report: Report): void {
+/** Executable configs that HEAD adds or modifies. Each approval is bound to the reviewed blob. */
+function* executableConfigs(
+  head: string,
+  changed: Set<string>,
+): Generator<readonly [string, Map<string, Change>]> {
+  const paths = new Set([...changed].filter((file) => executableName.test(file)));
+  if (paths.size === 0) return;
+  // A deleted path has no HEAD entry, so migrating to JSON needs no approval.
+  for (const [file, { oid }] of treeEntries(head, paths, false)) {
+    const change: Change = ["executable-config", file, oid];
+    yield [file, new Map([[canonicalJson(change), change]])];
+  }
+}
+
+type Options = { base: string; config: string; explicit: boolean };
+
+function ratchet({ base: baseRef, config, explicit }: Options, report: Report): void {
   process.chdir(repositoryRoot());
   const { base, head } = revisions(baseRef);
   const loadHead = snapshot(head);
   const newRoot = loadHead(config);
   if (newRoot === undefined) {
+    const found = explicit
+      ? undefined
+      : treeEntries(head, new Set(rootExecutables), false).keys().next().value;
+    if (found !== undefined) throw unexecutable(found);
     throw new Error(
       `${JSON.stringify(config)} is missing at HEAD. Restore the tracked Oxlint config or correct --config.`,
     );
@@ -177,6 +211,9 @@ function ratchet(baseRef: string, config: string, report: Report): void {
   const after = loadNested(nestedConfigs(empty, head), loadHead, false);
   const changed = changedPaths(base, head);
   for (const [file, changes] of externalIgnores(base, head, changed)) {
+    reportRegressions(file, changes, base, head, report);
+  }
+  for (const [file, changes] of executableConfigs(head, changed)) {
     reportRegressions(file, changes, base, head, report);
   }
   // With no changes to configs, extends targets, or fragments, validating HEAD is sufficient.
@@ -198,15 +235,15 @@ function ratchet(baseRef: string, config: string, report: Report): void {
   }
 }
 
-function parse(args: string[]): { base: string; config: string } | undefined {
+function parse(args: string[]): Options | undefined {
   let base: string | undefined;
-  let config: string;
+  let config: string | undefined;
   try {
     const { values } = parseArgs({
       args,
       options: {
         base: { type: "string" },
-        config: { type: "string", default: ".oxlintrc.json" },
+        config: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -218,7 +255,8 @@ function parse(args: string[]): { base: string; config: string } | undefined {
     throw new UsageError(redactUrls(error instanceof Error ? error.message : String(error)));
   }
   if (base === undefined || base === "") throw new UsageError(usage);
-  return { base, config: repositoryPath(config) };
+  if (config !== undefined && executableExtension.test(config)) throw unexecutable(config);
+  return { base, config: repositoryPath(config ?? defaultConfig), explicit: config !== undefined };
 }
 
 export function runConfigRatchet(args: string[]): ToolResult {
@@ -227,7 +265,7 @@ export function runConfigRatchet(args: string[]): ToolResult {
   try {
     const options = parse(args);
     if (options === undefined) return new ToolResult({ usage }, usage);
-    ratchet(options.base, options.config, report);
+    ratchet(options, report);
   } catch (error) {
     // Sanitize the detail alone, so a redaction keeps the help hint.
     const detail = sanitizeLegacyLine(

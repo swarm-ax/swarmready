@@ -1593,3 +1593,181 @@ void test("resolves every bundled preset without node_modules", async (t) => {
   });
   assert.match(check(cwd).stderr, /other\.json": missing extends target/u);
 });
+
+const executableExtensions = ["ts", "mts", "cts", "js", "mjs", "cjs"];
+const executableSource = "export default {};\n";
+
+function unexecutable(file: string): string {
+  return `${JSON.stringify(file)}: swarmready-config-ratchet does not execute JS/TS configs from untrusted revisions. Migrate to .oxlintrc.json or .oxlintrc.jsonc, or keep the static policy in a tracked JSON file that oxlint.config.ts imports, pass --config <policy.json>, and protect oxlint.config.ts with CODEOWNERS.`;
+}
+
+function assertSetupError(cwd: string, message: string, ...args: string[]): void {
+  for (const { name, command } of invocations) {
+    const label = `${name} ${args.join(" ")}`;
+    assert.deepEqual(
+      runCommand(process.execPath, [...command, "--base", "main", ...args], cwd),
+      {
+        status: 2,
+        stdout: "",
+        stderr: `swarmready-config-ratchet: ${message} Run swarmready-config-ratchet --help for options.\n`,
+      },
+      label,
+    );
+    const json = envelope(cwd, command, "--base", "main", ...args);
+    assert.equal(json.status, 2, label);
+    assert.deepEqual(json.error, {
+      code: "CONFIG_RATCHET_CONFIG",
+      message,
+      nextAction: "Run swarmready-config-ratchet --help for options.",
+    });
+  }
+}
+
+/** The one regression each executable path at HEAD must produce, in both output forms. */
+function assertExecutableRegressions(cwd: string, files: string[], ...args: string[]): void {
+  const human = check(cwd, ...args);
+  assert.equal(human.status, 1, human.stderr);
+  assert.equal(human.stdout, "");
+  const lines = human.stderr.trimEnd().split("\n");
+  assert.equal(lines.length, files.length, human.stderr);
+  for (const { command } of invocations) {
+    const { status, data, error } = envelope(cwd, command, "--base", "main", ...args);
+    assert.equal(status, 1);
+    assert.equal(error?.code, "CONFIG_RATCHET_REGRESSION");
+    assert.deepEqual(
+      data.regressions.map(({ config, change, exceptionDirectory }) => ({
+        config,
+        kind: change[0],
+        file: change[1],
+        exceptionDirectory,
+      })),
+      files.map((file) => ({
+        config: file,
+        kind: "executable-config",
+        file,
+        exceptionDirectory: `.swarmready/config-ratchet/${file}/`,
+      })),
+    );
+  }
+  for (const [index, file] of files.entries()) {
+    assert.equal(lines[index]?.indexOf(`${JSON.stringify(file)}: `), 0, human.stderr);
+    assert.match(lines[index] ?? "", /tracked JSON.*CODEOWNERS/u);
+  }
+}
+
+void test("an executable --config fails closed and names both alternatives", async (t) => {
+  const cwd = await repository(t, { [config]: {} });
+  for (const extension of executableExtensions) {
+    const file = `oxlint.config.${extension}`;
+    // The path is rejected by name, so it need not exist.
+    assertSetupError(cwd, unexecutable(file), "--config", file);
+  }
+  assertSetupError(cwd, unexecutable("tools/lint.mjs"), "--config", "tools/lint.mjs");
+});
+
+void test("an omitted --config names the executable root config instead of a missing JSON", async (t) => {
+  for (const extension of executableExtensions) {
+    const file = `oxlint.config.${extension}`;
+    const cwd = await repository(t, { [file]: executableSource });
+    assertSetupError(cwd, unexecutable(file));
+  }
+});
+
+void test("the missing .oxlintrc.json message is unchanged without a root executable config", async (t) => {
+  const missing =
+    '".oxlintrc.json" is missing at HEAD. Restore the tracked Oxlint config or correct --config.';
+  const cwd = await repository(t, {
+    "app/oxlint.config.ts": executableSource,
+    "Oxlint.config.ts": executableSource,
+    "oxlint.config.tsx": executableSource,
+  });
+  assertSetupError(cwd, missing);
+  await commit(cwd, { "oxlint.config.ts": executableSource });
+  // An explicit --config is a path to correct, not discovery.
+  assertSetupError(cwd, missing, "--config", config);
+});
+
+void test("an untouched executable config passes silently with a tracked JSON policy", async (t) => {
+  const cwd = await repository(t, {
+    "oxlint.config.ts": executableSource,
+    "apps/web/oxlint.config.ts": executableSource,
+    "oxlint.policy.json": { rules: { [protectedRule]: "error" } },
+  });
+  assert.deepEqual(check(cwd, "--config", "oxlint.policy.json"), quiet);
+  await commit(cwd, { "src/a.ts": "export {};\n", "package.json": {} });
+  assert.deepEqual(check(cwd, "--config", "oxlint.policy.json"), quiet);
+});
+
+void test("adding a root or nested executable config needs a content-bound exception", async (t) => {
+  const cwd = await repository(t, { [config]: {} });
+  const nested = "apps/web/oxlint.config.ts";
+  await commit(cwd, { [nested]: executableSource });
+  assertExecutableRegressions(cwd, [nested]);
+  await commit(cwd, { "oxlint.config.cjs": "module.exports = {};\n" });
+  assertExecutableRegressions(cwd, [nested, "oxlint.config.cjs"]);
+
+  await rm(join(cwd, "oxlint.config.cjs"));
+  git(cwd, "commit", "-qam", "remove root config");
+  const { data } = envelope(cwd, [alias], "--base", "main");
+  const change = data.regressions[0]?.change;
+  assert.ok(change !== undefined);
+  const fragment = `.swarmready/config-ratchet/${nested}/web.json`;
+  await commit(cwd, { [fragment]: { change, reason: "Owners reviewed this file." } });
+  assert.deepEqual(check(cwd), applied(fragment, change, "Owners reviewed this file."));
+
+  // Editing the file afterwards voids the approval.
+  await commit(cwd, { [nested]: "export default { rules: {} };\n" });
+  assertExecutableRegressions(cwd, [nested]);
+});
+
+void test("modifying, renaming into, or retyping an executable config fails closed", async (t) => {
+  const file = "oxlint.config.mts";
+  const policy = "oxlint.policy.json";
+  const cases: [string, Files, (cwd: string) => Promise<void>][] = [
+    [
+      "modify",
+      { [file]: executableSource },
+      (cwd) => commit(cwd, { [file]: "export default { rules: {} };\n" }),
+    ],
+    [
+      "rename",
+      { "lint.mts": executableSource },
+      async (cwd) => {
+        git(cwd, "mv", "lint.mts", file);
+        git(cwd, "commit", "-qm", "rename");
+      },
+    ],
+    [
+      "symlink",
+      { [file]: executableSource, "lint.mts": executableSource },
+      async (cwd) => {
+        await rm(join(cwd, file));
+        await symlink("lint.mts", join(cwd, file));
+        git(cwd, "commit", "-qam", "symlink");
+      },
+    ],
+  ];
+  for (const [name, files, change] of cases) {
+    await t.test(name, async (t) => {
+      const cwd = await repository(t, { [policy]: {}, ...files });
+      await change(cwd);
+      assertExecutableRegressions(cwd, [file], "--config", policy);
+    });
+  }
+});
+
+void test("an executable config path with control characters stays on one line", async (t) => {
+  const file = "odd\n\u2028dir/oxlint.config.js";
+  const cwd = await repository(t, { [config]: {} });
+  await commit(cwd, { [file]: executableSource });
+  const result = check(cwd);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /^"odd\\n\\u2028dir\/oxlint\.config\.js": [^\n\u2028]+\n$/u);
+});
+
+void test("migrating from an executable config to JSON needs no approval", async (t) => {
+  const cwd = await repository(t, { "oxlint.config.ts": executableSource });
+  await rm(join(cwd, "oxlint.config.ts"));
+  await commit(cwd, { [config]: { rules: { [protectedRule]: "error" } } });
+  assert.deepEqual(check(cwd), quiet);
+});

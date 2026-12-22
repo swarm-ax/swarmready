@@ -187,6 +187,39 @@ The check reads only the root `package.json`, even when ratchet `--config` point
 
 The check accepts Oxlint's severity aliases and JSON comments and follows tracked JSON `extends` in Oxlint's precedence order. For an extension under `node_modules/@swarm-ax/swarmready/presets/`, both snapshots use the CLI's bundled copy of that preset. Review package upgrades for preset changes, or commit the preset JSON to compare its changes across revisions. Review changes under `settings` and `jsPlugins` separately. See [the check's scope and limits](../rules/process/oxlint-config-ratchet.md).
 
+### Executable Oxlint configs
+
+`config-ratchet` compares two commits without running them: importing an `oxlint.config.ts` from a PR or an old base would execute untrusted code, and its plugins and imports may not match either revision. The checks in this section are in `@swarm-ax/swarmready-tools` (`swarmready config-ratchet`). Use one of two setups:
+
+1. Keep the config in `.oxlintrc.json` or `.oxlintrc.jsonc`.
+2. Keep `oxlint.config.ts` as a loader for a tracked JSON policy, and ratchet the JSON.
+
+For the second setup, put every rule, override, plugin, and ignore pattern in `oxlint.policy.json`. The check sees only that file, so anything the TypeScript file adds, including an imported preset, relies on review.
+
+```ts
+import { defineConfig, type OxlintConfig } from "oxlint";
+
+import policy from "./oxlint.policy.json" with { type: "json" };
+
+export default defineConfig(policy as unknown as OxlintConfig);
+```
+
+```sh
+pnpm exec swarmready config-ratchet --base origin/main --config oxlint.policy.json
+```
+
+Require code owner review for the loader, and add an entry for any other module it imports:
+
+```text
+oxlint.config.* @your-org/policy-owners
+```
+
+The check exits `2` when `--config` names a `.ts`, `.mts`, `.cts`, `.js`, `.mjs`, or `.cjs` file, or when you omit `--config`, `HEAD` has no `.oxlintrc.json`, and it has a root `oxlint.config.*` with one of those extensions.
+
+A PR that adds, modifies, or renames a tracked `oxlint.config.*` with one of those extensions, at any depth, gets one regression per file and exits `1`. This includes the PR that first adds the loader. Approve it with an [exception fragment](#exception-fragments) under `.swarmready/config-ratchet/<path>/`. The change records the file's Git object ID, so a later edit needs a new approval. Untouched and deleted files pass.
+
+### Exception fragments
+
 For an intentional exception, put the change up for review with one new `.json` fragment per reported change. Under `.swarmready/config-ratchet/<source-path>/`, add a uniquely named file such as `.swarmready/config-ratchet/.oxlintrc.json/legacy-callback.json`. Use the source path named in the diagnostic, for example `.eslintignore` for a line in that file or `package.json` for a script flag. Copy the complete JSON from the diagnostic and replace the `"..."` placeholder with a concrete reason.
 
 ```json
