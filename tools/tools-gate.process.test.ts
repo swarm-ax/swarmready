@@ -169,6 +169,12 @@ await test("native builds fan out by target and publish one tools artifact after
     native.steps.find((step) => step.name === "Build native targets")?.env?.TOOLS_BUILD_TARGET,
     "${{ matrix.target }}",
   );
+  assert.deepEqual(native.steps.at(-1)?.with, {
+    name: "tools-native-${{ matrix.target }}",
+    path: "swarmready-tools-${{ matrix.target }}*",
+    "retention-days": "${{ startsWith(github.ref, 'refs/tags/tools-v') && 7 || 1 }}",
+    "if-no-files-found": "error",
+  });
   assert.equal(pack.needs, "native");
   assert.equal(pack.if, undefined);
   const download = pack.steps.find((step) => step.id === "native-artifacts");
