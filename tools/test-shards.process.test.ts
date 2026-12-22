@@ -14,6 +14,7 @@ import {
   shardLoads,
   testPatterns,
 } from "./test-shards.ts";
+import { shardCount } from "./validation-key.ts";
 
 function shardJob() {
   const workflow = parse(readFileSync(".github/workflows/validate.yml", "utf8")) as {
@@ -51,6 +52,7 @@ void test("validate runs every workspace test file in exactly one weighted Node 
     "Read the shard's NUL-delimited files from the planner.",
   );
   const total = Number(planned.groups["total"]);
+  assert.equal(total, shardCount);
   assert.match(command, /mapfile -d '' -t files/u, "Split planner output on NUL bytes.");
   assert.match(command, /--test "\$\{files\[@\]\}"/u, "Run exactly the planned files.");
   assert.doesNotMatch(command, /--test-shard|\*\*\/\*\.test\.ts/u, "Do not re-glob in the job.");
@@ -69,6 +71,12 @@ void test("validate runs every workspace test file in exactly one weighted Node 
   assert.deepEqual(shards.flat().sort(), files, "Each test file must run in exactly one shard.");
 
   const weights = readTestWeights();
+  const discovered = new Set(files);
+  assert.deepEqual(
+    Object.keys(weights.files).filter((file) => !discovered.has(file)),
+    [],
+    "Remove weights for deleted files from tools/test-weights.json.",
+  );
   const loads = shardLoads(shards, weights);
   assert.ok(
     Math.max(...loads) / Math.min(...loads) <= 1.05,
@@ -85,14 +93,14 @@ void test("validate runs every workspace test file in exactly one weighted Node 
 
 void test("partial workspace test files are also assigned exactly once, with empty shard output", () => {
   const selection = listTestFiles().slice(0, 2);
-  const byShard = [1, 2, 3, 4].map((shard) => {
+  const byShard = Array.from({ length: shardCount }, (_, index) => {
     const result = runCommand(
       process.execPath,
       [
         "tools/test-shards.ts",
         "--null",
-        String(shard),
-        "4",
+        String(index + 1),
+        String(shardCount),
         "--files-json",
         JSON.stringify(selection),
       ],
@@ -102,11 +110,18 @@ void test("partial workspace test files are also assigned exactly once, with emp
     return result.stdout.split("\0").filter(Boolean);
   });
   assert.deepEqual(byShard.flat().sort(), selection);
-  assert.equal(byShard.filter((files) => files.length === 0).length, 2);
+  assert.equal(byShard.filter((files) => files.length === 0).length, shardCount - selection.length);
   for (const bad of [[], ["tools/missing.test.ts"], [selection[0], selection[0]], "not an array"]) {
     const result = runCommand(
       process.execPath,
-      ["tools/test-shards.ts", "--null", "1", "4", "--files-json", JSON.stringify(bad)],
+      [
+        "tools/test-shards.ts",
+        "--null",
+        "1",
+        String(shardCount),
+        "--files-json",
+        JSON.stringify(bad),
+      ],
       process.cwd(),
     );
     assert.equal(result.status, 1);
@@ -117,15 +132,19 @@ void test("partial workspace test files are also assigned exactly once, with emp
 void test("shard plan is deterministic and runs files that have no measured weight", () => {
   const weights = readTestWeights();
   const files = listTestFiles();
-  const plan = planShards(files, weights, 4);
-  assert.deepEqual(planShards([...files].reverse(), weights, 4), plan);
+  const plan = planShards(files, weights, shardCount);
+  assert.deepEqual(planShards([...files].reverse(), weights, shardCount), plan);
   for (const added of ["tools/brand-new.test.ts", "packages/new/src/a.process.test.ts"]) {
-    const next = planShards([...files, added], weights, 4);
+    const next = planShards([...files, added], weights, shardCount);
     assert.equal(next.flat().filter((file) => file === added).length, 1);
     assert.deepEqual(next.flat().sort(), [...files, added].sort());
   }
   // A single huge weight must not leave any shard empty or lose files.
-  const skewed = planShards(files, { fallback: 1, files: { [files[0] ?? ""]: 10_000 } }, 4);
+  const skewed = planShards(
+    files,
+    { fallback: 1, files: { [files[0] ?? ""]: 10_000 } },
+    shardCount,
+  );
   assert.deepEqual(skewed.flat().sort(), files);
   assert.equal(planShards([], weights, 3).flat().length, 0);
 });
@@ -135,9 +154,9 @@ void test("shard planner fails closed on bad input", () => {
   assert.throws(() => planShards(["a.test.ts", "a.test.ts"], weights, 2), /each test file once/u);
   assert.throws(() => planShards(["a.test.ts"], weights, 0), /positive integer/u);
   for (const [shard, total] of [
-    [0, 4],
-    [5, 4],
-    ["x", 4],
+    [0, shardCount],
+    [shardCount + 1, shardCount],
+    ["x", shardCount],
     [1, "y"],
   ] as const) {
     const result = cli(shard, total);
@@ -147,16 +166,19 @@ void test("shard planner fails closed on bad input", () => {
   }
   const scratch = mkdtempSync(join(tmpdir(), "test-shards-"));
   try {
-    const empty = cli(1, 4, scratch);
+    const empty = cli(1, shardCount, scratch);
     assert.equal(empty.status, 1);
     assert.match(empty.stderr, /no test files matched/u);
     for (const file of ["tools/a.test.ts", "packages/b/c.test.ts"]) {
       mkdirSync(dirname(join(scratch, file)), { recursive: true });
       writeFileSync(join(scratch, file), "");
     }
-    const starved = cli(3, 4, scratch);
+    const starved = cli(3, shardCount, scratch);
     assert.equal(starved.status, 1);
-    assert.match(starved.stderr, /Shard 3\/4 has no test files\. Lower the shard total\./u);
+    assert.equal(
+      starved.stderr.trim(),
+      `Shard 3/${shardCount} has no test files. Lower the shard total.`,
+    );
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

@@ -16,7 +16,7 @@ export const validateWorkflow = ".github/workflows/validate.yml";
 export const queueBranchPrefix = "gh-readonly-queue/main/";
 export const keyVersion = "validation-key-v1";
 export const artifactPrefix = "validation-key-";
-export const shardCount = 4;
+export const shardCount = 6;
 
 // Cap reuse age to 2 hours so mutable external checks (such as marker-issues)
 // cannot drift across the 1-day artifact retention period.

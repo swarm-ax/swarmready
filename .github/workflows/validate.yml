@@ -175,12 +175,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     outputs:
       shard-1: ${{ steps.complete.outputs.shard-1 }}
       shard-2: ${{ steps.complete.outputs.shard-2 }}
       shard-3: ${{ steps.complete.outputs.shard-3 }}
       shard-4: ${{ steps.complete.outputs.shard-4 }}
+      shard-5: ${{ steps.complete.outputs.shard-5 }}
+      shard-6: ${{ steps.complete.outputs.shard-6 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,7 +211,7 @@ jobs:
           # Every selected test file must land in exactly one shard.
           plan=$(mktemp)
           trap 'rm -f "$plan"' EXIT
-          node tools/test-shards.ts --null "$SHARD" 4 "${selection[@]}" > "$plan"
+          node tools/test-shards.ts --null "$SHARD" 6 "${selection[@]}" > "$plan"
           mapfile -d '' -t files < "$plan"
           rm -f "$plan"
           trap - EXIT
@@ -383,7 +385,7 @@ jobs:
           FAST: ${{ needs.fast-gates.result }}
           TEST: ${{ needs.test.result }}
           TEST_MODE: ${{ needs.plan.outputs.test-mode }}
-          SHARDS: ${{ format('{0},{1},{2},{3}', needs.test.outputs.shard-1, needs.test.outputs.shard-2, needs.test.outputs.shard-3, needs.test.outputs.shard-4) }}
+          SHARDS: ${{ format('{0},{1},{2},{3},{4},{5}', needs.test.outputs.shard-1, needs.test.outputs.shard-2, needs.test.outputs.shard-3, needs.test.outputs.shard-4, needs.test.outputs.shard-5, needs.test.outputs.shard-6) }}
           NATIVE: ${{ needs.native-smoke.result }}
           PACK: ${{ needs.pack.result }}
           PACK_LINT: ${{ needs.pack.outputs.lint }}
@@ -401,12 +403,12 @@ jobs:
             if [[ $REUSE == true && $TEST_MODE == full && $REUSED_RUN =~ ^[1-9][0-9]*$ &&
                   $VALIDATION_KEY =~ ^[0-9a-f]{64}$ &&
                   ( $GITHUB_EVENT_NAME == push || $GITHUB_EVENT_NAME == merge_group ) &&
-                  $FAST == skipped && $TEST == skipped && $SHARDS == ',,,' &&
+                  $FAST == skipped && $TEST == skipped && $SHARDS == ',,,,,' &&
                   $NATIVE == skipped && $PACK == skipped && -z $PACK_LINT && -z $PACK_TOOLS ]]; then
               exit 0
             fi
             if [[ $REUSE == false && $FAST == success &&
-                  $TEST == success && $SHARDS == success,success,success,success ]] &&
+                  $TEST == success && $SHARDS == success,success,success,success,success,success ]] &&
                [[ $GITHUB_EVENT_NAME != schedule ||
                   ( $TOOLS == true && $DOCS_ONLY == false && -z $VALIDATION_KEY && -z $REUSED_RUN ) ]] &&
                [[ ( $TOOLS == true && $NATIVE == success ) || ( $TOOLS == false && $NATIVE == skipped ) ]] &&

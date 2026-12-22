@@ -55,6 +55,7 @@ interface ValidateWorkflow {
 
 const workflow = parse(readFileSync(".github/workflows/validate.yml", "utf8")) as ValidateWorkflow;
 
+const shards = [1, 2, 3, 4, 5, 6];
 const validKey = "a".repeat(64);
 const full = {
   GITHUB_EVENT_NAME: "pull_request",
@@ -70,7 +71,7 @@ const full = {
   FAST: "success",
   TEST: "success",
   TEST_MODE: "full",
-  SHARDS: "success,success,success,success",
+  SHARDS: shards.map(() => "success").join(","),
   NATIVE: "success",
   PACK: "success",
   PACK_LINT: "true",
@@ -87,7 +88,7 @@ const reusedPush = {
   PACK_LINT: "",
   PACK_TOOLS: "",
   TEST: "skipped",
-  SHARDS: ",,,",
+  SHARDS: shards.map(() => "").join(","),
 };
 const reusedMergeGroup = {
   ...reusedPush,
@@ -251,7 +252,13 @@ void test("validate accepts only successful or explicitly inapplicable lanes", (
     [{ ...reusedMergeGroup, METADATA: "success" }, 1],
     [{ TOOLS: "", NATIVE: "skipped" }, 1],
     [{ DOCS_ONLY: "", PACK: "skipped", PACK_LINT: "", PACK_TOOLS: "" }, 1],
-    [{ SHARDS: "success,,success,success" }, 1],
+    ...shards.map(
+      (shard) =>
+        [
+          { SHARDS: shards.map((candidate) => (candidate === shard ? "" : "success")).join(",") },
+          1,
+        ] as const,
+    ),
     [{ REUSE: "" }, 1],
     ...["PLAN", "FAST", "TEST", "NATIVE", "PACK", "PACK_LINT", "PACK_TOOLS"].flatMap((lane) =>
       ["cancelled", "skipped", "failure", "abandoned"].map(
@@ -279,7 +286,7 @@ void test("pull request edits require valid metadata and prior validation", () =
     PRIOR: "true",
     PLAN: "skipped",
     TEST: "skipped",
-    SHARDS: ",,,",
+    SHARDS: shards.map(() => "").join(","),
     REUSE: "",
     REUSED_RUN: "",
     VALIDATION_KEY: "",
@@ -349,8 +356,26 @@ void test("validation-key job and step constants match validate.yml exactly", ()
     "test",
     "validate",
   ]);
-  assert.equal(workflow.jobs.test?.strategy?.matrix?.shard?.length, shardCount);
-  assert.equal(knownJobs.size, 12);
+  assert.equal(shardCount, shards.length);
+  assert.deepEqual(workflow.jobs.test?.strategy?.matrix?.shard, shards);
+  assert.deepEqual(
+    workflow.jobs.test.outputs,
+    Object.fromEntries(
+      shards.map((shard) => [
+        `shard-${shard}`,
+        "${{ steps.complete.outputs.shard-" + shard + " }}",
+      ]),
+    ),
+  );
+  const outputRefs = shards.map((shard) => `needs.test.outputs.shard-${shard}`).join(", ");
+  const formatSlots = shards.map((_, index) => `{${index}}`).join(",");
+  const gateStep = workflow.jobs.validate?.steps?.find(({ name }) => name === validateGateStep);
+  assert.equal(gateStep?.env?.SHARDS, "${{ format('" + formatSlots + "', " + outputRefs + ") }}");
+  assert.deepEqual(
+    Array.from(knownJobs).filter((name) => name.startsWith("test (")),
+    shards.map((shard) => `test (${shard})`),
+  );
+  assert.equal(knownJobs.size, 14);
 
   for (const step of planRequiredSteps) {
     assert.ok(stepNames(workflow.jobs.plan).includes(step), `plan missing step: ${step}`);

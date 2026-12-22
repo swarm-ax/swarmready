@@ -1,0 +1,313 @@
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { first, makeFixture } from "../test/retire-e2e-fixture.ts";
+import { childProcess } from "../test/worktree-process.ts";
+import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
+import { advisoryCachePath, publishAdvisoryCache, readAdvisoryCache } from "./advisory.ts";
+import { rowsError } from "./contract.ts";
+import {
+  createDispatchRecord,
+  dispatchRecordPath,
+  utf8PathBytes,
+  writeDispatchRecord,
+} from "./journal.ts";
+import { createLinuxProcessMountProvider } from "./process-mount.ts";
+import { captureCheckoutPins } from "./recovery.ts";
+import { retire } from "./retire.ts";
+
+const { execFileSync } = childProcess;
+
+// =========================================================================
+// 10. WL-bulk-preview (zero mutations, scoped --apply --path ..., advisory only on complete unfiltered)
+// =========================================================================
+void test("WL-bulk-preview makes zero mutations, prints scoped --apply, and writes advisory only on unfiltered runs", async (t) => {
+  const fx = makeFixture(t);
+  const wt1 = fx.addDetached("wt-bulk-1");
+  const wt2 = fx.addDetached("wt-bulk-2");
+  const idx1Before = lstatSync(join(wt1.admin, "index")).mtimeMs;
+  const idx2Before = lstatSync(join(wt2.admin, "index")).mtimeMs;
+
+  // Step 1: Unfiltered preview -> zero mutations, both marked retire/eligible, scoped --apply command!
+  const preview = await retire(fx.baseFlags(), true, fx.env, fx.baseOverrides());
+  assert.equal(existsSync(wt1.target), true);
+  assert.equal(existsSync(wt2.target), true);
+  assert.equal(lstatSync(join(wt1.admin, "index")).mtimeMs, idx1Before);
+  assert.equal(lstatSync(join(wt2.admin, "index")).mtimeMs, idx2Before);
+
+  const row1 = preview.rows.find((r) => r.path === wt1.target);
+  const row2 = preview.rows.find((r) => r.path === wt2.target);
+  assert.ok(row1 !== undefined);
+  assert.ok(row2 !== undefined);
+  assert.equal(row1.verdict, "retire");
+  assert.equal(row1.reason, "eligible");
+  assert.equal(row2.verdict, "retire");
+  assert.equal(row2.reason, "eligible");
+  assert.match(row1.next, /--apply/u);
+  assert.ok(row1.next.includes(wt1.target));
+  assert.ok(row1.next.includes(wt2.target));
+
+  // Complete unfiltered preview MUST publish advisory cache v1 with both detached paths.
+  const cached = readAdvisoryCache({
+    commonBytes: utf8PathBytes(fx.common),
+    expectedMinIdleHours: 1,
+    stateDir: fx.advisoryDir,
+  });
+  assert.ok(cached !== undefined);
+  assert.equal(cached.schema, 1);
+  assert.equal(cached.count, 2);
+
+  // Step 2: Add a 3rd eligible checkout and lock wt2 after preview!
+  const wt3 = fx.addDetached("wt-bulk-3");
+  fx.git(fx.repo, "worktree", "lock", wt2.target);
+
+  // Run scoped --apply --path wt1 --path wt2: retires wt1, keeps wt2 (worktree-lock), leaves wt3 untouched!
+  const applied = await retire(
+    fx.baseFlags(["--apply", "--path", wt1.target, "--path", wt2.target]),
+    true,
+    fx.env,
+    fx.baseOverrides(),
+  );
+  assert.equal(applied.rows.length, 2);
+  const appByPath = new Map(applied.rows.map((r) => [r.path, r]));
+  assert.equal(appByPath.get(wt1.target)?.verdict, "retired");
+  assert.equal(appByPath.get(wt2.target)?.verdict, "keep");
+  assert.equal(appByPath.get(wt2.target)?.reason, "worktree-lock");
+  assert.equal(existsSync(wt1.target), false);
+  assert.equal(existsSync(wt2.target), true);
+  assert.equal(existsSync(wt3.target), true);
+
+  // Filtered --apply MUST NOT overwrite the advisory cache (count still 2 from unfiltered preview!).
+  const cachedAfterApply = readAdvisoryCache({
+    commonBytes: utf8PathBytes(fx.common),
+    expectedMinIdleHours: 1,
+    stateDir: fx.advisoryDir,
+  });
+  assert.equal(cachedAfterApply?.count, 2);
+});
+
+// =========================================================================
+// 11. WL-invalid-advisory-cache (retire never reads advisory cache, even FIFO / bad mode)
+// =========================================================================
+void test("WL-invalid-advisory-cache retire never reads FIFO or non-0600 advisory cache and replaces atomically on unfiltered run", async (t) => {
+  const fx = makeFixture(t);
+  const { target } = fx.addDetached("wt-adv-fifo");
+  const cachePath = advisoryCachePath(fx.advisoryDir, utf8PathBytes(fx.common));
+  execFileSync("mkfifo", ["-m", "0644", cachePath]);
+
+  // Explicit --path retire must NOT open/hang on FIFO and must NOT overwrite it.
+  const explicitRes = await retire(
+    fx.baseFlags(["--path", target]),
+    true,
+    fx.env,
+    fx.baseOverrides(),
+  );
+  assert.equal(first(explicitRes.rows).verdict, "retired");
+  assert.equal(lstatSync(cachePath).isFIFO(), true);
+
+  // Complete unfiltered run atomically replaces FIFO with a valid 0600 schema v1 cache!
+  const previewRes = await retire(fx.baseFlags(), true, fx.env, fx.baseOverrides());
+  assert.ok(previewRes.rows.length >= 1);
+  assert.equal(lstatSync(cachePath).isFile(), true);
+  assert.equal(lstatSync(cachePath).mode & 0o7777, 0o600);
+  const fresh = readAdvisoryCache({
+    commonBytes: utf8PathBytes(fx.common),
+    expectedMinIdleHours: 1,
+    stateDir: fx.advisoryDir,
+  });
+  assert.ok(fresh !== undefined);
+  assert.equal(fresh.count, 0);
+});
+
+void test("WL-invalid-advisory-cache unwritable advisory dir emits advisory-unavailable warning without changing exit 0", async (t) => {
+  const fx = makeFixture(t);
+  fx.addDetached("wt-adv-warn");
+  chmodSync(fx.advisoryDir, 0o500);
+  try {
+    const res = await retire(fx.baseFlags(), true, fx.env, fx.baseOverrides());
+    assert.equal(rowsError(res.rows.map((r) => ({ reason: r.reason, next: r.next }))), null);
+    assert.equal(res.warnings.length, 1);
+    assert.equal(first(res.warnings).code, "advisory-unavailable");
+    assert.equal(readFileSync(join(fx.repo, "README.md"), "utf8"), "hello\n");
+  } finally {
+    chmodSync(fx.advisoryDir, 0o700);
+  }
+});
+
+// =========================================================================
+// rev662-r1 F3: WL-bulk-preview computes applyCmd AFTER scanOrphanJournal findings
+// =========================================================================
+void test("rev662-r1 F3: WL-bulk-preview excludes orphan recovery-required targets from applyCmd and preserves branch-1-intact", async (t) => {
+  const fx = makeFixture(t);
+  const wtB4 = fx.addDetached("wt-f3-b4");
+  const wtB1 = fx.addDetached("wt-f3-b1");
+  const wtClean = fx.addDetached("wt-f3-clean");
+
+  // Branch 4 mismatched-pin dispatch on wtB4 -> recovery-required.
+  const pinB4 = await captureCheckoutPins(utf8PathBytes(wtB4.target), utf8PathBytes(wtB4.admin));
+  assert.equal(pinB4.ok, true);
+  const dispB4 = createDispatchRecord({
+    commonBytes: utf8PathBytes(fx.common),
+    canonicalTargetBytes: utf8PathBytes(wtB4.target),
+    rawTargetBytes: utf8PathBytes(wtB4.target),
+    canonicalAdminBytes: utf8PathBytes(wtB4.admin),
+    branch: null,
+    headOid: fx.head,
+    pins: { ...pinB4.pins, target: { ...pinB4.pins.target, ino: "999999999999" } },
+  });
+  assert.equal(writeDispatchRecord(fx.journalDir, dispB4).ok, true);
+
+  // Branch 1 intact dispatch on wtB1 -> stays eligible for live Step 2.5 reconciliation.
+  const pinB1 = await captureCheckoutPins(utf8PathBytes(wtB1.target), utf8PathBytes(wtB1.admin));
+  assert.equal(pinB1.ok, true);
+  const dispB1 = createDispatchRecord({
+    commonBytes: utf8PathBytes(fx.common),
+    canonicalTargetBytes: utf8PathBytes(wtB1.target),
+    rawTargetBytes: utf8PathBytes(wtB1.target),
+    canonicalAdminBytes: utf8PathBytes(wtB1.admin),
+    branch: null,
+    headOid: fx.head,
+    pins: pinB1.pins,
+  });
+  assert.equal(writeDispatchRecord(fx.journalDir, dispB1).ok, true);
+
+  const res = await retire(fx.baseFlags(), true, fx.env, fx.baseOverrides());
+  const rowB4 = res.rows.find((r) => r.path === wtB4.target);
+  const rowB1 = res.rows.find((r) => r.path === wtB1.target);
+  const rowClean = res.rows.find((r) => r.path === wtClean.target);
+  assert.ok(rowB4 !== undefined);
+  assert.ok(rowB1 !== undefined);
+  assert.ok(rowClean !== undefined);
+  assert.equal(rowB4.verdict, "keep");
+  assert.equal(rowB4.reason, "recovery-required");
+  assert.equal(rowB1.verdict, "retire");
+  assert.equal(rowClean.verdict, "retire");
+  assert.equal(
+    rowClean.next.includes(wtB4.target),
+    false,
+    "applyCmd must NOT include recovery-required target wtB4: " + rowClean.next,
+  );
+  assert.equal(rowClean.next.includes(wtClean.target), true);
+  assert.equal(rowClean.next.includes(wtB1.target), true);
+  assert.equal(rowB1.next, rowClean.next);
+});
+
+// =========================================================================
+// rev662-r1 F4: incomplete WL-bulk-preview & partial --mode auto must NOT overwrite advisory cache
+// =========================================================================
+void test("rev662-r1 F4: incomplete bulk preview and partial --mode auto do not overwrite advisory cache", async (t) => {
+  // 1. Incomplete WL-bulk-preview (unreadable mountinfo -> unknown-checkout-process) preserves existing cache.
+  {
+    const fx = makeFixture(t);
+    const wt1 = fx.addDetached("wt-f4-prev");
+    const pub = publishAdvisoryCache({
+      commonBytes: utf8PathBytes(fx.common),
+      eligiblePaths: [utf8PathBytes(wt1.target)],
+      minIdleHours: 1,
+      completeUnfilteredRun: true,
+      stateDir: fx.advisoryDir,
+    });
+    assert.equal(pub.ok, true);
+    const brokenPM = createLinuxProcessMountProvider({
+      readMountinfo: () => {
+        throw new Error("EACCES");
+      },
+      processSource: () => ({ paths: [], complete: false, partial: true }),
+    });
+    const res = await retire(
+      fx.baseFlags(),
+      true,
+      fx.env,
+      fx.baseOverrides({ processMount: brokenPM }),
+    );
+    const row = res.rows.find((r) => r.path === wt1.target);
+    assert.equal(row?.reason, "unknown-checkout-process");
+    const after = readAdvisoryCache({
+      commonBytes: utf8PathBytes(fx.common),
+      expectedMinIdleHours: 1,
+      stateDir: fx.advisoryDir,
+    });
+    assert.equal(after?.count, 1, "incomplete bulk preview must not overwrite existing cache");
+  }
+
+  // 2. Incomplete WL-bulk-preview (corrupt invalid-journal finding) preserves existing cache.
+  {
+    const fx = makeFixture(t);
+    const wt1 = fx.addDetached("wt-f4-jcorrupt");
+    const pub = publishAdvisoryCache({
+      commonBytes: utf8PathBytes(fx.common),
+      eligiblePaths: [utf8PathBytes(wt1.target)],
+      minIdleHours: 1,
+      completeUnfilteredRun: true,
+      stateDir: fx.advisoryDir,
+    });
+    assert.equal(pub.ok, true);
+    const badJournal = dispatchRecordPath(
+      fx.journalDir,
+      utf8PathBytes(fx.common),
+      utf8PathBytes(wt1.target),
+    );
+    mkdirSync(join(badJournal, ".."), { recursive: true, mode: 0o700 });
+    writeFileSync(badJournal, "{corrupt-json", { mode: 0o600 });
+    await retire(fx.baseFlags(), true, fx.env, fx.baseOverrides());
+    const after = readAdvisoryCache({
+      commonBytes: utf8PathBytes(fx.common),
+      expectedMinIdleHours: 1,
+      stateDir: fx.advisoryDir,
+    });
+    assert.equal(after?.count, 1, "bulk preview with invalid-journal must not overwrite cache");
+  }
+
+  // 3. Partial unfiltered --mode auto (one candidate hits admission-timeout) does not publish/overwrite cache.
+  {
+    const fx = makeFixture(t);
+    const wtA = fx.addDetached("wt-f4-auto-a");
+    const wtB = fx.addDetached("wt-f4-auto-b");
+    const userCfg = join(fx.configDir, "worktree.json");
+    writeFileSync(userCfg, JSON.stringify({ retire: "auto", autoRetireEnabled: true }) + "\n", {
+      mode: 0o600,
+    });
+    const pub = publishAdvisoryCache({
+      commonBytes: utf8PathBytes(fx.common),
+      eligiblePaths: [utf8PathBytes(wtB.target)],
+      minIdleHours: 1,
+      completeUnfilteredRun: true,
+      stateDir: fx.advisoryDir,
+    });
+    assert.equal(pub.ok, true);
+
+    const adm = createLinuxAdmissionProvider({ lockDir: fx.lockDir });
+    const holdB = await adm.acquire(
+      [pathAdmissionKey(fx.common, wtB.target), adminAdmissionKey(fx.common, wtB.admin)],
+      "exclusive",
+      performance.now() + 2000,
+    );
+    assert.ok(holdB);
+    try {
+      const res = await retire(
+        fx.baseFlags(["--mode", "auto", "--user-config", userCfg]),
+        true,
+        fx.env,
+        fx.baseOverrides({ admitBudgetMs: 60 }),
+      );
+      const rowA = res.rows.find((r) => r.path === wtA.target);
+      const rowB = res.rows.find((r) => r.path === wtB.target);
+      assert.equal(rowA?.verdict, "retired");
+      assert.equal(rowB?.reason, "admission-timeout");
+      const after = readAdvisoryCache({
+        commonBytes: utf8PathBytes(fx.common),
+        expectedMinIdleHours: 1,
+        stateDir: fx.advisoryDir,
+      });
+      assert.equal(
+        after?.count,
+        1,
+        "partial --mode auto with admission-timeout must not overwrite cache",
+      );
+    } finally {
+      await adm.release(holdB);
+    }
+  }
+});
