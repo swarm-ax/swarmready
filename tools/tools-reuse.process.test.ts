@@ -335,6 +335,12 @@ function entry<T>(list: readonly T[], index: number): T {
   return value;
 }
 
+function jobNamed(jobs: ReturnType<typeof records>["jobs"], name: string) {
+  const job = jobs.find((candidate) => candidate.name === name);
+  assert.ok(job !== undefined, name);
+  return job;
+}
+
 const rejectionRows: [string, (data: ReturnType<typeof records>) => void][] = [
   [
     "an expired artifact",
@@ -441,19 +447,37 @@ const rejectionRows: [string, (data: ReturnType<typeof records>) => void][] = [
   [
     "a missing matrix leg",
     ({ jobs }) => {
-      jobs.splice(2, 1);
+      const leg = jobNamed(jobs, "matrix / ubuntu-24.04 / bun");
+      jobs.splice(jobs.indexOf(leg), 1);
+    },
+  ],
+  [
+    "a missing Darwin native build",
+    ({ jobs }) => {
+      jobs.splice(
+        0,
+        jobs.length,
+        ...jobs.filter(({ name }) => name !== "build / native (darwin-arm64)"),
+      );
+    },
+  ],
+  [
+    "a missing JavaScript package build step",
+    ({ jobs }) => {
+      const job = jobNamed(jobs, "build / package");
+      job.steps = job.steps.filter(({ name }) => name !== "Build the JavaScript package");
     },
   ],
   [
     "a skipped build",
     ({ jobs }) => {
-      entry(jobs, 1).conclusion = "skipped";
+      jobNamed(jobs, "build / native (linux-arm64)").conclusion = "skipped";
     },
   ],
   [
     "a failed native build step",
     ({ jobs }) => {
-      entry(entry(jobs, 1).steps, 1).conclusion = "failure";
+      entry(jobNamed(jobs, "build / native (linux-x64)").steps, 0).conclusion = "failure";
     },
   ],
   [
@@ -472,7 +496,7 @@ const rejectionRows: [string, (data: ReturnType<typeof records>) => void][] = [
   [
     "a gate rerun paired with an older build",
     ({ jobs }) => {
-      entry(jobs, 1).run_attempt = 0;
+      jobNamed(jobs, "build / package").run_attempt = 0;
     },
   ],
   [
@@ -495,12 +519,19 @@ await test("reuse fails closed on incomplete or mismatched GitHub metadata", (t)
 
 await test("every required PR job and step matches the workflows", () => {
   const release = readWorkflow("tools-release");
+  const { native, package: pack } = readWorkflow("tools-build").jobs;
+  const nativeName = native?.name;
+  assert.ok(nativeName !== undefined && pack !== undefined);
   const smoke = readWorkflow("tools-matrix").jobs.smoke;
   assert.deepEqual(smoke?.strategy?.matrix, { os: linuxImages, node: runtimes });
   const names = (job: WorkflowJob | undefined) => (job?.steps ?? []).map((step) => step.name);
   const stepsOf = new Map([
     ["changes", names(release.jobs.changes)],
-    ["build / build", names(readWorkflow("tools-build").jobs.build)],
+    ...["linux-x64", "linux-arm64", "darwin-arm64"].map(
+      (target) =>
+        [`build / ${nativeName.replace("${{ matrix.target }}", target)}`, names(native)] as const,
+    ),
+    [`build / ${pack.name ?? "package"}`, names(pack)],
     ["tools-gate", names(release.jobs["tools-gate"])],
     ...linuxImages.flatMap((os) =>
       runtimes.map((runtime) => [`matrix / ${os} / ${runtime}`, names(smoke)] as const),

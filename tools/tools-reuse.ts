@@ -48,9 +48,14 @@ export const requiredJobs = new Map<string, readonly string[]>([
   ["changes", ["Select tools validation against the event base"]],
   ["build / native (linux-x64)", ["Build native targets"]],
   ["build / native (linux-arm64)", ["Build native targets"]],
+  ["build / native (darwin-arm64)", ["Build native targets"]],
   [
     "build / package",
-    ["Test launcher layouts and static shells", "Rehearse and compare packed executables"],
+    [
+      "Build the JavaScript package",
+      "Test launcher layouts and static shells",
+      "Rehearse and compare packed executables",
+    ],
   ],
   ...linuxImages.flatMap((os) =>
     runtimes.map(
