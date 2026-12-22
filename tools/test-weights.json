@@ -1,6 +1,7 @@
 {
   "fallback": 1,
   "files": {
+    "packages/swarmready-tools/src/agent-guard/cli.process.test.ts": 27,
     "packages/swarmready-tools/src/cli.test.ts": 5,
     "packages/swarmready-tools/src/evidence/cli.test.ts": 11,
     "packages/swarmready-tools/src/evidence/import.test.ts": 12,
