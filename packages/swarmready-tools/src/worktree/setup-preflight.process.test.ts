@@ -6,30 +6,32 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { execFileSync } from "../test/worktree-process.ts";
+import { execFileSync, persistentFixtureRoot } from "../test/worktree-process.ts";
 import { loadSetupConfig, parseSetupConfig, type ProjectWorktreeConfig } from "./setup-config.ts";
-import { canonicalizePath, preflightSetup } from "./setup-preflight.ts";
+import { canonicalizePath, preflightSetup, type SetupPreflightOptions } from "./setup-preflight.ts";
 
-function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
-  const base =
-    process.env.XDG_STATE_HOME !== undefined &&
-    process.env.XDG_STATE_HOME !== "" &&
-    !process.env.XDG_STATE_HOME.startsWith("/tmp")
-      ? process.env.XDG_STATE_HOME
-      : join(homedir(), ".local", "state");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  const dir = mkdtempSync(join(base, prefix));
+function makeTempDir(
+  t: { after: (fn: () => void) => void },
+  prefix: string,
+  base = tmpdir(),
+): string {
+  const dir = realpathSync(mkdtempSync(join(base, prefix)));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+function preflightFixture(options: SetupPreflightOptions) {
+  return preflightSetup({ ...options, allowTmpTarget: true });
 }
 
 function makeConfig(overrides: Partial<Record<string, unknown>> = {}): ProjectWorktreeConfig {
@@ -134,7 +136,7 @@ void test("WL-setup-source resolves explicit source and verified common-dir fall
   const beforePrimary = snapshotTree(primary);
   const beforeTarget = snapshotTree(target);
 
-  const explicit = await preflightSetup({ config, source: primary, target });
+  const explicit = await preflightFixture({ config, source: primary, target });
   assert.equal(explicit.ok, true);
   assert.equal(explicit.sourceMode, "explicit");
   assert.equal(explicit.canonicalPrimary, primary);
@@ -142,7 +144,7 @@ void test("WL-setup-source resolves explicit source and verified common-dir fall
   assert.deepEqual(explicit.prunedExcludes, [".worktree/records"]);
   assert.equal(explicit.requiredSources.length, 3);
 
-  const fallback = await preflightSetup({ config, target });
+  const fallback = await preflightFixture({ config, target });
   assert.equal(fallback.ok, true);
   assert.equal(fallback.sourceMode, "common-dir");
   assert.equal(fallback.canonicalPrimary, primary);
@@ -188,7 +190,7 @@ void test("WL-setup-source rejects bare common repo and --separate-git-dir befor
   git(["--git-dir=" + bare, "worktree", "add", "-q", bareWt, "main"]);
 
   const beforeBareWt = snapshotTree(bareWt);
-  const rBare = await preflightSetup({ config, target: bareWt });
+  const rBare = await preflightFixture({ config, target: bareWt });
   assert.equal(rBare.ok, false);
   assert.equal(rBare.reason, "setup-source-invalid");
   assert.match(rBare.detail, /is bare;/u);
@@ -206,7 +208,7 @@ void test("WL-setup-source rejects bare common repo and --separate-git-dir befor
   git(["worktree", "add", "-q", "-b", "wt", sepWt], sepWork);
 
   const beforeSepWt = snapshotTree(sepWt);
-  const rSep = await preflightSetup({ config, target: sepWt });
+  const rSep = await preflightFixture({ config, target: sepWt });
   assert.equal(rSep.ok, false);
   assert.equal(rSep.reason, "setup-source-invalid");
   assert.match(rSep.detail, /separate-git-dir|not the primary checkout/iu);
@@ -225,7 +227,7 @@ void test("WL-setup-source rejects bare common repo and --separate-git-dir befor
   git(["commit", "-qm", "init"], sepWork2);
   git(["worktree", "add", "-q", "-b", "wt2", sepWt2], sepWork2);
 
-  const rSep2 = await preflightSetup({ config, target: sepWt2 });
+  const rSep2 = await preflightFixture({ config, target: sepWt2 });
   assert.equal(rSep2.ok, false);
   assert.equal(rSep2.reason, "setup-source-invalid");
   assert.match(rSep2.next, /--source <primary-checkout>/u);
@@ -242,7 +244,7 @@ void test("WL-setup-source rejects bare common repo and --separate-git-dir befor
   git(["commit", "-qm", "init"], sepWork3);
   git(["worktree", "add", "-q", "-b", "wt3", sepWt3], sepWork3);
 
-  const rSep3 = await preflightSetup({ config, target: sepWt3 });
+  const rSep3 = await preflightFixture({ config, target: sepWt3 });
   assert.equal(rSep3.ok, false);
   assert.equal(rSep3.reason, "setup-source-invalid");
   assert.match(rSep3.detail, /separate-git-dir/iu);
@@ -258,7 +260,7 @@ void test("WL-setup-source rejects bare common repo and --separate-git-dir befor
   git(["commit", "-qm", "init"], realRepo);
   git(["worktree", "add", "-q", "-b", "r11", r11Wt], realRepo);
   mkdirSync(join(fakeRepo, ".git"), { recursive: true });
-  const rDotGitMismatch = await preflightSetup({
+  const rDotGitMismatch = await preflightFixture({
     config,
     target: r11Wt,
     git: (_cwd, args) => {
@@ -285,15 +287,15 @@ void test("WL-setup-primary refuses target equal to primary including via symlin
 
   const beforePrimary = snapshotTree(primary);
 
-  const direct = await preflightSetup({ config, source: primary, target: primary });
+  const direct = await preflightFixture({ config, source: primary, target: primary });
   assert.equal(direct.ok, false);
   assert.equal(direct.reason, "setup-target-is-primary");
 
-  const viaSymlink = await preflightSetup({ config, source: primary, target: alias });
+  const viaSymlink = await preflightFixture({ config, source: primary, target: alias });
   assert.equal(viaSymlink.ok, false);
   assert.equal(viaSymlink.reason, "setup-target-is-primary");
 
-  const omittedSource = await preflightSetup({ config, target: primary });
+  const omittedSource = await preflightFixture({ config, target: primary });
   assert.equal(omittedSource.ok, false);
   assert.equal(omittedSource.reason, "setup-target-is-primary");
 
@@ -308,24 +310,24 @@ void test("B1 rejects primary subdirs, linked-wt subdirs, and primary ancestors 
   // Subdirectory inside primary checkout
   const primarySub = join(primary, "packages", "sub");
   mkdirSync(primarySub, { recursive: true });
-  const rSubFallback = await preflightSetup({ config, target: primarySub });
+  const rSubFallback = await preflightFixture({ config, target: primarySub });
   assert.equal(rSubFallback.ok, false);
   assert.equal(rSubFallback.reason, "setup-target-is-primary");
 
-  const rSubExplicit = await preflightSetup({ config, source: primary, target: primarySub });
+  const rSubExplicit = await preflightFixture({ config, source: primary, target: primarySub });
   assert.equal(rSubExplicit.ok, false);
   assert.equal(rSubExplicit.reason, "setup-target-is-primary");
 
   // Subdirectory inside linked worktree
   const wtSub = join(target, "nested");
   mkdirSync(wtSub, { recursive: true });
-  const rWtSub = await preflightSetup({ config, target: wtSub });
+  const rWtSub = await preflightFixture({ config, target: wtSub });
   assert.equal(rWtSub.ok, false);
   assert.equal(rWtSub.reason, "setup-target-invalid");
   assert.match(rWtSub.detail, new RegExp(target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "u"));
 
   // Ancestor of primary checkout
-  const rAncestorExplicit = await preflightSetup({ config, source: primary, target: dir });
+  const rAncestorExplicit = await preflightFixture({ config, source: primary, target: dir });
   assert.equal(rAncestorExplicit.ok, false);
   assert.equal(rAncestorExplicit.reason, "setup-target-invalid");
   assert.match(rAncestorExplicit.detail, /ancestor/iu);
@@ -334,11 +336,11 @@ void test("B1 rejects primary subdirs, linked-wt subdirs, and primary ancestors 
   const nestedWt = join(primary, ".worktrees", "wt-1");
   mkdirSync(join(primary, ".worktrees"), { recursive: true });
   git(["worktree", "add", "-q", "-b", "nested-wt", nestedWt], primary);
-  const rNestedFallback = await preflightSetup({ config, target: nestedWt });
+  const rNestedFallback = await preflightFixture({ config, target: nestedWt });
   assert.equal(rNestedFallback.ok, true);
   assert.equal(rNestedFallback.canonicalTarget, nestedWt);
 
-  const rNestedExplicit = await preflightSetup({ config, source: primary, target: nestedWt });
+  const rNestedExplicit = await preflightFixture({ config, source: primary, target: nestedWt });
   assert.equal(rNestedExplicit.ok, true);
   assert.equal(rNestedExplicit.canonicalTarget, nestedWt);
 });
@@ -352,7 +354,7 @@ void test("WL-setup-required-files fails before any write on missing source or e
   // Missing last required source
   rmSync(join(primary, "config/app.env"));
   const beforeTarget = snapshotTree(target);
-  const rMissing = await preflightSetup({ config: makeConfig(), source: primary, target });
+  const rMissing = await preflightFixture({ config: makeConfig(), source: primary, target });
   assert.equal(rMissing.ok, false);
   assert.equal(rMissing.reason, "setup-source-missing");
   assert.equal(rMissing.stepId, "copy-env");
@@ -373,7 +375,7 @@ void test("WL-setup-required-files fails before any write on missing source or e
       },
     ],
   });
-  const rSkip = await preflightSetup({ config: skipConfig, source: primary, target });
+  const rSkip = await preflightFixture({ config: skipConfig, source: primary, target });
   assert.equal(rSkip.ok, true);
   assert.deepEqual(rSkip.skippedSources, [
     { stepId: "copy-opt", kind: "copy", relPath: "config/app.env" },
@@ -382,7 +384,7 @@ void test("WL-setup-required-files fails before any write on missing source or e
 
   // Verified symlink inside primary succeeds
   symlinkSync(join(primary, ".env.local"), join(primary, "config/app.env"));
-  const rInTreeLink = await preflightSetup({ config: makeConfig(), source: primary, target });
+  const rInTreeLink = await preflightFixture({ config: makeConfig(), source: primary, target });
   assert.equal(rInTreeLink.ok, true);
   const entry = rInTreeLink.requiredSources.find((s) => s.relPath === "config/app.env");
   assert.equal(entry?.isSymlink, true);
@@ -391,7 +393,7 @@ void test("WL-setup-required-files fails before any write on missing source or e
   rmSync(join(primary, "config/app.env"));
   symlinkSync(outside, join(primary, "config/app.env"));
   writeFileSync(join(target, "config-existing"), "keep");
-  const rEscape = await preflightSetup({ config: skipConfig, source: primary, target });
+  const rEscape = await preflightFixture({ config: skipConfig, source: primary, target });
   assert.equal(rEscape.ok, false);
   assert.equal(rEscape.reason, "setup-symlink-escape");
   assert.ok(!rEscape.detail.includes("OUTSIDE_SECRET_CONTENT"));
@@ -399,21 +401,21 @@ void test("WL-setup-required-files fails before any write on missing source or e
   // Dangling symlink escaping primary fails even with missing: "skip"
   rmSync(join(primary, "config/app.env"));
   symlinkSync(join(dir, "nonexistent-outside.txt"), join(primary, "config/app.env"));
-  const rDanglingEscape = await preflightSetup({ config: skipConfig, source: primary, target });
+  const rDanglingEscape = await preflightFixture({ config: skipConfig, source: primary, target });
   assert.equal(rDanglingEscape.ok, false);
   assert.equal(rDanglingEscape.reason, "setup-symlink-escape");
 
   // FIFO source fails cleanly without hanging
   rmSync(join(primary, "config/app.env"));
   execFileSync("mkfifo", [join(primary, "config/app.env")]);
-  const rFifo = await preflightSetup({ config: makeConfig(), source: primary, target });
+  const rFifo = await preflightFixture({ config: makeConfig(), source: primary, target });
   assert.equal(rFifo.ok, false);
   assert.equal(rFifo.reason, "setup-source-invalid");
 
   // Directory used as copy source fails cleanly
   rmSync(join(primary, "config/app.env"));
   mkdirSync(join(primary, "config/app.env"));
-  const rDir = await preflightSetup({ config: makeConfig(), source: primary, target });
+  const rDir = await preflightFixture({ config: makeConfig(), source: primary, target });
   assert.equal(rDir.ok, false);
   assert.equal(rDir.reason, "setup-source-invalid");
 });
@@ -436,7 +438,7 @@ void test("WL-setup-exclusions blocks source symlink resolving to excluded recor
   symlinkSync(join(primary, ".worktree/records/lease.json"), join(primary, "sneaky-alias.json"));
 
   const beforeTarget = snapshotTree(target);
-  const res = await preflightSetup({ config, source: primary, target });
+  const res = await preflightFixture({ config, source: primary, target });
   assert.equal(res.ok, false);
   assert.equal(res.reason, "setup-exclusion-violation");
   assert.match(res.detail, /\.worktree\/records\/lease\.json/u);
@@ -459,7 +461,7 @@ void test("WL-setup-exclusions blocks source symlink resolving to excluded recor
       },
     ],
   });
-  const rMergeExcl = await preflightSetup({ config: mergeConfig, source: primary, target });
+  const rMergeExcl = await preflightFixture({ config: mergeConfig, source: primary, target });
   assert.equal(rMergeExcl.ok, false);
   assert.equal(rMergeExcl.reason, "setup-exclusion-violation");
   assert.match(rMergeExcl.detail, /\.worktree\/records/u);
@@ -467,7 +469,7 @@ void test("WL-setup-exclusions blocks source symlink resolving to excluded recor
 });
 
 void test("rejects /tmp and tmpfs worktree targets unless explicitly allowed", async (t) => {
-  const dir = makeTempDir(t, "preflight-tmp-");
+  const dir = makeTempDir(t, "preflight-tmp-", persistentFixtureRoot());
   const { primary, target } = createRepoWithWorktree(dir);
   const config = makeConfig({ steps: [] });
 
@@ -561,7 +563,7 @@ void test("F3 forwards readFdPath and platform into merge sourceDir verification
     ],
   });
   let calls = 0;
-  const res = await preflightSetup({
+  const res = await preflightFixture({
     config,
     source: primary,
     target,
@@ -606,7 +608,7 @@ void test("B1 verifies real Git v4 index larger than 64 KiB read buffer", async 
   rmSync(join(primary, "a"), { recursive: true, force: true });
   execFileSync("git", ["-C", primary, "worktree", "add", "-q", "-b", "wt-1", target, "HEAD"]);
 
-  const res = await preflightSetup({ config: makeConfig({ steps: [] }), target });
+  const res = await preflightFixture({ config: makeConfig({ steps: [] }), target });
   assert.equal(res.ok, true, res.ok ? "" : res.detail);
   assert.equal(res.canonicalPrimary, primary);
 });
@@ -629,13 +631,13 @@ void test("B2 handles Git split-index on normal and --separate-git-dir repos", a
   execFileSync("git", ["-C", primary, "update-index", "--split-index"]);
   execFileSync("git", ["-C", primary, "worktree", "add", "-q", "-b", "wt-normal", wt, "HEAD"]);
 
-  const rClean = await preflightSetup({ config, target: wt });
+  const rClean = await preflightFixture({ config, target: wt });
   assert.equal(rClean.ok, true, rClean.ok ? "" : rClean.detail);
   assert.equal(rClean.canonicalPrimary, primary);
 
   writeFileSync(join(primary, "a.txt"), "modified\n");
   execFileSync("git", ["-C", primary, "add", "a.txt"]);
-  const rMod = await preflightSetup({ config, target: wt });
+  const rMod = await preflightFixture({ config, target: wt });
   assert.equal(rMod.ok, true, rMod.ok ? "" : rMod.detail);
 
   // --separate-git-dir holder/.git with core.splitIndex=true (entryCount=0 in index) must fail.
@@ -662,7 +664,7 @@ void test("B2 handles Git split-index on normal and --separate-git-dir repos", a
   execFileSync("git", ["-C", work, "checkout", "-q", "HEAD"]);
   execFileSync("git", ["-C", work, "worktree", "add", "-q", "-b", "wt-sep", wtSep, "HEAD"]);
 
-  const rSep = await preflightSetup({ config, target: wtSep });
+  const rSep = await preflightFixture({ config, target: wtSep });
   assert.equal(rSep.ok, false);
   assert.equal(rSep.reason, "setup-source-invalid");
   assert.match(rSep.detail, /separate-git-dir/iu);
@@ -693,7 +695,7 @@ void test("F1 rejects v4 index path amplification and dir-vs-file collision", as
   execFileSync("git", ["-C", work, "commit", "-q", "-m", "file named work"]);
   execFileSync("git", ["-C", work, "worktree", "add", "-q", "-b", "wt-col", wt, "HEAD"]);
 
-  const rCol = await preflightSetup({ config, target: wt });
+  const rCol = await preflightFixture({ config, target: wt });
   assert.equal(rCol.ok, false);
   assert.equal(rCol.reason, "setup-source-invalid");
 
@@ -725,14 +727,14 @@ void test("F1 rejects v4 index path amplification and dir-vs-file collision", as
     Buffer.concat([hdr, fixed, hugePath, Buffer.alloc(20)]),
   );
 
-  const rHuge = await preflightSetup({ config, target: wt2 });
+  const rHuge = await preflightFixture({ config, target: wt2 });
   assert.equal(rHuge.ok, false);
   assert.equal(rHuge.reason, "setup-source-invalid");
   assert.match(rHuge.detail, /Cannot verify Git index entries/iu);
 });
 
 void test("F2 kills delta mutants D1, D2, D6, and D7", async (t) => {
-  const dir = makeTempDir(t, "preflight-f2-");
+  const dir = makeTempDir(t, "preflight-f2-", persistentFixtureRoot());
   const { primary, target } = createRepoWithWorktree(dir);
   const config = makeConfig({ steps: [] });
 
@@ -742,7 +744,7 @@ void test("F2 kills delta mutants D1, D2, D6, and D7", async (t) => {
   const forgedD1 = join(primary, ".worktrees", "fake-d1");
   mkdirSync(forgedD1, { recursive: true });
   writeFileSync(join(forgedD1, ".git"), "gitdir: " + fakeAdmin + "\n");
-  const rD1 = await preflightSetup({ config, source: primary, target: forgedD1 });
+  const rD1 = await preflightFixture({ config, source: primary, target: forgedD1 });
   assert.equal(rD1.ok, false);
   assert.equal(rD1.reason, "setup-target-is-primary");
 
@@ -753,7 +755,7 @@ void test("F2 kills delta mutants D1, D2, D6, and D7", async (t) => {
   mkdirSync(forgedD2, { recursive: true });
   writeFileSync(join(forgedD2, ".git"), "gitdir: " + fakeMod + "\n");
   writeFileSync(join(fakeMod, "gitdir"), join(forgedD2, ".git") + "\n");
-  const rD2 = await preflightSetup({ config, source: primary, target: forgedD2 });
+  const rD2 = await preflightFixture({ config, source: primary, target: forgedD2 });
   assert.equal(rD2.ok, false);
   assert.equal(rD2.reason, "setup-target-is-primary");
 
@@ -780,14 +782,14 @@ void test("F2 kills delta mutants D1, D2, D6, and D7", async (t) => {
 
   // D6: truncated/corrupt .git/index fails closed in common-dir mode.
   writeFileSync(join(primary, ".git", "index"), Buffer.from("CORRUPT"));
-  const rD6 = await preflightSetup({ config, target });
+  const rD6 = await preflightFixture({ config, target });
   assert.equal(rD6.ok, false);
   assert.equal(rD6.reason, "setup-source-invalid");
   assert.match(rD6.detail, /Cannot verify Git index entries/iu);
 });
 
 void test("final-review: blocks <symlink>/.. lexical collapse escapes in source and target", async (t) => {
-  const dir = makeTempDir(t, "preflight-sym-dotdot-");
+  const dir = makeTempDir(t, "preflight-sym-dotdot-", persistentFixtureRoot());
   const { primary, target } = createRepoWithWorktree(dir);
   const outsideSub = join(dir, "outside", "sub");
   mkdirSync(outsideSub, { recursive: true });
@@ -808,7 +810,7 @@ void test("final-review: blocks <symlink>/.. lexical collapse escapes in source 
       },
     ],
   });
-  const rSrc = await preflightSetup({ config: copyConfig, source: primary, target });
+  const rSrc = await preflightFixture({ config: copyConfig, source: primary, target });
   assert.equal(rSrc.ok, false);
   assert.equal(rSrc.reason, "setup-symlink-escape");
 
@@ -826,7 +828,7 @@ void test("final-review: blocks <symlink>/.. lexical collapse escapes in source 
       },
     ],
   });
-  const rSrcAbs = await preflightSetup({ config: copyAbsConfig, source: primary, target });
+  const rSrcAbs = await preflightFixture({ config: copyAbsConfig, source: primary, target });
   assert.equal(rSrcAbs.ok, false);
   assert.equal(rSrcAbs.reason, "setup-symlink-escape");
 
@@ -877,7 +879,7 @@ void test("final-review: fails closed on --separate-git-dir holder/.git with emp
   execFileSync("git", ["-C", work, "commit", "-q", "--allow-empty", "-m", "empty"]);
   execFileSync("git", ["-C", work, "worktree", "add", "-q", "-b", "wt-empty", wt, "HEAD"]);
 
-  const res = await preflightSetup({ config: makeConfig({ steps: [] }), target: wt });
+  const res = await preflightFixture({ config: makeConfig({ steps: [] }), target: wt });
   assert.equal(res.ok, false);
   assert.equal(res.reason, "setup-source-invalid");
   assert.match(res.detail, /separate-git-dir/iu);
@@ -902,7 +904,7 @@ void test("w7-1b follow-up: isOwnLinkedWorktree verifies admin dir belongs to pr
   writeFileSync(join(forgedTarget, ".git"), "gitdir: " + forgedAdmin + "\n");
   writeFileSync(join(forgedAdmin, "gitdir"), join(forgedTarget, ".git") + "\n");
 
-  const rForged = await preflightSetup({ config, source: primary, target: forgedTarget });
+  const rForged = await preflightFixture({ config, source: primary, target: forgedTarget });
   assert.equal(rForged.ok, false);
   assert.equal(rForged.reason, "setup-target-is-primary");
 
@@ -913,7 +915,7 @@ void test("w7-1b follow-up: isOwnLinkedWorktree verifies admin dir belongs to pr
   const nestedSibling = join(wtPrimary, ".worktrees", "nested-sibling");
   mkdirSync(join(wtPrimary, ".worktrees"), { recursive: true });
   git(["worktree", "add", "-q", "-b", "nested-sibling", nestedSibling], wtPrimary);
-  const rSibling = await preflightSetup({ config, source: wtPrimary, target: nestedSibling });
+  const rSibling = await preflightFixture({ config, source: wtPrimary, target: nestedSibling });
   assert.equal(rSibling.ok, true);
   assert.equal(rSibling.canonicalTarget, nestedSibling);
 
@@ -923,7 +925,7 @@ void test("w7-1b follow-up: isOwnLinkedWorktree verifies admin dir belongs to pr
   mkdirSync(forgedWtAdmin, { recursive: true });
   writeFileSync(join(forgedInWt, ".git"), "gitdir: " + forgedWtAdmin + "\n");
   writeFileSync(join(forgedWtAdmin, "gitdir"), join(forgedInWt, ".git") + "\n");
-  const rForgedInWt = await preflightSetup({ config, source: wtPrimary, target: forgedInWt });
+  const rForgedInWt = await preflightFixture({ config, source: wtPrimary, target: forgedInWt });
   assert.equal(rForgedInWt.ok, false);
   assert.equal(rForgedInWt.reason, "setup-target-is-primary");
 
@@ -939,7 +941,7 @@ void test("w7-1b follow-up: isOwnLinkedWorktree verifies admin dir belongs to pr
   const symNestedWt = join(symRepo, ".worktrees", "sym-wt");
   mkdirSync(join(symRepo, ".worktrees"), { recursive: true });
   git(["worktree", "add", "-q", "-b", "sym-wt", symNestedWt], symRepo);
-  const rSymOk = await preflightSetup({ config, source: symRepo, target: symNestedWt });
+  const rSymOk = await preflightFixture({ config, source: symRepo, target: symNestedWt });
   assert.equal(rSymOk.ok, true);
   assert.equal(rSymOk.canonicalTarget, symNestedWt);
 
@@ -949,7 +951,7 @@ void test("w7-1b follow-up: isOwnLinkedWorktree verifies admin dir belongs to pr
   mkdirSync(forgedSymAdmin, { recursive: true });
   writeFileSync(join(forgedInSym, ".git"), "gitdir: " + forgedSymAdmin + "\n");
   writeFileSync(join(forgedSymAdmin, "gitdir"), join(forgedInSym, ".git") + "\n");
-  const rSymForged = await preflightSetup({ config, source: symRepo, target: forgedInSym });
+  const rSymForged = await preflightFixture({ config, source: symRepo, target: forgedInSym });
   assert.equal(rSymForged.ok, false);
   assert.equal(rSymForged.reason, "setup-target-is-primary");
 });
@@ -977,7 +979,7 @@ void test("w7-1b follow-up: prunedExcludes includes nested glob excludes under m
     ],
   });
 
-  const res = await preflightSetup({ config, source: primary, target });
+  const res = await preflightFixture({ config, source: primary, target });
   assert.equal(res.ok, true);
   assert.deepEqual(res.prunedExcludes, [".state/*.lease", ".state/records", ".state/sub/*.lock"]);
 });
@@ -994,7 +996,7 @@ void test("rev667-r1: rejects oversized forged worktree path, sibling back-point
   const longAdmin = join(primary, ".git", "worktrees", "long-reg");
   mkdirSync(longAdmin, { recursive: true });
   writeFileSync(join(longAdmin, "gitdir"), "/" + "a/".repeat(100_000) + ".git\n");
-  const rLong = await preflightSetup({ config, target });
+  const rLong = await preflightFixture({ config, target });
   assert.equal(rLong.ok, true);
   assert.equal(rLong.canonicalTarget, target);
   rmSync(longAdmin, { recursive: true, force: true });
@@ -1004,7 +1006,7 @@ void test("rev667-r1: rejects oversized forged worktree path, sibling back-point
   const forgedSibling = join(primary, ".worktrees", "fake-sibling");
   mkdirSync(forgedSibling, { recursive: true });
   writeFileSync(join(forgedSibling, ".git"), "gitdir: " + siblingAdmin + "\n");
-  const rF1 = await preflightSetup({ config, source: primary, target: forgedSibling });
+  const rF1 = await preflightFixture({ config, source: primary, target: forgedSibling });
   assert.equal(rF1.ok, false);
   assert.equal(rF1.reason, "setup-target-is-primary");
 
@@ -1026,7 +1028,7 @@ void test("rev667-r1: rejects oversized forged worktree path, sibling back-point
     ],
   });
   let fdCalls = 0;
-  const rF2 = await preflightSetup({
+  const rF2 = await preflightFixture({
     config: mergeConfig,
     source: primary,
     target,

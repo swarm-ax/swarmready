@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { lockFixtureRoot } from "../test/worktree-process.ts";
 import {
   adminAdmissionKey,
   createLinuxAdmissionProvider,
@@ -18,7 +18,7 @@ import {
 } from "./recovery-record.ts";
 
 void test("WL-missing-git-admin: only the original exclusive lock pair authorizes recovery", async (t) => {
-  const lockDir = mkdtempSync(join(homedir(), "w8-locks-"));
+  const lockDir = mkdtempSync(join(lockFixtureRoot(), "w8-locks-"));
   t.after(() => rmSync(lockDir, { recursive: true, force: true }));
   chmodSync(lockDir, 0o700);
   const admission = createLinuxAdmissionProvider({ lockDir });
@@ -62,7 +62,7 @@ void test("WL-missing-git-admin: policy digest is independent of object insertio
 });
 
 void test("WL-missing-git-admin: sameAdmission returns false on invalid or closed mutator fds", async (t) => {
-  const lockDir = mkdtempSync(join(homedir(), "w8-locks-fd-"));
+  const lockDir = mkdtempSync(join(lockFixtureRoot(), "w8-locks-fd-"));
   t.after(() => rmSync(lockDir, { recursive: true, force: true }));
   chmodSync(lockDir, 0o700);
   const admission = createLinuxAdmissionProvider({ lockDir });
@@ -94,7 +94,7 @@ void test("WL-missing-git-admin: sameAdmission returns false on invalid or close
 });
 
 void test("WL-missing-git-admin: recovery-record rejects unsafe shapes, paths, surrogates, unknown keys, and duplicate JSON keys", (t) => {
-  const dir = mkdtempSync(join(homedir(), "w8-rec-hardening-"));
+  const dir = mkdtempSync(join(lockFixtureRoot(), "w8-rec-hardening-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   chmodSync(dir, 0o700);
 

@@ -13,11 +13,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { childProcess } from "../test/worktree-process.ts";
+import { childProcess, persistentFixtureRoot } from "../test/worktree-process.ts";
 import {
   admissionLockPath,
   createLinuxAdmissionProvider,
@@ -44,14 +43,7 @@ import {
 import type { ProfileConfig, ProjectWorktreeConfig } from "./setup-config.ts";
 
 function makeScratchDir(t: TestContext, prefix = "w7-3a-prof-"): string {
-  const base =
-    process.env.XDG_STATE_HOME !== undefined &&
-    process.env.XDG_STATE_HOME !== "" &&
-    !process.env.XDG_STATE_HOME.startsWith("/tmp")
-      ? process.env.XDG_STATE_HOME
-      : join(homedir(), ".local", "state");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  const dir = mkdtempSync(join(base, prefix));
+  const dir = mkdtempSync(join(persistentFixtureRoot(), prefix));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

@@ -12,11 +12,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { childProcess, execFileSync } from "../test/worktree-process.ts";
+import { childProcess, execFileSync, persistentFixtureRoot } from "../test/worktree-process.ts";
 import { run, schema } from "../tools/worktree.ts";
 import { parseResourceArgs, runWorktreeResource, type ResourceResult } from "./resource-cli.ts";
 import {
@@ -31,14 +30,7 @@ import type { ProfileConfig, ProjectWorktreeConfig } from "./setup-config.ts";
 const cliPath = join(import.meta.dirname, "..", "cli.ts");
 
 function makeWorkDir(t: TestContext, prefix: string): string {
-  const base =
-    process.env.XDG_STATE_HOME !== undefined &&
-    process.env.XDG_STATE_HOME !== "" &&
-    !process.env.XDG_STATE_HOME.startsWith("/tmp")
-      ? process.env.XDG_STATE_HOME
-      : join(homedir(), ".local", "state");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  const dir = mkdtempSync(join(base, prefix));
+  const dir = mkdtempSync(join(persistentFixtureRoot(), prefix));
   t.after(() => {
     try {
       chmodSync(dir, 0o700);

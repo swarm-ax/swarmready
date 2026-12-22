@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { persistentFixtureRoot } from "../test/worktree-process.ts";
 import {
   defaultReconciliationGraceSeconds,
   reconcileProjectResources,
@@ -22,14 +22,7 @@ import {
 } from "./resource-registry.ts";
 
 function makeScratchDir(t: TestContext, prefix = "w7-4a-rec-"): string {
-  const base =
-    process.env.XDG_STATE_HOME !== undefined &&
-    process.env.XDG_STATE_HOME !== "" &&
-    !process.env.XDG_STATE_HOME.startsWith("/tmp")
-      ? process.env.XDG_STATE_HOME
-      : join(homedir(), ".local", "state");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  const dir = mkdtempSync(join(base, prefix));
+  const dir = mkdtempSync(join(persistentFixtureRoot(), prefix));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

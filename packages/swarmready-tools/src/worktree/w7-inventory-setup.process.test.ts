@@ -14,11 +14,11 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { execFileSync } from "../test/worktree-process.ts";
+import { execFileSync, persistentFixtureRoot } from "../test/worktree-process.ts";
 import { emptyOptions } from "./gate.ts";
 import { inventoryWithResources } from "./inventory.ts";
 import {
@@ -33,14 +33,7 @@ import { runWorktreeSetup } from "./setup.ts";
 const repoRoot = join(import.meta.dirname, "..", "..", "..", "..");
 const committedSampleConfigPath = join(repoRoot, "docs", "examples", "worktree-setup.config.json");
 
-function makeWorkDir(t: TestContext, prefix: string): string {
-  const base =
-    process.env.XDG_STATE_HOME !== undefined &&
-    process.env.XDG_STATE_HOME !== "" &&
-    !process.env.XDG_STATE_HOME.startsWith("/tmp")
-      ? process.env.XDG_STATE_HOME
-      : join(homedir(), ".local", "state");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
+function makeWorkDir(t: TestContext, prefix: string, base = tmpdir()): string {
   const dir = realpathSync(mkdtempSync(join(base, prefix)));
   t.after(() => {
     const restore = (p: string) => {
@@ -67,7 +60,6 @@ function isolatedGitEnv(home: string): NodeJS.ProcessEnv {
     AGENT_EVIDENCE_ROOT_WITHIN: home,
     XDG_STATE_HOME: join(home, "state"),
     XDG_CONFIG_HOME: join(home, "config"),
-    TMPDIR: "/tmp",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "Test",
@@ -79,7 +71,7 @@ function isolatedGitEnv(home: string): NodeJS.ProcessEnv {
 
 function initTempGitRepo(t: TestContext, prefix: string) {
   const root = makeWorkDir(t, prefix);
-  const home = join(root, "home");
+  const home = makeWorkDir(t, "inventory-state-", persistentFixtureRoot());
   const stateHome = join(home, "state");
   const configHome = join(home, "config");
   const lockDir = join(root, "locks");
@@ -180,6 +172,7 @@ void test("WL-setup-dispatch: committed docs/examples/worktree-setup.config.json
   const setupEnv: NodeJS.ProcessEnv = { ...env, SAMPLE_INSTALL_LOG: installLog };
 
   const resCreate = await runWorktreeSetup({
+    allowTmpTarget: true,
     configPath: cfgCopyPath,
     target: wtCreate,
     env: { ...setupEnv, AGENT_EVIDENCE_ROOT_WITHIN: home },
@@ -202,6 +195,7 @@ void test("WL-setup-dispatch: committed docs/examples/worktree-setup.config.json
 
   // Second run on wtCreate must skip install via fresh fingerprint.
   const checkCreate = await runWorktreeSetup({
+    allowTmpTarget: true,
     configPath: cfgCopyPath,
     target: wtCreate,
     check: true,
@@ -211,6 +205,7 @@ void test("WL-setup-dispatch: committed docs/examples/worktree-setup.config.json
   assert.equal(checkCreate.ok, true, checkCreate.detail ?? checkCreate.reason ?? "check failed");
 
   const resAttach = await runWorktreeSetup({
+    allowTmpTarget: true,
     configPath: cfgCopyPath,
     target: wtAttach,
     source: primary,

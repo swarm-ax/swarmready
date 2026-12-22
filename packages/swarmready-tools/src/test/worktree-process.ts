@@ -1,6 +1,6 @@
 import { spawn as launch, type SpawnOptions } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { accessSync, constants, readFileSync, realpathSync, statfsSync, statSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import {
@@ -17,9 +17,38 @@ import {
   inspectGithub as readGithub,
   inspectRemote as readRemote,
 } from "../worktree/git.ts";
+import { isTmpPath } from "../worktree/lock-dir.ts";
 
 export { default as childProcess, execFileSync, spawn } from "node:child_process";
 export type { SpawnSyncOptions, SpawnSyncReturns } from "node:child_process";
+
+// Fixtures that exercise durable registries or receipts still need a persistent filesystem.
+export function persistentFixtureRoot(): string {
+  for (const candidate of [process.env.RUNNER_TEMP, tmpdir(), "/var/tmp"]) {
+    if (candidate === undefined || candidate === "") continue;
+    try {
+      const root = realpathSync(candidate);
+      if (isTmpPath(candidate) || isTmpPath(root) || !statSync(root).isDirectory()) continue;
+      if (process.platform === "linux") {
+        const type = statfsSync(root).type >>> 0;
+        if (type === 0x01021994 || type === 0x858458f6) continue; // tmpfs, ramfs
+      }
+      accessSync(root, constants.W_OK | constants.X_OK);
+      return root;
+    } catch {
+      // Try the next root.
+    }
+  }
+  throw new Error(
+    "Set RUNNER_TEMP to a writable directory on a persistent filesystem outside /tmp.",
+  );
+}
+
+export function lockFixtureRoot(): string {
+  const temp = tmpdir();
+  const root = realpathSync(temp);
+  return isTmpPath(temp) || isTmpPath(root) ? persistentFixtureRoot() : root;
+}
 
 function cpuCapacity(): number {
   let capacity = availableParallelism();
