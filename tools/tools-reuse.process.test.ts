@@ -168,7 +168,7 @@ function markerKey(output: string) {
   return key;
 }
 
-function records(key: string, base: string, head: string) {
+function records(key: string, base: string, head: string, consumerBase = base) {
   const now = Date.now();
   const ago = (ms: number) => new Date(now - ms).toISOString();
   const id = 100;
@@ -218,13 +218,14 @@ function records(key: string, base: string, head: string) {
   const compare = {
     status: "ahead",
     behind_by: 0,
+    merge_base_commit: { sha: base },
     files: [{ filename: "packages/swarmready-tools/tool.ts", previous_filename: "" }],
   };
   const responses = {
     [`repos/${repo}/actions/artifacts?name=${artifact.name}&per_page=5`]: { artifacts: [artifact] },
     [`repos/${repo}/actions/runs/${id}`]: run,
     [`repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`]: [{ jobs }],
-    [`repos/${repo}/compare/${base}...${head}`]: compare,
+    [`repos/${repo}/compare/${consumerBase}...${head}`]: compare,
   };
   return { artifact, run, jobs, compare, responses, ago };
 }
@@ -243,6 +244,48 @@ await test("a PR marker covers the matching tools subtree on merge groups and ma
 
   write("packages/swarmready-tools/tool.ts", "export const value = 3;\n");
   commit("different tools content");
+  assert.equal(run("probe", {}, responses).output, "linux=false\n");
+});
+
+await test("a diverged PR validates a later main base even after GitHub clears its association", (t) => {
+  const { base, head, run, git, write, commit } = fixture(t);
+  const key = markerKey(run("mark").output);
+  git("switch", "main");
+  write("README.md", "Main advanced with unrelated docs\n");
+  const consumerBase = commit("advance main");
+  git("merge", "--squash", "topic");
+  commit("apply tools revision to new base");
+  const data = records(key, base, head, consumerBase);
+  data.compare.status = "diverged";
+  data.compare.behind_by = 1;
+  assert.equal(run("probe", { BASE_SHA: consumerBase }, data.responses).output, "linux=true\n");
+  data.run.pull_requests = [];
+  const push = {
+    BASE_SHA: consumerBase,
+    GITHUB_EVENT_NAME: "push",
+    GITHUB_REF: "refs/heads/main",
+  };
+  assert.equal(run("probe", push, data.responses).output, "linux=true\n");
+  data.compare.merge_base_commit.sha = "f".repeat(40);
+  assert.equal(run("probe", push, data.responses).output, "linux=false\n");
+});
+
+await test("a missing first candidate and bounded timestamp skew still allow a verified PR", (t) => {
+  const { base, head, run } = fixture(t);
+  const key = markerKey(run("mark").output);
+  const data = records(key, base, head);
+  const candidate = {
+    ...data.artifact,
+    id: 201,
+    workflow_run: { ...data.artifact.workflow_run, id: 999 },
+  };
+  const endpoint = `repos/${repo}/actions/artifacts?name=${artifactPrefix}${key}&per_page=5`;
+  const responses = { ...data.responses, [endpoint]: { artifacts: [candidate, data.artifact] } };
+  data.artifact.created_at = data.ago(-30_000);
+  assert.equal(run("probe", {}, responses).output, "linux=true\n");
+  data.artifact.created_at = data.ago(6_000);
+  assert.equal(run("probe", {}, responses).output, "linux=true\n");
+  data.artifact.created_at = data.ago(-65_000);
   assert.equal(run("probe", {}, responses).output, "linux=false\n");
 });
 
@@ -313,7 +356,7 @@ const rejectionRows: [string, (data: ReturnType<typeof records>) => void][] = [
   [
     "a marker outside the gate upload window",
     ({ artifact, ago }) => {
-      artifact.created_at = ago(3_000);
+      artifact.created_at = ago(8_000);
     },
   ],
   [
@@ -335,9 +378,9 @@ const rejectionRows: [string, (data: ReturnType<typeof records>) => void][] = [
     },
   ],
   [
-    "a run without a pull request association",
+    "a run with multiple pull request associations",
     ({ run }) => {
-      run.pull_requests = [];
+      run.pull_requests.push(entry(run.pull_requests, 0));
     },
   ],
   [
@@ -410,6 +453,13 @@ const rejectionRows: [string, (data: ReturnType<typeof records>) => void][] = [
     "a failed native build step",
     ({ jobs }) => {
       entry(entry(jobs, 1).steps, 1).conclusion = "failure";
+    },
+  ],
+  [
+    "an invalid run attempt even when every job has that attempt",
+    ({ run, jobs }) => {
+      run.run_attempt = 0;
+      for (const job of jobs) job.run_attempt = 0;
     },
   ],
   [

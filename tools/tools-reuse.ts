@@ -23,6 +23,8 @@ const producerFiles = [
   "tools/tools-changed.sh",
   "tools/tools-reuse.ts",
   "tools/git.ts",
+  "tools/package-assets.ts",
+  "tsconfig.json",
   "packages/swarmready-tools/npm/",
   "packages/swarmready-tools/package.json",
   "packages/swarmready-tools/build.ts",
@@ -34,6 +36,8 @@ const producerFiles = [
 const keyVersion = "tools-validation-key-v1";
 export const artifactPrefix = "tools-validation-key-";
 export const maxAgeMs = 2 * 60 * 60 * 1000;
+const uploadStartToleranceMs = 5_000;
+const uploadEndToleranceMs = 60_000;
 const shaPattern = /^[0-9a-f]{40}$/u;
 const mainRef = "refs/heads/main";
 
@@ -83,7 +87,7 @@ function boundRun(artifact: ArtifactRecord, expected: Expected): number | undefi
   if (
     artifact.expired !== false ||
     artifact.name !== artifactPrefix + expected.key ||
-    !(age >= 0 && age <= maxAgeMs) ||
+    !(age >= -uploadEndToleranceMs && age <= maxAgeMs) ||
     run?.repository_id !== expected.repositoryId ||
     run.head_repository_id !== expected.repositoryId ||
     !shaPattern.test(run.head_sha ?? "") ||
@@ -94,7 +98,7 @@ function boundRun(artifact: ArtifactRecord, expected: Expected): number | undefi
   return run.id;
 }
 
-function pullRequestBase(run: PullRequestRun, artifact: ArtifactRecord, expected: Expected) {
+function isTrustedPullRequest(run: PullRequestRun, artifact: ArtifactRecord, expected: Expected) {
   if (
     run.id !== artifact.workflow_run?.id ||
     run.head_sha !== artifact.workflow_run.head_sha ||
@@ -103,35 +107,61 @@ function pullRequestBase(run: PullRequestRun, artifact: ArtifactRecord, expected
     run.status !== "completed" ||
     run.conclusion !== "success" ||
     run.repository?.id !== expected.repositoryId ||
-    run.head_repository?.id !== expected.repositoryId ||
-    run.pull_requests?.length !== 1
+    run.head_repository?.id !== expected.repositoryId
   )
-    return undefined;
-  const pr = run.pull_requests[0];
+    return false;
+  // GitHub can omit the association once the pull request merges.
+  const associated: PullRequestRun["pull_requests"] = Array.isArray(run.pull_requests)
+    ? run.pull_requests
+    : undefined;
+  if (associated === undefined) return run.pull_requests === undefined;
+  if (associated.length === 0) return true;
+  if (associated.length !== 1) return false;
+  const pr = associated[0];
   const base = pr?.base?.sha;
-  if (
-    pr?.base?.ref !== "main" ||
-    pr.base.repo?.id !== expected.repositoryId ||
-    pr.head?.sha !== run.head_sha ||
-    pr.head.repo?.id !== expected.repositoryId ||
-    base === undefined ||
-    !shaPattern.test(base)
-  )
-    return undefined;
-  return base;
+  return (
+    pr?.base?.ref === "main" &&
+    pr.base.repo?.id === expected.repositoryId &&
+    pr.head?.sha === run.head_sha &&
+    pr.head.repo?.id === expected.repositoryId &&
+    base !== undefined &&
+    shaPattern.test(base) &&
+    localProducerFilesUnchanged(base)
+  );
 }
 
 function isProducer(file: string) {
   return producerFiles.some((path) => (path.endsWith("/") ? file.startsWith(path) : file === path));
 }
 
-function producerFilesUnchanged(compare: CompareResult) {
+interface ProducerCompare extends CompareResult {
+  merge_base_commit?: { sha?: string };
+}
+
+function producerFilesUnchanged(compare: ProducerCompare) {
+  // GitHub lists the PR side of a three-dot comparison. Also check the main
+  // side when it advanced, so both sides use the same marker producers.
+  if (compare.status === "diverged") {
+    const mergeBase = compare.merge_base_commit?.sha;
+    if (
+      compare.behind_by === undefined ||
+      !Number.isSafeInteger(compare.behind_by) ||
+      compare.behind_by < 1 ||
+      mergeBase === undefined ||
+      !shaPattern.test(mergeBase) ||
+      !localProducerFilesUnchanged(mergeBase)
+    )
+      return false;
+  } else if (
+    (compare.status !== "ahead" && compare.status !== "identical") ||
+    compare.behind_by !== 0
+  )
+    return false;
+
   const files: readonly CompareFile[] | undefined = Array.isArray(compare.files)
     ? compare.files
     : undefined;
   return (
-    (compare.status === "ahead" || compare.status === "identical") &&
-    compare.behind_by === 0 &&
     files !== undefined &&
     files.length < 300 &&
     files.every(
@@ -161,7 +191,8 @@ function passed(job: WorkflowJob, required: readonly string[]) {
 
 function verifiedJobs(run: PullRequestRun, jobs: WorkflowJob[], artifact: ArtifactRecord) {
   // Rerunning just the gate must not refresh an older build or matrix.
-  if (!Number.isSafeInteger(run.run_attempt)) return false;
+  const attempt = run.run_attempt;
+  if (attempt === undefined || !Number.isSafeInteger(attempt) || attempt < 1) return false;
   const found = new Set<string>();
   for (const job of jobs) {
     if (job.head_sha !== run.head_sha || job.status !== "completed" || found.has(job.name)) {
@@ -171,7 +202,7 @@ function verifiedJobs(run: PullRequestRun, jobs: WorkflowJob[], artifact: Artifa
     const steps = requiredJobs.get(job.name);
     if (steps === undefined) {
       if (!skippedJobs.has(job.name) || job.conclusion !== "skipped") return false;
-    } else if (job.run_attempt !== run.run_attempt || !passed(job, steps)) {
+    } else if (job.run_attempt !== attempt || !passed(job, steps)) {
       return false;
     }
   }
@@ -181,7 +212,11 @@ function verifiedJobs(run: PullRequestRun, jobs: WorkflowJob[], artifact: Artifa
   const started = Date.parse(upload?.started_at ?? "");
   const completed = Date.parse(upload?.completed_at ?? "");
   const created = Date.parse(artifact.created_at);
-  return started <= completed && started <= created && created <= completed;
+  return (
+    started <= completed &&
+    started - uploadStartToleranceMs <= created &&
+    created <= completed + uploadEndToleranceMs
+  );
 }
 
 function git(args: string[]) {
@@ -251,7 +286,7 @@ async function api<T>(endpoint: string, paginate = false): Promise<T> {
   return JSON.parse(result.stdout) as T;
 }
 
-async function findRun(key: string) {
+async function findRun(base: string, key: string) {
   const repo = environment("GITHUB_REPOSITORY");
   const repositoryId = Number(environment("GITHUB_REPOSITORY_ID"));
   if (
@@ -267,28 +302,31 @@ async function findRun(key: string) {
     `${root}/actions/artifacts?name=${name}&per_page=5`,
   );
   for (const artifact of artifacts.slice(0, 5)) {
-    const expected = { repositoryId, key, nowMs: Date.now() };
-    const id = boundRun(artifact, expected);
-    if (id === undefined) continue;
-    const endpoint = `${root}/actions/runs/${id}`;
-    const run = await api<PullRequestRun>(endpoint);
-    const sourceBase = pullRequestBase(run, artifact, expected);
-    if (sourceBase === undefined || !localProducerFilesUnchanged(sourceBase)) continue;
-    const compare = await api<CompareResult>(`${root}/compare/${sourceBase}...${run.head_sha}`);
-    if (!producerFilesUnchanged(compare)) continue;
-    const pages = await api<{ jobs: WorkflowJob[] }[]>(
-      `${endpoint}/jobs?filter=latest&per_page=100`,
-      true,
-    );
-    if (
-      verifiedJobs(
-        run,
-        pages.flatMap((page) => page.jobs),
-        artifact,
-      ) &&
-      boundRun(artifact, { ...expected, nowMs: Date.now() }) !== undefined
-    )
-      return run.id;
+    try {
+      const expected = { repositoryId, key, nowMs: Date.now() };
+      const id = boundRun(artifact, expected);
+      if (id === undefined) continue;
+      const endpoint = `${root}/actions/runs/${id}`;
+      const run = await api<PullRequestRun>(endpoint);
+      if (!isTrustedPullRequest(run, artifact, expected)) continue;
+      const compare = await api<ProducerCompare>(`${root}/compare/${base}...${run.head_sha}`);
+      if (!producerFilesUnchanged(compare)) continue;
+      const pages = await api<{ jobs: WorkflowJob[] }[]>(
+        `${endpoint}/jobs?filter=latest&per_page=100`,
+        true,
+      );
+      if (
+        verifiedJobs(
+          run,
+          pages.flatMap((page) => page.jobs),
+          artifact,
+        ) &&
+        boundRun(artifact, { ...expected, nowMs: Date.now() }) !== undefined
+      )
+        return run.id;
+    } catch {
+      // The artifacts and producing runs can disappear between requests.
+    }
   }
   return undefined;
 }
@@ -324,7 +362,7 @@ async function probe() {
   ) {
     try {
       const base = environment("BASE_SHA");
-      run = await findRun(toolsKey(base));
+      run = await findRun(base, toolsKey(base));
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
       console.log(`::warning::Running full tools validation: ${message.replaceAll(/\s+/gu, " ")}.`);

@@ -345,6 +345,8 @@ await test("tools path detection compares the event base to HEAD, including rena
     "pnpm-workspace.yaml",
     "package.json",
     ".gitattributes",
+    "LICENSE",
+    "tsconfig.json",
     "packages/swarmready-tools/",
     ".github/workflows/tools-release.yml",
     ".github/workflows/tools-build.yml",
@@ -354,6 +356,7 @@ await test("tools path detection compares the event base to HEAD, including rena
     "tools/tools-matrix.ts",
     "tools/tools-reuse.ts",
     "tools/git.ts",
+    "tools/package-assets.ts",
     "templates/workflows/ci-recovery.yml",
   ]);
   assert.match(step.run, /bash -e tools\/tools-changed\.sh\s*$/u);
