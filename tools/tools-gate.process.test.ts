@@ -372,6 +372,15 @@ await test("one macOS job runs every runtime and fails when any runtime fails", 
     (step) => step.run === "rm -rf packages/swarmready-tools/src",
   );
   assert.ok(removal >= 0 && removal < (smokes[0]?.index ?? -1));
+  assert.equal(macOS.steps[removal]?.id, "macos-prepare");
+  // pnpm is ready before the first Node.js setup, so no smoke runs pnpm without it.
+  const pnpmSetup = macOS.steps.findIndex(
+    (step) => step.uses?.startsWith("pnpm/action-setup@") === true,
+  );
+  const firstNodeSetup = macOS.steps.findIndex(
+    (step) => step.uses?.startsWith("actions/setup-node@") === true,
+  );
+  assert.ok(removal < pnpmSetup && pnpmSetup < firstNodeSetup);
   assert.equal(macOS.steps.filter((step) => step.run?.includes("rm -rf") === true).length, 1);
   const [node24, node26, bun] = smokes;
   assert.ok(node24 !== undefined && node26 !== undefined && bun !== undefined);
@@ -396,9 +405,19 @@ await test("one macOS job runs every runtime and fails when any runtime fails", 
 
   // A failed runtime never hides the next one, and no smoke can fail without failing the job.
   for (const { step } of smokes) assert.equal(step["continue-on-error"], undefined, step.name);
-  assert.equal(node24.step.if, undefined);
+  const prepared = /steps\.macos-prepare\.outcome == 'success'/u;
+  const pnpmReady =
+    /steps\.macos-pnpm\.outcome == 'success' \|\| steps\.macos-pnpm-retry\.outcome == 'success'/u;
+  assert.match(node24.step.if ?? "", /^\$\{\{ success\(\) /u);
+  for (const { step } of [node24, node26]) {
+    assert.match(step.if ?? "", prepared, step.name);
+    assert.match(step.if ?? "", pnpmReady, step.name);
+  }
   for (const step of macOS.steps.slice(node24.index + 1)) {
     assert.match(step.if ?? "", /^\$\{\{ !cancelled\(\) /u, step.name ?? step.id);
+    // Setup steps and smokes after a failed runtime still need a prepared checkout.
+    if (step.id?.endsWith("-retry") !== true)
+      assert.match(step.if ?? "", prepared, step.name ?? step.id);
   }
   assert.match(
     node26.step.if ?? "",

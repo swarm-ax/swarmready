@@ -99,7 +99,9 @@ jobs:
   # Hosted macOS arm64 runners are scarce, and a job no runner acquires is
   # cancelled after a long queue. One job tests every runtime, so a run waits
   # for one macOS runner instead of three. Each runtime runs after a failure of
-  # the one before it, and any failed step fails the job.
+  # the one before it, and any failed step fails the job. No runtime runs
+  # unless the checkout, the tools artifact, and source removal succeeded, and
+  # the Node.js smokes also need pnpm.
   smoke-macos:
     name: macos-15
     if: ${{ !inputs.linux-only }}
@@ -120,7 +122,15 @@ jobs:
         if: steps.macos-artifact.outcome == 'failure'
         with: *macos-artifact
       - name: Remove the build sources
+        id: macos-prepare
         run: rm -rf packages/swarmready-tools/src
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        id: macos-pnpm
+        continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        id: macos-pnpm-retry
+        name: Retry pnpm setup
+        if: steps.macos-pnpm.outcome == 'failure'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: macos-node-24
         continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
@@ -128,17 +138,12 @@ jobs:
           node-version: 24.17.0
           package-manager-cache: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        id: macos-node-24-retry
         name: Retry Node 24.17.0 setup
         if: steps.macos-node-24.outcome == 'failure'
         with: *macos-node-24
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        id: macos-pnpm
-        continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        name: Retry pnpm setup
-        if: steps.macos-pnpm.outcome == 'failure'
+      # success() covers the Node.js 24.17.0 setup and its retry.
       - name: Run both bins on Node.js 24.17.0
+        if: ${{ success() && steps.macos-prepare.outcome == 'success' && (steps.macos-pnpm.outcome == 'success' || steps.macos-pnpm-retry.outcome == 'success') }}
         env:
           RUNTIME: node
         run: &macos-smoke |
@@ -151,7 +156,7 @@ jobs:
           exit "$failed"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: macos-node-26
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.macos-prepare.outcome == 'success' }}
         continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
         with: &macos-node-26
           node-version: 26.15.0
@@ -163,13 +168,13 @@ jobs:
         with: *macos-node-26
       # Node.js 26.15.0 stays on PATH for Bun, as on the Linux Bun legs.
       - name: Run both bins on Node.js 26.15.0
-        if: ${{ !cancelled() && (steps.macos-node-26.outcome == 'success' || steps.macos-node-26-retry.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.macos-prepare.outcome == 'success' && (steps.macos-node-26.outcome == 'success' || steps.macos-node-26-retry.outcome == 'success') && (steps.macos-pnpm.outcome == 'success' || steps.macos-pnpm-retry.outcome == 'success') }}
         env:
           RUNTIME: node
         run: *macos-smoke
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         id: macos-bun
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.macos-prepare.outcome == 'success' }}
         continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
         with: &macos-bun
           bun-version: 1.4.3
@@ -179,7 +184,7 @@ jobs:
         if: ${{ !cancelled() && steps.macos-bun.outcome == 'failure' }}
         with: *macos-bun
       - name: Run both bins on Bun
-        if: ${{ !cancelled() && (steps.macos-node-26.outcome == 'success' || steps.macos-node-26-retry.outcome == 'success') && (steps.macos-bun.outcome == 'success' || steps.macos-bun-retry.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.macos-prepare.outcome == 'success' && (steps.macos-node-26.outcome == 'success' || steps.macos-node-26-retry.outcome == 'success') && (steps.macos-bun.outcome == 'success' || steps.macos-bun-retry.outcome == 'success') }}
         env:
           RUNTIME: bun
         run: *macos-smoke
