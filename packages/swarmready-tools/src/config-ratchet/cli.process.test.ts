@@ -1539,16 +1539,19 @@ void test("redacts passwords that follow a space in an applied reason", async (t
     "https://user\n:pass@host",
     "http:\t//user:pass@host",
     "https:\\\\user:s3cret@host",
+    "https://user:123 word @host",
+    "https://user:123 contact: a@b",
+    "https://example.org:8080 for @scope/pkg",
+    "https://example.org then contact: user@host",
+    "https://[::1]:8080 for @scope/pkg",
   ].map((url) => [`See ${url}`, "See <redacted-url>"] as const);
   const intact = [
     "See https://example.org for @scope/pkg",
-    "See https://example.org:8080 for @scope/pkg",
+    "See https://example.org @scope/pkg",
+    "See https://example.org @team",
     "See https://example.org (owner @team)",
     "https://example.org/path @scope/pkg",
-    "See https://example.org then contact: user@host",
-    "See https://example.org:8080 then contact: user@host",
     "See https://example.org then contact user@host",
-    "https://[::1]:8080 for @scope/pkg",
   ].map((reason) => [reason, reason] as const);
   const prose = [
     "See https://example.org for https://user:pass@host",

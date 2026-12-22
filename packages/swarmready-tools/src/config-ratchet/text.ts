@@ -22,33 +22,11 @@ function isWebScheme(text: string, start: number, colon: number): boolean {
   return /(?:https?|ftps?)$/iu.test(text.slice(Math.max(start, colon - 5), colon));
 }
 
-/** Whether text[start, colon) is "[...]" with only hex digits and ":" inside. */
-function isIpv6Literal(text: string, start: number, colon: number): boolean {
-  if (text[start] !== "[" || colon <= start + 2 || text[colon - 1] !== "]") return false;
-  for (let index = start + 1; index < colon - 1; index++) {
-    if (!/[0-9a-f:]/iu.test(text.charAt(index))) return false;
-  }
-  return true;
-}
-
-function isDigits(text: string, from: number, to: number): boolean {
-  for (let index = from; index < to; index++) {
-    if (text.charAt(index) < "0" || text.charAt(index) > "9") return false;
-  }
-  return true;
-}
-
-function indexOrEnd(text: string, char: string, from: number): number {
-  const index = text.indexOf(char, from);
-  return index === -1 ? text.length : index;
-}
-
 /**
  * Replace each URL that carries credentials, with the same test as hasUserinfo.
  *
- * One pass, linear in the input: URL starts only move forward, and every cached
- * position below is searched again only after a URL start has passed it. URLs
- * that share an authority end (many "a:\" in a row) share one scan of it.
+ * One pass, linear in the input: URL starts only move forward, and URLs that
+ * share an authority end (many "a:\" in a row) share one scan of it.
  */
 export function redactUrls(text: string): string {
   if (!text.includes("@")) return text;
@@ -56,24 +34,9 @@ export function redactUrls(text: string): string {
   let copied = 0;
   // Authority end: the next "/", "?" or "#".
   let end = -1;
-  // In that authority: the last "@", the last ":" before it, and the last "@" not after a space.
+  // In that authority: the last "@" and the last ":" before it.
   let lastAt = -1;
   let lastColon = -1;
-  let attachedAt = -1;
-  // The next ":" and space.
-  let nextColon = -1;
-  let space = -1;
-  // The last "@" and ":" before that space or the authority end, whichever is first.
-  let headEnd = -1;
-  let headAt = -1;
-  let headColon = -1;
-  // Whether only digits follow the ":" at portColon, up to that space.
-  let portColon = -1;
-  let digits = false;
-  // Whether only spaces separate the space at spacedFrom from the "@" at spacedTo.
-  let spacedFrom = -1;
-  let spacedTo = -1;
-  let spaced = false;
 
   for (let colon = text.indexOf(":"); colon !== -1; colon = text.indexOf(":", colon + 1)) {
     // posix.normalize turns https://user:password@host into https:/user:password@host,
@@ -90,7 +53,6 @@ export function redactUrls(text: string): string {
     if (start > end) {
       lastAt = -1;
       lastColon = -1;
-      attachedAt = -1;
       let seenColon = -1;
       for (end = start; end < text.length; end++) {
         const char = text[end];
@@ -99,62 +61,24 @@ export function redactUrls(text: string): string {
         else if (char === "@") {
           lastAt = end;
           lastColon = seenColon;
-          if (text[end - 1] !== " ") attachedAt = end;
         }
       }
     }
     if (lastAt < start) continue;
-    if (nextColon < start) nextColon = indexOrEnd(text, ":", start);
-    if (space < start) space = indexOrEnd(text, " ", start);
-    if (headEnd !== Math.min(space, end)) {
-      headEnd = Math.min(space, end);
-      headAt = -1;
-      headColon = -1;
-      for (let index = start; index < headEnd; index++) {
-        if (text[index] === "@") headAt = index;
-        else if (text[index] === ":") headColon = index;
-      }
-    }
 
-    // A space can be part of a password, or start prose such as "for @scope/pkg".
-    // Fail closed: a ":" with a later "@" attached to a word, with no path between,
-    // reads as a credential even if it is really a port and an email address.
+    // Fail closed on any ":" before "@": WHATWG URL parsing keeps spaces in userinfo,
+    // so a port or a prose label cannot be told apart from part of a password.
     let at = lastAt;
-    if (space < lastAt) {
-      let port = false;
-      if (nextColon < space) {
-        if (portColon !== headColon) {
-          portColon = headColon;
-          digits = isDigits(text, headColon + 1, space);
-        }
-        port = digits && (nextColon === headColon || isIpv6Literal(text, start, headColon));
+    if (lastColon < start) {
+      // A user name alone is secret only for HTTP and FTP, and only before any space.
+      if (!isWebScheme(text, scheme, colon)) continue;
+      // No later URL starts before this "@" (it would need a ":"), so this stays linear.
+      at = -1;
+      for (let index = start; index <= lastAt && text[index] !== " "; index++) {
+        if (text[index] === "@") at = index;
       }
-      if (lastColon <= space) {
-        if (spacedFrom !== space || spacedTo !== lastAt) {
-          spacedFrom = space;
-          spacedTo = lastAt;
-          let index = space;
-          while (index < lastAt && text[index] === " ") index++;
-          spaced = index === lastAt;
-        }
-        // Redact through lastAt when only spaces precede it, or when a "user:password@"
-        // comes before the space, so the rest of a password with "@" never stays.
-        if (!spaced && (headAt < start || nextColon >= headAt)) {
-          at = headAt;
-          if (nextColon < space) {
-            // Without a port or an earlier "@", the text after ":" can only be a password.
-            if (attachedAt > space) at = attachedAt;
-            else if (!port && headAt < start) at = lastAt;
-          }
-        }
-      } else if (headAt < start && text[lastColon + 1] === " " && (nextColon >= space || port)) {
-        // A host or host and port, then a prose label such as "contact: ".
-        continue;
-      }
+      if (at === -1) continue;
     }
-    if (at < start) continue;
-    // Without a space-spanning match, a user name alone is secret only for HTTP and FTP.
-    if (nextColon >= at && !isWebScheme(text, scheme, colon)) continue;
 
     tokenRest.lastIndex = at + 1;
     tokenRest.exec(text);

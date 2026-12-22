@@ -34,7 +34,7 @@ void test("redacts every URL form that carries credentials", () => {
     // The space sits in a later authority than the first URL.
     ["a://x@y/ https://token@host then a@b", "a://x@y/ <redacted-url> then a@b"],
     ["https://user:123 fixture-password@host", "<redacted-url>"],
-    ["https://user:123 fixture-password@host for @scope/pkg", "<redacted-url> for @scope/pkg"],
+    ["https://user:123 fixture-password@host for @scope/pkg", "<redacted-url>"],
     // Fail closed: indistinguishable from a password with "@" and a space.
     ["https://user:pass@host for @scope/pkg", "<redacted-url>"],
     ["https://alice:fixture@part trailing-secret @host", "<redacted-url>"],
@@ -60,6 +60,17 @@ void test("redacts every URL form that carries credentials", () => {
     ],
     // Fail closed: indistinguishable from a password with a space.
     ["https://host:8080 then contact user@host", "<redacted-url>"],
+    // Fail closed: any ":" before "@" can belong to a password with spaces.
+    ["See https://example.org:8080 for @scope/pkg", "See <redacted-url>"],
+    ["See https://[::1]:8080 (owner @team)", "See <redacted-url>"],
+    ["See https://example.org then contact: user@host", "See <redacted-url>"],
+    ["See https://example.org:8080 then contact: user@host", "See <redacted-url>"],
+    ["See https://[::1]:8080 then contact: user@host", "See <redacted-url>"],
+    ["https://[::1]:8080 for @scope/pkg", "<redacted-url>"],
+    ["http://localhost:8080 for @scope/pkg", "<redacted-url>"],
+    ["http://[::1]:8080 for @scope/pkg", "<redacted-url>"],
+    ["https://user:123 contact: a@b", "<redacted-url>"],
+    ["https://user:123 word @host", "<redacted-url>"],
   ] as const) {
     const redacted = redactUrls(text);
     assert.equal(redacted, expected);
@@ -76,17 +87,11 @@ void test("keeps paths and URLs without credentials", () => {
     "a:b@c",
     "C:\\work\\@scope\\x",
     "See https://example.org for @scope/pkg",
+    "See https://example.org @scope/pkg",
+    "See https://example.org @team",
     "See https://example.org (owner @team)",
     "See https://example.org then contact user@host",
-    "See https://example.org:8080 for @scope/pkg",
-    "See https://[::1]:8080 (owner @team)",
     "https://example.org/path @scope/pkg",
-    "See https://example.org then contact: user@host",
-    "See https://example.org:8080 then contact: user@host",
-    "See https://[::1]:8080 then contact: user@host",
-    "https://[::1]:8080 for @scope/pkg",
-    "http://localhost:8080 for @scope/pkg",
-    "http://[::1]:8080 for @scope/pkg",
   ])
     assert.equal(redactUrls(text), text);
 });
