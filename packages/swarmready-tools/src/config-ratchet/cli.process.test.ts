@@ -1523,20 +1523,48 @@ void test("redacts URL credentials and escapes controls without losing valid pat
 
 void test("redacts passwords that follow a space in an applied reason", async (t) => {
   const cwd = await repository(t, { [config]: { rules: { complexity: "error" } } });
-  for (const url of [
+  const redacted = [
     "https://user name:fixture-password@host",
     "https://user:123 fixture-password@host",
-  ]) {
+    "https://user:123 @host",
+    "https://user:123  @host",
+    "https://user:s3cret @host",
+    "https://[alice]:fixture:123 @host",
+    "https://alice:fixture@part trailing-secret @host",
+    "http\u017f://fixture-token@host",
+    "https://user:s3cret%20word@host",
+    "https://user:s3cret\n@host",
+    "https://user:s3cret\t@host",
+    "https://user:s3cret\u0007@host",
+    "https://user\n:pass@host",
+    "http:\t//user:pass@host",
+    "https:\\\\user:s3cret@host",
+  ].map((url) => [`See ${url}`, "See <redacted-url>"] as const);
+  const intact = [
+    "See https://example.org for @scope/pkg",
+    "See https://example.org:8080 for @scope/pkg",
+    "See https://example.org (owner @team)",
+    "https://example.org/path @scope/pkg",
+    "See https://example.org then contact: user@host",
+    "See https://example.org:8080 then contact: user@host",
+    "See https://example.org then contact user@host",
+    "https://[::1]:8080 for @scope/pkg",
+  ].map((reason) => [reason, reason] as const);
+  const prose = [
+    "See https://example.org for https://user:pass@host",
+    "See https://example.org for <redacted-url>",
+  ] as const;
+  await commit(cwd, { [config]: { rules: { complexity: "off" } } });
+  for (const [reason, expected] of [...redacted, ...intact, prose]) {
     await commit(cwd, {
-      [config]: { rules: { complexity: "off" } },
       ".swarmready/config-ratchet/.oxlintrc.json/a.json": {
         change: ["rule", "eslint/complexity", "off"],
-        reason: `See ${url}`,
+        reason,
       },
     });
     const { data, status } = envelope(cwd, [alias], "--base", "main");
-    assert.equal(status, 0, url);
-    assert.equal(data.applied[0]?.reason, "See <redacted-url>", url);
+    assert.equal(status, 0, reason);
+    assert.equal(data.applied[0]?.reason, expected, reason);
   }
 });
 

@@ -35,7 +35,18 @@ void test("redacts every URL form that carries credentials", () => {
     ["a://x@y/ https://token@host then a@b", "a://x@y/ <redacted-url> then a@b"],
     ["https://user:123 fixture-password@host", "<redacted-url>"],
     ["https://user:123 fixture-password@host for @scope/pkg", "<redacted-url> for @scope/pkg"],
-    ["https://user:pass@host for @scope/pkg", "<redacted-url> for @scope/pkg"],
+    // Fail closed: indistinguishable from a password with "@" and a space.
+    ["https://user:pass@host for @scope/pkg", "<redacted-url>"],
+    ["https://alice:fixture@part trailing-secret @host", "<redacted-url>"],
+    ["https://user:123 @host", "<redacted-url>"],
+    ["https://user:123  @host", "<redacted-url>"],
+    ["https://[alice]:fixture:123 @host", "<redacted-url>"],
+    // Not a closed hex literal, so the digits are not a port.
+    ["https://[alice]:fixture:123 secret @host", "<redacted-url>"],
+    ["https://[a:b:123 secret @host", "<redacted-url>"],
+    ["http\u017f://fixture-token@host", "<redacted-url>"],
+    // A password before the space keeps a later ": " from reading as prose.
+    ["https://user:s3cret word: more@host", "<redacted-url>"],
     ["https://user:p@ss word@host/x", "<redacted-url>"],
     ["https://user:s3cret @host", "<redacted-url>"],
     ["https://u:ab:\\cd@host", "<redacted-url>"],
@@ -70,6 +81,10 @@ void test("keeps paths and URLs without credentials", () => {
     "See https://example.org:8080 for @scope/pkg",
     "See https://[::1]:8080 (owner @team)",
     "https://example.org/path @scope/pkg",
+    "See https://example.org then contact: user@host",
+    "See https://example.org:8080 then contact: user@host",
+    "See https://[::1]:8080 then contact: user@host",
+    "https://[::1]:8080 for @scope/pkg",
     "http://localhost:8080 for @scope/pkg",
     "http://[::1]:8080 for @scope/pkg",
   ])
@@ -95,6 +110,9 @@ void test("redaction is linear in the input", () => {
     assert.equal(typeof redactUrls(unit.repeat(100_000) + "@"), "string");
   for (const head of ["@ https://", "@ https://u:", "@ https://["])
     assert.equal(typeof redactUrls(head + "a ".repeat(32_000)), "string");
+  // Many URL starts before one long run of spaces.
+  const spaces = "a:\\".repeat(32_000) + " ".repeat(96_000) + "@";
+  assert.equal(typeof redactUrls(spaces), "string");
 });
 
 // Timings are reported, not asserted: the quadratic scanner took 456 ms at 64 kB.
