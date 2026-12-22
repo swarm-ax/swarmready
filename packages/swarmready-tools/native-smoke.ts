@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { runCommand, runCommandAsync } from "../../tools/git.ts";
@@ -65,15 +65,18 @@ try {
     { entry: "native-config-probe.ts", output: configProbe, at: cwd },
     { entry: "src/cli.ts", output: bin, at: pkg },
   ];
+  const cacheRoot = process.env.SWARMREADY_NATIVE_SMOKE_CACHE;
   // Wait for every compiler before the temporary directory is removed, even on failure.
   const results = await Promise.allSettled(
     builds.map(async ({ entry, output, at }) => {
       const cache = output + "-build";
+      const compilerCache =
+        cacheRoot === undefined ? join(cache, "scriptc-cache") : join(cacheRoot, basename(output));
       const result = await runCommandAsync(
         "env",
         [
           "SCRIPTC_STATE_DIR=" + join(cache, "state"),
-          "SCRIPTC_CACHE_DIR=" + join(cache, "scriptc-cache"),
+          "SCRIPTC_CACHE_DIR=" + compilerCache,
           "ZIG_LOCAL_CACHE_DIR=" + join(cache, "zig-cache"),
           "scriptc",
           "build",

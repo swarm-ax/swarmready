@@ -14,8 +14,10 @@ import {
   fastGatesMergeGroupSteps,
   fastGatesPullRequestSteps,
   knownJobs,
+  nativeBuildStep,
   nativeSmokeStep,
-  packTestStep,
+  packLintStep,
+  packToolsStep,
   planRequiredSteps,
   prepareMarkerStep,
   shardCount,
@@ -41,7 +43,7 @@ interface WorkflowJob {
   if?: string;
   permissions?: Record<string, string>;
   outputs?: Record<string, string>;
-  strategy?: { matrix?: { shard?: number[] } };
+  strategy?: { matrix?: { shard?: number[]; lane?: string } };
   steps?: WorkflowStep[];
 }
 
@@ -71,6 +73,8 @@ const full = {
   SHARDS: "success,success,success,success",
   NATIVE: "success",
   PACK: "success",
+  PACK_LINT: "true",
+  PACK_TOOLS: "true",
 };
 const reusedPush = {
   GITHUB_EVENT_NAME: "push",
@@ -80,6 +84,10 @@ const reusedPush = {
   FAST: "skipped",
   NATIVE: "skipped",
   PACK: "skipped",
+  PACK_LINT: "",
+  PACK_TOOLS: "",
+  TEST: "skipped",
+  SHARDS: ",,,",
 };
 const reusedMergeGroup = {
   ...reusedPush,
@@ -130,13 +138,23 @@ void test("validate accepts only successful or explicitly inapplicable lanes", (
   assert.ok(typeof script === "string" && script.length > 0);
   const cases = [
     [{}, 0],
-    [{ TOOLS: "false", NATIVE: "skipped", DOCS_ONLY: "true", PACK: "skipped" }, 0],
+    [
+      {
+        TOOLS: "false",
+        NATIVE: "skipped",
+        DOCS_ONLY: "true",
+        PACK: "skipped",
+        PACK_LINT: "",
+        PACK_TOOLS: "",
+      },
+      0,
+    ],
     [reusedPush, 0],
     [reusedMergeGroup, 0],
     [scheduled, 0],
     [{ ...scheduled, TEST_MODE: "affected" }, 1],
-    [{ ...scheduled, TOOLS: "false", NATIVE: "skipped" }, 1],
-    [{ ...scheduled, DOCS_ONLY: "true", PACK: "skipped" }, 1],
+    [{ ...scheduled, TOOLS: "false", NATIVE: "skipped", PACK_TOOLS: "" }, 1],
+    [{ ...scheduled, DOCS_ONLY: "true", PACK: "skipped", PACK_LINT: "", PACK_TOOLS: "" }, 1],
     [{ ...reusedPush, ...scheduled, VALIDATION_KEY: validKey }, 1],
     [{ TEST_MODE: "affected", VALIDATION_KEY: "" }, 0],
     [{ TEST_MODE: "docs-only", VALIDATION_KEY: "" }, 0],
@@ -166,13 +184,23 @@ void test("validate accepts only successful or explicitly inapplicable lanes", (
     [{ ...reusedMergeGroup, TEST: "failure" }, 1],
     [{ ...reusedMergeGroup, NATIVE: "failure" }, 1],
     [{ ...reusedMergeGroup, PACK: "failure" }, 1],
-    [{ ...reusedMergeGroup, TEST: "skipped" }, 1],
+    [{ ...reusedMergeGroup, PACK_LINT: "true" }, 1],
+    [{ ...reusedMergeGroup, PACK_TOOLS: "true" }, 1],
+    [{ ...reusedPush, SHARDS: full.SHARDS }, 1],
+    [{ ...reusedPush, TEST: "cancelled" }, 1],
+    [{ TOOLS: "false", NATIVE: "skipped", PACK_TOOLS: "" }, 0],
+    [{ TOOLS: "false", NATIVE: "skipped" }, 1],
+    [{ PACK_LINT: "" }, 1],
+    [{ PACK_TOOLS: "" }, 1],
+    [{ TOOLS: "false", NATIVE: "skipped", PACK: "skipped", PACK_LINT: "", PACK_TOOLS: "" }, 1],
+    [{ DOCS_ONLY: "true", PACK: "skipped", PACK_LINT: "", PACK_TOOLS: "" }, 0],
+    [{ ...reusedMergeGroup, TEST: "success", SHARDS: full.SHARDS }, 1],
     [{ ...reusedMergeGroup, METADATA: "success" }, 1],
     [{ TOOLS: "", NATIVE: "skipped" }, 1],
-    [{ DOCS_ONLY: "", PACK: "skipped" }, 1],
+    [{ DOCS_ONLY: "", PACK: "skipped", PACK_LINT: "", PACK_TOOLS: "" }, 1],
     [{ SHARDS: "success,,success,success" }, 1],
     [{ REUSE: "" }, 1],
-    ...["PLAN", "FAST", "TEST", "NATIVE", "PACK"].flatMap((lane) =>
+    ...["PLAN", "FAST", "TEST", "NATIVE", "PACK", "PACK_LINT", "PACK_TOOLS"].flatMap((lane) =>
       ["cancelled", "skipped", "failure", "abandoned"].map(
         (result) => [{ [lane]: result }, 1] as const,
       ),
@@ -231,7 +259,7 @@ void test("validate.yml enforces minimal permissions and has no expression injec
     contents: "read",
   });
   assert.deepEqual(workflow.jobs.validate?.permissions, {});
-  for (const jobName of ["test", "native-smoke", "pack-test"]) {
+  for (const jobName of ["test", "native-smoke", "pack"]) {
     assert.equal(
       workflow.jobs[jobName]?.permissions,
       undefined,
@@ -263,13 +291,13 @@ void test("validation-key job and step constants match validate.yml exactly", ()
     "edited-metadata",
     "fast-gates",
     "native-smoke",
-    "pack-test",
+    "pack",
     "plan",
     "test",
     "validate",
   ]);
   assert.equal(workflow.jobs.test?.strategy?.matrix?.shard?.length, shardCount);
-  assert.equal(knownJobs.size, 10);
+  assert.equal(knownJobs.size, 12);
 
   for (const step of planRequiredSteps) {
     assert.ok(stepNames(workflow.jobs.plan).includes(step), `plan missing step: ${step}`);
@@ -286,7 +314,20 @@ void test("validation-key job and step constants match validate.yml exactly", ()
   }
   assert.ok(stepNames(workflow.jobs.test).includes(testShardStep));
   assert.ok(stepNames(workflow.jobs["native-smoke"]).includes(nativeSmokeStep));
-  assert.ok(stepNames(workflow.jobs["pack-test"]).includes(packTestStep));
+  assert.ok(stepNames(workflow.jobs.pack).includes(packLintStep));
+  assert.ok(stepNames(workflow.jobs.pack).includes(packToolsStep));
+  const nativeBuild = workflow.jobs["fast-gates"]?.steps?.find(
+    (step) => step.name === nativeBuildStep,
+  );
+  assert.equal(nativeBuild?.if, "needs.plan.outputs.tools == 'true'");
+  assert.equal(
+    workflow.jobs.pack?.if,
+    "needs.plan.outputs.reuse == 'false' && needs.plan.outputs.docs-only == 'false'",
+  );
+  assert.match(
+    workflow.jobs.pack.strategy?.matrix?.lane ?? "",
+    /fromJSON\(needs\.plan\.outputs\.tools == 'true' && '\["lint","tools"\]' \|\| '\["lint"\]'\)/u,
+  );
   for (const step of [validateGateStep, prepareMarkerStep, uploadMarkerStep]) {
     assert.ok(stepNames(workflow.jobs.validate).includes(step), `validate missing step: ${step}`);
   }
@@ -404,8 +445,8 @@ void test("only pull requests can select a partial plan and only full plans can 
     job.steps?.find((step) => step.id === "validation-key")?.if,
     "github.event_name != 'schedule' && steps.tests.outputs.mode == 'full'",
   );
-  assert.equal(workflow.jobs.test?.if, undefined);
-  const shard = workflow.jobs.test?.steps?.find((step) => step.name === testShardStep);
+  assert.equal(workflow.jobs.test?.if, "needs.plan.outputs.reuse == 'false'");
+  const shard = workflow.jobs.test.steps?.find((step) => step.name === testShardStep);
   assert.ok(shard?.env !== undefined);
   assert.equal(shard.env.TEST_MODE, "${{ needs.plan.outputs.test-mode }}");
   assert.equal(shard.env.TEST_FILES, "${{ needs.plan.outputs.test-files }}");

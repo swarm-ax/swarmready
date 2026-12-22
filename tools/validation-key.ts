@@ -60,7 +60,6 @@ export const fastGatesBaseSteps: readonly string[] = [
   "Prepare private terms",
   "Check schema and privacy",
   "Lint",
-  "Check native build",
 ];
 
 export const fastGatesPullRequestSteps: readonly string[] = [
@@ -73,8 +72,10 @@ export const fastGatesMergeGroupSteps: readonly string[] = [
 ];
 
 export const testShardStep = "Run test shard";
+export const nativeBuildStep = "Check native build";
 export const nativeSmokeStep = "Run native smoke tests";
-export const packTestStep = "Run package pack tests";
+export const packLintStep = "Run lint package pack tests";
+export const packToolsStep = "Run tools package pack tests";
 export const validateGateStep = "Require every applicable validation lane";
 export const prepareMarkerStep = "Prepare validation key marker";
 export const uploadMarkerStep = "Upload validation key marker";
@@ -89,7 +90,9 @@ export const knownJobs: ReadonlySet<string> = new Set<string>([
   "fast-gates",
   ...testShardJobs,
   "native-smoke",
-  "pack-test",
+  "pack",
+  "pack-lint",
+  "pack-tools",
   "edited-metadata",
   "validate",
 ]);
@@ -381,6 +384,7 @@ function requiredJobSteps(
   const fastGatesSteps = [
     ...fastGatesBaseSteps,
     ...(runEvent === "pull_request" ? fastGatesPullRequestSteps : fastGatesMergeGroupSteps),
+    ...(expected.tools ? [nativeBuildStep] : []),
   ];
   const map = new Map<string, readonly string[]>([
     ["plan", planRequiredSteps],
@@ -389,7 +393,10 @@ function requiredJobSteps(
     ["validate", [validateGateStep, prepareMarkerStep, uploadMarkerStep]],
   ]);
   if (expected.tools) map.set("native-smoke", [nativeSmokeStep]);
-  if (!expected.docsOnly) map.set("pack-test", [packTestStep]);
+  if (!expected.docsOnly) {
+    map.set("pack-lint", [packLintStep]);
+    if (expected.tools) map.set("pack-tools", [packToolsStep]);
+  }
   return map;
 }
 
@@ -491,9 +498,12 @@ export function rejectRun(
     );
     if (nativeReason !== undefined) return nativeReason;
   }
-  if (expected.docsOnly) {
-    const packReason = rejectOptionalJob("pack-test", latest.get("pack-test"), packTestStep);
-    if (packReason !== undefined) return packReason;
+  for (const name of ["pack", "pack-lint", "pack-tools"]) {
+    if (required.has(name)) continue;
+    const job = latest.get(name);
+    if (job !== undefined && (job.status !== "completed" || job.conclusion !== "skipped")) {
+      return `${name} is ${job.status}/${job.conclusion}`;
+    }
   }
 
   const validateJob = latest.get("validate");
