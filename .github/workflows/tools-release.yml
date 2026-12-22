@@ -53,23 +53,23 @@ jobs:
       !cancelled() && inputs.mode != 'reserved' && github.event.pull_request.draft != true &&
       needs.changes.result == 'success' && needs.changes.outputs.tools == 'true'
     uses: ./.github/workflows/tools-build.yml
+    # Pull requests still cross-compile and rehearse the macOS package on Linux.
     with:
       linux-only: ${{ github.event_name == 'merge_group' }}
 
+  # Pull requests and merge groups run only the Linux runtime smokes. Main
+  # tests macOS after each merge and daily, and tag releases require it.
   matrix:
     needs: build
     uses: ./.github/workflows/tools-matrix.yml
     with:
-      linux-only: ${{ github.event_name == 'merge_group' }}
+      linux-only: ${{ github.event_name == 'merge_group' || github.event_name == 'pull_request' }}
 
   tools-gate:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     needs: [changes, build, matrix]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
-    permissions:
-      actions: read
-      contents: read
     steps:
       - name: Require build and matrix for tools changes
         env:
@@ -91,24 +91,6 @@ jobs:
           if [[ $TOOLS_CHANGED == true && $BUILD_RESULT == success && $MATRIX_RESULT == success ]]; then exit 0; fi
           echo "::error::Tools validation reported paths=$TOOLS_CHANGED, build=$BUILD_RESULT, matrix=$MATRIX_RESULT. Inspect the changes, build, and matrix jobs, then run gh run rerun $GITHUB_RUN_ID --failed."
           exit 1
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request' && needs.changes.outputs.tools == 'true'
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: github.event_name == 'pull_request' && needs.changes.outputs.tools == 'true'
-        with:
-          node-version-file: .nvmrc
-          package-manager-cache: false
-      - name: Require successful macOS matrix legs on tool pull requests
-        if: github.event_name == 'pull_request' && needs.changes.outputs.tools == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" |
-            node tools/tools-matrix.ts require-macos
 
   release:
     timeout-minutes: 10

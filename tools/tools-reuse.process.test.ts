@@ -13,6 +13,7 @@ import {
   type Job,
   type Run,
   linuxImages,
+  macOSJob,
   queueBranchPrefix,
   rejectRun,
   releaseWorkflow,
@@ -26,7 +27,7 @@ interface WorkflowJob {
   if?: string;
   permissions?: Record<string, string>;
   outputs?: Record<string, string>;
-  strategy?: { matrix: { os: string; node: string[] } };
+  strategy?: { matrix: { os: string[]; node: string[] } };
   steps?: {
     id?: string;
     name?: string;
@@ -76,7 +77,7 @@ function verifiedJobs(): Job[] {
       { name: "Complete job", status: "completed", conclusion: "success" },
     ],
   }));
-  for (const name of ["release", "npm"]) {
+  for (const name of [macOSJob, "release", "npm"]) {
     jobs.push({ id: id++, name, head_sha: sha, status: "completed", conclusion: "skipped" });
   }
   return jobs;
@@ -100,10 +101,9 @@ await test("the expected jobs match the merge-group Linux legs and the workflow 
   const matrix = readWorkflow("tools-matrix");
   const smoke = matrix.jobs.smoke;
   assert.ok(smoke?.strategy !== undefined);
-  const linux = /^\$\{\{ fromJSON\(inputs\.linux-only && '(\[[^']+\])'/u.exec(
-    smoke.strategy.matrix.os,
-  )?.[1];
-  assert.deepEqual(JSON.parse(linux ?? "[]"), linuxImages);
+  assert.deepEqual(smoke.strategy.matrix.os, linuxImages);
+  // Merge groups pass linux-only, which skips this job.
+  assert.equal(`matrix / ${matrix.jobs["smoke-macos"]?.name}`, macOSJob);
   assert.deepEqual(smoke.strategy.matrix.node, runtimes);
   const names = (job: WorkflowJob | undefined) => (job?.steps ?? []).map((step) => step.name);
   const stepsOf = new Map([
@@ -214,6 +214,11 @@ const jobRows: [string, Job[], RegExp][] = [
     /tested f{40}/u,
   ],
   ["a release that ran", edit("release", (job) => ({ ...job, conclusion: "success" })), /release/u],
+  [
+    "a macOS smoke that ran",
+    edit(macOSJob, (job) => ({ ...job, conclusion: "success" })),
+    /unexpected job matrix \/ macos-15 is completed\/success/u,
+  ],
   [
     "an unexpected macOS leg",
     [
