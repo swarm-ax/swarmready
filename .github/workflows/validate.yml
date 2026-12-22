@@ -65,7 +65,9 @@ jobs:
           fi
           echo "base-sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
           export BASE_SHA
-          bash -e tools/tools-changed.sh tsconfig.json tools/git.ts \
+          bash -e tools/tools-changed.sh LICENSE tsconfig.json tools/git.ts \
+            tools/package-assets.ts tools/pack-cache.ts tools/path-identity.ts \
+            tools/test-isolation.ts tools/tools-pack.process.test.ts \
             .github/workflows/validate.yml .github/actions/validation-setup/action.yml
           status=0
           git diff --quiet --no-ext-diff --no-renames "$BASE_SHA" HEAD -- . \
@@ -240,7 +242,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/scriptc/swarmready-native-smoke
-          key: validation-native-smoke-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'packages/swarmready-tools/package.json', 'packages/swarmready-tools/native-smoke.ts', '.github/workflows/validate.yml') }}
+          key: validation-native-smoke-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'package.json', '.nvmrc', 'tsconfig.json', 'packages/swarmready-tools/package.json', 'packages/swarmready-tools/native-smoke.ts', 'packages/swarmready-tools/native-smoke-cache.ts', '.github/workflows/validate.yml') }}
       - name: Run native smoke tests
         run: |
           if ! command -v clang >/dev/null; then

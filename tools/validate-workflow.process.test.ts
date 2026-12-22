@@ -130,6 +130,59 @@ void test("the daily schedule plans all lanes without a base SHA", () => {
   }
 });
 
+void test("changing any tools pack input selects the tools lane", (t) => {
+  const paths = workflow.jobs.plan?.steps?.find((step) => step.id === "paths")?.run;
+  assert.ok(paths !== undefined);
+  const dir = mkdtempSync(join(tmpdir(), "tools-pack-paths-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args: string[]) => {
+    const result = runCommand(
+      "git",
+      ["-c", "user.name=Test", "-c", "user.email=test", ...args],
+      dir,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  mkdirSync(join(dir, "tools"));
+  copyFileSync("tools/tools-changed.sh", join(dir, "tools/tools-changed.sh"));
+  git("init");
+  git("add", "tools/tools-changed.sh");
+  git("commit", "-m", "base");
+  const output = join(dir, "output");
+  for (const file of [
+    "LICENSE",
+    "tsconfig.json",
+    "tools/git.ts",
+    "tools/package-assets.ts",
+    "tools/pack-cache.ts",
+    "tools/path-identity.ts",
+    "tools/test-isolation.ts",
+    "tools/tools-pack.process.test.ts",
+    ".github/workflows/validate.yml",
+    ".github/actions/validation-setup/action.yml",
+  ]) {
+    const base = git("rev-parse", "HEAD");
+    const target = join(dir, file);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, "pack input\n");
+    git("add", file);
+    git("commit", "-m", file);
+    writeFileSync(output, "");
+    const result = runCommand(
+      "env",
+      ["GITHUB_EVENT_NAME=pull_request", `GITHUB_OUTPUT=${output}`, "bash", "-ec", paths],
+      dir,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(
+      readFileSync(output, "utf8"),
+      `base-sha=${base}\ntools=true\ndocs-only=false\n`,
+      file,
+    );
+  }
+});
+
 void test("validate accepts only successful or explicitly inapplicable lanes", () => {
   const gate = workflow.jobs.validate;
   assert.ok(gate !== undefined);

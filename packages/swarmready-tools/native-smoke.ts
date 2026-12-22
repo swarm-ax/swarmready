@@ -17,6 +17,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { runCommand, runCommandAsync } from "../../tools/git.ts";
 import { evidenceSmoke } from "./evidence-smoke.ts";
+import { nativeSmokeCacheRoot } from "./native-smoke-cache.ts";
 
 const cwd = import.meta.dirname;
 const dir = mkdtempSync(join(tmpdir(), "native-"));
@@ -65,7 +66,7 @@ try {
     { entry: "native-config-probe.ts", output: configProbe, at: cwd },
     { entry: "src/cli.ts", output: bin, at: pkg },
   ];
-  const cacheRoot = process.env.SWARMREADY_NATIVE_SMOKE_CACHE;
+  const cacheRoot = nativeSmokeCacheRoot(process.env.SWARMREADY_NATIVE_SMOKE_CACHE);
   // Wait for every compiler before the temporary directory is removed, even on failure.
   const results = await Promise.allSettled(
     builds.map(async ({ entry, output, at }) => {
