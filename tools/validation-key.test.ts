@@ -19,8 +19,10 @@ import {
   fastGatesPullRequestSteps,
   findReusableRun,
   maxReuseAgeMs,
+  nativeBuildStep,
   nativeSmokeStep,
-  packTestStep,
+  packLintStep,
+  packToolsStep,
   planRequiredSteps,
   prepareMarkerStep,
   queueBranchPrefix,
@@ -121,15 +123,24 @@ function makeSteps(names: readonly string[]) {
 function makeJobs(
   event: "pull_request" | "merge_group" = "pull_request",
   options: {
+    nativeBuild?: boolean;
     nativeSmoke?: "success" | "skipped";
-    packTest?: "success" | "skipped";
+    packLint?: "success" | "skipped";
+    packTools?: "success" | "skipped";
     withMarker?: boolean;
   } = {},
 ): WorkflowJob[] {
-  const { nativeSmoke = "success", packTest = "success", withMarker = true } = options;
+  const {
+    nativeBuild = true,
+    nativeSmoke = "success",
+    packLint = "success",
+    packTools = "success",
+    withMarker = true,
+  } = options;
   let id = 1;
   const fastSteps = [
     ...fastGatesBaseSteps,
+    ...(nativeBuild ? [nativeBuildStep] : []),
     ...(event === "pull_request" ? fastGatesPullRequestSteps : fastGatesMergeGroupSteps),
   ];
   const validateSteps = withMarker
@@ -175,12 +186,21 @@ function makeJobs(
     },
     {
       id: id++,
-      name: "pack-test",
+      name: "pack-lint",
       head_sha: headSha,
       status: "completed",
-      conclusion: packTest,
+      conclusion: packLint,
       run_attempt: 1,
-      steps: packTest === "success" ? makeSteps([packTestStep]) : [],
+      steps: packLint === "success" ? makeSteps([packLintStep]) : [],
+    },
+    {
+      id: id++,
+      name: "pack-tools",
+      head_sha: headSha,
+      status: "completed",
+      conclusion: packTools,
+      run_attempt: 1,
+      steps: packTools === "success" ? makeSteps([packToolsStep]) : [],
     },
     {
       id: id++,
@@ -333,12 +353,32 @@ void test("rejectRun accepts complete fresh verified pull_request and merge_grou
     undefined,
   );
 
-  // Non-tools, docs-only run accepts skipped native-smoke and pack-test only when expected matches.
+  // A docs-only run may skip both pack jobs, while other non-tools runs still pack lint.
   assert.equal(
     rejectRun(
       makeRun(),
-      makeJobs("pull_request", { nativeSmoke: "skipped", packTest: "skipped" }),
+      makeJobs("pull_request", { nativeBuild: false, nativeSmoke: "skipped" }).flatMap((job) =>
+        job.name === "pack-tools"
+          ? []
+          : job.name === "pack-lint"
+            ? [{ ...job, name: "pack", conclusion: "skipped", steps: [] }]
+            : [job],
+      ),
       { ...baseExpected, tools: false, docsOnly: true },
+      makeArtifact(),
+      cleanCompare,
+    ),
+    undefined,
+  );
+  assert.equal(
+    rejectRun(
+      makeRun(),
+      makeJobs("pull_request", {
+        nativeBuild: false,
+        nativeSmoke: "skipped",
+        packTools: "skipped",
+      }),
+      { ...baseExpected, tools: false },
       makeArtifact(),
       cleanCompare,
     ),
@@ -415,9 +455,14 @@ const jobRejectionCases: readonly [string, WorkflowJob[], RegExp][] = [
     /native-smoke is completed\/skipped/u,
   ],
   [
-    "a skipped pack-test when docsOnly=false",
-    makeJobs("pull_request", { packTest: "skipped" }),
-    /pack-test is completed\/skipped/u,
+    "a skipped pack-lint when docsOnly=false",
+    makeJobs("pull_request", { packLint: "skipped" }),
+    /pack-lint is completed\/skipped/u,
+  ],
+  [
+    "a skipped pack-tools when tools=true and docsOnly=false",
+    makeJobs("pull_request", { packTools: "skipped" }),
+    /pack-tools is completed\/skipped/u,
   ],
   [
     "a missing validate job",

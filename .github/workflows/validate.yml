@@ -65,7 +65,9 @@ jobs:
           fi
           echo "base-sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
           export BASE_SHA
-          bash -e tools/tools-changed.sh tsconfig.json tools/git.ts \
+          bash -e tools/tools-changed.sh LICENSE tsconfig.json tools/git.ts \
+            tools/package-assets.ts tools/pack-cache.ts tools/path-identity.ts \
+            tools/test-isolation.ts tools/tools-pack.process.test.ts \
             .github/workflows/validate.yml .github/actions/validation-setup/action.yml
           status=0
           git diff --quiet --no-ext-diff --no-renames "$BASE_SHA" HEAD -- . \
@@ -163,10 +165,12 @@ jobs:
         with:
           command: lint
       - name: Check native build
+        if: needs.plan.outputs.tools == 'true'
         run: pnpm check:native
 
   test:
     needs: plan
+    if: needs.plan.outputs.reuse == 'false'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -233,6 +237,12 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/validation-setup
       - run: node packages/swarmready-tools/registry.ts
+      - name: Restore the native smoke compiler cache
+        id: smoke-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/scriptc/swarmready-native-smoke
+          key: validation-native-smoke-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'package.json', '.nvmrc', 'tsconfig.json', 'packages/swarmready-tools/package.json', 'packages/swarmready-tools/native-smoke.ts', 'packages/swarmready-tools/native-smoke-cache.ts', '.github/workflows/validate.yml') }}
       - name: Run native smoke tests
         run: |
           if ! command -v clang >/dev/null; then
@@ -248,19 +258,48 @@ jobs:
             chmod +x "$bin/clang"
             export PATH="$bin:$PATH"
           fi
-          pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts
+          SWARMREADY_NATIVE_SMOKE_CACHE="$HOME/.cache/scriptc/swarmready-native-smoke" \
+            pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts
+      - name: Save the native smoke compiler cache
+        if: >-
+          (github.event_name == 'merge_group' ||
+            (github.ref == 'refs/heads/main' &&
+              (github.event_name == 'push' || github.event_name == 'schedule'))) &&
+          steps.smoke-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/scriptc/swarmready-native-smoke
+          key: ${{ steps.smoke-cache.outputs.cache-primary-key }}
 
-  pack-test:
+  pack:
+    name: ${{ matrix.lane && format('pack-{0}', matrix.lane) || 'pack' }}
     needs: plan
     if: needs.plan.outputs.reuse == 'false' && needs.plan.outputs.docs-only == 'false'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(needs.plan.outputs.tools == 'true' && '["lint","tools"]' || '["lint"]') }}
+    outputs:
+      lint: ${{ steps.lint.outputs.passed }}
+      tools: ${{ steps.tools.outputs.passed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/validation-setup
-      - name: Run package pack tests
-        run: pnpm test:pack
+      - name: Run lint package pack tests
+        id: lint
+        if: matrix.lane == 'lint'
+        run: |
+          SWARMREADY_PACK_IT=1 node --import ./tools/test-isolation.ts --test tools/pack.process.test.ts
+          echo 'passed=true' >> "$GITHUB_OUTPUT"
+      - name: Run tools package pack tests
+        id: tools
+        if: matrix.lane == 'tools'
+        run: |
+          SWARMREADY_PACK_IT=1 node --import ./tools/test-isolation.ts --test tools/tools-pack.process.test.ts
+          echo 'passed=true' >> "$GITHUB_OUTPUT"
 
   edited-metadata:
     if: github.event_name == 'pull_request' && github.event.action == 'edited'
@@ -326,7 +365,7 @@ jobs:
   validate:
     name: validate
     if: always()
-    needs: [plan, fast-gates, test, native-smoke, pack-test, edited-metadata]
+    needs: [plan, fast-gates, test, native-smoke, pack, edited-metadata]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -346,32 +385,38 @@ jobs:
           TEST_MODE: ${{ needs.plan.outputs.test-mode }}
           SHARDS: ${{ format('{0},{1},{2},{3}', needs.test.outputs.shard-1, needs.test.outputs.shard-2, needs.test.outputs.shard-3, needs.test.outputs.shard-4) }}
           NATIVE: ${{ needs.native-smoke.result }}
-          PACK: ${{ needs.pack-test.result }}
+          PACK: ${{ needs.pack.result }}
+          PACK_LINT: ${{ needs.pack.outputs.lint }}
+          PACK_TOOLS: ${{ needs.pack.outputs.tools }}
         run: |
           if [[ $EDITED == true && $METADATA == success && $PRIOR == true &&
-                $PLAN == skipped && $FAST == skipped && $TEST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
+                $PLAN == skipped && $FAST == skipped && $TEST == skipped && $NATIVE == skipped &&
+                $PACK == skipped && -z $PACK_LINT && -z $PACK_TOOLS ]]; then
             exit 0
           fi
-          if [[ $EDITED == false && $METADATA == skipped && $PLAN == success &&
-                $TEST == success && $SHARDS == success,success,success,success ]] &&
+          if [[ $EDITED == false && $METADATA == skipped && $PLAN == success ]] &&
              [[ $TEST_MODE == full ||
                 ( $GITHUB_EVENT_NAME == pull_request &&
                   ( $TEST_MODE == affected || $TEST_MODE == docs-only ) && -z $VALIDATION_KEY ) ]]; then
-            if [[ $REUSE == true && $REUSED_RUN =~ ^[1-9][0-9]*$ &&
+            if [[ $REUSE == true && $TEST_MODE == full && $REUSED_RUN =~ ^[1-9][0-9]*$ &&
                   $VALIDATION_KEY =~ ^[0-9a-f]{64}$ &&
                   ( $GITHUB_EVENT_NAME == push || $GITHUB_EVENT_NAME == merge_group ) &&
-                  $FAST == skipped && $NATIVE == skipped && $PACK == skipped ]]; then
+                  $FAST == skipped && $TEST == skipped && $SHARDS == ',,,' &&
+                  $NATIVE == skipped && $PACK == skipped && -z $PACK_LINT && -z $PACK_TOOLS ]]; then
               exit 0
             fi
-            if [[ $REUSE == false && $FAST == success ]] &&
+            if [[ $REUSE == false && $FAST == success &&
+                  $TEST == success && $SHARDS == success,success,success,success ]] &&
                [[ $GITHUB_EVENT_NAME != schedule ||
                   ( $TOOLS == true && $DOCS_ONLY == false && -z $VALIDATION_KEY && -z $REUSED_RUN ) ]] &&
                [[ ( $TOOLS == true && $NATIVE == success ) || ( $TOOLS == false && $NATIVE == skipped ) ]] &&
-               [[ ( $DOCS_ONLY == false && $PACK == success ) || ( $DOCS_ONLY == true && $PACK == skipped ) ]]; then
+               [[ ( $DOCS_ONLY == false && $PACK == success && $PACK_LINT == true ) || ( $DOCS_ONLY == true && $PACK == skipped && -z $PACK_LINT ) ]] &&
+               [[ ( $DOCS_ONLY == false && $TOOLS == true && $PACK_TOOLS == true ) ||
+                  ( ( $DOCS_ONLY == true || $TOOLS == false ) && -z $PACK_TOOLS ) ]]; then
               exit 0
             fi
           fi
-          echo "::error::Validation reported metadata=$METADATA, prior=$PRIOR, plan=$PLAN, reuse=$REUSE, reused-run=$REUSED_RUN, fast-gates=$FAST, test=$TEST ($SHARDS), tools=$TOOLS, native-smoke=$NATIVE, docs-only=$DOCS_ONLY, pack-test=$PACK. Inspect the failing jobs, then run gh run rerun $GITHUB_RUN_ID --failed."
+          echo "::error::Validation reported metadata=$METADATA, prior=$PRIOR, plan=$PLAN, reuse=$REUSE, reused-run=$REUSED_RUN, fast-gates=$FAST, test=$TEST ($SHARDS), tools=$TOOLS, native-smoke=$NATIVE, docs-only=$DOCS_ONLY, pack=$PACK, pack-lint=$PACK_LINT, pack-tools=$PACK_TOOLS. Inspect the failing jobs, then run gh run rerun $GITHUB_RUN_ID --failed."
           exit 1
       - name: Prepare validation key marker
         id: marker
