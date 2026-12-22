@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,6 +22,60 @@ const installers = {
   npm: ["install", "--offline", "--no-audit", "--no-fund", "--ignore-scripts"],
   pnpm: ["add", "--offline", "--ignore-scripts", "--store-dir", "store"],
 };
+
+// Adopters copy the classifier, the GitHub adapter and the workflow template.
+function verifyCiRecovery(project: string, bin: string): void {
+  const root = join(project, "node_modules", "@swarm-ax", "swarmready-tools");
+  const template = readFileSync(join(root, "templates", "ci-recovery.yml"), "utf8");
+  assert.match(template, /workflow_run:/u);
+  assert.match(template, /node \.github\/swarmready\/ci-recovery\/github\.js/u);
+  const types = readFileSync(join(root, "dist", "ci-recovery", "index.d.ts"), "utf8");
+  assert.match(types, /export declare function classifyFailure\(/u);
+  assert.match(types, /export declare function parseSignatures\(/u);
+  assert.match(types, /export interface FailureResult \{/u);
+  const copied = join(project, "adopter");
+  mkdirSync(copied);
+  for (const file of ["classifier.js", "github.js"])
+    copyFileSync(join(root, "dist", "ci-recovery", file), join(copied, file));
+  writeFileSync(join(copied, "package.json"), '{"type":"module"}');
+  // Without its workflow environment the adapter stops at its first check.
+  const adapter = runCommand(
+    "env",
+    ["-u", "GH_TOKEN", "-u", "SWARMREADY_CI_WORKFLOW_PATHS", process.execPath, "github.js"],
+    copied,
+  );
+  assert.equal(adapter.status, 1, adapter.stdout + adapter.stderr);
+  assert.match(adapter.stderr, /Run from the trusted recovery workflow/u);
+  const log = join(project, "job.log");
+  writeFileSync(
+    log,
+    "##[group]Run npm ci\n##[endgroup]\nnpm error code ECONNRESET\n##[error]Process completed with exit code 1.\n",
+  );
+  const expected = {
+    classification: "infrastructure",
+    complete: true,
+    signatures: ["npm-connection"],
+    testIds: [],
+    summary: "CI failure: infrastructure (1 matching signatures, 0 test IDs).",
+  };
+  const classified = runCommand(bin + "-ci-classify", ["--complete", log], project);
+  assert.equal(classified.status, 0, classified.stdout + classified.stderr);
+  assert.deepEqual(JSON.parse(classified.stdout), expected);
+  assert.equal(classified.stderr, expected.summary + "\n");
+  const imported = runCommand(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      'import { classifyFailure } from "@swarm-ax/swarmready-tools/ci-recovery"; ' +
+        "console.log(JSON.stringify(classifyFailure({ complete: true, logs: [process.argv[1]] })));",
+      readFileSync(log, "utf8"),
+    ],
+    project,
+  );
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.deepEqual(JSON.parse(imported.stdout), expected);
+}
 
 void test(
   "packed tools expose schema and evidence alias",
@@ -53,12 +116,13 @@ void test(
         const schema = JSON.parse(run(bin, ["schema"], project)) as { tools: { name: string }[] };
         assert.ok(schema.tools.some((tool) => tool.name === "evidence"));
         assert.ok(schema.tools.some((tool) => tool.name === "agent-guard"));
+        assert.ok(schema.tools.some((tool) => tool.name === "ci-classify"));
         assert.ok(schema.tools.some((tool) => tool.name === "hotspots"));
         for (const tool of schema.tools) assert.ok(Buffer.byteLength(JSON.stringify(tool)) < 1024);
         // The built entry has no gate sources to index. It must not look for them.
         const contract = run(bin, ["worktree", "contract", "--json"], project);
         assert.equal((JSON.parse(contract) as { ok: boolean }).ok, true, contract);
-        for (const tool of ["agent-guard", "evidence", "hotspots"]) {
+        for (const tool of ["agent-guard", "ci-classify", "evidence", "hotspots"]) {
           const alias = bin + "-" + tool;
           for (const flags of [["--help"], ["--help", "--json"]])
             assert.equal(run(alias, flags, project), run(bin, [tool, ...flags], project));
@@ -76,6 +140,7 @@ void test(
         const result = JSON.parse(embedded) as { envelope: { command: string }; exitCode: number };
         assert.equal(result.exitCode, 0);
         assert.equal(result.envelope.command, "sample evidence schema");
+        verifyCiRecovery(project, bin);
         const skill = join(
           project,
           "node_modules",

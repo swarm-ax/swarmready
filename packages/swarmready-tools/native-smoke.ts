@@ -118,6 +118,7 @@ try {
   );
   rmSync(source, { recursive: true });
   symlinkSync(bin, bin + "-agent-guard");
+  symlinkSync(bin, bin + "-ci-classify");
   symlinkSync(bin, bin + "-evidence");
   symlinkSync(bin, bin + "-hotspots");
   // Verify native readFileSync(0, "utf8") for agent-guard on piped stdin.
@@ -205,6 +206,66 @@ try {
   assert.deepEqual(
     hotspotsData.data.findings.map((entry) => entry.path),
     ["settings.json"],
+  );
+  // Verify native testId extraction by capture index from a consumer signature:
+  // a capture before testId, an escaped paren, classes holding brackets and a
+  // lookbehind must not shift the index.
+  const ciDir = join(dir, "ci-classify");
+  mkdirSync(ciDir);
+  const ciLog = join(ciDir, "job.log");
+  writeFileSync(
+    ciLog,
+    "##[group]Run pnpm test\n##[endgroup]\n(retry) [flaky] tests/cart.test.ts::loads-cart passed on retry\n##[error]Process completed with exit code 1.\n",
+  );
+  const ciSignatures = join(ciDir, "signatures.json");
+  writeFileSync(
+    ciSignatures,
+    JSON.stringify([
+      {
+        id: "flaky-retry",
+        classification: "intermittent-test",
+        pattern: String.raw`^(\(retry\)) [[(]flaky[\])] (?<=\] )(?<testId>\S+) passed on retry$`,
+      },
+    ]),
+  );
+  const ciArgs = ["--complete", "--signatures", ciSignatures, ciLog];
+  const ciExpected = {
+    classification: "intermittent-test",
+    complete: true,
+    signatures: ["flaky-retry"],
+    testIds: ["tests/cart.test.ts::loads-cart"],
+    summary: "CI failure: intermittent-test (1 matching signatures, 1 test IDs).",
+  };
+  const ciNode = run(process.execPath, ["src/cli.ts", "ci-classify", ...ciArgs]);
+  for (const [cmd, args] of [
+    [bin, ["ci-classify", ...ciArgs]],
+    [bin + "-ci-classify", ciArgs],
+  ] as const) {
+    const classified = run(cmd, [...args]);
+    assert.deepEqual(JSON.parse(classified.stdout), ciExpected);
+    assert.equal(classified.stderr, ciExpected.summary + "\n");
+    assert.deepEqual([classified.stdout, classified.stderr], [ciNode.stdout, ciNode.stderr]);
+  }
+  const ciJson = run(bin, ["ci-classify", "--json", ...ciArgs]);
+  assert.equal(ciJson.stderr, "");
+  assert.deepEqual(JSON.parse(ciJson.stdout), {
+    schema: 1,
+    ok: true,
+    command: "swarmready ci-classify",
+    data: ciExpected,
+    warnings: [],
+    error: null,
+  });
+  // Invalid UTF-8 makes the sample incomplete under the native decoder too.
+  const ciBinary = join(ciDir, "binary.log");
+  writeFileSync(ciBinary, Buffer.from([0xff, 0xfe, 0x0a]));
+  const incomplete = run(bin, ["ci-classify", "--complete", ciBinary]);
+  assert.equal((JSON.parse(incomplete.stdout) as { complete: boolean }).complete, false);
+  const ciMissing = run(bin + "-ci-classify", ["--signatures", join(ciDir, "absent.json")], 1);
+  assert.equal(ciMissing.stdout, "");
+  assert.match(
+    ciMissing.stderr,
+    /^Cannot read [^\n]*absent\.json: [^\n]* Usage: swarmready-ci-classify [^\n]*\n$/u,
   );
   assert.equal(
     run(bin, ["worktree", "contract", "--json"]).stdout,

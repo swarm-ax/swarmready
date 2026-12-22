@@ -1,0 +1,14 @@
+[41m[1m FAIL [22m[49m wrapper.test.ts[2m > [22mformats an install error with a retry hint
+[31m[1mAssertionError[22m: expected 'Error: ERR_PNPM_FETCH_503\n\n  × inst…' to be 'Error: ERR_PNPM_FETCH_503\n\n  × inst…' // Object.is equality[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[2m  Error: ERR_PNPM_FETCH_503[22m
+
+[2m    × installing dependencies[22m
+[32m- Retry [7mwith --network-concurrency 1[27m[39m
+[31m+ Retry [7mlater[27m[39m
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[2m (1)[22m
+[2m      Tests [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m1 passed[39m[22m[2m (2)[22m

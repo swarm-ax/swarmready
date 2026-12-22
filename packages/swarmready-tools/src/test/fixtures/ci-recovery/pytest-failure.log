@@ -1,0 +1,9 @@
+E       AssertionError: wrong result
+FAILED test_example.py::test_example - AssertionError: wrong result
+========================= 1 failed, 1 passed in 0.01s ==========================
+E       assert 1 == 2
+E   assert 1 == 2
+E   AssertionError: wrong result
+E   assert 1 == 2
+3 failed, 1 passed in 0.01s
+FAILED example.txt::example.txt

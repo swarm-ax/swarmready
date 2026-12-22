@@ -1,0 +1,6 @@
+Error: ERR_PNPM_FETCH_503
+
+  × installing dependencies
+  ╰─▶ Failed to resolve dependency tree: GET https://registry.example.invalid/example-package: Service Unavailable - 503
+
+      Failed to resolve example-package@1.502.0

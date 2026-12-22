@@ -1,0 +1,25 @@
+TAP version 13
+# Subtest: formats an install error with a retry hint
+not ok 1 - formats an install error with a retry hint
+  ---
+  failureType: 'testCodeFailure'
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected: |-
+    Error: ERR_PNPM_FETCH_503
+
+      × installing dependencies
+    Retry with --network-concurrency 1
+  actual: |-
+    Error: ERR_PNPM_FETCH_503
+
+      × installing dependencies
+    Retry later
+  operator: 'strictEqual'
+  ...
+# Subtest: passes
+ok 2 - passes
+1..2
+# tests 2
+# pass 1
+# fail 1

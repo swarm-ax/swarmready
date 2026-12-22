@@ -1,0 +1,14 @@
+[36m[1m=========================== rerun test summary info ============================[0m
+[33mRERUN flaky/test_flaky.py::test_flaky[0m
+
+    def test_flaky(tmp_path_factory):
+        marker = pathlib.Path(os.environ["FLAKY_STATE"])
+        first = not marker.exists()
+        marker.touch()
+>       assert not first, "first attempt fails"
+E       AssertionError: first attempt fails
+E       assert not True
+
+flaky/test_flaky.py:6: AssertionError
+[32mPASSED flaky/test_flaky.py::test_flaky[0m
+[33m[32m2 passed[0m, [33m[1m1 rerun[0m[33m in 0.01s[0m[0m
