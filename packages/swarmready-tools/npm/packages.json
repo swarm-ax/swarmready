@@ -6,6 +6,7 @@
       "swarmready": "bin/swarmready",
       "swarmready-agent-guard": "bin/swarmready",
       "swarmready-ci-classify": "bin/swarmready",
+      "swarmready-config-ratchet": "bin/swarmready",
       "swarmready-evidence": "bin/swarmready",
       "swarmready-hotspots": "bin/swarmready"
     },

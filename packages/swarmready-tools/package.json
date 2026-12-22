@@ -16,6 +16,7 @@
     "swarmready": "./dist/cli.js",
     "swarmready-agent-guard": "./dist/aliases/agent-guard.js",
     "swarmready-ci-classify": "./dist/aliases/ci-classify.js",
+    "swarmready-config-ratchet": "./dist/aliases/config-ratchet.js",
     "swarmready-evidence": "./dist/aliases/evidence.js",
     "swarmready-hotspots": "./dist/aliases/hotspots.js"
   },

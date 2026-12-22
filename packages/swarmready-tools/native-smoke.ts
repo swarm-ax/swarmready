@@ -43,6 +43,88 @@ async function holderPid(path: string, held: Promise<{ stderr: string }>) {
   throw new Error("Timed out waiting for the lock holder to write a valid PID to " + path + ".");
 }
 
+// Compare native config-ratchet with Node in a repository that has no node_modules,
+// so the preset, protected rules and plugin names must come from the embedded data.
+function configRatchetSmoke(bin: string) {
+  const repo = join(dir, "ratchet-repo");
+  const node = join(cwd, "src", "cli.ts");
+  const fragments = join(repo, ".swarmready", "config-ratchet", ".oxlintrc.json");
+  const preset = "./node_modules/@swarm-ax/swarmready/presets/strict.json";
+  function commit(files: Record<string, string>) {
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(repo, name), text);
+    run("git", ["add", "--all"], 0, repo);
+    const identity = ["-c", "user.name=T", "-c", "user.email=test@localhost"];
+    run("git", [...identity, "commit", "-qm", "fixture"], 0, repo);
+  }
+  function compare(status: number, ...args: string[]) {
+    const expected = run(process.execPath, [node, "config-ratchet", ...args], status, repo);
+    for (const command of [[bin, "config-ratchet"], [bin + "-config-ratchet"]]) {
+      const [file = "", ...prefix] = command;
+      const actual = run(file, [...prefix, ...args], status, repo);
+      assert.deepEqual([actual.stdout, actual.stderr], [expected.stdout, expected.stderr]);
+    }
+    return expected;
+  }
+  mkdirSync(fragments, { recursive: true });
+  run("git", ["init", "-q", "-b", "main", repo]);
+  commit({
+    ".oxlintrc.json": `\uFEFF{ // JSONC\n "extends": ["${preset}",], /* , */ "options": {"typeAware": true},
+      "rules": {"max-params": ["error", {"max": 3}], "import-x/no-relative-parent-imports": 2},}`,
+    "package.json": '{"scripts":{"lint":"oxlint ."}}',
+  });
+  run("git", ["switch", "-qc", "change"], 0, repo);
+  const quiet = compare(0, "--base", "main");
+  assert.deepEqual([quiet.stdout, quiet.stderr], ["", ""]);
+  commit({
+    ".oxlintrc.json": JSON.stringify({
+      rules: { "max-params": ["error", { max: 9 }], "import/no-relative-parent-imports": "warn" },
+      overrides: [{ files: ["src/**"], rules: { complexity: "off" } }],
+      ignorePatterns: ["https://user:s3cret@host/x"],
+    }),
+    ".eslintignore": "src/\u2028é/\n",
+    "package.json": JSON.stringify({ scripts: { lint: "oxlint --ignore-pattern 'a b' ." } }),
+  });
+  const weakened = compare(1, "--base", "main");
+  assert.equal(weakened.stdout, "");
+  for (const change of [
+    '["ignore-line","src/\\u2028é/"]',
+    '["ignore-order",[],["<redacted-url>"]]',
+    '["lint-flag-added","--ignore-pattern","a b"]',
+    '["options","eslint/max-params",[{"max":3}],[{"max":9}]]',
+    '["override","eslint/complexity","off",["src/**"],[]]',
+    '["plugin","import"]',
+    '["rule","import/no-relative-parent-imports","warn"]',
+    '["setting","typeAware"]',
+  ])
+    assert.ok(weakened.stderr.includes(change), change + "\n" + weakened.stderr);
+  const json = JSON.parse(compare(1, "--base", "main", "--json").stdout) as {
+    error: { code: string };
+    data: { regressions: unknown[] };
+  };
+  assert.equal(json.error.code, "CONFIG_RATCHET_REGRESSION");
+  assert.equal(json.data.regressions.length, 8);
+  const change = ["rule", "import/no-relative-parent-imports", "warn"];
+  commit({
+    ".swarmready/config-ratchet/.oxlintrc.json/import.json": JSON.stringify({
+      change,
+      reason: "r",
+    }),
+  });
+  assert.match(
+    compare(1, "--base", "main").stdout,
+    /^swarmready-config-ratchet: applied [^\n]*import\.json[^\n]*\n$/u,
+  );
+  // The preset is missing from Git, so removing it is a change only the embedded copy can show.
+  const guard = '"rules":{"swarmready/no-policy-suppression":["error",{"rules":["eqeqeq"]}]}';
+  run("git", ["switch", "-qC", "preset", "main"], 0, repo);
+  commit({ ".oxlintrc.json": `{"extends":["${preset}"],${guard}}` });
+  run("git", ["branch", "-f", "main", "HEAD"], 0, repo);
+  commit({ ".oxlintrc.json": `{${guard}}` });
+  assert.match(compare(1, "--base", "main").stderr, /\["rule","eslint\/eqeqeq","unset"\]/u);
+  commit({ ".oxlintrc.json": "{} /*" });
+  assert.match(compare(2, "--base", "main").stderr, /invalid JSON object[^\n]*\n$/u);
+}
+
 try {
   process.env.AGENT_EVIDENCE_ROOT = join(dir, "store");
   process.env.AGENT_EVIDENCE_ROOT_WITHIN = dir;
@@ -123,6 +205,7 @@ try {
   rmSync(source, { recursive: true });
   symlinkSync(bin, bin + "-agent-guard");
   symlinkSync(bin, bin + "-ci-classify");
+  symlinkSync(bin, bin + "-config-ratchet");
   symlinkSync(bin, bin + "-evidence");
   symlinkSync(bin, bin + "-hotspots");
   // Verify native readFileSync(0, "utf8") for agent-guard on piped stdin.
@@ -271,6 +354,7 @@ try {
     ciMissing.stderr,
     /^Cannot read [^\n]*absent\.json: [^\n]* Usage: swarmready-ci-classify [^\n]*\n$/u,
   );
+  configRatchetSmoke(bin);
   assert.equal(
     run(bin, ["worktree", "contract", "--json"]).stdout,
     run(process.execPath, ["src/cli.ts", "worktree", "contract", "--json"]).stdout,

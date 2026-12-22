@@ -14,6 +14,7 @@ package() {
   cp "${2:-$launcher}" "$1/bin/swarmready"
   cp "${2:-$launcher}" "$1/bin/swarmready-agent-guard"
   cp "${2:-$launcher}" "$1/bin/swarmready-ci-classify"
+  cp "${2:-$launcher}" "$1/bin/swarmready-config-ratchet"
   cp "${2:-$launcher}" "$1/bin/swarmready-evidence"
   cp "${2:-$launcher}" "$1/bin/swarmready-hotspots"
   touch "$1/dist/cli.js"
@@ -114,7 +115,7 @@ for runner in dash busybox bash; do
   package "$root"
   fake "$native"
   mkdir -p "$modules/.bin"
-  for name in swarmready swarmready-agent-guard swarmready-ci-classify swarmready-evidence swarmready-hotspots; do
+  for name in swarmready swarmready-agent-guard swarmready-ci-classify swarmready-config-ratchet swarmready-evidence swarmready-hotspots; do
     ln -s "../@swarm-ax/swarmready-tools/bin/$name" "$modules/.bin/$name"
   done
   bin=$modules/.bin/swarmready
@@ -126,7 +127,7 @@ for runner in dash busybox bash; do
   printf '%s\0' swarmready "${args[@]}" | cmp - "$tmp/out"
   PATH=$tmp/empty "${shell[@]}" "$bin-evidence" schema --json > "$tmp/out"
   printf '%s\0' swarmready evidence schema --json | cmp - "$tmp/out"
-  for alias in agent-guard ci-classify hotspots; do
+  for alias in agent-guard ci-classify config-ratchet hotspots; do
     PATH=$tmp/empty "${shell[@]}" "$bin-$alias" --help --json > "$tmp/out" 2>"$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' swarmready "$alias" --help --json | cmp - "$tmp/out"
@@ -218,7 +219,7 @@ for runner in dash busybox bash; do
     done
   done
   # Aliases run the native binary on macOS even for worktree arguments.
-  for alias in agent-guard ci-classify evidence hotspots; do
+  for alias in agent-guard ci-classify config-ratchet evidence hotspots; do
     PATH=$tmp/node "${shell[@]}" "$dbin-$alias" worktree inventory --json > "$tmp/out" 2>"$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' swarmready "$alias" worktree inventory --json | cmp - "$tmp/out"
@@ -265,7 +266,7 @@ for runner in dash busybox bash; do
   test ! -s "$tmp/err"
   printf '%s\0' node "$root/dist/cli.js" worktree retire | cmp - "$tmp/out"
   # Aliases never route, because main.ts prepends the tool name.
-  for alias in agent-guard ci-classify evidence hotspots; do
+  for alias in agent-guard ci-classify config-ratchet evidence hotspots; do
     PATH=$tmp/node "${shell[@]}" "$bin-$alias" worktree retire > "$tmp/out" 2>"$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' swarmready "$alias" worktree retire | cmp - "$tmp/out"
