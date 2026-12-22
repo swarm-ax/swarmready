@@ -70,10 +70,6 @@ export const boundedAuditPins: ReadonlyMap<string, string> = new Map([
   // Computed paths address test fixtures, explicitly modeled workspace builds,
   // shared preloads, or inputs in the research target checkout.
   [
-    "packages/swarmready-tools/src/worktree/retire-e2e.process.test.ts",
-    "326d678979f58087c79959209d347b4ec09851312f3ad631a15c23efeda896bd",
-  ],
-  [
     "packages/swarmready-tools/src/worktree/retire.process.test.ts",
     "22c53e470602aa1699b1b9864754538738362f196f2889ee1cb8caf19de369da",
   ],
