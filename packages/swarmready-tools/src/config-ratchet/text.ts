@@ -1,34 +1,130 @@
 import { hasUserinfo } from "../shared/evidence-set.ts";
 
-// posix.normalize turns https://user:password@host into https:/user:password@host,
-// so accept any number of slashes after the scheme.
-const schemePrefix = /(?<![a-z0-9+.-])([a-z0-9+.-]*):[\t\n\r]*[\\/]+/giu;
-const authority = /[^/?#]*/uy;
 const tokenRest = /\S*/uy;
-const hostAndPort = /^(?:\[[^\]]*\]|[^:]*)(?::\d*)?$/u;
 const jsonString = /"[^"\\]*(?:\\.[^"\\]*)*"/gu;
 
 export const redactedUrl = "<redacted-url>";
 
-/** Replace each URL that carries credentials, with the same test as hasUserinfo. */
+function isSchemeChar(char: string): boolean {
+  return (
+    (char >= "a" && char <= "z") ||
+    (char >= "A" && char <= "Z") ||
+    (char >= "0" && char <= "9") ||
+    char === "+" ||
+    char === "." ||
+    char === "-"
+  );
+}
+
+function isWebScheme(text: string, start: number, colon: number): boolean {
+  const tail = text.slice(Math.max(start, colon - 5), colon).toLowerCase();
+  return (
+    tail.endsWith("http") || tail.endsWith("https") || tail.endsWith("ftp") || tail.endsWith("ftps")
+  );
+}
+
+function isDigits(text: string, from: number, to: number): boolean {
+  for (let index = from; index < to; index++) {
+    if (text.charAt(index) < "0" || text.charAt(index) > "9") return false;
+  }
+  return true;
+}
+
+function indexOrEnd(text: string, char: string, from: number): number {
+  const index = text.indexOf(char, from);
+  return index === -1 ? text.length : index;
+}
+
+/**
+ * Replace each URL that carries credentials, with the same test as hasUserinfo.
+ *
+ * One pass, linear in the input: URL starts only move forward, and every cached
+ * position below is searched again only after a URL start has passed it. URLs
+ * that share an authority end (many "a:\" in a row) share one scan of it.
+ */
 export function redactUrls(text: string): string {
   if (!text.includes("@")) return text;
   let result = "";
   let copied = 0;
-  for (const match of text.matchAll(schemePrefix)) {
-    if (match.index < copied) continue;
-    const start = match.index + match[0].length;
-    authority.lastIndex = start;
-    let host = authority.exec(text)?.[0] ?? "";
-    // A space after a host and port starts prose. Anywhere else it can be part of a password.
-    const space = host.indexOf(" ");
-    if (space !== -1 && hostAndPort.test(host.slice(0, space))) host = host.slice(0, space);
-    const at = host.lastIndexOf("@");
-    if (at === -1) continue;
-    if (!host.slice(0, at).includes(":") && !/(?:https?|ftps?)$/iu.test(match[1] ?? "")) continue;
-    tokenRest.lastIndex = start + at + 1;
+  // Authority end: the next "/", "?" or "#".
+  let end = -1;
+  // In that authority: the last "@", the last ":" before it, and the last "@" not after a space.
+  let lastAt = -1;
+  let lastColon = -1;
+  let attachedAt = -1;
+  // The next ":" and space.
+  let nextColon = -1;
+  let space = -1;
+  // The last "@" before that space or the authority end, whichever is first.
+  let headEnd = -1;
+  let headAt = -1;
+  // Whether only digits follow the ":" at portColon, up to that space.
+  let portColon = -1;
+  let digits = false;
+
+  for (let colon = text.indexOf(":"); colon !== -1; colon = text.indexOf(":", colon + 1)) {
+    // posix.normalize turns https://user:password@host into https:/user:password@host,
+    // so accept any number of slashes, after optional control characters.
+    let start = colon + 1;
+    while (start < text.length && text.charAt(start) < " ") start++;
+    const slashes = start;
+    while (text[start] === "/" || text[start] === "\\") start++;
+    if (start === slashes) continue;
+    let scheme = colon;
+    while (scheme > 0 && isSchemeChar(text.charAt(scheme - 1))) scheme--;
+    if (scheme < copied) continue;
+
+    if (start > end) {
+      lastAt = -1;
+      lastColon = -1;
+      attachedAt = -1;
+      let seenColon = -1;
+      for (end = start; end < text.length; end++) {
+        const char = text[end];
+        if (char === "/" || char === "?" || char === "#") break;
+        if (char === ":") seenColon = end;
+        else if (char === "@") {
+          lastAt = end;
+          lastColon = seenColon;
+          if (text[end - 1] !== " ") attachedAt = end;
+        }
+      }
+    }
+    if (lastAt < start) continue;
+    if (nextColon < start) nextColon = indexOrEnd(text, ":", start);
+    if (space < start) space = indexOrEnd(text, " ", start);
+    if (headEnd !== Math.min(space, end)) {
+      headEnd = Math.min(space, end);
+      headAt = -1;
+      for (let index = start; index < headEnd; index++) {
+        if (text[index] === "@") headAt = index;
+      }
+    }
+
+    // A space can be part of a password, or start prose such as "for @scope/pkg".
+    // Fail closed: a ":" with a later "@" attached to a word, with no path between,
+    // reads as a credential even if it is really a port and an email address.
+    let at = lastAt;
+    if (space < lastAt && lastColon <= space) {
+      at = headAt;
+      if (nextColon < space) {
+        if (portColon !== lastColon) {
+          portColon = lastColon;
+          digits = isDigits(text, lastColon + 1, space);
+        }
+        const port = (nextColon === lastColon || text[start] === "[") && digits;
+        // Without a port or an earlier "@", the text after ":" can only be a password.
+        if (attachedAt > space) at = attachedAt;
+        else if (!port && headAt < start) at = lastAt;
+      }
+    }
+    if (at < start) continue;
+    // Without a space-spanning match, a user name alone is secret only for HTTP and FTP.
+    if (nextColon >= at && !isWebScheme(text, scheme, colon)) continue;
+
+    tokenRest.lastIndex = at + 1;
     tokenRest.exec(text);
-    result += text.slice(copied, match.index) + redactedUrl;
+    result += text.slice(copied, scheme) + redactedUrl;
     copied = tokenRest.lastIndex;
   }
   return result + text.slice(copied);

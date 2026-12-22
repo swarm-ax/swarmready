@@ -35,11 +35,12 @@ function requestsHelp(name: string, rest: string[], flags: string[] = []): boole
   if (name === "help" || rest[0] === "-h") return true;
   let value = false;
   for (const arg of rest) {
+    // "--" is never an option value: the tool's parser must reject that invocation.
+    if (arg === "--") return false;
     if (value) {
       value = false;
       continue;
     }
-    if (arg === "--") return false;
     if (arg === "--help") return true;
     value = flags.some((flag) => flag.startsWith(arg + " "));
   }

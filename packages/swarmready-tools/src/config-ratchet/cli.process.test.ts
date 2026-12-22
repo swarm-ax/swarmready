@@ -1435,12 +1435,19 @@ void test("help never collides with a flag value", async (t) => {
       ["--base", "--help"],
       ["--base", "main", "--config", "--help"],
       ["--base", "-h"],
+      ["--base", "--", "--help"],
     ]) {
       const result = envelope(cwd, command, ...args);
       assert.equal(result.status, 2, `${name} ${args.join(" ")}`);
       assert.equal(result.error?.code, "CONFIG_RATCHET_USAGE");
       assert.equal(result.command, "swarmready config-ratchet");
     }
+    const jsonFirst = envelope(cwd, command, "--json", "--base", "--", "--help");
+    assert.equal(jsonFirst.status, 2, name);
+    assert.equal(jsonFirst.error?.code, "CONFIG_RATCHET_USAGE");
+    const afterEnd = envelope(cwd, command, "--", "--help");
+    assert.equal(afterEnd.status, 2, name);
+    assert.equal(afterEnd.error?.code, "CONFIG_RATCHET_USAGE");
     assert.deepEqual(runCommand(process.execPath, [...command, "--base", "main", "-h"], cwd), {
       status: 0,
       stdout:
@@ -1511,6 +1518,25 @@ void test("redacts URL credentials and escapes controls without losing valid pat
     const { data } = envelope(cwd, command, "--base", "main");
     assert.equal(data.regressions[0]?.config, scoped);
     assert.deepEqual(data.regressions[0].change, change);
+  }
+});
+
+void test("redacts passwords that follow a space in an applied reason", async (t) => {
+  const cwd = await repository(t, { [config]: { rules: { complexity: "error" } } });
+  for (const url of [
+    "https://user name:fixture-password@host",
+    "https://user:123 fixture-password@host",
+  ]) {
+    await commit(cwd, {
+      [config]: { rules: { complexity: "off" } },
+      ".swarmready/config-ratchet/.oxlintrc.json/a.json": {
+        change: ["rule", "eslint/complexity", "off"],
+        reason: `See ${url}`,
+      },
+    });
+    const { data, status } = envelope(cwd, [alias], "--base", "main");
+    assert.equal(status, 0, url);
+    assert.equal(data.applied[0]?.reason, "See <redacted-url>", url);
   }
 });
 

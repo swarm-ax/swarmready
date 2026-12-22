@@ -30,6 +30,25 @@ void test("redacts every URL form that carries credentials", () => {
     ["http:\t//user:pass@host/path", "<redacted-url>"],
     ["https://token@host then a@b", "<redacted-url> then a@b"],
     ["https://example.org and https://u:p@h/x", "https://example.org and <redacted-url>"],
+    ["https://user name:fixture-password@host", "<redacted-url>"],
+    // The space sits in a later authority than the first URL.
+    ["a://x@y/ https://token@host then a@b", "a://x@y/ <redacted-url> then a@b"],
+    ["https://user:123 fixture-password@host", "<redacted-url>"],
+    ["https://user:123 fixture-password@host for @scope/pkg", "<redacted-url> for @scope/pkg"],
+    ["https://user:pass@host for @scope/pkg", "<redacted-url> for @scope/pkg"],
+    ["https://user:p@ss word@host/x", "<redacted-url>"],
+    ["https://user:s3cret @host", "<redacted-url>"],
+    ["https://u:ab:\\cd@host", "<redacted-url>"],
+    [
+      "See https://example.org for https://user:pass@host",
+      "See https://example.org for <redacted-url>",
+    ],
+    [
+      "See https://host:8080 check https://user:pass@other",
+      "See https://host:8080 check <redacted-url>",
+    ],
+    // Fail closed: indistinguishable from a password with a space.
+    ["https://host:8080 then contact user@host", "<redacted-url>"],
   ] as const) {
     const redacted = redactUrls(text);
     assert.equal(redacted, expected);
@@ -48,6 +67,8 @@ void test("keeps paths and URLs without credentials", () => {
     "See https://example.org for @scope/pkg",
     "See https://example.org (owner @team)",
     "See https://example.org then contact user@host",
+    "See https://example.org:8080 for @scope/pkg",
+    "See https://[::1]:8080 (owner @team)",
     "https://example.org/path @scope/pkg",
     "http://localhost:8080 for @scope/pkg",
     "http://[::1]:8080 for @scope/pkg",
@@ -74,4 +95,14 @@ void test("redaction is linear in the input", () => {
     assert.equal(typeof redactUrls(unit.repeat(100_000) + "@"), "string");
   for (const head of ["@ https://", "@ https://u:", "@ https://["])
     assert.equal(typeof redactUrls(head + "a ".repeat(32_000)), "string");
+});
+
+// Timings are reported, not asserted: the quadratic scanner took 456 ms at 64 kB.
+void test("redaction of repeated backslash prefixes scales linearly", (t) => {
+  for (const kilobytes of [16, 32, 64]) {
+    const text = "@ https://u:" + "a:\\".repeat(Math.floor((kilobytes * 1024) / 3));
+    const began = performance.now();
+    assert.equal(redactUrls(text), text);
+    t.diagnostic(`${kilobytes} kB: ${(performance.now() - began).toFixed(2)} ms`);
+  }
 });
