@@ -20,6 +20,24 @@ import release
 
 
 class NativeBuild(unittest.TestCase):
+    def test_conflicting_target_is_rejected_before_install(self):
+        for target, linux_only, macos_only in (
+            ("darwin-arm64", "true", "false"),
+            ("linux-x64", "false", "true"),
+            ("linux-arm64", "false", "true"),
+        ):
+            with self.subTest(target=target), TemporaryDirectory() as cwd:
+                result = subprocess.run(
+                    ["bash", str(release.root / "build.sh")], cwd=cwd,
+                    env={key: value for key, value in os.environ.items() if key != "SHARED"} | {
+                        "TOOLS_LINUX_ONLY": linux_only, "TOOLS_MACOS_ONLY": macos_only,
+                        "TOOLS_BUILD_TARGET": target,
+                    },
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"TOOLS_BUILD_TARGET={target} conflicts with", result.stderr)
+
     def test_parallel_builds_use_isolated_caches_and_wait_for_failures(self):
         cases = (
             ("", False, False, "", "2.34"),
@@ -45,6 +63,10 @@ class NativeBuild(unittest.TestCase):
                     runtime = folder / "engine/tooling/cross/node_modules/@scriptc" / f"runtime-{abi}"
                     runtime.mkdir(parents=True)
                     (runtime / "runtime-pack.json").touch()
+                    for name in ("cache", "zig"):
+                        directory = folder / "persistent-cache" / abi / name
+                        directory.mkdir(parents=True)
+                        directory.chmod(0o755)
 
                 commands = {
                     "pnpm": """#!/usr/bin/env python3
@@ -59,6 +81,7 @@ output = Path(sys.argv[-1])
 root = output.parent
 keys = ("SCRIPTC_STATE_DIR", "SCRIPTC_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR",
         "SCRIPTC_CHECKER_SERVER", "SCRIPTC_CODEGEN_SERVER")
+assert all(Path(os.environ[key]).stat().st_mode & 0o777 == 0o700 for key in keys[:3])
 with (root / "lock").open("w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     active = root / (output.name + ".active")

@@ -75,21 +75,31 @@ jobs:
         name: Locate pnpm store
         id: pnpm-store
         run: echo "path=$(pnpm store path)" >> "$GITHUB_OUTPUT"
-      # Cache compiler data and dependency downloads only. Each run builds its own artifacts.
-      - &restore-tools-cache
-        name: Restore tools cache for pull requests
-        if: github.event_name == 'pull_request'
+      # All targets use the same Ubuntu x64 dependencies, including the Zig wheel.
+      - name: Restore tools dependencies for pull requests
+        if: &tools-pull-request github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: &tools-cache
+        with: &tools-dependencies-cache
           path: |
             ${{ steps.pnpm-store.outputs.path }}
-            ${{ runner.temp }}/tools-cache
-          key: tools-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.TOOLS_CACHE_TARGET }}-${{ hashFiles('pnpm-lock.yaml', 'packages/swarmready-tools/npm/zig-requirements.txt') }}-${{ env.SHARED_SHA }}
-      - &trusted-tools-cache
-        name: Cache tools dependencies and compiler data on trusted refs
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main')
+            ${{ runner.temp }}/tools-cache/pip
+          key: tools-build-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'packages/swarmready-tools/npm/zig-requirements.txt') }}-${{ env.SHARED_SHA }}
+      - name: Cache tools dependencies on trusted refs
+        if: &tools-trusted-ref (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: *tools-cache
+        with: *tools-dependencies-cache
+      - name: Restore target compiler cache for pull requests
+        if: *tools-pull-request
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &tools-compiler-cache
+          path: |
+            ${{ runner.temp }}/tools-cache/compiler
+            ${{ runner.temp }}/tools-cache/zig
+          key: tools-build-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.TOOLS_CACHE_TARGET }}-${{ hashFiles('pnpm-lock.yaml', 'packages/swarmready-tools/npm/zig-requirements.txt') }}-${{ env.SHARED_SHA }}
+      - name: Cache target compiler data on trusted refs
+        if: *tools-trusted-ref
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *tools-compiler-cache
       - name: Build native targets
         env:
           TOOLS_BUILD_TARGET: ${{ matrix.target }}
@@ -120,8 +130,6 @@ jobs:
     needs: native
     timeout-minutes: 30
     runs-on: ubuntu-24.04
-    env:
-      TOOLS_CACHE_TARGET: package
     outputs:
       version: ${{ steps.tag.outputs.version }}
     steps:
@@ -138,8 +146,11 @@ jobs:
       - *pnpm-setup
       - *pnpm-retry
       - *pnpm-store
-      - *restore-tools-cache
-      - *trusted-tools-cache
+      - name: Restore tools dependencies
+        # Native jobs populate the shared cache with both pnpm and the Zig wheel.
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *tools-dependencies-cache
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         id: native-artifacts
         continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}

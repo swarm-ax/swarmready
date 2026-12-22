@@ -187,29 +187,46 @@ await test("native builds fan out by target and publish one tools artifact after
 });
 
 await test("tools caches restore on pull requests and save only on main or its merge queue", () => {
-  for (const job of [buildWorkflow.jobs.native, buildWorkflow.jobs.package]) {
-    assert.ok(job !== undefined);
-    const caches = job.steps.filter((step) => step.uses?.startsWith("actions/cache") === true);
-    assert.equal(caches.length, 2);
-    const restore = caches.at(0);
-    const save = caches.at(1);
+  const runnerKey = "${{ runner.os }}-${{ runner.arch }}";
+  const keySuffix =
+    "${{ hashFiles('pnpm-lock.yaml', 'packages/swarmready-tools/npm/zig-requirements.txt') }}-${{ env.SHARED_SHA }}";
+  const targetKey = "${{ env.TOOLS_CACHE_TARGET }}";
+  const dependencies = {
+    path: "${{ steps.pnpm-store.outputs.path }}\n${{ runner.temp }}/tools-cache/pip\n",
+    key: `tools-build-deps-v1-${runnerKey}-${keySuffix}`,
+  };
+  const compiler = {
+    path: "${{ runner.temp }}/tools-cache/compiler\n${{ runner.temp }}/tools-cache/zig\n",
+    key: `tools-build-compiler-v1-${runnerKey}-${targetKey}-${keySuffix}`,
+  };
+  const pr = "github.event_name == 'pull_request'";
+  const trusted =
+    "(github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main')";
+  const { native, package: pack } = buildWorkflow.jobs;
+  assert.ok(native !== undefined && pack !== undefined);
+  const caches = native.steps.filter((step) => step.uses?.startsWith("actions/cache") === true);
+  assert.equal(caches.length, 4);
+  for (const [index, expected] of [dependencies, compiler].entries()) {
+    const restore = caches.at(index * 2);
+    const save = caches.at(index * 2 + 1);
     assert.ok(restore !== undefined && save !== undefined);
     assert.match(restore.uses ?? "", /^actions\/cache\/restore@/u);
-    assert.equal(restore.if, "github.event_name == 'pull_request'");
+    assert.equal(restore.if, pr);
     assert.match(save.uses ?? "", /^actions\/cache@/u);
-    assert.equal(
-      save.if,
-      "(github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main')",
-    );
-    assert.deepEqual(save.with, restore.with);
-    assert.equal(restore.with?.["restore-keys"], undefined);
-    assert.equal(
-      restore.with?.key,
-      "tools-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.TOOLS_CACHE_TARGET }}-${{ hashFiles('pnpm-lock.yaml', 'packages/swarmready-tools/npm/zig-requirements.txt') }}-${{ env.SHARED_SHA }}",
-    );
+    assert.equal(save.if, trusted);
+    assert.deepEqual(restore.with, expected);
+    assert.deepEqual(save.with, expected);
   }
-  assert.equal(buildWorkflow.jobs.native?.env?.TOOLS_CACHE_TARGET, "${{ matrix.target }}");
-  assert.equal(buildWorkflow.jobs.package?.env?.TOOLS_CACHE_TARGET, "package");
+  assert.equal(native.env?.TOOLS_CACHE_TARGET, "${{ matrix.target }}");
+  const packageCaches = pack.steps.filter(
+    (step) => step.uses?.startsWith("actions/cache") === true,
+  );
+  assert.equal(packageCaches.length, 1);
+  const restore = packageCaches.at(0);
+  assert.ok(restore !== undefined);
+  assert.match(restore.uses ?? "", /^actions\/cache\/restore@/u);
+  assert.equal(restore.if, `${pr} || ${trusted}`);
+  assert.deepEqual(restore.with, dependencies);
 });
 
 await test("draft tools-gate fails even when path detection reports no tools changes", () => {

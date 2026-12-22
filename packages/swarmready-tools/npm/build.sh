@@ -12,6 +12,10 @@ case "$target" in
   ''|linux-x64|linux-arm64|darwin-arm64) ;;
   *) echo "Set TOOLS_BUILD_TARGET to linux-x64, linux-arm64, or darwin-arm64." >&2; exit 1 ;;
 esac
+if [[ ( $linux_only == true && $target == darwin-arm64 ) || ( $macos_only == true && $target == linux-* ) ]]; then
+  echo "TOOLS_BUILD_TARGET=$target conflicts with TOOLS_LINUX_ONLY=$linux_only and TOOLS_MACOS_ONLY=$macos_only." >&2
+  exit 1
+fi
 cross=$SHARED/engine/tooling/cross
 pnpm --dir "$cross" install --frozen-lockfile
 pnpm install --frozen-lockfile
@@ -40,6 +44,7 @@ build() (
   export ZIG_LOCAL_CACHE_DIR="$cache/$1/zig"
   # scriptc bypasses its caches when the override directories are not private.
   (umask 077; mkdir -p "$SCRIPTC_STATE_DIR" "$SCRIPTC_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR")
+  chmod 700 "$SCRIPTC_STATE_DIR" "$SCRIPTC_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
   test -f "$SCRIPTC_RUNTIME_PACK/runtime-pack.json"
   pnpm exec scriptc build src/cli.ts --node-islands off --strip --no-keep-llvm -o "$output/$name"
   file "$output/$name" | grep -E "$3"
