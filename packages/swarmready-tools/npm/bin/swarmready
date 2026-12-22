@@ -7,6 +7,7 @@ name=${0##*/}
 case $name in
   swarmready-agent-guard) set -- agent-guard "$@" ;;
   swarmready-ci-classify) set -- ci-classify "$@" ;;
+  swarmready-config-ratchet) set -- config-ratchet "$@" ;;
   swarmready-evidence) set -- evidence "$@" ;;
   swarmready-hotspots) set -- hotspots "$@" ;;
 esac

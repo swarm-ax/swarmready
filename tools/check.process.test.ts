@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { boundedAuditPins } from "./ci-plan.ts";
 import { runCommand } from "./git.ts";
-import { syncPresets } from "./presets.ts";
+import { syncPolicyData, syncPresets } from "./presets.ts";
 
 await test("CLI resolves the repository root from its own location", async (t) => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "swarmready-cwd-"));
@@ -123,7 +123,10 @@ await test("CLI reports duplicate case anchors, cross-document targets, and a mo
   await writeFile(path.join(repo, "packages/swarmready/package.json"), '{"version":"1.0.0"}');
   await writeFile(path.join(repo, "packages/swarmready/README.md"), "");
   await writeFile(path.join(repo, "package.json"), '{"type":"module"}');
+  const pluginSource = "packages/swarmready/src/rule-id.ts";
+  await cp(new URL(`../${pluginSource}`, import.meta.url), path.join(repo, pluginSource));
   await syncPresets(repo, [], true);
+  await syncPolicyData(repo, [], true);
   const terms = path.join(repo, "terms.txt");
   await writeFile(terms, "");
   const git = (...args: string[]) => {

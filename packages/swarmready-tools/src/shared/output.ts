@@ -131,9 +131,17 @@ export function sanitizeLegacyLine(text: string): string {
   return hasUserinfo(redacted) ? "<redacted>" : redacted;
 }
 
+// JSON leaves DEL, C1 controls, U+2028 and U+2029 raw. Their escapes parse to the same value.
+function printableJson(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[\p{Cc}\u2028\u2029]/gu,
+    (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
 export function emit(result: Envelope, json: boolean, rawHumanError = false): void {
   const { error, data } = result;
-  if (json) console.log(JSON.stringify(result));
+  if (json) console.log(printableJson(result));
   else {
     for (const warning of result.warnings)
       console.error(sanitizeLine(warning.code + " " + warning.message));

@@ -14,7 +14,7 @@ import {
 } from "./docs/worktree-cases.ts";
 import { gitFiles, repositoryRoot } from "./git.ts";
 import { checkPrBody } from "./pr-body.ts";
-import { syncPresets } from "./presets.ts";
+import { syncPolicyData, syncPresets } from "./presets.ts";
 import { checkPrivacyFiles, termsFromEnvironment } from "./privacy.ts";
 import { readCatalog } from "./schema.ts";
 import { checkPolicyCatalog } from "./schema/policy.ts";
@@ -51,7 +51,13 @@ async function main(): Promise<void> {
   }
   const root = repositoryRoot();
   const { errors, presets } = await readCatalog(root);
-  const presetErrors = errors.length === 0 ? await syncPresets(root, presets, false) : [];
+  const presetErrors =
+    errors.length === 0
+      ? [
+          ...(await syncPresets(root, presets, false)),
+          ...(await syncPolicyData(root, presets, false)),
+        ]
+      : [];
   const { errors: privacyErrors, skipped } = await checkRepositoryPrivacy(
     root,
     body === undefined ? [] : [body],

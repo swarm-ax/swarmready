@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 
 import fc from "fast-check";
 
-import { syncPresets } from "./presets.ts";
+import { syncPolicyData, syncPresets } from "./presets.ts";
 import { checkSchema, readCatalog, validateRule } from "./schema.ts";
 
 const validRule = `---
@@ -340,6 +340,61 @@ await test("includes JavaScript Node rules in the Node presets", async (t) => {
     };
     assert.equal(rules[id], name === "base" ? undefined : "error");
     assert.equal(plugins.includes("promise"), name !== "base");
+  }
+});
+
+await test("policy data tracks the policy files, the plugin table and the presets", async (t) => {
+  const root = await tempDir(t);
+  const policy = path.join(root, "packages/swarmready/src/policy/eslint");
+  const plugins = path.join(root, "packages/swarmready/src/rule-id.ts");
+  const table = 'const builtInPlugins = new Map([\n  ["import-x", "import"],\n]);\n';
+  await mkdir(policy, { recursive: true });
+  await writeFile(path.join(policy, "max-params.txt"), "repair\n");
+  await writeFile(plugins, table);
+  assert.match((await syncPolicyData(root, [], false)).join("\n"), /stale.*pnpm presets:generate/u);
+  assert.deepEqual(await syncPolicyData(root, [], true), []);
+  assert.deepEqual(await syncPolicyData(root, [], false), []);
+  const output = path.join(
+    root,
+    "packages/swarmready-tools/src/config-ratchet/policy-data.generated.ts",
+  );
+  const generated = await readFile(output, "utf8");
+  assert.ok(
+    generated.includes(
+      'export const defaultProtectedRules: readonly string[] = [\n  "eslint/max-params",\n];',
+    ),
+  );
+  assert.ok(
+    generated.includes(
+      'export const builtInPlugins: ReadonlyMap<string, string> = new Map<string, string>([\n  ["import-x", "import"],\n]);',
+    ),
+  );
+  await syncPresets(root, [], true);
+  for (const name of ["base", "node-cli", "strict"]) {
+    const preset = await readFile(
+      path.join(root, `packages/swarmready/presets/${name}.json`),
+      "utf8",
+    );
+    assert.ok(
+      generated.includes(`  "${name}": \``) || generated.includes(`  [\n    "${name}",\n    \``),
+      name,
+    );
+    const escaped = preset.replaceAll("\\", "\\\\").replaceAll("`", "\\`").replaceAll("${", "\\${");
+    assert.ok(generated.includes(`\`${escaped}\``), name);
+  }
+
+  await writeFile(path.join(policy, "max-depth.txt"), "repair\n");
+  assert.equal((await syncPolicyData(root, [], false)).length, 1);
+  await syncPolicyData(root, [], true);
+  await writeFile(plugins, table.replace('"import"]', '"node"]'));
+  assert.equal((await syncPolicyData(root, [], false)).length, 1);
+  for (const unreadable of [
+    "",
+    table.replace('"import"]', "other]"),
+    table.replace("  [", "  // ["),
+  ]) {
+    await writeFile(plugins, unreadable);
+    await assert.rejects(syncPolicyData(root, [], false), /cannot read builtInPlugins/u);
   }
 });
 
