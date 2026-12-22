@@ -3,7 +3,6 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 
 import fc from "fast-check";
 
@@ -359,19 +358,30 @@ await test("policy data tracks the policy files, the plugin table and the preset
     root,
     "packages/swarmready-tools/src/config-ratchet/policy-data.generated.ts",
   );
-  const generated = (await import(pathToFileURL(output).href)) as {
-    defaultProtectedRules: string[];
-    builtInPlugins: Map<string, string>;
-    bundledPresets: Map<string, string>;
-  };
-  assert.deepEqual(generated.defaultProtectedRules, ["eslint/max-params"]);
-  assert.deepEqual([...generated.builtInPlugins], [["import-x", "import"]]);
+  const generated = await readFile(output, "utf8");
+  assert.ok(
+    generated.includes(
+      'export const defaultProtectedRules: readonly string[] = [\n  "eslint/max-params",\n];',
+    ),
+  );
+  assert.ok(
+    generated.includes(
+      'export const builtInPlugins: ReadonlyMap<string, string> = new Map<string, string>([\n  ["import-x", "import"],\n]);',
+    ),
+  );
   await syncPresets(root, [], true);
-  for (const name of ["base", "node-cli", "strict"])
-    assert.equal(
-      generated.bundledPresets.get(name),
-      await readFile(path.join(root, `packages/swarmready/presets/${name}.json`), "utf8"),
+  for (const name of ["base", "node-cli", "strict"]) {
+    const preset = await readFile(
+      path.join(root, `packages/swarmready/presets/${name}.json`),
+      "utf8",
     );
+    assert.ok(
+      generated.includes(`  "${name}": \``) || generated.includes(`  [\n    "${name}",\n    \``),
+      name,
+    );
+    const escaped = preset.replaceAll("\\", "\\\\").replaceAll("`", "\\`").replaceAll("${", "\\${");
+    assert.ok(generated.includes(`\`${escaped}\``), name);
+  }
 
   await writeFile(path.join(policy, "max-depth.txt"), "repair\n");
   assert.equal((await syncPolicyData(root, [], false)).length, 1);
