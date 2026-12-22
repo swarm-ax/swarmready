@@ -11,6 +11,7 @@ import { runCommand } from "./git.ts";
 
 interface Job {
   name?: string;
+  env?: Record<string, string>;
   needs?: string | string[];
   if?: string;
   "runs-on"?: string;
@@ -104,7 +105,8 @@ await test("tag pushes and dispatch dry-runs have a successful changes ancestor 
   );
   assert.equal(buildWorkflow.env.TOOLS_VALIDATION, workflow.env.TOOLS_VALIDATION);
   for (const job of [
-    buildWorkflow.jobs.build,
+    buildWorkflow.jobs.native,
+    buildWorkflow.jobs.package,
     matrixWorkflow.jobs.smoke,
     matrixWorkflow.jobs["smoke-macos"],
   ]) {
@@ -131,7 +133,7 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
       "linux-only": { type: "boolean", default: false },
       "macos-only": { type: "boolean", default: false },
     },
-    outputs: { version: { value: "${{ jobs.build.outputs.version }}" } },
+    outputs: { version: { value: "${{ jobs.package.outputs.version }}" } },
   });
   assert.equal(buildWorkflow.env.TOOLS_LINUX_ONLY, "${{ inputs.linux-only }}");
   assert.equal(buildWorkflow.env.TOOLS_MACOS_ONLY, "${{ inputs.macos-only }}");
@@ -154,6 +156,60 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
   );
   assert.equal(gate.steps.length, 1);
   assert.equal(gate.permissions, undefined);
+});
+
+await test("native builds fan out by target and publish one tools artifact after rehearsal", () => {
+  const { native, package: pack } = buildWorkflow.jobs;
+  assert.ok(native !== undefined && pack !== undefined);
+  assert.equal(native["runs-on"], "ubuntu-24.04");
+  assert.deepEqual(native.strategy?.matrix, {
+    target:
+      '${{ fromJSON(inputs.macos-only && \'["darwin-arm64"]\' || inputs.linux-only && \'["linux-x64","linux-arm64"]\' || \'["linux-x64","linux-arm64","darwin-arm64"]\') }}',
+  });
+  assert.equal(
+    native.steps.find((step) => step.name === "Build native targets")?.env?.TOOLS_BUILD_TARGET,
+    "${{ matrix.target }}",
+  );
+  assert.equal(pack.needs, "native");
+  assert.equal(pack.if, undefined);
+  const download = pack.steps.find((step) => step.id === "native-artifacts");
+  assert.deepEqual(download?.with, { pattern: "tools-native-*", "merge-multiple": true });
+  const rehearsal = pack.steps.find(
+    (step) => step.name === "Rehearse and compare packed executables",
+  );
+  assert.match(rehearsal?.run ?? "", /test_release\.py.*\n[\s\S]*npm_publish release --dry-run/u);
+  assert.deepEqual(pack.steps.at(-1)?.with, {
+    name: "tools",
+    path: "assets/",
+    "retention-days": "${{ startsWith(github.ref, 'refs/tags/') && 90 || 1 }}",
+    "if-no-files-found": "error",
+  });
+});
+
+await test("tools caches restore on pull requests and save only on main or its merge queue", () => {
+  for (const job of [buildWorkflow.jobs.native, buildWorkflow.jobs.package]) {
+    assert.ok(job !== undefined);
+    const caches = job.steps.filter((step) => step.uses?.startsWith("actions/cache") === true);
+    assert.equal(caches.length, 2);
+    const restore = caches.at(0);
+    const save = caches.at(1);
+    assert.ok(restore !== undefined && save !== undefined);
+    assert.match(restore.uses ?? "", /^actions\/cache\/restore@/u);
+    assert.equal(restore.if, "github.event_name == 'pull_request'");
+    assert.match(save.uses ?? "", /^actions\/cache@/u);
+    assert.equal(
+      save.if,
+      "(github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main')",
+    );
+    assert.deepEqual(save.with, restore.with);
+    assert.equal(restore.with?.["restore-keys"], undefined);
+    assert.equal(
+      restore.with?.key,
+      "tools-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.TOOLS_CACHE_TARGET }}-${{ hashFiles('pnpm-lock.yaml', 'packages/swarmready-tools/npm/zig-requirements.txt') }}-${{ env.SHARED_SHA }}",
+    );
+  }
+  assert.equal(buildWorkflow.jobs.native?.env?.TOOLS_CACHE_TARGET, "${{ matrix.target }}");
+  assert.equal(buildWorkflow.jobs.package?.env?.TOOLS_CACHE_TARGET, "package");
 });
 
 await test("draft tools-gate fails even when path detection reports no tools changes", () => {

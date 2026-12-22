@@ -11,7 +11,7 @@ on:
         default: false
     outputs:
       version:
-        value: ${{ jobs.build.outputs.version }}
+        value: ${{ jobs.package.outputs.version }}
 
 permissions:
   contents: read
@@ -24,9 +24,104 @@ env:
   TOOLS_VALIDATION: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'true' || 'false' }}
 
 jobs:
-  build:
+  native:
+    name: native (${{ matrix.target }})
     timeout-minutes: 30
     runs-on: ubuntu-24.04
+    env:
+      TOOLS_CACHE_TARGET: ${{ matrix.target }}
+    strategy:
+      matrix:
+        # A GitHub-hosted Linux runner cross-compiles every target, including macOS.
+        target: ${{ fromJSON(inputs.macos-only && '["darwin-arm64"]' || inputs.linux-only && '["linux-x64","linux-arm64"]' || '["linux-x64","linux-arm64","darwin-arm64"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &shared-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: swarm-ax/agent-orchestration
+          ref: ${{ env.SHARED_SHA }}
+          path: shared
+          persist-credentials: false
+      - &isolate-shared
+        name: Isolate npm from the workspace package manager policy
+        run: |
+          test "$(git -C shared rev-parse HEAD)" = "$SHARED_SHA"
+          mv shared "$RUNNER_TEMP/shared"
+          echo "SHARED=$RUNNER_TEMP/shared" >> "$GITHUB_ENV"
+      - &node-setup
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        id: build-node
+        continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
+        with: &build-node
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - &node-retry
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        name: Retry Node setup
+        if: steps.build-node.outcome == 'failure'
+        with: *build-node
+      - &pnpm-setup
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        id: build-pnpm
+        continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
+      - &pnpm-retry
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        name: Retry pnpm setup
+        if: steps.build-pnpm.outcome == 'failure'
+      - &pnpm-store
+        name: Locate pnpm store
+        id: pnpm-store
+        run: echo "path=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+      # Cache compiler data and dependency downloads only. Each run builds its own artifacts.
+      - &restore-tools-cache
+        name: Restore tools cache for pull requests
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &tools-cache
+          path: |
+            ${{ steps.pnpm-store.outputs.path }}
+            ${{ runner.temp }}/tools-cache
+          key: tools-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.TOOLS_CACHE_TARGET }}-${{ hashFiles('pnpm-lock.yaml', 'packages/swarmready-tools/npm/zig-requirements.txt') }}-${{ env.SHARED_SHA }}
+      - &trusted-tools-cache
+        name: Cache tools dependencies and compiler data on trusted refs
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *tools-cache
+      - name: Build native targets
+        env:
+          TOOLS_BUILD_TARGET: ${{ matrix.target }}
+          TOOLS_COMPILER_CACHE: ${{ runner.temp }}/tools-cache/compiler
+          PIP_CACHE_DIR: ${{ runner.temp }}/tools-cache/pip
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/tools-cache/zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/native"
+          source "$RUNNER_TEMP/native/bin/activate"
+          # Verify the pinned wheel hash even when pip serves it from cache.
+          zig=(pip install --disable-pip-version-check --only-binary=:all:
+            --require-hashes -r "$TOOLS/zig-requirements.txt")
+          if [[ $TOOLS_VALIDATION == true ]]; then
+            "${zig[@]}" || "${zig[@]}"
+          else
+            "${zig[@]}"
+          fi
+          ln -s "$(python -c 'import pathlib,ziglang; print(pathlib.Path(ziglang.__file__).with_name("zig"))')" "$VIRTUAL_ENV/bin/zig"
+          bash "$TOOLS/build.sh"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tools-native-${{ matrix.target }}
+          path: swarmready-tools-${{ matrix.target }}*
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 1 }}
+          if-no-files-found: error
+
+  package:
+    needs: native
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    env:
+      TOOLS_CACHE_TARGET: package
     outputs:
       version: ${{ steps.tag.outputs.version }}
     steps:
@@ -36,33 +131,29 @@ jobs:
           fetch-depth: 0
       - id: tag
         run: bash -e "$TOOLS/version.sh"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: swarm-ax/agent-orchestration
-          ref: ${{ env.SHARED_SHA }}
-          path: shared
-          persist-credentials: false
-      - name: Isolate npm from the workspace package manager policy
+      - *shared-checkout
+      - *isolate-shared
+      - *node-setup
+      - *node-retry
+      - *pnpm-setup
+      - *pnpm-retry
+      - *pnpm-store
+      - *restore-tools-cache
+      - *trusted-tools-cache
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: native-artifacts
+        continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
+        with: &native-artifacts
+          pattern: tools-native-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        name: Retry native artifact download
+        if: steps.native-artifacts.outcome == 'failure'
+        with: *native-artifacts
+      - name: Build the JavaScript package
         run: |
-          test "$(git -C shared rev-parse HEAD)" = "$SHARED_SHA"
-          mv shared "$RUNNER_TEMP/shared"
-          echo "SHARED=$RUNNER_TEMP/shared" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        id: build-node
-        continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
-        with: &build-node
-          node-version-file: .nvmrc
-          package-manager-cache: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        name: Retry Node setup
-        if: steps.build-node.outcome == 'failure'
-        with: *build-node
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        id: build-pnpm
-        continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        name: Retry pnpm setup
-        if: steps.build-pnpm.outcome == 'failure'
+          pnpm install --frozen-lockfile
+          pnpm --filter @swarm-ax/swarmready-tools build
       - name: Test launcher layouts and static shells
         run: |
           if ! file -L /usr/bin/busybox | grep -Eq 'statically linked|static-pie linked'; then
@@ -70,20 +161,6 @@ jobs:
             sudo apt-get install -y busybox-static
           fi
           bash "$TOOLS/test-launcher.sh"
-      - name: Build native targets
-        run: |
-          python3 -m venv "$RUNNER_TEMP/native"
-          source "$RUNNER_TEMP/native/bin/activate"
-          # The runner is discarded, so skip pip's wheel cache. The hash pins the wheel.
-          zig=(pip install --no-cache-dir --disable-pip-version-check --only-binary=:all:
-            --require-hashes -r "$TOOLS/zig-requirements.txt")
-          if [[ $TOOLS_VALIDATION == true ]]; then
-            "${zig[@]}" || "${zig[@]}"
-          else
-            "${zig[@]}"
-          fi
-          ln -s "$(python -c 'import pathlib,ziglang; print(pathlib.Path(ziglang.__file__).with_name("zig"))')" "$VIRTUAL_ENV/bin/zig"
-          bash "$TOOLS/build.sh"
       - name: Rehearse and compare packed executables
         env:
           VERSION: ${{ steps.tag.outputs.version }}
