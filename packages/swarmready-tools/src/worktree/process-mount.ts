@@ -19,6 +19,8 @@ export interface LinuxProcessMountOptions {
   readonly containersConfig?: "default" | "none";
 }
 
+export const linuxProcessMountDefaults: { processSource?: () => string[] | View } = {};
+
 export interface ScanBatchOptions {
   readonly containerMountAllowlist?: readonly import("./user-config.ts").ContainerMountRule[];
   readonly containersConfig?: "default" | "none";
@@ -113,7 +115,7 @@ export function createLinuxProcessMountProvider(
     }
     const effectiveContainers = scanOptions?.containersConfig ?? options.containersConfig;
     const observer = processObservation(
-      options.processSource,
+      options.processSource ?? linuxProcessMountDefaults.processSource,
       options.witness,
       effectiveContainers,
       scanOptions?.containerMountAllowlist,
