@@ -101,9 +101,10 @@ function tableSignature(
   stripTerminalControls: boolean,
 ): TableSignature {
   const { count, indices } = scanGroups(pattern.source, "testId");
-  // An empty alternative always matches, so the result holds every capture.
-  // If the scan disagrees with the engine, extract no test IDs (fail closed).
-  const captures = new RegExp("(?:" + pattern.source + ")|", pattern.flags).exec("");
+  // A leading empty alternative matches at once, so the result holds every capture
+  // without running the pattern. If the scan disagrees with the engine, extract no
+  // test IDs (fail closed).
+  const captures = new RegExp("|(?:" + pattern.source + ")", pattern.flags).exec("");
   const agrees = captures !== null && captures.length - 1 === count;
   return {
     id,

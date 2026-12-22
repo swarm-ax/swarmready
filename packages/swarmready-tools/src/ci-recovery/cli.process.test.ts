@@ -162,6 +162,48 @@ await test("ci-classify reports errors as one stderr line, or a v1 error envelop
   }
 });
 
+await test("ci-classify redacts URL userinfo and strips terminal controls from error details", async (t) => {
+  const cwd = await fixture(t);
+  const secret = "s3cret";
+  const cases = [
+    {
+      path: "https://user:s3cret@host/sig.json",
+      message: /^Cannot read <redacted-url> ENOENT[^\n]*<redacted-url>\.?$/u,
+    },
+    {
+      path: "\u001b[31mred\u001b[0m-\u0007bell\bback\u2028line\u2029para.json",
+      message: /^Cannot read red- bell back line para\.json: ENOENT[^\n]*$/u,
+    },
+    // A control inside the URL authority hides the userinfo from the URL pattern,
+    // so the whole detail is redacted but the usage line survives.
+    { path: "http://user:s3cret\u0007@host/sig.json", message: /^<redacted>\.$/u },
+  ];
+  for (const invocation of invocations) {
+    const check = (args: string[]) =>
+      runCommand(process.execPath, [invocation.entry, ...invocation.prefix, ...args], cwd);
+    for (const { path, message } of cases) {
+      const label = `${invocation.name} ${JSON.stringify(path)}`;
+      const human = check(["--signatures", path, "npm.log"]);
+      assert.equal(human.status, 1, `${label}: ${human.stderr}`);
+      assert.equal(human.stdout, "");
+      assert.ok(human.stderr.endsWith(" " + usage + "\n"), `${label}: ${human.stderr}`);
+      assert.equal(human.stderr.split("\n").length, 2, `${label}: ${human.stderr}`);
+      assert.doesNotMatch(human.stderr, /[\p{Cc}\u2028\u2029](?!$)/u, label);
+      assert.ok(!human.stderr.includes(secret), `${label}: ${human.stderr}`);
+      assert.match(human.stderr.slice(0, -(" " + usage + "\n").length), message, label);
+
+      const json = check(["--signatures", path, "npm.log", "--json"]);
+      assert.equal(json.status, 2, `${label}: ${json.stderr}`);
+      assert.equal(json.stderr, "");
+      const error = (JSON.parse(json.stdout) as { error: { code: string; message: string } }).error;
+      assert.equal(error.code, "CI_CLASSIFY_CONFIG");
+      assert.match(error.message, message, label);
+      assert.doesNotMatch(error.message, /[\p{Cc}\u2028\u2029]/u, label);
+      assert.ok(!error.message.includes(secret), `${label}: ${error.message}`);
+    }
+  }
+});
+
 await test("ci-classify help names the tool and its flags", async (t) => {
   const cwd = await fixture(t);
   for (const invocation of invocations) {

@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 
 import { classifyFailure, parseSignatures } from "../ci-recovery/classifier.ts";
 import type { FailureSignature } from "../ci-recovery/classifier.ts";
-import { ToolError, ToolResult } from "../shared/output.ts";
+import { sanitizeLegacyLine, ToolError, ToolResult } from "../shared/output.ts";
 
 export const schema = {
   name: "ci-classify",
@@ -22,7 +22,9 @@ function message(error: unknown): string {
 }
 
 function failure(code: string, detail: string): ToolResult {
-  const collapsed = detail.replaceAll(/\s+/gu, " ").trim();
+  // Sanitize the detail alone, so a redaction keeps the usage line and --json never echoes
+  // URL userinfo or terminal controls.
+  const collapsed = sanitizeLegacyLine(detail).replaceAll(/\s+/gu, " ").trim();
   const text = /[.!?]$/u.test(collapsed) ? collapsed : collapsed + ".";
   // Legacy callers read one stderr line and exit 1; --json keeps the standard exit status.
   return new ToolResult(null, null, new ToolError(code, text, usage), [], {
