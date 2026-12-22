@@ -1,24 +1,21 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import path, { join } from "node:path";
-import { test } from "node:test";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { parseSync, Visitor } from "oxc-parser";
 import { parse } from "yaml";
 
 import { runCommand } from "./git.ts";
 import {
-  type Job,
-  type Run,
+  artifactPrefix,
   linuxImages,
-  macOSJob,
-  queueBranchPrefix,
-  rejectRun,
+  maxAgeMs,
   releaseWorkflow,
   requiredJobs,
   runtimes,
+  uploadStep,
 } from "./tools-reuse.ts";
 
 interface WorkflowJob {
@@ -31,8 +28,9 @@ interface WorkflowJob {
   steps?: {
     id?: string;
     name?: string;
+    if?: string;
     uses?: string;
-    with?: Record<string, unknown>;
+    with?: Record<string, string>;
     run?: string;
     env?: Record<string, string>;
   }[];
@@ -44,81 +42,414 @@ function readWorkflow(name: string) {
   ) as { jobs: Record<string, WorkflowJob | undefined> };
 }
 
-const sha = "0123456789abcdef0123456789abcdef01234567";
+const repo = "owner/repo";
 const repositoryId = 42;
-const expected = { repositoryId, sha };
 
-function verifiedRun(): Run {
-  return {
-    id: 100,
+function fixture(t: TestContext) {
+  const cwd = mkdtempSync(join(tmpdir(), "tools-reuse-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const dir = join(cwd, "scratch");
+  mkdirSync(dir);
+  function git(...args: string[]) {
+    const result = runCommand("git", args, cwd);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return result.stdout.trim();
+  }
+  function write(file: string, contents: string) {
+    const target = join(cwd, file);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, contents);
+  }
+  function commit(message: string) {
+    git("add", "--all");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=noreply@example.invalid",
+      "commit",
+      "-qm",
+      message,
+    );
+    return git("rev-parse", "HEAD");
+  }
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "noreply@example.invalid");
+  write(".gitignore", "/scratch/\n");
+  for (const file of [
+    releaseWorkflow,
+    ".github/workflows/tools-build.yml",
+    ".github/workflows/tools-matrix.yml",
+    ".github/workflows/tools-main.yml",
+    ".nvmrc",
+    "tools/git.ts",
+    "tools/tools-changed.sh",
+    "tools/tools-reuse.ts",
+  ]) {
+    const target = join(cwd, file);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(new URL(`../${file}`, import.meta.url), target);
+  }
+  write("packages/swarmready-tools/tool.ts", "export const value = 1;\n");
+  const base = commit("base");
+  git("switch", "-qc", "topic");
+  write("packages/swarmready-tools/tool.ts", "export const value = 2;\n");
+  const head = commit("PR head");
+  git("switch", "--detach", base);
+  git("merge", "--no-ff", "-qm", "PR merge ref", head);
+
+  const output = join(dir, "output");
+  const api = join(dir, "api.json");
+  const requests = join(dir, "requests");
+  writeFileSync(
+    join(dir, "gh"),
+    `#!${process.execPath}
+const fs = require("node:fs");
+const endpoint = process.argv.at(-1);
+fs.appendFileSync(process.env.REQUESTS, endpoint + "\\n");
+const result = JSON.parse(fs.readFileSync(process.env.API, "utf8"))[endpoint];
+if (result === undefined) process.exit(1);
+process.stdout.write(JSON.stringify(result));
+`,
+    { mode: 0o755 },
+  );
+  function run(
+    mode: "mark" | "probe",
+    overrides: Record<string, string> = {},
+    responses: Record<string, unknown> = {},
+  ) {
+    writeFileSync(output, "");
+    writeFileSync(requests, "");
+    writeFileSync(api, JSON.stringify(responses));
+    const environment = {
+      PATH: `${dir}:${process.env.PATH ?? ""}`,
+      GITHUB_OUTPUT: output,
+      RUNNER_TEMP: dir,
+      RUNNER_OS: "Linux",
+      RUNNER_ARCH: "X64",
+      GITHUB_REPOSITORY: repo,
+      GITHUB_REPOSITORY_ID: String(repositoryId),
+      GITHUB_EVENT_NAME: mode === "mark" ? "pull_request" : "merge_group",
+      GITHUB_REF: "refs/heads/gh-readonly-queue/main/pr-1-test",
+      GITHUB_REF_TYPE: "branch",
+      GITHUB_SHA: git("rev-parse", "HEAD"),
+      BASE_SHA: base,
+      PR_BASE_REF: "main",
+      PR_HEAD_REPOSITORY_ID: String(repositoryId),
+      PR_HEAD_SHA: head,
+      REQUESTS: requests,
+      API: api,
+      ...overrides,
+    };
+    const result = runCommand(
+      "env",
+      [
+        "-i",
+        ...Object.entries(environment).map(([name, value]) => `${name}=${value}`),
+        process.execPath,
+        fileURLToPath(new URL("./tools-reuse.ts", import.meta.url)),
+        mode,
+      ],
+      cwd,
+    );
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return { output: readFileSync(output, "utf8"), requests: readFileSync(requests, "utf8") };
+  }
+  return { base, head, run, git, write, commit };
+}
+
+function markerKey(output: string) {
+  const key = /^key=([0-9a-f]{64})$/mu.exec(output)?.[1];
+  assert.ok(key !== undefined, output);
+  const marker = /^path=(.*)$/mu.exec(output)?.[1];
+  assert.ok(marker !== undefined);
+  assert.equal(readFileSync(marker, "utf8"), `${key}\n`);
+  return key;
+}
+
+function records(key: string, base: string, head: string) {
+  const now = Date.now();
+  const ago = (ms: number) => new Date(now - ms).toISOString();
+  const id = 100;
+  const artifact = {
+    id: 200,
+    name: artifactPrefix + key,
+    created_at: ago(1_000),
+    expired: false,
+    workflow_run: {
+      id,
+      repository_id: repositoryId,
+      head_repository_id: repositoryId,
+      head_sha: head,
+    },
+  };
+  const run = {
+    id,
     path: releaseWorkflow,
-    event: "merge_group",
-    head_sha: sha,
-    head_branch: `${queueBranchPrefix}pr-1-${"f".repeat(40)}`,
     status: "completed",
     conclusion: "success",
+    event: "pull_request",
+    run_attempt: 1,
     repository: { id: repositoryId },
     head_repository: { id: repositoryId },
+    head_sha: head,
+    pull_requests: [
+      {
+        base: { ref: "main", sha: base, repo: { id: repositoryId } },
+        head: { sha: head, repo: { id: repositoryId } },
+      },
+    ],
   };
-}
-
-function verifiedJobs(): Job[] {
-  let id = 1;
-  const jobs: Job[] = [...requiredJobs].map(([name, steps]) => ({
-    id: id++,
+  const jobs = [...requiredJobs].map(([name, steps]) => ({
     name,
-    head_sha: sha,
     status: "completed",
     conclusion: "success",
-    steps: [
-      { name: "Set up job", status: "completed", conclusion: "success" },
-      { name: "Retry Node setup", status: "completed", conclusion: "skipped" },
-      ...steps.map((step) => ({ name: step, status: "completed", conclusion: "success" })),
-      { name: "Complete job", status: "completed", conclusion: "success" },
-    ],
+    run_attempt: 1,
+    head_sha: head,
+    steps: steps.map((step) => ({
+      name: step,
+      status: "completed",
+      conclusion: "success",
+      started_at: ago(2_000),
+      completed_at: ago(500),
+    })),
   }));
-  for (const name of [macOSJob, "release", "npm"]) {
-    jobs.push({ id: id++, name, head_sha: sha, status: "completed", conclusion: "skipped" });
+  const compare = {
+    status: "ahead",
+    behind_by: 0,
+    files: [{ filename: "packages/swarmready-tools/tool.ts", previous_filename: "" }],
+  };
+  const responses = {
+    [`repos/${repo}/actions/artifacts?name=${artifact.name}&per_page=5`]: { artifacts: [artifact] },
+    [`repos/${repo}/actions/runs/${id}`]: run,
+    [`repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`]: [{ jobs }],
+    [`repos/${repo}/compare/${base}...${head}`]: compare,
+  };
+  return { artifact, run, jobs, compare, responses, ago };
+}
+
+await test("a PR marker covers the matching tools subtree on merge groups and main pushes", (t) => {
+  const { base, head, run, write, commit } = fixture(t);
+  const key = markerKey(run("mark").output);
+  const { responses } = records(key, base, head);
+  write("README.md", "Unrelated queue changes\n");
+  commit("queue head with extra docs");
+  assert.equal(run("probe", {}, responses).output, "linux=true\n");
+  const push = { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main" };
+  assert.equal(run("probe", push, responses).output, "linux=true\n");
+  assert.equal(run("probe", { RUNNER_ARCH: "ARM64" }, responses).output, "linux=false\n");
+  assert.equal(run("probe", { RUNNER_OS: "macOS" }, responses).output, "linux=false\n");
+
+  write("packages/swarmready-tools/tool.ts", "export const value = 3;\n");
+  commit("different tools content");
+  assert.equal(run("probe", {}, responses).output, "linux=false\n");
+});
+
+await test("a missing marker or API failure selects the full matrix", (t) => {
+  const { run } = fixture(t);
+  const key = markerKey(run("mark").output);
+  assert.equal(run("probe").output, "linux=false\n");
+  const response = {
+    [`repos/${repo}/actions/artifacts?name=${artifactPrefix}${key}&per_page=5`]: { artifacts: [] },
+  };
+  assert.equal(run("probe", {}, response).output, "linux=false\n");
+});
+
+await test("tags, non-main pushes, dispatch and scheduled runs never query artifacts", (t) => {
+  const { run } = fixture(t);
+  for (const event of [
+    { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/tools-v1", GITHUB_REF_TYPE: "tag" },
+    { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/other", GITHUB_REF_TYPE: "branch" },
+    { GITHUB_EVENT_NAME: "schedule" },
+    { GITHUB_EVENT_NAME: "workflow_dispatch" },
+    { GITHUB_EVENT_NAME: "pull_request" },
+  ]) {
+    assert.deepEqual(run("probe", event), { output: "linux=false\n", requests: "" });
+    if (event.GITHUB_EVENT_NAME !== "pull_request") assert.equal(run("mark", event).output, "");
   }
-  return jobs;
+});
+
+await test("forks, mismatched checkout parents and producer drift cannot publish markers", (t) => {
+  const { run, git, write, commit } = fixture(t);
+  assert.equal(run("mark", { PR_HEAD_REPOSITORY_ID: "7" }).output, "");
+  assert.equal(run("mark", { PR_BASE_REF: "release" }).output, "");
+  assert.equal(run("mark", { PR_HEAD_SHA: "a".repeat(40) }).output, "");
+
+  git("switch", "topic");
+  write("tools/git.ts", "// unmerged producer\n");
+  const head = commit("change producer");
+  git("switch", "main");
+  git("merge", "--no-ff", "-qm", "new PR merge ref", head);
+  assert.equal(run("mark", { PR_HEAD_SHA: head }).output, "");
+  assert.deepEqual(run("probe"), { output: "linux=false\n", requests: "" });
+});
+
+function entry<T>(list: readonly T[], index: number): T {
+  const value = list.at(index);
+  assert.ok(value !== undefined);
+  return value;
 }
 
-function edit(name: string, change: (job: Job) => Job) {
-  return verifiedJobs().map((job) => (job.name === name ? change(job) : job));
-}
+const rejectionRows: [string, (data: ReturnType<typeof records>) => void][] = [
+  [
+    "an expired artifact",
+    ({ artifact }) => {
+      artifact.expired = true;
+    },
+  ],
+  [
+    "a marker over two hours old",
+    ({ artifact, ago }) => {
+      artifact.created_at = ago(maxAgeMs + 1);
+    },
+  ],
+  [
+    "a marker with the wrong key",
+    ({ artifact }) => {
+      artifact.name += "0";
+    },
+  ],
+  [
+    "a marker outside the gate upload window",
+    ({ artifact, ago }) => {
+      artifact.created_at = ago(3_000);
+    },
+  ],
+  [
+    "a marker bound to another head",
+    ({ artifact }) => {
+      artifact.workflow_run.head_sha = "f".repeat(40);
+    },
+  ],
+  [
+    "a marker bound to a fork",
+    ({ artifact }) => {
+      artifact.workflow_run.head_repository_id = 7;
+    },
+  ],
+  [
+    "a run on a fork",
+    ({ run }) => {
+      run.head_repository.id = 7;
+    },
+  ],
+  [
+    "a run without a pull request association",
+    ({ run }) => {
+      run.pull_requests = [];
+    },
+  ],
+  [
+    "a run for a PR outside main",
+    ({ run }) => {
+      entry(run.pull_requests, 0).base.ref = "release";
+    },
+  ],
+  [
+    "a run for another workflow",
+    ({ run }) => {
+      run.path = ".github/workflows/validate.yml";
+    },
+  ],
+  [
+    "a run from a merge group",
+    ({ run }) => {
+      run.event = "merge_group";
+    },
+  ],
+  [
+    "an in-progress run",
+    ({ run }) => {
+      run.status = "in_progress";
+    },
+  ],
+  [
+    "a failed run",
+    ({ run }) => {
+      run.conclusion = "failure";
+    },
+  ],
+  [
+    "a changed producer",
+    ({ compare }) => {
+      entry(compare.files, 0).filename = "tools/tools-reuse.ts";
+    },
+  ],
+  [
+    "a changed packaging harness",
+    ({ compare }) => {
+      entry(compare.files, 0).filename = "packages/swarmready-tools/npm/smoke.sh";
+    },
+  ],
+  [
+    "a renamed producer",
+    ({ compare }) => {
+      entry(compare.files, 0).previous_filename = releaseWorkflow;
+    },
+  ],
+  [
+    "a truncated producer diff",
+    ({ compare }) => {
+      compare.files = Array.from({ length: 300 }, () => entry(compare.files, 0));
+    },
+  ],
+  [
+    "a missing matrix leg",
+    ({ jobs }) => {
+      jobs.splice(2, 1);
+    },
+  ],
+  [
+    "a skipped build",
+    ({ jobs }) => {
+      entry(jobs, 1).conclusion = "skipped";
+    },
+  ],
+  [
+    "a failed native build step",
+    ({ jobs }) => {
+      entry(entry(jobs, 1).steps, 1).conclusion = "failure";
+    },
+  ],
+  [
+    "a stale gate attempt",
+    ({ run }) => {
+      run.run_attempt++;
+    },
+  ],
+  [
+    "a gate rerun paired with an older build",
+    ({ jobs }) => {
+      entry(jobs, 1).run_attempt = 0;
+    },
+  ],
+  [
+    "a skipped gate upload",
+    ({ jobs }) => {
+      entry(entry(jobs, -1).steps, -1).conclusion = "skipped";
+    },
+  ],
+];
 
-const leg = `matrix / ${linuxImages[0]} / ${runtimes[0]}`;
-const nativeX64 = "build / native (linux-x64)";
-const nativeArm64 = "build / native (linux-arm64)";
-const packageJob = "build / package";
+await test("reuse fails closed on incomplete or mismatched GitHub metadata", (t) => {
+  const { base, head, run } = fixture(t);
+  const key = markerKey(run("mark").output);
+  for (const [name, edit] of rejectionRows) {
+    const data = records(key, base, head);
+    edit(data);
+    assert.equal(run("probe", {}, data.responses).output, "linux=false\n", name);
+  }
+});
 
-function legJob() {
-  const job = verifiedJobs().find((candidate) => candidate.name === leg);
-  assert.ok(job !== undefined);
-  return job;
-}
-
-await test("the expected jobs match the merge-group Linux legs and the workflow step names", () => {
+await test("every required PR job and step matches the workflows", () => {
   const release = readWorkflow("tools-release");
-  const build = readWorkflow("tools-build");
-  const matrix = readWorkflow("tools-matrix");
-  const smoke = matrix.jobs.smoke;
-  assert.ok(smoke?.strategy !== undefined);
-  assert.deepEqual(smoke.strategy.matrix.os, linuxImages);
-  // Merge groups pass linux-only, which skips this job.
-  assert.equal(`matrix / ${matrix.jobs["smoke-macos"]?.name}`, macOSJob);
-  assert.deepEqual(smoke.strategy.matrix.node, runtimes);
+  const smoke = readWorkflow("tools-matrix").jobs.smoke;
+  assert.deepEqual(smoke?.strategy?.matrix, { os: linuxImages, node: runtimes });
   const names = (job: WorkflowJob | undefined) => (job?.steps ?? []).map((step) => step.name);
   const stepsOf = new Map([
     ["changes", names(release.jobs.changes)],
-    ...["linux-x64", "linux-arm64"].map(
-      (target) =>
-        [
-          `build / ${build.jobs.native?.name?.replace("${{ matrix.target }}", target)}`,
-          names(build.jobs.native),
-        ] as const,
-    ),
-    [packageJob, names(build.jobs.package)],
+    ["build / build", names(readWorkflow("tools-build").jobs.build)],
     ["tools-gate", names(release.jobs["tools-gate"])],
     ...linuxImages.flatMap((os) =>
       runtimes.map((runtime) => [`matrix / ${os} / ${runtime}`, names(smoke)] as const),
@@ -129,285 +460,48 @@ await test("the expected jobs match the merge-group Linux legs and the workflow 
     for (const step of steps)
       assert.ok(stepsOf.get(job)?.includes(step) === true, `${job}: ${step}`);
   }
-  assert.deepEqual(Object.keys(release.jobs).sort(), [
-    "build",
-    "changes",
-    "matrix",
-    "npm",
-    "release",
-    "tools-gate",
-  ]);
 });
 
-await test("a complete successful merge-group run of this commit is reusable", () => {
-  assert.equal(rejectRun(verifiedRun(), verifiedJobs(), expected), undefined);
-  // A failed-job rerun replaces the earlier attempt of the same job.
-  const rerun = [
-    ...edit(leg, (job) => ({ ...job, conclusion: "failure" })),
-    { ...legJob(), id: 999 },
-  ];
-  assert.equal(rejectRun(verifiedRun(), rerun, expected), undefined);
+await test("only a same-repository PR gate uploads a tools validation marker", () => {
+  const release = readWorkflow("tools-release");
+  const gate = release.jobs["tools-gate"];
+  const checkout = gate?.steps?.find((step) => step.id === "marker-checkout");
+  const upload = gate?.steps?.find((step) => step.name === uploadStep);
+  assert.match(checkout?.if ?? "", /github.event_name == 'pull_request'/u);
+  assert.match(
+    checkout?.if ?? "",
+    /github.event.pull_request.head.repo.id == github.repository_id/u,
+  );
+  assert.match(
+    checkout?.if ?? "",
+    /needs.build.result == 'success' && needs.matrix.result == 'success'/u,
+  );
+  assert.equal(upload?.uses?.startsWith("actions/upload-artifact@"), true);
+  assert.equal(upload.with?.name, `${artifactPrefix}\${{ steps.marker.outputs.key }}`);
+  assert.equal(upload.if, "steps.marker.outcome == 'success' && steps.marker.outputs.key != ''");
+  for (const [name, job] of Object.entries(release.jobs)) {
+    if (name !== "tools-gate")
+      assert.ok(job?.steps?.every((step) => step.name !== uploadStep) ?? true);
+  }
 });
 
-const runRows: [string, Partial<Run>, RegExp][] = [
-  ["another workflow", { path: ".github/workflows/validate.yml" }, /validate\.yml/u],
-  ["a pull request run", { event: "pull_request" }, /pull_request run/u],
-  ["a push run", { event: "push" }, /push run/u],
-  ["another commit", { head_sha: "f".repeat(40) }, /tested f{40}/u],
-  ["a non-queue branch", { head_branch: "main" }, /not a main merge-queue branch/u],
-  ["another base branch", { head_branch: "gh-readonly-queue/next/pr-1-x" }, /merge-queue/u],
-  ["a missing branch", { head_branch: null }, /merge-queue/u],
-  ["a fork head", { head_repository: { id: 7 } }, /another repository/u],
-  ["a missing head repository", { head_repository: null }, /another repository/u],
-  ["another repository", { repository: { id: 7 } }, /another repository/u],
-  ["a running run", { status: "in_progress", conclusion: null }, /in_progress/u],
-  ["a failed run", { conclusion: "failure" }, /completed\/failure/u],
-  ["a cancelled run", { conclusion: "cancelled" }, /completed\/cancelled/u],
-];
-
-for (const [name, change, reason] of runRows) {
-  await test(`reuse rejects ${name}`, () => {
-    assert.match(
-      rejectRun({ ...verifiedRun(), ...change }, verifiedJobs(), expected) ?? "",
-      reason,
+await test("tag pushes cannot select tools validation reuse", () => {
+  const release = readWorkflow("tools-release");
+  const main = readWorkflow("tools-main");
+  assert.match(release.jobs.reuse?.if ?? "", /^github.event_name == 'merge_group' && /u);
+  assert.match(
+    release.jobs.build?.if ?? "",
+    /!\(github.event_name == 'merge_group' && needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true'\)/u,
+  );
+  assert.match(main.jobs.reuse?.if ?? "", /^github.event_name == 'push' && /u);
+  for (const workflow of [release, main]) {
+    const reuse = workflow.jobs.reuse;
+    assert.equal(reuse?.needs, "changes");
+    assert.deepEqual(reuse.permissions, { actions: "read", contents: "read" });
+    assert.deepEqual(reuse.outputs, { linux: "${{ steps.probe.outputs.linux }}" });
+    assert.equal(
+      reuse.steps?.find((step) => step.id === "probe")?.run,
+      "node tools/tools-reuse.ts",
     );
-  });
-}
-
-const jobRows: [string, Job[], RegExp][] = [
-  ["a missing Linux leg", verifiedJobs().filter((job) => job.name !== leg), /no matrix \//u],
-  ["a missing ARM64 build", verifiedJobs().filter((job) => job.name !== nativeArm64), /no build/u],
-  ["a missing gate", verifiedJobs().filter((job) => job.name !== "tools-gate"), /no tools-gate/u],
-  ["a failed leg", edit(leg, (job) => ({ ...job, conclusion: "failure" })), /failure/u],
-  ["a skipped build", edit(nativeX64, (job) => ({ ...job, conclusion: "skipped" })), /skip/u],
-  ["a running gate", edit("tools-gate", (job) => ({ ...job, status: "queued" })), /queued/u],
-  ["a job without steps", edit(leg, (job) => ({ ...job, steps: [] })), /no steps/u],
-  [
-    "a skipped native build step",
-    edit(nativeX64, (job) => ({
-      ...job,
-      steps: (job.steps ?? []).map((step) =>
-        step.name === "Build native targets" ? { ...step, conclusion: "skipped" } : step,
-      ),
-    })),
-    /Build native targets did not run once and pass/u,
-  ],
-  [
-    "a missing rehearsal step",
-    edit(packageJob, (job) => ({
-      ...job,
-      steps: (job.steps ?? []).filter(
-        (step) => step.name !== "Rehearse and compare packed executables",
-      ),
-    })),
-    /Rehearse and compare packed executables/u,
-  ],
-  [
-    "a failed step that continued",
-    edit(leg, (job) => ({
-      ...job,
-      steps: [...(job.steps ?? []), { name: "Retry", status: "completed", conclusion: "failure" }],
-    })),
-    /step Retry is completed\/failure/u,
-  ],
-  [
-    "an unfinished step",
-    edit(leg, (job) => ({
-      ...job,
-      steps: [...(job.steps ?? []), { name: "Post", status: "in_progress", conclusion: null }],
-    })),
-    /step Post is in_progress/u,
-  ],
-  [
-    "a job from another commit",
-    edit(leg, (job) => ({ ...job, head_sha: "f".repeat(40) })),
-    /tested f{40}/u,
-  ],
-  ["a release that ran", edit("release", (job) => ({ ...job, conclusion: "success" })), /release/u],
-  [
-    "a macOS smoke that ran",
-    edit(macOSJob, (job) => ({ ...job, conclusion: "success" })),
-    /unexpected job matrix \/ macos-15 is completed\/success/u,
-  ],
-  [
-    "an unexpected macOS leg",
-    [
-      ...verifiedJobs(),
-      {
-        id: 500,
-        name: "matrix / macos-15 / bun",
-        head_sha: sha,
-        status: "completed",
-        conclusion: "success",
-      },
-    ],
-    /unexpected job matrix \/ macos-15/u,
-  ],
-  [
-    "a rerun whose latest attempt failed",
-    [...verifiedJobs(), { ...legJob(), id: 999, conclusion: "failure" }],
-    /failure/u,
-  ],
-];
-
-for (const [name, jobs, reason] of jobRows) {
-  await test(`reuse rejects ${name}`, () => {
-    assert.match(rejectRun(verifiedRun(), jobs, expected) ?? "", reason);
-  });
-}
-
-function runReuse(t: { after: (fn: () => void) => void }, environment: string[]) {
-  const dir = mkdtempSync(join(tmpdir(), "tools-reuse-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const output = join(dir, "output");
-  const result = runCommand(
-    "env",
-    [
-      "-i",
-      `AGENT_EVIDENCE_ROOT_WITHIN=${dir}`,
-      `PATH=${dir}`,
-      `GITHUB_OUTPUT=${output}`,
-      ...environment,
-      process.execPath,
-      fileURLToPath(new URL("./tools-reuse.ts", import.meta.url)),
-    ],
-    dir,
-  );
-  return { result, output: readFileSync(output, "utf8") };
-}
-
-await test("the reuse step selects the full matrix when GitHub cannot be queried", (t) => {
-  const { result, output } = runReuse(t, [
-    "GITHUB_REPOSITORY=owner/repo",
-    `GITHUB_REPOSITORY_ID=${repositoryId}`,
-    `GITHUB_SHA=${sha}`,
-  ]);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(output, "linux=false\n");
-  assert.match(result.stdout, /^::warning::Running full tools validation: gh api /u);
-  assert.match(result.stdout, /gh run list --workflow tools-release\.yml --event merge_group/u);
-});
-
-const invalidRows = [
-  ["a missing repository id", ["GITHUB_REPOSITORY=owner/repo", `GITHUB_SHA=${sha}`]],
-  [
-    "a non-numeric repository id",
-    ["GITHUB_REPOSITORY=owner/repo", "GITHUB_REPOSITORY_ID=x", `GITHUB_SHA=${sha}`],
-  ],
-  ["a short commit", ["GITHUB_REPOSITORY=owner/repo", "GITHUB_REPOSITORY_ID=1", "GITHUB_SHA=abc"]],
-  [
-    "an injected repository",
-    ["GITHUB_REPOSITORY=owner/repo?x=1", "GITHUB_REPOSITORY_ID=1", `GITHUB_SHA=${sha}`],
-  ],
-] as const;
-
-for (const [name, environment] of invalidRows) {
-  await test(`the reuse step selects the full matrix for ${name}`, (t) => {
-    const { result, output } = runReuse(t, [...environment]);
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.equal(output, "linux=false\n");
-    assert.match(result.stdout, /^::warning::Running full tools validation: /u);
-  });
-}
-
-await test("main reads only Actions metadata and builds every target when reuse fails", () => {
-  const main = readWorkflow("tools-main");
-  const reuse = main.jobs.reuse;
-  assert.ok(reuse !== undefined);
-  assert.equal(reuse.needs, "changes");
-  assert.equal(reuse.if, "needs.changes.outputs.tools == 'true'");
-  assert.deepEqual(reuse.permissions, { actions: "read", contents: "read" });
-  assert.deepEqual(reuse.outputs, { linux: "${{ steps.merge-group.outputs.linux }}" });
-  const step = reuse.steps?.find((candidate) => candidate.id === "merge-group");
-  assert.ok(step !== undefined);
-  assert.equal(step.run, "node tools/tools-reuse.ts");
-  assert.deepEqual(step.env, { GH_TOKEN: "${{ github.token }}" });
-});
-
-function localImports(root: string, entry: string): string[] {
-  const visited = new Set<string>();
-  const queue = [entry];
-  while (queue.length > 0) {
-    const file = queue.shift();
-    if (file === undefined || visited.has(file)) continue;
-    visited.add(file);
-    const source = readFileSync(join(root, file), "utf8");
-    const parsed = parseSync(file, source);
-    assert.deepEqual(parsed.errors, [], `parse errors in ${file}`);
-    const specifiers: string[] = [];
-    new Visitor({
-      ImportDeclaration({ source: module }) {
-        specifiers.push(module.value);
-      },
-      ExportAllDeclaration({ source: module }) {
-        specifiers.push(module.value);
-      },
-      ExportNamedDeclaration({ source: module }) {
-        if (module !== null) specifiers.push(module.value);
-      },
-      ImportExpression({ source: module }) {
-        assert.ok(
-          module.type === "Literal" && typeof module.value === "string",
-          `non-literal dynamic import in ${file}`,
-        );
-        specifiers.push(module.value);
-      },
-    }).visit(parsed.program);
-    for (const specifier of specifiers) {
-      if (specifier.startsWith("node:")) continue;
-      assert.ok(
-        specifier.startsWith("./") || specifier.startsWith("../"),
-        `non-relative import ${specifier} in ${file}`,
-      );
-      queue.push(path.posix.normalize(path.posix.join(path.posix.dirname(file), specifier)));
-    }
   }
-  return [...visited].sort();
-}
-
-await test("the reuse sparse-checkout includes tools-reuse.ts and every local import", (t) => {
-  const main = readWorkflow("tools-main");
-  const checkout = main.jobs.reuse?.steps?.find(
-    (step) => step.uses?.startsWith("actions/checkout@") === true,
-  );
-  const raw = checkout?.with?.["sparse-checkout"];
-  assert.ok(typeof raw === "string");
-  assert.equal(checkout?.with?.["sparse-checkout-cone-mode"], false);
-  const entries = raw
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "");
-  const root = fileURLToPath(new URL("..", import.meta.url));
-  const closure = localImports(root, "tools/tools-reuse.ts");
-  assert.ok(closure.includes("tools/git.ts"));
-  for (const file of [".nvmrc", ...closure]) {
-    assert.ok(entries.includes(file), `missing ${file} in tools-main.yml sparse-checkout`);
-  }
-
-  const dir = mkdtempSync(join(tmpdir(), "tools-reuse-sparse-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const file of entries) {
-    const target = join(dir, file);
-    mkdirSync(path.dirname(target), { recursive: true });
-    copyFileSync(join(root, file), target);
-  }
-  const output = join(dir, "output");
-  const result = runCommand(
-    "env",
-    [
-      "-i",
-      `AGENT_EVIDENCE_ROOT_WITHIN=${dir}`,
-      `PATH=${dir}`,
-      `GITHUB_OUTPUT=${output}`,
-      "GITHUB_REPOSITORY=owner/repo",
-      `GITHUB_REPOSITORY_ID=${repositoryId}`,
-      `GITHUB_SHA=${sha}`,
-      process.execPath,
-      "tools/tools-reuse.ts",
-    ],
-    dir,
-  );
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(readFileSync(output, "utf8"), "linux=false\n");
-  assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/u);
 });

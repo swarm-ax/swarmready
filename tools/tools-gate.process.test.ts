@@ -83,14 +83,14 @@ await test("tag pushes and dispatch dry-runs have a successful changes ancestor 
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(readFileSync(output, "utf8"), "tools=true\n");
 
-  assert.equal(build.needs, "changes");
+  assert.deepEqual(build.needs, ["changes", "reuse"]);
   assert.equal(build.uses, "./.github/workflows/tools-build.yml");
   assert.equal(
     build.if?.trim().replaceAll(/\s+/gu, " "),
-    "!cancelled() && inputs.mode != 'reserved' && github.event.pull_request.draft != true && needs.changes.result == 'success' && needs.changes.outputs.tools == 'true'",
+    "!cancelled() && inputs.mode != 'reserved' && github.event.pull_request.draft != true && needs.changes.result == 'success' && needs.changes.outputs.tools == 'true' && !(github.event_name == 'merge_group' && needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true')",
   );
   assert.equal(matrix.needs, "build");
-  assert.equal(matrix.if, undefined);
+  assert.equal(matrix.if, "!cancelled() && needs.build.result == 'success'");
   assert.equal(matrix.uses, "./.github/workflows/tools-matrix.yml");
   assert.equal(release.needs, "matrix");
   assert.equal(release.if, "github.event_name == 'push'");
@@ -147,14 +147,13 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
   assert.equal(workflow.on.merge_group, null);
   const gate = workflow.jobs["tools-gate"];
   assert.ok(gate !== undefined);
-  assert.deepEqual(gate.needs, ["changes", "build", "matrix"]);
+  assert.deepEqual(gate.needs, ["changes", "reuse", "build", "matrix"]);
   assert.match(gate.if ?? "", /^always\(\)/u);
   // Pull requests skip the scarce macOS runners; tag pushes and dispatches still require them.
   assert.equal(
     workflow.jobs.matrix?.with?.["linux-only"],
     "${{ github.event_name == 'merge_group' || github.event_name == 'pull_request' }}",
   );
-  assert.equal(gate.steps.length, 1);
   assert.equal(gate.permissions, undefined);
 });
 
@@ -240,6 +239,7 @@ await test("draft tools-gate fails even when path detection reports no tools cha
       "TOOLS_CHANGED=false",
       "BUILD_RESULT=skipped",
       "MATRIX_RESULT=skipped",
+      "REUSED_LINUX=true",
       "bash",
       "-e",
       "-c",
@@ -252,17 +252,22 @@ await test("draft tools-gate fails even when path detection reports no tools cha
 });
 
 const gateRows = [
-  ["docs only", "success", "false", "skipped", "skipped", 0],
-  ["merge-group Linux legs all pass", "success", "true", "success", "success", 0],
-  ["one matrix leg fails", "success", "true", "success", "failure", 1],
-  ["build skipped", "success", "true", "skipped", "skipped", 1],
-  ["build cancelled", "success", "true", "cancelled", "skipped", 1],
-  ["build skipped despite matrix success", "success", "true", "skipped", "success", 1],
-  ["build cancelled despite matrix success", "success", "true", "cancelled", "success", 1],
-  ["build failed", "success", "true", "failure", "skipped", 1],
-  ["matrix cancelled", "success", "true", "success", "cancelled", 1],
-  ["path detection failed", "failure", "", "skipped", "skipped", 1],
-  ["missing path result", "success", "", "skipped", "skipped", 1],
+  ["docs only", "success", "false", "skipped", "skipped", "false", 0],
+  ["merge-group Linux legs all pass", "success", "true", "success", "success", "false", 0],
+  ["one matrix leg fails", "success", "true", "success", "failure", "false", 1],
+  ["build skipped", "success", "true", "skipped", "skipped", "false", 1],
+  ["build cancelled", "success", "true", "cancelled", "skipped", "false", 1],
+  ["build skipped despite matrix success", "success", "true", "skipped", "success", "false", 1],
+  ["build cancelled despite matrix success", "success", "true", "cancelled", "success", "false", 1],
+  ["build failed", "success", "true", "failure", "skipped", "false", 1],
+  ["matrix cancelled", "success", "true", "success", "cancelled", "false", 1],
+  ["path detection failed", "failure", "", "skipped", "skipped", "false", 1],
+  ["missing path result", "success", "", "skipped", "skipped", "false", 1],
+  ["verified merge-group reuse", "success", "true", "skipped", "skipped", "true", 0],
+  ["missing reuse output", "success", "true", "skipped", "skipped", "", 1],
+  ["reuse with a failed build", "success", "true", "failure", "skipped", "true", 1],
+  ["reuse with a failed matrix", "success", "true", "skipped", "failure", "true", 1],
+  ["reuse with failed path detection", "failure", "true", "skipped", "skipped", "true", 1],
 ] as const;
 
 for (const [
@@ -271,6 +276,7 @@ for (const [
   TOOLS_CHANGED,
   BUILD_RESULT,
   MATRIX_RESULT,
+  REUSED_LINUX,
   expected,
 ] of gateRows) {
   await test(`tools-gate: ${name}`, () => {
@@ -282,6 +288,8 @@ for (const [
       DETECTION_RESULT: "${{ needs.changes.result }}",
       BUILD_RESULT: "${{ needs.build.result }}",
       MATRIX_RESULT: "${{ needs.matrix.result }}",
+      REUSED_LINUX:
+        "${{ github.event_name == 'merge_group' && needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true' }}",
     });
     const result = runCommand(
       "env",
@@ -291,6 +299,7 @@ for (const [
         `TOOLS_CHANGED=${TOOLS_CHANGED}`,
         `BUILD_RESULT=${BUILD_RESULT}`,
         `MATRIX_RESULT=${MATRIX_RESULT}`,
+        `REUSED_LINUX=${REUSED_LINUX}`,
         "GITHUB_RUN_ID=321",
         "bash",
         "-e",
@@ -328,12 +337,14 @@ await test("tools path detection compares the event base to HEAD, including rena
   const step = workflow.jobs.changes?.steps[1];
   assert.ok(step?.run !== undefined);
   const script = fileURLToPath(new URL("./tools-changed.sh", import.meta.url));
-  const paths = /HEAD -- \\\n([\s\S]+?) \|\| status=/u.exec(readFileSync(script, "utf8"))?.[1];
-  assert.deepEqual(paths?.replaceAll("\\\n", "").trim().split(/\s+/u), [
+  const list = runCommand("bash", [script, "--list"], dir);
+  assert.equal(list.status, 0, list.stdout + list.stderr);
+  assert.deepEqual(list.stdout.split("\0").slice(0, -1), [
     ".nvmrc",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "package.json",
+    ".gitattributes",
     "packages/swarmready-tools/",
     ".github/workflows/tools-release.yml",
     ".github/workflows/tools-build.yml",
@@ -342,8 +353,8 @@ await test("tools path detection compares the event base to HEAD, including rena
     "tools/tools-changed.sh",
     "tools/tools-matrix.ts",
     "tools/tools-reuse.ts",
+    "tools/git.ts",
     "templates/workflows/ci-recovery.yml",
-    '"$@"',
   ]);
   assert.match(step.run, /bash -e tools\/tools-changed\.sh\s*$/u);
   assert.equal(
