@@ -6,12 +6,15 @@ and without the native dependency. Pull requests touching the tools package
 or workflow run the same build and the Linux tests; macOS tests run on main.
 Neither path can publish.
 
-On main, **Tools on main** looks for the merge-group run of **Tools release**
-that tested the same commit. If that run passed every Linux build and test
-job, main builds and tests only macOS. Otherwise, including when GitHub
-cannot be queried, main builds and tests every target. A daily and a manual
-run of **Tools on main** repeat this for the main head. Tag releases always
-build and verify every target.
+A passing **Tools release** pull request from this repository can supply
+Linux validation to the merge queue and to a push on main. The tools gate
+uploads a small marker after the build and all Linux tests pass. Consumers
+verify the run, the marker's two-hour freshness window, and an exact match
+of the tools subtree, workflow inputs, and runner platform. Changes to
+marker-producing files or unavailable verification trigger a fresh build
+and matrix. **Tools on main** always builds and tests macOS, and its daily
+and manual runs cover all targets. Tag releases always build and verify
+every target before publishing and attesting the release artifacts.
 
 On Intel Macs, the npm wrapper runs `dist/cli.js` with an installed
 JavaScript runtime.

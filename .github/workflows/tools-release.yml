@@ -47,11 +47,38 @@ jobs:
           fi
           bash -e tools/tools-changed.sh
 
-  build:
+  reuse:
     needs: changes
+    if: github.event_name == 'merge_group' && needs.changes.outputs.tools == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      linux: ${{ steps.probe.outputs.linux }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: &reuse-checkout
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: &reuse-node
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Verify a matching pull request marker
+        id: probe
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/tools-reuse.ts
+
+  build:
+    needs: [changes, reuse]
     if: |
       !cancelled() && inputs.mode != 'reserved' && github.event.pull_request.draft != true &&
-      needs.changes.result == 'success' && needs.changes.outputs.tools == 'true'
+      needs.changes.result == 'success' && needs.changes.outputs.tools == 'true' &&
+      !(github.event_name == 'merge_group' && needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true')
     uses: ./.github/workflows/tools-build.yml
     # Pull requests still cross-compile and rehearse the macOS package on Linux.
     with:
@@ -61,15 +88,16 @@ jobs:
   # tests macOS after each merge and daily, and tag releases require it.
   matrix:
     needs: build
+    if: "!cancelled() && needs.build.result == 'success'"
     uses: ./.github/workflows/tools-matrix.yml
     with:
       linux-only: ${{ github.event_name == 'merge_group' || github.event_name == 'pull_request' }}
 
   tools-gate:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
-    needs: [changes, build, matrix]
+    needs: [changes, reuse, build, matrix]
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
       - name: Require build and matrix for tools changes
         env:
@@ -78,6 +106,7 @@ jobs:
           DETECTION_RESULT: ${{ needs.changes.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           MATRIX_RESULT: ${{ needs.matrix.result }}
+          REUSED_LINUX: ${{ github.event_name == 'merge_group' && needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true' }}
         run: |
           if [[ $PR_DRAFT == true ]]; then
             echo "::error::Mark this pull request as ready for review to run Tools validation."
@@ -89,8 +118,42 @@ jobs:
           fi
           if [[ $TOOLS_CHANGED == false ]]; then exit 0; fi
           if [[ $TOOLS_CHANGED == true && $BUILD_RESULT == success && $MATRIX_RESULT == success ]]; then exit 0; fi
+          if [[ $TOOLS_CHANGED == true && $REUSED_LINUX == true && $BUILD_RESULT == skipped && $MATRIX_RESULT == skipped ]]; then exit 0; fi
           echo "::error::Tools validation reported paths=$TOOLS_CHANGED, build=$BUILD_RESULT, matrix=$MATRIX_RESULT. Inspect the changes, build, and matrix jobs, then run gh run rerun $GITHUB_RUN_ID --failed."
           exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: >-
+          github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' &&
+          github.event.pull_request.head.repo.id == github.repository_id &&
+          needs.changes.outputs.tools == 'true' &&
+          needs.build.result == 'success' && needs.matrix.result == 'success'
+        id: marker-checkout
+        continue-on-error: true
+        with: *reuse-checkout
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.marker-checkout.outcome == 'success'
+        id: marker-node
+        continue-on-error: true
+        with: *reuse-node
+      - name: Prepare tools validation marker
+        if: steps.marker-node.outcome == 'success'
+        id: marker
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node tools/tools-reuse.ts mark
+      - name: Upload tools validation marker
+        if: steps.marker.outcome == 'success' && steps.marker.outputs.key != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          name: tools-validation-key-${{ steps.marker.outputs.key }}
+          path: ${{ steps.marker.outputs.path }}
+          retention-days: 1
+          if-no-files-found: error
 
   release:
     timeout-minutes: 10

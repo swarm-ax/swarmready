@@ -43,34 +43,31 @@ jobs:
           fi
           bash -e tools/tools-changed.sh
 
-  # The merge group already built and tested the Linux targets of this exact
-  # commit. tools-reuse.ts verifies that run and otherwise selects the full matrix.
+  # A verified pull request marker can cover Linux on a push. Periodic runs
+  # always build and test all targets.
   reuse:
     needs: changes
-    if: needs.changes.outputs.tools == 'true'
+    if: github.event_name == 'push' && needs.changes.outputs.tools == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 2
     permissions:
       actions: read
       contents: read
     outputs:
-      linux: ${{ steps.merge-group.outputs.linux }}
+      linux: ${{ steps.probe.outputs.linux }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: |
-            .nvmrc
-            tools/git.ts
-            tools/tools-reuse.ts
-          sparse-checkout-cone-mode: false
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - name: Reuse the merge-group Linux validation of this commit
-        id: merge-group
+      - name: Verify a matching pull request marker
+        id: probe
         env:
+          BASE_SHA: ${{ github.event.before }}
           GH_TOKEN: ${{ github.token }}
         run: node tools/tools-reuse.ts
 
