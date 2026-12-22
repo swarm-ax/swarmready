@@ -25,8 +25,10 @@ import { computeSetDigest } from "../shared/evidence-set.ts";
 import {
   execFileSync,
   fixtureConcurrency,
-  persistentFixtureRoot,
   lockFixtureRoot,
+  missingAdminGitTemplate,
+  persistentFixtureRoot,
+  restoreGitTemplate,
 } from "../test/worktree-process.ts";
 import { createLinuxAdmissionProvider } from "./admission.ts";
 import { reasonExit } from "./contract.ts";
@@ -57,6 +59,8 @@ function snapshot(target: string) {
     });
 }
 
+const remoteTemplate = { initArgs: ["--bare"] };
+
 function fixture(t: TestContext, variant = "attached", base = lockFixtureRoot()) {
   const root = mkdtempSync(join(base, "w8-retire-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -67,7 +71,7 @@ function fixture(t: TestContext, variant = "attached", base = lockFixtureRoot())
   const lockDir = join(root, "locks"),
     journalDir = join(root, "journal"),
     userConfigPath = join(root, "user.json");
-  for (const dir of [repo, lockDir, journalDir, outside]) mkdirSync(dir, { mode: 0o700 });
+  for (const dir of [lockDir, journalDir, outside]) mkdirSync(dir, { mode: 0o700 });
   writeFileSync(userConfigPath, JSON.stringify({ retire: "auto", autoRetireEnabled: true }), {
     mode: 0o600,
   });
@@ -79,28 +83,10 @@ function fixture(t: TestContext, variant = "attached", base = lockFixtureRoot())
     })
       .toString()
       .trim();
-  git(repo, "init", "-b", "main");
-  mkdirSync(join(repo, "dir"));
-  writeFileSync(join(repo, "dir/file"), "hello");
-  writeFileSync(join(repo, "exec"), "run", { mode: 0o755 });
-  writeFileSync(join(repo, ".gitignore"), "*.tmp\n.env\ncache/\n");
-  writeFileSync(join(repo, ".gitattributes"), "lines text eol=crlf\n");
-  writeFileSync(join(repo, "lines"), "hello\n");
-  symlinkSync("dir/file", join(repo, "link"));
-  git(repo, "add", ".");
-  git(
-    repo,
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=fixture@localhost",
-    "commit",
-    "-m",
-    "initial",
-  );
+  restoreGitTemplate(repo, missingAdminGitTemplate);
   const head = git(repo, "rev-parse", "HEAD");
   const remote = join(root, "remote.git");
-  git(repo, "init", "--bare", remote);
+  restoreGitTemplate(remote, remoteTemplate);
   git(repo, "remote", "add", "origin", remote);
   git(repo, "push", "origin", "main");
   git(

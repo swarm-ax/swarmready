@@ -22,8 +22,9 @@ import { suite, test, type TestContext } from "node:test";
 import {
   execFileSync,
   fixtureConcurrency,
-  spawnChild,
   persistentFixtureRoot,
+  restoreGitTemplate,
+  spawnChild,
 } from "../test/worktree-process.ts";
 import { createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { builtInRecoveryCommand, defaultJournalDir } from "./journal.ts";
@@ -34,6 +35,9 @@ import { computeCheckoutId, readResourceRecord } from "./resource-registry.ts";
 
 const cli = join(import.meta.dirname, "../cli.ts");
 const repair = "project repair --inspect";
+const repoTemplate = {
+  commit: { message: "init", email: "test@localhost", files: { tracked: "tracked\n" } },
+};
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function write(file: string, data: unknown) {
   writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
@@ -163,22 +167,9 @@ async function fixture(
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
   };
-  mkdirSync(primary);
   const git = (...args: string[]) =>
     execFileSync("git", args, { cwd: primary, env, encoding: "utf8" }).trim();
-  git("init", "-q", "-b", "main");
-  writeFileSync(join(primary, "tracked"), "tracked\n");
-  git("add", "tracked");
-  git(
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=test@localhost",
-    "commit",
-    "--allow-empty",
-    "-qm",
-    "init",
-  );
+  restoreGitTemplate(primary, repoTemplate);
   git("worktree", "add", "-q", "-b", "topic", target);
   const head = git("rev-parse", "HEAD");
   const calls = join(root, "calls"),
