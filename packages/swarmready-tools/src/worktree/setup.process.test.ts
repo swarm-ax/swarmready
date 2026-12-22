@@ -11,11 +11,11 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
-import { childProcess, execFileSync } from "../test/worktree-process.ts";
+import { childProcess, execFileSync, persistentFixtureRoot } from "../test/worktree-process.ts";
 import { contract, reasonExit } from "./contract.ts";
 import { resolveProgram } from "./git-program.ts";
 import { superviseSetupCommand } from "./git.ts";
@@ -34,14 +34,11 @@ import { runWorktreeSetup, type RunWorktreeSetupOptions } from "./setup.ts";
 
 const cliPath = join(import.meta.dirname, "..", "cli.ts");
 
-function makeWorkDir(t: { after: (fn: () => void) => void }, prefix: string): string {
-  const base =
-    process.env.XDG_STATE_HOME !== undefined &&
-    process.env.XDG_STATE_HOME !== "" &&
-    !process.env.XDG_STATE_HOME.startsWith("/tmp")
-      ? process.env.XDG_STATE_HOME
-      : join(homedir(), ".local", "state");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
+function makeWorkDir(
+  t: { after: (fn: () => void) => void },
+  prefix: string,
+  base = tmpdir(),
+): string {
   const dir = mkdtempSync(join(base, prefix));
   t.after(() => {
     try {
@@ -61,7 +58,6 @@ function gitEnv(home: string): NodeJS.ProcessEnv {
     AGENT_EVIDENCE_ROOT_WITHIN: home,
     XDG_STATE_HOME: join(home, "state"),
     XDG_CONFIG_HOME: join(home, "config"),
-    TMPDIR: "/tmp",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "Test",
@@ -71,9 +67,13 @@ function gitEnv(home: string): NodeJS.ProcessEnv {
   };
 }
 
-function initRepo(t: { after: (fn: () => void) => void }, prefix: string) {
-  const root = makeWorkDir(t, prefix);
-  const home = join(root, "home");
+function makeStateDir(t: { after: (fn: () => void) => void }): string {
+  return makeWorkDir(t, "setup-state-", persistentFixtureRoot());
+}
+
+function initRepo(t: { after: (fn: () => void) => void }, prefix: string, base = tmpdir()) {
+  const root = makeWorkDir(t, prefix, base);
+  const home = makeStateDir(t);
   const stateHome = join(home, "state");
   mkdirSync(stateHome, { recursive: true, mode: 0o700 });
   mkdirSync(join(home, "config"), { recursive: true, mode: 0o700 });
@@ -110,6 +110,7 @@ function initRepo(t: { after: (fn: () => void) => void }, prefix: string) {
 
   const runSetup = (opts: Omit<RunWorktreeSetupOptions, "env">) =>
     runWorktreeSetup({
+      allowTmpTarget: true,
       ...opts,
       env: { ...process.env, ...env, AGENT_EVIDENCE_ROOT_WITHIN: home },
     });
@@ -127,12 +128,16 @@ function baseCommands(setup = "swarmready worktree setup --config /path/to/cfg.j
   };
 }
 
-function runCli(args: string[], cwd: string, env: NodeJS.ProcessEnv) {
-  return childProcess.spawnSync(process.execPath, [cliPath, ...args], {
-    cwd,
-    env: { ...process.env, ...env, AGENT_EVIDENCE_ROOT_WITHIN: env.HOME },
-    encoding: "utf8",
-  });
+function runSetupCli(args: string[], cwd: string, env: NodeJS.ProcessEnv, allowTmpTarget = true) {
+  return childProcess.spawnSync(
+    process.execPath,
+    [cliPath, "worktree", "setup", ...(allowTmpTarget ? ["--allow-tmp-target"] : []), ...args],
+    {
+      cwd,
+      env: { ...process.env, ...env, AGENT_EVIDENCE_ROOT_WITHIN: env.HOME },
+      encoding: "utf8",
+    },
+  );
 }
 
 void test("contract exposes setup exit-1 reasons and config error exit 2", () => {
@@ -217,21 +222,13 @@ void test("WL-setup-dispatch, WL-setup-preserve, WL-setup-overwrite, WL-setup-me
   });
 
   // Create & attach both dispatch cleanly.
-  const r1 = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
-    wtCreate,
-    env,
-  );
+  const r1 = runSetupCli(["--config", cfgPath, "--target", wtCreate, "--json"], wtCreate, env);
   assert.equal(r1.status, 0, r1.stdout + r1.stderr);
   const env1 = JSON.parse(r1.stdout) as { ok: boolean; data: { ok: boolean; sourceMode: string } };
   assert.equal(env1.ok, true);
   assert.equal(env1.data.sourceMode, "common-dir");
 
-  const r2 = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtAttach, "--json"],
-    wtAttach,
-    env,
-  );
+  const r2 = runSetupCli(["--config", cfgPath, "--target", wtAttach, "--json"], wtAttach, env);
   assert.equal(r2.status, 0, r2.stdout + r2.stderr);
 
   // Preserve kept local edit on wtCreate, copied on wtAttach.
@@ -259,7 +256,11 @@ void test("WL-setup-dispatch, WL-setup-preserve, WL-setup-overwrite, WL-setup-me
 });
 
 void test("WL-setup-legacy-revision dispatches external config when repo has no setup script", async (t) => {
-  const { root, stateHome, primary, git, writeConfig, runSetup } = initRepo(t, "w7-2b-legacy-");
+  const { root, stateHome, primary, git, env, writeConfig, runSetup } = initRepo(
+    t,
+    "w7-2b-legacy-",
+    persistentFixtureRoot(),
+  );
   const legacyWt = join(root, "wt-legacy");
   git(primary, "worktree", "add", "--detach", legacyWt, "HEAD");
   writeFileSync(join(primary, ".env.legacy"), "LEGACY=ok\n", { mode: 0o600 });
@@ -289,6 +290,20 @@ void test("WL-setup-legacy-revision dispatches external config when repo has no 
   });
   assert.equal(res.ok, true);
   assert.equal(readFileSync(join(legacyWt, ".env.legacy"), "utf8"), "LEGACY=ok\n");
+
+  const args = ["--config", cfgPath, "--check", "--json"];
+  const persistent = runSetupCli([...args, "--target", legacyWt], primary, env, false);
+  assert.equal(persistent.status, 0, persistent.stderr);
+
+  const temporary = runSetupCli(
+    [...args, "--target", "/tmp/setup-test-target"],
+    primary,
+    env,
+    false,
+  );
+  assert.equal(temporary.status, 1, temporary.stderr);
+  const rejection = JSON.parse(temporary.stdout) as { data: { reason: string } };
+  assert.equal(rejection.data.reason, "setup-target-tmp");
 });
 
 void test("WL-setup-source handles explicit --source, common-dir fallback, bare, and --separate-git-dir", async (t) => {
@@ -399,11 +414,7 @@ void test("WL-setup-primary runs install-only commands on exact primary and refu
   });
 
   // Exact primary succeeds quietly in CLI human mode and runs install-only.
-  const cliPrimary = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", primary],
-    primary,
-    env,
-  );
+  const cliPrimary = runSetupCli(["--config", cfgPath, "--target", primary], primary, env);
   assert.equal(cliPrimary.status, 0, cliPrimary.stderr);
   assert.equal(cliPrimary.stdout, "");
   assert.equal(cliPrimary.stderr, "");
@@ -435,11 +446,7 @@ void test("WL-setup-primary runs install-only commands on exact primary and refu
   assert.equal(calls.length, 1);
 
   // Subdirectory of primary MUST still fail closed with setup-target-is-primary exit 1.
-  const subCli = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", subDir, "--json"],
-    primary,
-    env,
-  );
+  const subCli = runSetupCli(["--config", cfgPath, "--target", subDir, "--json"], primary, env);
   assert.equal(subCli.status, 1);
   const subJson = JSON.parse(subCli.stdout) as { ok: boolean; data: { reason: string } };
   assert.equal(subJson.ok, false);
@@ -484,43 +491,27 @@ void test("WL-setup-readiness checks missing/stale state read-only and succeeds 
   });
 
   // --check before setup exits 1 and names the setup command, without writing anything.
-  const before = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--check"],
-    wtCreate,
-    env,
-  );
+  const before = runSetupCli(["--config", cfgPath, "--target", wtCreate, "--check"], wtCreate, env);
   assert.equal(before.status, 1);
   assert.equal(before.stdout, "");
   assert.match(before.stderr, /swarmready worktree setup --config ready\.json/u);
   assert.throws(() => lstatSync(join(wtCreate, ".env.app")));
 
   // Run setup -> exits 0 silently (stdout and stderr both empty).
-  const run1 = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate],
-    wtCreate,
-    env,
-  );
+  const run1 = runSetupCli(["--config", cfgPath, "--target", wtCreate], wtCreate, env);
   assert.equal(run1.status, 0, run1.stderr);
   assert.equal(run1.stdout, "");
   assert.equal(run1.stderr, "");
 
   // --check after setup exits 0 silently.
-  const after = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--check"],
-    wtCreate,
-    env,
-  );
+  const after = runSetupCli(["--config", cfgPath, "--target", wtCreate, "--check"], wtCreate, env);
   assert.equal(after.status, 0, after.stderr);
   assert.equal(after.stdout, "");
   assert.equal(after.stderr, "");
 
   // Re-run setup twice -> succeeds quietly both times.
   for (let i = 0; i < 2; i++) {
-    const again = runCli(
-      ["worktree", "setup", "--config", cfgPath, "--target", wtCreate],
-      wtCreate,
-      env,
-    );
+    const again = runSetupCli(["--config", cfgPath, "--target", wtCreate], wtCreate, env);
     assert.equal(again.status, 0, again.stderr);
     assert.equal(again.stdout, "");
     assert.equal(again.stderr, "");
@@ -1085,11 +1076,7 @@ void test("invalid --config returns exit 2 with WORKTREE_CONFIG / setup-config-i
   const badCfg = join(root, "bad.json");
   writeFileSync(badCfg, '{"version":999}\n', { mode: 0o600 });
 
-  const res = runCli(
-    ["worktree", "setup", "--config", badCfg, "--target", wtCreate, "--json"],
-    wtCreate,
-    env,
-  );
+  const res = runSetupCli(["--config", badCfg, "--target", wtCreate, "--json"], wtCreate, env);
   assert.equal(res.status, 2);
   const parsed = JSON.parse(res.stdout) as {
     ok: boolean;
@@ -1122,11 +1109,7 @@ void test("real command timeout terminates command without retrying and fails wi
     ],
     commands: baseCommands(),
   });
-  const res = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
-    wtCreate,
-    env,
-  );
+  const res = runSetupCli(["--config", cfgPath, "--target", wtCreate, "--json"], wtCreate, env);
   assert.equal(res.status, 1);
   const parsed = JSON.parse(res.stdout) as {
     ok: boolean;
@@ -1184,8 +1167,8 @@ void test("command cwd symlink escape fails closed without spawning", async (t) 
   assert.equal(spawned, false);
 });
 
-void test("makeWorkDir stays outside /tmp", (t) => {
-  const dir = makeWorkDir(t, "w7-2b-loc-");
+void test("the durable setup state fixture stays outside /tmp", (t) => {
+  const dir = makeStateDir(t);
   assert.equal(dirname(dir).startsWith("/tmp"), false);
 });
 
@@ -1215,11 +1198,7 @@ void test("B1: failing command output never leaks secrets into human stderr or -
     commands: baseCommands(),
   });
 
-  const human = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate],
-    wtCreate,
-    env,
-  );
+  const human = runSetupCli(["--config", cfgPath, "--target", wtCreate], wtCreate, env);
   assert.equal(human.status, 1);
   assert.equal(human.stdout, "");
   for (const secret of ["SECRET_TOKEN_123", "SECRET_KEY_456", "URLPASS_789", "STDOUT_SECRET_000"]) {
@@ -1229,11 +1208,7 @@ void test("B1: failing command output never leaks secrets into human stderr or -
   assert.match(human.stderr, /exit 7/u);
   assert.match(human.stderr, /\d+\s*B/u);
 
-  const json = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
-    wtCreate,
-    env,
-  );
+  const json = runSetupCli(["--config", cfgPath, "--target", wtCreate, "--json"], wtCreate, env);
   assert.equal(json.status, 1);
   for (const secret of ["SECRET_TOKEN_123", "SECRET_KEY_456", "URLPASS_789", "STDOUT_SECRET_000"]) {
     assert.ok(!json.stdout.includes(secret), "json stdout leaked " + secret);
@@ -1524,11 +1499,7 @@ void test("B3: resolveExecutable allows leading ./ at root and preserves setup-s
     ],
     commands: baseCommands(),
   });
-  const okRes = runCli(
-    ["worktree", "setup", "--config", okCfg, "--target", wtCreate],
-    wtCreate,
-    env,
-  );
+  const okRes = runSetupCli(["--config", okCfg, "--target", wtCreate], wtCreate, env);
   assert.equal(okRes.status, 0, okRes.stderr);
 
   const escapeCfg = writeConfig("exec-escape.json", {
@@ -1546,8 +1517,8 @@ void test("B3: resolveExecutable allows leading ./ at root and preserves setup-s
     ],
     commands: baseCommands(),
   });
-  const escapeRes = runCli(
-    ["worktree", "setup", "--config", escapeCfg, "--target", wtCreate, "--json"],
+  const escapeRes = runSetupCli(
+    ["--config", escapeCfg, "--target", wtCreate, "--json"],
     wtCreate,
     env,
   );
@@ -1799,11 +1770,11 @@ void test("#671: setup --check returns setup-exclusion-violation when merge targ
 });
 
 void test("W8-1: setup writes SetupOwnerReceipt with targetPin and gitFilePin; --check and primary write zero receipts", async (t) => {
-  const { root, stateHome, primary, wtCreate, git, writeConfig, runSetup } = initRepo(
+  const { stateHome, primary, wtCreate, git, writeConfig, runSetup } = initRepo(
     t,
     "w8-1-setup-receipt-",
   );
-  const journalRoot = join(root, "custom-journal");
+  const journalRoot = join(stateHome, "custom-journal");
   writeFileSync(join(primary, ".env.sample"), "KEY=1\n", { mode: 0o600 });
 
   const cfgPath = writeConfig("receipt.json", {
@@ -1875,7 +1846,7 @@ void test("W8-1: setup writes SetupOwnerReceipt with targetPin and gitFilePin; -
   assert.equal(loaded.receipt.projectId, "demo-w8");
   assert.equal(loaded.receipt.ownerId, computeCheckoutId(wtCreate, repoCommon));
 
-  const liveTargetPin = captureTargetPin(wtCreate);
+  const liveTargetPin = captureTargetPin(wtCreate, { allowTmpfsForTest: true });
   assert.equal(liveTargetPin.ok, true);
   assert.equal(verifyTargetPinMatches(liveTargetPin.pin, loaded.receipt.targetPin), true);
 
@@ -1923,11 +1894,7 @@ void test("W8-1: CLI worktree setup --json keeps exact public keys and persists 
   mkdirSync(defaultJournal, { recursive: true, mode: 0o700 });
   chmodSync(defaultJournal, 0o700);
 
-  const res = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
-    wtCreate,
-    env,
-  );
+  const res = runSetupCli(["--config", cfgPath, "--target", wtCreate, "--json"], wtCreate, env);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   const parsed = JSON.parse(res.stdout) as {
     ok: boolean;
@@ -1989,8 +1956,8 @@ void test("W8-1: CLI and API fail closed when default owner receipt persistence 
   mkdirSync(defaultJournal, { recursive: true, mode: 0o700 });
   chmodSync(defaultJournal, 0o755);
 
-  const badModeCli = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
+  const badModeCli = runSetupCli(
+    ["--config", cfgPath, "--target", wtCreate, "--json"],
     wtCreate,
     env,
   );
@@ -2008,8 +1975,8 @@ void test("W8-1: CLI and API fail closed when default owner receipt persistence 
   assert.equal(badModeJson.error?.nextAction, setupCmd);
 
   // Early exits for exact primary and --check remain intact even while default journal is mode 0755.
-  const primaryCli = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", primary, "--json"],
+  const primaryCli = runSetupCli(
+    ["--config", cfgPath, "--target", primary, "--json"],
     primary,
     env,
   );
@@ -2021,8 +1988,8 @@ void test("W8-1: CLI and API fail closed when default owner receipt persistence 
   assert.equal(primaryJson.ok, true);
   assert.equal(primaryJson.data.mode, "primary");
 
-  const checkCli = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--check"],
+  const checkCli = runSetupCli(
+    ["--config", cfgPath, "--target", wtCreate, "--check"],
     wtCreate,
     env,
   );
@@ -2033,8 +2000,8 @@ void test("W8-1: CLI and API fail closed when default owner receipt persistence 
     ...env,
     XDG_STATE_HOME: "/tmp/swarmready-w8-1-invalid-state",
   };
-  const tmpCli = runCli(
-    ["worktree", "setup", "--config", cfgPath, "--target", wtCreate, "--json"],
+  const tmpCli = runSetupCli(
+    ["--config", cfgPath, "--target", wtCreate, "--json"],
     wtCreate,
     tmpEnv,
   );
@@ -2057,6 +2024,7 @@ void test("W8-1: CLI and API fail closed when default owner receipt persistence 
   delete unsetEnv.XDG_STATE_HOME;
   delete unsetEnv.HOME;
   const unsetRes = await runWorktreeSetup({
+    allowTmpTarget: true,
     configPath: cfgPath,
     target: wtCreate,
     env: unsetEnv,
@@ -2088,8 +2056,8 @@ void test("W8-1: CLI and API fail closed when default owner receipt persistence 
     ],
     commands: baseCommands(setupCmd),
   });
-  const badMetaCli = runCli(
-    ["worktree", "setup", "--config", corruptGitCfg, "--target", wtCreate, "--json"],
+  const badMetaCli = runSetupCli(
+    ["--config", corruptGitCfg, "--target", wtCreate, "--json"],
     wtCreate,
     env,
   );

@@ -16,11 +16,15 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { suite, test, type TestContext } from "node:test";
 
-import { execFileSync, fixtureConcurrency, spawnChild } from "../test/worktree-process.ts";
+import {
+  execFileSync,
+  fixtureConcurrency,
+  spawnChild,
+  persistentFixtureRoot,
+} from "../test/worktree-process.ts";
 import { createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { builtInRecoveryCommand, defaultJournalDir } from "./journal.ts";
 import { recover } from "./missing-admin-release.ts";
@@ -143,12 +147,7 @@ async function fixture(
   t: TestContext,
   opts: { intact?: boolean; preserve?: boolean; fallback?: boolean; missingBinary?: boolean } = {},
 ) {
-  const base =
-    process.env.XDG_STATE_HOME?.startsWith("/tmp") === false
-      ? process.env.XDG_STATE_HOME
-      : join(homedir(), ".local/state");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  const root = mkdtempSync(join(base, "recover-"));
+  const root = mkdtempSync(join(persistentFixtureRoot(), "recover-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const primary = join(root, "primary"),
     target = join(root, "wt"),

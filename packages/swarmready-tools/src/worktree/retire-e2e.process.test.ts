@@ -16,12 +16,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { createEvidenceStore } from "../evidence/create.ts";
-import { childProcess } from "../test/worktree-process.ts";
+import { childProcess, persistentFixtureRoot } from "../test/worktree-process.ts";
 import {
   adminAdmissionKey,
   admissionLockFilename,
@@ -63,17 +62,6 @@ const baseEnv: NodeJS.ProcessEnv = {
 delete baseEnv.SWARMREADY_NODE;
 delete baseEnv.SWARMREADY_PACKAGE_ROOT;
 delete baseEnv.SWARMREADY_LAUNCHER_NODE;
-
-function nonTmpRoot(): string {
-  const state = process.env.XDG_STATE_HOME;
-  if (state !== undefined && state !== "" && !state.startsWith("/tmp")) {
-    mkdirSync(state, { recursive: true, mode: 0o700 });
-    return state;
-  }
-  const fallback = join(homedir(), ".local", "state");
-  mkdirSync(fallback, { recursive: true, mode: 0o700 });
-  return fallback;
-}
 
 const baseMountinfo = [
   "20 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
@@ -135,7 +123,7 @@ interface RepoFixture {
 }
 
 function makeFixture(t: TestContext): RepoFixture {
-  const root = realpathSync(mkdtempSync(join(nonTmpRoot(), "w6s5-2-e2e-")));
+  const root = realpathSync(mkdtempSync(join(persistentFixtureRoot(), "w6s5-2-e2e-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const remote = join(root, "origin.git");
   const repo = join(root, "repo");

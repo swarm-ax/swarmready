@@ -135,6 +135,45 @@ await test(
       assert.match(tampered.stderr, /step must run script/u);
       assert.deepEqual(await readFile(binary), pinned);
     }
+
+    const execTemp = path.join(root, "exec-temp");
+    const staleTemp = path.join(execTemp, "swarmready-actionlint-AbCd12");
+    const freshTemp = path.join(execTemp, "swarmready-actionlint-EfGh34");
+    await mkdir(staleTemp, { recursive: true });
+    await mkdir(freshTemp);
+    await utimes(staleTemp, old, old);
+    const attempts = path.join(root, "exec-attempts");
+    const noexec = path.join(root, "noexec.mjs");
+    await writeFile(
+      noexec,
+      `
+      import childProcess from "node:child_process";
+      import { appendFileSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const spawn = childProcess.spawnSync;
+      childProcess.spawnSync = (file, ...args) => {
+        appendFileSync(${JSON.stringify(attempts)}, file + "\\n");
+        if (file.startsWith(${JSON.stringify(execTemp + path.sep)}))
+          return { error: Object.assign(new Error("Permission denied"), { code: "EACCES" }) };
+        return spawn(file, ...args);
+      };
+      syncBuiltinESMExports();`,
+    );
+    const fallback = spawnSync(process.execPath, ["--import", noexec, runner], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, SWARMREADY_ACTIONLINT_CACHE: cache, SWARMREADY_TEST_TMPDIR: execTemp },
+      timeout: 10_000,
+    });
+    assert.equal(fallback.status, 1, fallback.stderr);
+    assert.match(fallback.stderr, /step must run script/u);
+    const launched = (await readFile(attempts, "utf8")).trimEnd().split("\n");
+    assert.deepEqual(
+      launched.map((file) => path.dirname(path.dirname(file))),
+      [execTemp, cache],
+    );
+    for (const file of launched) await assert.rejects(stat(path.dirname(file)), { code: "ENOENT" });
+    assert.deepEqual(await readdir(execTemp), [path.basename(freshTemp)]);
   },
 );
 

@@ -18,12 +18,16 @@ import fs, {
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { suite, test, type TestContext } from "node:test";
 
 import { computeSetDigest } from "../shared/evidence-set.ts";
-import { execFileSync, fixtureConcurrency } from "../test/worktree-process.ts";
+import {
+  execFileSync,
+  fixtureConcurrency,
+  persistentFixtureRoot,
+  lockFixtureRoot,
+} from "../test/worktree-process.ts";
 import { createLinuxAdmissionProvider } from "./admission.ts";
 import { reasonExit } from "./contract.ts";
 import type { ProofPolicy } from "./export-proof.ts";
@@ -53,15 +57,8 @@ function snapshot(target: string) {
     });
 }
 
-function fixture(t: TestContext, variant = "attached") {
-  const root = mkdtempSync(
-    join(
-      process.env.XDG_STATE_HOME?.startsWith("/tmp") === false
-        ? process.env.XDG_STATE_HOME
-        : homedir(),
-      "w8-retire-",
-    ),
-  );
+function fixture(t: TestContext, variant = "attached", base = lockFixtureRoot()) {
+  const root = mkdtempSync(join(base, "w8-retire-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "repo"),
     target = join(root, "linked"),
@@ -595,7 +592,7 @@ void test("WL-missing-git-admin P2-22 partial unlink retains dispatch for invent
 
 void suite("missing Git admin retirement receipts", { concurrency: fixtureConcurrency }, () => {
   void test("WL-missing-git-admin registration-missing hints only for the recorded checkout", async (t) => {
-    const f = fixture(t);
+    const f = fixture(t, "attached", persistentFixtureRoot());
     const st = lstatSync(f.target, { bigint: true });
     const created = createSetupOwnerReceipt({
       projectId: "fixture",

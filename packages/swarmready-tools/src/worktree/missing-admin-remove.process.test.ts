@@ -17,11 +17,10 @@ import fs, {
 } from "node:fs";
 import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { execFileSync, withTestGit } from "../test/worktree-process.ts";
+import { execFileSync, withTestGit, lockFixtureRoot } from "../test/worktree-process.ts";
 import {
   adminAdmissionKey,
   createLinuxAdmissionProvider,
@@ -41,7 +40,7 @@ import { sealCandidate } from "./seal.ts";
 import { createLinuxStallWitness } from "./stall-witness.ts";
 
 async function fixture(t: TestContext, variant = "attached") {
-  const root = mkdtempSync(join(homedir(), "w8-core-"));
+  const root = mkdtempSync(join(lockFixtureRoot(), "w8-core-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "repo"),
     target = join(root, "linked"),
@@ -829,7 +828,7 @@ void test("WL-missing-git-admin: mid-removal failure returns remove-failed (P2-2
 
 void test("WL-missing-git-admin: Step 6.4 fails closed on unreadable or non-regular loose worktree refs", (t) =>
   withTestGit(async () => {
-    const root = mkdtempSync(join(homedir(), "w8-b3-refs-"));
+    const root = mkdtempSync(join(lockFixtureRoot(), "w8-b3-refs-"));
     const restoreDirs: string[] = [];
     t.after(() => {
       for (const dir of restoreDirs) {
@@ -1128,7 +1127,7 @@ void test("WL-missing-git-admin: repairCommand is sanitized and falls back on bl
 
 void test("WL-missing-git-admin: idle CRLF checkout on stat fast path populates normalizedBlobs and retires", (t) =>
   withTestGit(async () => {
-    const root = mkdtempSync(join(homedir(), "w8-f2-crlf-"));
+    const root = mkdtempSync(join(lockFixtureRoot(), "w8-f2-crlf-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const repo = join(root, "repo"),
       target = join(root, "linked"),

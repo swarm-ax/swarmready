@@ -11,11 +11,10 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { execFileSync } from "../test/worktree-process.ts";
+import { execFileSync, persistentFixtureRoot } from "../test/worktree-process.ts";
 import {
   acquireResourcePool,
   type LinuxAdmissionLockProvider,
@@ -43,14 +42,7 @@ import type { ReleaseHookConfig } from "./setup-config.ts";
 import { superviseProcess } from "./supervise-process.ts";
 
 function makeWorkDir(t: TestContext, prefix: string): string {
-  const base =
-    process.env.XDG_STATE_HOME !== undefined &&
-    process.env.XDG_STATE_HOME !== "" &&
-    !process.env.XDG_STATE_HOME.startsWith("/tmp")
-      ? process.env.XDG_STATE_HOME
-      : join(homedir(), ".local", "state");
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  const dir = realpathSync(mkdtempSync(join(base, prefix)));
+  const dir = realpathSync(mkdtempSync(join(persistentFixtureRoot(), prefix)));
   t.after(() => {
     const restore = (p: string) => {
       try {

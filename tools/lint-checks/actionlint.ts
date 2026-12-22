@@ -3,16 +3,16 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import {
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
   rename,
   rm,
-  stat,
   writeFile,
 } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -116,14 +116,14 @@ function readVerified(file: string, checksum: string): Buffer | undefined {
   }
 }
 
-async function cleanStaleRuns(cache: string): Promise<void> {
+async function cleanStaleRuns(root: string, runName: RegExp): Promise<void> {
   const cutoff = Date.now() - 60 * 60 * 1000;
-  const entries = await readdir(cache, { withFileTypes: true }).catch(() => []);
+  const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
-    if (!entry.isDirectory() || !entry.name.startsWith(".run-")) continue;
-    const directory = path.join(cache, entry.name);
-    const info = await stat(directory).catch(() => undefined);
-    if (info !== undefined && info.mtimeMs < cutoff) {
+    if (!entry.isDirectory() || !runName.test(entry.name)) continue;
+    const directory = path.join(root, entry.name);
+    const info = await lstat(directory).catch(() => undefined);
+    if (info?.isDirectory() === true && info.uid === process.getuid?.() && info.mtimeMs < cutoff) {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     }
   }
@@ -161,6 +161,18 @@ async function workflowFiles(directory: string): Promise<string[]> {
     .map(({ name }) => path.join(directory, name));
 }
 
+async function runVerified(prefix: string, bytes: Buffer, args: string[]) {
+  // Execute the verified bytes from a private 0700 directory.
+  const scratch = await mkdtemp(prefix);
+  try {
+    const copy = path.join(scratch, "actionlint-verified");
+    await writeFile(copy, bytes, { mode: 0o700, flag: "wx" });
+    return spawnSync(copy, args, { encoding: "utf8" });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 async function lint(): Promise<void> {
   const workflows = (
     await Promise.all([".github/workflows", "templates/workflows"].map(workflowFiles))
@@ -175,7 +187,11 @@ async function lint(): Promise<void> {
   const binaryChecksum = binaryChecksums[platform];
   if (binaryChecksum === undefined) throw new Error(`unsupported actionlint platform ${platform}`);
   await mkdir(cache, { recursive: true });
-  await cleanStaleRuns(cache);
+  await cleanStaleRuns(cache, /^\.run-/u);
+  const configuredTemp = process.env.SWARMREADY_TEST_TMPDIR;
+  const execTempDir =
+    configuredTemp === undefined || configuredTemp === "" ? tmpdir() : configuredTemp;
+  await cleanStaleRuns(execTempDir, /^swarmready-actionlint-[A-Za-z0-9]{6}$/u);
   const cached = path.join(cache, `actionlint_${version}_${platform}`);
   const args = ["-shellcheck=", "-pyflakes=", "-no-color", "-oneline", ...workflows];
   let scratch: string | undefined;
@@ -195,12 +211,11 @@ async function lint(): Promise<void> {
       // Publish the verified file atomically for future runs.
       await rename(extracted, cached);
     }
-    // Always execute a private copy of the verified bytes in a 0700 directory so
-    // a concurrent writer cannot modify the executable between verification and exec.
-    scratch ??= await mkdtemp(path.join(cache, ".run-"));
-    const copy = path.join(scratch, "actionlint-verified");
-    await writeFile(copy, bytes, { mode: 0o700, flag: "wx" });
-    const result = spawnSync(copy, args, { encoding: "utf8" });
+    let result = await runVerified(path.join(execTempDir, "swarmready-actionlint-"), bytes, args);
+    // A noexec temporary filesystem refuses the spawn with EACCES.
+    if ((result.error as NodeJS.ErrnoException | undefined)?.code === "EACCES") {
+      result = await runVerified(path.join(cache, ".run-"), bytes, args);
+    }
     const output = [result.stdout, result.stderr].join("\n").trim();
     if (
       result.error !== undefined ||
