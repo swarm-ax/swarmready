@@ -35,8 +35,9 @@ export const requiredJobs: ReadonlyMap<string, readonly string[]> = new Map<
   ["tools-gate", ["Require build and matrix for tools changes"]],
 ]);
 
-// Tag and dispatch jobs that a merge group always skips.
-const skippedJobs = new Set(["release", "npm"]);
+// The macOS smoke and the tag and dispatch jobs that a merge group always skips.
+export const macOSJob = "matrix / macos-15";
+const skippedJobs = new Set([macOSJob, "release", "npm"]);
 
 export interface Run {
   id: number;
