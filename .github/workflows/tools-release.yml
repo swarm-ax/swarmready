@@ -158,7 +158,9 @@ jobs:
   release:
     timeout-minutes: 10
     needs: matrix
-    if: github.event_name == 'push'
+    # The status function is required: a tag push skips reuse, and the implicit
+    # success() would then skip this job although matrix succeeded.
+    if: "!cancelled() && github.event_name == 'push' && needs.matrix.result == 'success'"
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -189,7 +191,7 @@ jobs:
     needs: [build, release]
     if: |
       always() && !cancelled() && vars.TOOLS_NPM_PUBLISH == '1' &&
-      ((github.event_name == 'push' && needs.release.result == 'success') ||
+      ((github.event_name == 'push' && needs.build.result == 'success' && needs.release.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.mode == 'reserved' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     environment: npm-release

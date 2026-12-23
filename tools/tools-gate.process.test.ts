@@ -93,7 +93,10 @@ await test("tag pushes and dispatch dry-runs have a successful changes ancestor 
   assert.equal(matrix.if, "!cancelled() && needs.build.result == 'success'");
   assert.equal(matrix.uses, "./.github/workflows/tools-matrix.yml");
   assert.equal(release.needs, "matrix");
-  assert.equal(release.if, "github.event_name == 'push'");
+  assert.equal(
+    release.if,
+    "!cancelled() && github.event_name == 'push' && needs.matrix.result == 'success'",
+  );
   assert.equal(buildWorkflow.env.SHARED_SHA, workflow.env.SHARED_SHA);
   const releaseDocs = readFileSync(new URL("../docs/tools-release.md", import.meta.url), "utf8");
   assert.match(
@@ -529,15 +532,26 @@ await test("one macOS job runs every runtime and fails when any runtime fails", 
   assert.match(bun.step.if ?? "", /steps\.macos-node-26\.outcome == 'success'/u);
 });
 
-// Evaluates the Actions expression subset of a job condition whose only need is matrix.
-function runsAfterMatrix(condition: string, matrix: string) {
+// Evaluates the Actions expression subset of a job condition. `ancestors` holds the
+// results of every direct and transitive need, which the status functions read.
+function jobRuns(
+  condition: string,
+  values: Record<string, string>,
+  ancestors: string[],
+  cancelled = false,
+) {
   const tokens = condition.match(/\|\||&&|[!=]=|[!()]|'[^']*'|[\w.]+(?:\(\))?/gu) ?? [];
-  assert.equal(tokens.join(""), condition.replaceAll(/\s+/gu, ""), `Unsupported: ${condition}`);
+  assert.equal(
+    tokens.join(""),
+    condition.trim().replaceAll(/\s+(?=(?:[^']*'[^']*')*[^']*$)/gu, ""),
+    `Unsupported: ${condition}`,
+  );
+  const succeeded = !cancelled && ancestors.every((result) => result === "success");
   const status = new Map([
     ["always()", true],
-    ["success()", matrix === "success"],
-    ["failure()", matrix === "failure"],
-    ["cancelled()", false],
+    ["success()", succeeded],
+    ["failure()", ancestors.includes("failure")],
+    ["cancelled()", cancelled],
   ]);
   let position = 0;
   const truthy = (value: string | boolean) => (typeof value === "string" ? value !== "" : value);
@@ -549,9 +563,8 @@ function runsAfterMatrix(condition: string, matrix: string) {
       assert.equal(tokens[position++], ")");
       return value;
     }
-    if (token === "needs.matrix.result") return matrix;
     if (token.startsWith("'")) return token.slice(1, -1);
-    const value = status.get(token);
+    const value = status.get(token) ?? values[token];
     assert.ok(value !== undefined, `Unsupported token ${token} in ${condition}`);
     return value;
   }
@@ -581,8 +594,90 @@ function runsAfterMatrix(condition: string, matrix: string) {
   }
   const value = or();
   assert.equal(position, tokens.length, `Unsupported: ${condition}`);
-  // Without a status function, Actions adds success().
-  return value && (tokens.some((token) => status.has(token)) || matrix === "success");
+  // Without a status function, Actions adds success(), which a skipped ancestor fails.
+  return value && (tokens.some((token) => status.has(token)) || succeeded);
+}
+
+function ancestorsOf(job: string): string[] {
+  const needs = [workflow.jobs[job]?.needs ?? []].flat();
+  return [...new Set(needs.flatMap((need) => [need, ...ancestorsOf(need)]))];
+}
+
+// Run 51211156671 (tag tools-v0.9.0) skipped reuse, passed build and matrix, and
+// skipped release and npm.
+const tagPush = { event: "push", build: "success", matrix: "success", cancelled: false };
+const publishRows = [
+  ["tag push with skipped reuse", tagPush, true],
+  ["matrix failure", { ...tagPush, matrix: "failure" }, false],
+  ["matrix cancelled", { ...tagPush, matrix: "cancelled" }, false],
+  ["build failure", { ...tagPush, build: "failure", matrix: "skipped" }, false],
+  ["cancelled run", { ...tagPush, cancelled: true }, false],
+  ["pull request", { ...tagPush, event: "pull_request" }, false],
+  ["merge group", { ...tagPush, event: "merge_group" }, false],
+] as const;
+
+for (const [name, run, publishes] of publishRows) {
+  await test(`release and npm: ${name}`, () => {
+    const results: Record<string, string> = {
+      changes: "success",
+      reuse: run.event === "merge_group" ? "success" : "skipped",
+      build: run.build,
+      matrix: run.matrix,
+    };
+    function runs(job: "release" | "npm") {
+      return jobRuns(
+        workflow.jobs[job]?.if ?? "",
+        {
+          "github.event_name": run.event,
+          "github.ref": "refs/tags/tools-v0.9.1",
+          "inputs.mode": "",
+          "vars.TOOLS_NPM_PUBLISH": "1",
+          ...Object.fromEntries(
+            Object.entries(results).map(([need, result]) => [`needs.${need}.result`, result]),
+          ),
+        },
+        ancestorsOf(job).map((need) => results[need] ?? ""),
+        run.cancelled,
+      );
+    }
+    assert.equal(runs("release"), publishes, "release");
+    results["release"] = publishes ? "success" : "skipped";
+    assert.equal(runs("npm"), publishes, "npm");
+  });
+}
+
+const npmRows = [
+  ["tag push", {}, true],
+  ["publishing disabled", { "vars.TOOLS_NPM_PUBLISH": "" }, false],
+  ["failed release", { "needs.release.result": "failure" }, false],
+  ["failed build", { "needs.build.result": "failure" }, false],
+  [
+    "reserved dispatch on main",
+    {
+      "github.event_name": "workflow_dispatch",
+      "github.ref": "refs/heads/main",
+      "inputs.mode": "reserved",
+      "needs.build.result": "skipped",
+      "needs.release.result": "skipped",
+    },
+    true,
+  ],
+] as const;
+
+for (const [name, overrides, expected] of npmRows) {
+  await test(`npm condition: ${name}`, () => {
+    const values: Record<string, string> = {
+      "github.event_name": "push",
+      "github.ref": "refs/tags/tools-v0.9.1",
+      "inputs.mode": "",
+      "vars.TOOLS_NPM_PUBLISH": "1",
+      "needs.build.result": "success",
+      "needs.release.result": "success",
+      ...overrides,
+    };
+    // npm names always(), so the ancestor results do not gate it.
+    assert.equal(jobRuns(workflow.jobs.npm?.if ?? "", values, ["skipped"]), expected);
+  });
 }
 
 // Actions run 50162986435 reported the undocumented `abandoned` for a leg no runner acquired.
@@ -618,7 +713,8 @@ await test("main keeps all matrix legs and runs the reporter for every matrix re
   assert.ok(reporter !== undefined);
   assert.equal(reporter.needs, "matrix");
   for (const [result, runs] of reporterRows) {
-    assert.equal(runsAfterMatrix(reporter.if ?? "", result), runs, `matrix=${result}`);
+    const actual = jobRuns(reporter.if ?? "", { "needs.matrix.result": result }, [result]);
+    assert.equal(actual, runs, `matrix=${result}`);
   }
   assert.deepEqual(reporter.permissions, {
     actions: "read",
