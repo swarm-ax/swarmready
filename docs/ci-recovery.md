@@ -4,7 +4,7 @@ The classifier scans **all failed jobs from one attempt**, including failed matr
 
 Every failed job must have identifiable failing steps, and every such step must match a transient signature for the run to be eligible for retry. Otherwise the result is `functional-defect`. When all failures are transient, the first class with a match wins in this order: `infrastructure`, `environment`, `intermittent-test`. Missing, empty, unreadable, and invalid UTF-8 logs make a sample incomplete. If a complete sample has no recognizable failing step in a job, the result is still `functional-defect` and `complete` remains `true`.
 
-The CLI, classifier, and workflow files come from `@swarm-ax/swarmready-tools`, which runs on Linux and macOS. The copies in `@swarm-ax/swarmready` are deprecated; see [the migration notes](adopt.md#move-to-the-cli-tools-package).
+The CLI, classifier, and workflow files come from `@swarm-ax/swarmready-tools`, which runs on Linux and macOS. `@swarm-ax/swarmready` 0.10.0 removed its copies; see [the migration notes](adopt.md#move-to-the-cli-tools-package).
 
 ```sh
 pnpm add -DE @swarm-ax/swarmready-tools@0.9.1

@@ -119,139 +119,36 @@ async function verifySuppressionGuards(cwd: string, t: TestContext): Promise<voi
   }
 }
 
-async function verifyPackedGitChecks(cwd: string): Promise<void> {
-  const repo = await mkdtemp(path.join(cwd, "hotspots-"));
-  assertSuccess(runCommand("git", ["init", "-q", "-b", "main"], repo));
-  for (const items of [[1], [1, 2]]) {
-    await writeFile(
-      path.join(repo, "items.json"),
-      `[\n${items.map((id) => `  ${JSON.stringify({ id })}`).join(",\n")}\n]\n`,
-    );
-    assertSuccess(runCommand("git", ["add", "."], repo));
-    assertSuccess(
-      runCommand(
-        "git",
-        [
-          "-c",
-          "user.name=Fixture",
-          "-c",
-          "user.email=noreply@example.invalid",
-          "-c",
-          "commit.gpgsign=false",
-          "-c",
-          "core.hooksPath=.git/no-hooks",
-          "commit",
-          "-qm",
-          "Update registry",
-        ],
-        repo,
-      ),
-    );
-  }
-
-  const hotspots = path.join(cwd, "node_modules", ".bin", "swarmready-hotspots");
-  assert.deepEqual(runCommand(hotspots, ["--min-touches", "2"], repo), {
-    status: 0,
-    stdout:
-      '"items.json": 2 commits within 48h. Move independently edited entries into separate files beside their owners.\n',
-    stderr: "",
-  });
-  await configure(repo, "base");
-  assertSuccess(runCommand("git", ["add", ".oxlintrc.json"], repo));
-  assertSuccess(
-    runCommand(
-      "git",
-      [
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=noreply@example.invalid",
-        "-c",
-        "commit.gpgsign=false",
-        "-c",
-        "core.hooksPath=.git/no-hooks",
-        "commit",
-        "-qm",
-        "Adopt Oxlint preset",
-      ],
-      repo,
-    ),
+async function verifyPackedContents(packageRoot: string): Promise<void> {
+  const manifest = JSON.parse(
+    await readFile(path.join(packageRoot, "package.json"), "utf8"),
+  ) as Record<string, unknown>;
+  for (const field of ["bin", "dependencies", "optionalDependencies", "bundleDependencies"])
+    assert.equal(manifest[field], undefined, `Remove ${field} from ${packageName}.`);
+  assert.deepEqual(Object.keys(manifest["exports"] as Record<string, unknown>).toSorted(), [
+    ".",
+    "./package.json",
+    "./presets/base.json",
+    "./presets/node-cli.json",
+    "./presets/strict.json",
+  ]);
+  const topLevel = await readdir(packageRoot);
+  assert.deepEqual(topLevel.filter((entry) => entry !== "node_modules").toSorted(), [
+    "LICENSE",
+    "README.md",
+    "catalog.md",
+    "dist",
+    "package.json",
+    "presets",
+  ]);
+  const dist = await readdir(path.join(packageRoot, "dist"), { withFileTypes: true });
+  assert.deepEqual(
+    dist
+      .filter((entry) => entry.isDirectory())
+      .map(({ name }) => name)
+      .toSorted(),
+    ["policy", "rules"],
   );
-  const ratchet = path.join(cwd, "node_modules", ".bin", "swarmready-config-ratchet");
-  assert.deepEqual(runCommand(ratchet, ["--base", "HEAD"], repo), {
-    status: 0,
-    stdout: "",
-    stderr: "",
-  });
-}
-
-function verifyPackedAgentGuard(cwd: string): void {
-  const guard = path.join(cwd, "node_modules", ".bin", "swarmready-agent-guard");
-  const allowedGuard = runCommand(
-    guard,
-    [],
-    cwd,
-    `${JSON.stringify({
-      hook_event_name: "PreToolUse",
-      tool_name: "Bash",
-      tool_input: { command: "gh pr checks 12" },
-    })}\n`,
-  );
-  assertSuccess(allowedGuard);
-  assert.equal(allowedGuard.stdout + allowedGuard.stderr, "");
-
-  const blockedGuard = runCommand(
-    guard,
-    [],
-    cwd,
-    `${JSON.stringify({
-      hook_event_name: "PreToolUse",
-      tool_name: "Bash",
-      tool_input: { command: "pkill -x sleep" },
-    })}\n`,
-  );
-  assert.equal(blockedGuard.status, 2, blockedGuard.stdout + blockedGuard.stderr);
-  assert.equal(blockedGuard.stdout, "");
-  assert.match(
-    blockedGuard.stderr,
-    /^Blocked "pkill -x sleep"\. Shared host: stop only a process you started with kill <recorded-pid> or kill -- -<owned-pgid>\.\n$/u,
-  );
-}
-
-async function verifyPackedCiRecovery(cwd: string): Promise<void> {
-  const packageRoot = path.join(cwd, "node_modules", packageName);
-  const template = await readFile(path.join(packageRoot, "templates", "ci-recovery.yml"), "utf8");
-  assert.match(template, /workflow_run:/u);
-  assert.match(template, /head_repository\.full_name == github\.repository/u);
-  const sample = path.join(cwd, "job.log");
-  await writeFile(
-    sample,
-    "##[group]Run npm ci\n##[endgroup]\nnpm error code ECONNRESET\n##[error]Process completed with exit code 1.\n",
-  );
-  const classifier = path.join(cwd, "node_modules", ".bin", "swarmready-ci-classify");
-  const classified = runCommand(classifier, ["--complete", sample], cwd);
-  assertSuccess(classified);
-  assert.deepEqual(JSON.parse(classified.stdout), {
-    classification: "infrastructure",
-    complete: true,
-    signatures: ["npm-connection"],
-    testIds: [],
-    summary: "CI failure: infrastructure (1 matching signatures, 0 test IDs).",
-  });
-  assert.equal(
-    classified.stderr.trim(),
-    "CI failure: infrastructure (1 matching signatures, 0 test IDs).",
-  );
-  const imported = runCommand(
-    "node",
-    [
-      "--input-type=module",
-      "-e",
-      `import { classifyFailure } from "${packageName}/ci-recovery"; if (typeof classifyFailure !== "function") process.exitCode = 1;`,
-    ],
-    cwd,
-  );
-  assertSuccess(imported);
 }
 
 async function installConsumer(cwd: string, archive: string, manager: Manager): Promise<void> {
@@ -447,9 +344,7 @@ if (process.env.SWARMREADY_PACK_IT === "1") {
           ),
         );
         assert.doesNotMatch(catalog, /\/blob\/main\//u);
-        verifyPackedAgentGuard(cwd);
-        await verifyPackedCiRecovery(cwd);
-        await verifyPackedGitChecks(cwd);
+        await verifyPackedContents(path.join(cwd, "node_modules", packageName));
         await verifyPresets(cwd, manager);
         await configure(cwd, "base");
         for (const extension of ["vue", "svelte", "astro"]) {

@@ -1,2 +1,0 @@
-[41m[1m FAIL [22m[49m vitest.test.js[2m > [22mreports a failed check
-[31m[1mAssertionError[22m: expected 1 to be 2 // Object.is equality[39m

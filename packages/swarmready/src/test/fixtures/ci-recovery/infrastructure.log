@@ -1,5 +1,0 @@
-2026-01-01T00:00:00.0000000Z ##[group]Run example-command
-2026-01-01T00:00:00.0100000Z ##[endgroup]
-2026-01-01T00:00:00.1000000Z Pulling image example.invalid/ci/base:1
-2026-01-01T00:00:00.2000000Z Error response from daemon: Get "https://example.invalid/v2/": read tcp: connection reset by peer
-2026-01-01T00:00:00.3000000Z ##[error]Process completed with exit code 1.

@@ -16,8 +16,8 @@ merge queue need.
 
 Install `@swarm-ax/swarmready-tools` and follow the
 [Claude Code or Codex setup](../../docs/agent-command-guard.md).
-Both harnesses use the same `swarmready agent-guard` CLI. The copy in
-`@swarm-ax/swarmready` is deprecated.
+Both harnesses use the same `swarmready agent-guard` CLI. `@swarm-ax/swarmready`
+0.10.0 removed its copy.
 
 See [instructions to tooling](instructions-to-tooling.md) for adoption conditions and evidence limits.
 
@@ -26,7 +26,10 @@ See [instructions to tooling](instructions-to-tooling.md) for adoption condition
 On a block, identify the shared resource at risk and emit one stderr line.
 Name `kill <recorded-pid>` or `kill -- -<owned-pgid>` for process signals.
 Name `gh pr checks <pr>` as a one-shot check or use harness status
-notifications for polling. Pass allowed Bash calls silently.
+notifications for polling. Pass allowed Bash calls silently: the guard itself
+writes nothing. Without a native binary, the launcher adds its own stderr
+notice line to every call; see [the expected
+output](../../docs/agent-command-guard.md#check-the-result).
 
 ## Evidence
 
@@ -38,7 +41,7 @@ similar cross-session process incident (PR #1001).
 ## Cost
 
 On Linux x64 with Node 26.15.0, 31 fresh processes of the
-`@swarm-ax/swarmready` CLI per fixture produced median wall times of 22.4 ms for an allowed PR check, 26.2 ms for a blocked
+former `@swarm-ax/swarmready` CLI per fixture produced median wall times of 22.4 ms for an allowed PR check, 26.2 ms for a blocked
 process signal, and 27.5 ms for a blocked polling loop. The two blocked
 fixtures emitted 96 and 95 bytes respectively. The check uses no shared
 mutable state and makes no network calls. Each harness may require initial
@@ -52,7 +55,7 @@ polling, the operator can opt in through the harness environment.
 ## Bypass
 
 Executable tests assert that representative blocked payloads return exit 2
-with one actionable line, that permitted payloads stay silent, and that
+with one actionable line, that the guard writes nothing for permitted payloads, and that
 in-command environment assignments cannot opt out. The documented harness
 smoke check detects a missing or disabled hook in a live session. Dynamic
 shell behavior and commands outside the configured hook are outside its

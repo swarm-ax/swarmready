@@ -1,8 +1,0 @@
---- pnpm12.expected	2026-12-16 18:47:28.351174988 -0500
-+++ pnpm12.actual	2026-12-16 18:47:28.350928599 -0500
-@@ -1,4 +1,4 @@
--install failed, retrying twice
-+install failed, retrying once
- Error: ERR_PNPM_FETCH_503
-
-   × installing dependencies

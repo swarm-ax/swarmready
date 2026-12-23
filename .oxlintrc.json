@@ -52,8 +52,6 @@
         "tools/git.ts",
         "tools/lint.ts",
         "tools/lint-checks/actionlint.ts",
-        "packages/swarmready/src/hotspots/cli.ts",
-        "packages/swarmready/src/config-ratchet/git.ts",
         "tools/**/*.process.test.ts",
         "packages/swarmready/src/test/rule-harness.ts",
         "packages/swarmready-tools/src/shared/git.ts",
