@@ -1,3 +1,0 @@
- ERR_PNPM_META_FETCH_FAIL  GET https://registry.example.invalid/example-package: request to https://registry.example.invalid/example-package failed, reason: socket hang up
-
-This error happened while installing a direct dependency of /tmp/example

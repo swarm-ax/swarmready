@@ -83,7 +83,7 @@ export const boundedAuditPins: ReadonlyMap<string, string> = new Map([
   ],
   [
     "tools/pack.process.test.ts",
-    "1aa9b114172d20812273eb77e77cda15d857dfd2038550691d3750cf7ca153c2",
+    "28c1e64207c084d286d749bba0a02137d122578edf140a61ea78faf3ea446df5",
   ],
   [
     "tools/research/inventory-source.ts",

@@ -18,8 +18,9 @@ pnpm add -DE @swarm-ax/swarmready-tools@0.9.1
 Merge the relevant
 `PreToolUse` entry into your existing hook configuration. Both entries invoke
 the locally installed CLI directly. Replace any hook that runs
-`node_modules/@swarm-ax/swarmready/dist/agent-guard/cli.js`: that copy is
-deprecated.
+`node_modules/@swarm-ax/swarmready/dist/agent-guard/cli.js`:
+`@swarm-ax/swarmready` 0.10.0 removed that file, and a hook that cannot find its
+script does not block the Bash call.
 
 ### Claude Code
 

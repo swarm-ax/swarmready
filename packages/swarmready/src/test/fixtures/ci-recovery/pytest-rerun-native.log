@@ -1,9 +1,0 @@
-=========================== rerun test summary info ============================
-RERUN flaky/test_flaky.py::test_flaky
-Traceback (most recent call last):
-  File "flaky/test_flaky.py", line 6, in test_flaky
-    assert not first, "first attempt fails"
-AssertionError: first attempt fails
-assert not True
-PASSED flaky/test_flaky.py::test_flaky
-========================== 2 passed, 1 rerun in 0.01s ==========================

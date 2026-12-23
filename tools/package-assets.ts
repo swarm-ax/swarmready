@@ -43,10 +43,7 @@ async function stagePackage(root: string): Promise<string[]> {
   }
 
   await cp(new URL("src/policy/", pkg), new URL("policy/", dist), { recursive: true });
-  await Promise.all([
-    mkdir(new URL("presets/", staging), { recursive: true }),
-    mkdir(new URL("templates/", staging), { recursive: true }),
-  ]);
+  await mkdir(new URL("presets/", staging), { recursive: true });
 
   const packedManifest = stripPackageManifest(manifest);
   await Promise.all([
@@ -55,10 +52,6 @@ async function stagePackage(root: string): Promise<string[]> {
       renderCatalog(catalog.entries, catalog.presets, version),
     ),
     writeFile(new URL("package.json", staging), JSON.stringify(packedManifest, null, 2) + "\n"),
-    cp(
-      new URL("templates/workflows/ci-recovery.yml", rootUrl),
-      new URL("templates/ci-recovery.yml", staging),
-    ),
     cp(dist, new URL("dist/", staging), { recursive: true }),
     cp(new URL("LICENSE", rootUrl), new URL("LICENSE", staging)),
     cp(new URL("README.md", pkg), new URL("README.md", staging)),

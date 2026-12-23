@@ -18,14 +18,7 @@
     "url": "git+https://github.com/swarm-ax/swarmready.git",
     "directory": "packages/swarmready"
   },
-  "bin": {
-    "swarmready-agent-guard": "./dist/agent-guard/cli.js",
-    "swarmready-ci-classify": "./dist/ci-recovery/cli.js",
-    "swarmready-config-ratchet": "./dist/config-ratchet/cli.js",
-    "swarmready-hotspots": "./dist/hotspots/cli.js"
-  },
   "files": [
-    "templates/ci-recovery.yml",
     "dist/",
     "catalog.md",
     "presets/base.json",
@@ -34,7 +27,6 @@
   ],
   "type": "module",
   "exports": {
-    "./ci-recovery": "./dist/ci-recovery/classifier.js",
     ".": "./dist/index.js",
     "./presets/base.json": "./presets/base.json",
     "./presets/strict.json": "./presets/strict.json",
@@ -48,9 +40,6 @@
   "scripts": {
     "build": "node ../../tools/package-assets.ts --clean && tsrs -p tsconfig.build.json && node ../../tools/package-assets.ts",
     "prepack": "pnpm run build"
-  },
-  "dependencies": {
-    "jsonc-parser": "3.3.1"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.97.0"

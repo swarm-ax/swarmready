@@ -159,7 +159,7 @@ After installation, `node_modules/@swarm-ax/swarmready/catalog.md` lists checks,
 
 ## Move to the CLI tools package
 
-The agent guard, hotspot, config ratchet, and CI classifier CLIs live in `@swarm-ax/swarmready-tools`. Their copies in `@swarm-ax/swarmready`, including `./ci-recovery` and the CI recovery files, are deprecated and a later release removes them. The lint plugin and presets stay in `@swarm-ax/swarmready`.
+The agent guard, hotspot, config ratchet, and CI classifier CLIs live in `@swarm-ax/swarmready-tools`. `@swarm-ax/swarmready` 0.10.0 removed its copies, including `./ci-recovery` and the CI recovery files. The lint plugin and presets stay in `@swarm-ax/swarmready`.
 
 ```sh
 pnpm add -DE @swarm-ax/swarmready-tools@0.9.1
@@ -167,7 +167,7 @@ pnpm add -DE @swarm-ax/swarmready-tools@0.9.1
 
 In a pnpm workspace, add `-w` to install at the root. Each CLI runs as `swarmready <tool>`, or under its `swarmready-<tool>` alias.
 
-| Deprecated in `@swarm-ax/swarmready`  | Replacement from `@swarm-ax/swarmready-tools`   |
+| Removed from `@swarm-ax/swarmready`   | Replacement from `@swarm-ax/swarmready-tools`   |
 | ------------------------------------- | ----------------------------------------------- |
 | `swarmready-agent-guard`              | `swarmready agent-guard`                        |
 | `node .../dist/agent-guard/cli.js`    | [Agent guard hook](agent-command-guard.md)      |
@@ -176,9 +176,9 @@ In a pnpm workspace, add `-w` to install at the root. Each CLI runs as `swarmrea
 | `swarmready-ci-classify`              | `swarmready ci-classify`                        |
 | `./ci-recovery` import and copy files | [`./ci-recovery` and its files](ci-recovery.md) |
 
-While both packages are installed in one project and declare the same `swarmready-*` names, the package manager picks which copy `node_modules/.bin` runs. Invoke `swarmready <tool>` during that time. To keep `swarmready-*` scripts unchanged, add `@swarm-ax/swarmready-tools` in the same change that upgrades `@swarm-ax/swarmready` to the removal release. A global install (`npm install -g @swarm-ax/swarmready-tools@0.9.1`) leaves `node_modules/.bin` alone; run `swarmready <tool>` without `pnpm exec`.
+Add `@swarm-ax/swarmready-tools` in the same change that upgrades `@swarm-ax/swarmready` to 0.10.0 or later, so `swarmready-*` scripts keep working. `@swarm-ax/swarmready` 0.9.0 and earlier declare the same `swarmready-*` names: if you install the tools package next to one of those, the package manager picks which copy `node_modules/.bin` runs, so invoke `swarmready <tool>`. A global install (`npm install -g @swarm-ax/swarmready-tools@0.9.1`) leaves `node_modules/.bin` alone; run `swarmready <tool>` without `pnpm exec`.
 
-The tools package installs on Linux and macOS. On Windows, stay on a `@swarm-ax/swarmready` release that includes the copies. Without a native binary, as on Intel macOS (`darwin-x64`), the CLIs run on Node.js or Bun and each call prints one extra line on stderr.
+The tools package installs on Linux and macOS. On Windows, stay on `@swarm-ax/swarmready` 0.9.0, the last release that includes the copies. Without a native binary, as on Intel macOS (`darwin-x64`), the CLIs run on Node.js or Bun and each call prints one extra line on stderr.
 
 ## Find shared edit points
 
@@ -212,7 +212,7 @@ The check accepts Oxlint's severity aliases and JSON comments and follows tracke
 
 ### Executable Oxlint configs
 
-`config-ratchet` compares two commits without running them: importing an `oxlint.config.ts` from a PR or an old base would execute untrusted code, and its plugins and imports may not match either revision. The checks in this section are in `swarmready config-ratchet`; the deprecated `@swarm-ax/swarmready` copy lacks them. Use one of two setups:
+`config-ratchet` compares two commits without running them: importing an `oxlint.config.ts` from a PR or an old base would execute untrusted code, and its plugins and imports may not match either revision. Use one of two setups:
 
 1. Keep the config in `.oxlintrc.json` or `.oxlintrc.jsonc`.
 2. Keep `oxlint.config.ts` as a loader for a tracked JSON policy, and ratchet the JSON.
