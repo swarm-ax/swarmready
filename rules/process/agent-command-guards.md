@@ -14,9 +14,10 @@ merge queue need.
 
 ## Configuration
 
-Install `@swarm-ax/swarmready` and follow the
+Install `@swarm-ax/swarmready-tools` and follow the
 [Claude Code or Codex setup](../../docs/agent-command-guard.md).
-Both harnesses use the same `swarmready-agent-guard` CLI.
+Both harnesses use the same `swarmready agent-guard` CLI. The copy in
+`@swarm-ax/swarmready` is deprecated.
 
 See [instructions to tooling](instructions-to-tooling.md) for adoption conditions and evidence limits.
 
@@ -36,8 +37,8 @@ similar cross-session process incident (PR #1001).
 
 ## Cost
 
-On Linux x64 with Node 26.15.0, 31 fresh CLI processes per fixture produced
-median wall times of 22.4 ms for an allowed PR check, 26.2 ms for a blocked
+On Linux x64 with Node 26.15.0, 31 fresh processes of the
+`@swarm-ax/swarmready` CLI per fixture produced median wall times of 22.4 ms for an allowed PR check, 26.2 ms for a blocked
 process signal, and 27.5 ms for a blocked polling loop. The two blocked
 fixtures emitted 96 and 95 bytes respectively. The check uses no shared
 mutable state and makes no network calls. Each harness may require initial

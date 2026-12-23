@@ -5,8 +5,10 @@ const precedence = [
   "functional-defect",
 ] as const;
 
+/** @deprecated Import `FailureClass` from `@swarm-ax/swarmready-tools/ci-recovery`. */
 export type FailureClass = (typeof precedence)[number];
 
+/** @deprecated Import `FailureSignature` from `@swarm-ax/swarmready-tools/ci-recovery`. */
 export interface FailureSignature {
   readonly id: string;
   readonly classification: FailureClass;
@@ -15,12 +17,14 @@ export interface FailureSignature {
 
 type LogSignature = FailureSignature & { readonly stripTerminalControls?: true };
 
+/** @deprecated Import `FailureSample` from `@swarm-ax/swarmready-tools/ci-recovery`. */
 export interface FailureSample {
   readonly complete: boolean;
   readonly logs: readonly (string | null)[];
   readonly jobSteps?: readonly (readonly (JobStep | null)[])[];
 }
 
+/** @deprecated Import `JobStep` from `@swarm-ax/swarmready-tools/ci-recovery`. */
 export interface JobStep {
   readonly name: string;
   readonly number: number;
@@ -30,6 +34,7 @@ export interface JobStep {
   readonly completed_at: string | null;
 }
 
+/** @deprecated Import `FailureResult` from `@swarm-ax/swarmready-tools/ci-recovery`. */
 export interface FailureResult {
   readonly classification: FailureClass;
   readonly complete: boolean;
@@ -255,6 +260,7 @@ function resultFor(
   };
 }
 
+/** @deprecated Import `parseSignatures` from `@swarm-ax/swarmready-tools/ci-recovery`. */
 export function parseSignatures(input: unknown): FailureSignature[] {
   if (!Array.isArray(input)) throw new Error("Provide a JSON array of CI recovery signatures.");
   const ids = new Set(signatures.map(({ id }) => id));
@@ -327,6 +333,7 @@ function classifyStep(lines: readonly string[], table: readonly LogSignature[]) 
   return { classification, ids: matched.get(classification) ?? [], testIds };
 }
 
+/** @deprecated Import `classifyFailure` from `@swarm-ax/swarmready-tools/ci-recovery`. */
 export function classifyFailure(
   sample: FailureSample,
   extraSignatures: readonly FailureSignature[] = [],

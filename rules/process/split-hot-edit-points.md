@@ -12,7 +12,7 @@ Agents working on independent items edit the same registry, handwritten list, in
 
 ## Configuration
 
-Run `pnpm exec swarmready-hotspots` from a checkout with local history. The check looks for at least four commits touching a path within any 48-hour interval in the latest 100 first-parent commits. A rebase-merged pull request counts once per commit. A squash or merge commit counts once per pull request, with merge paths taken from its first-parent diff. Use squash or merge commits when the goal is to count distinct pull requests. The local default-branch ref comes from `origin/HEAD`, with fallbacks to `origin/main`, `origin/master`, `main`, and `master`.
+Install `@swarm-ax/swarmready-tools` and run `pnpm exec swarmready hotspots` from a checkout with local history; the `swarmready-hotspots` copy in `@swarm-ax/swarmready` is deprecated. The check looks for at least four commits touching a path within any 48-hour interval in the latest 100 first-parent commits. A rebase-merged pull request counts once per commit. A squash or merge commit counts once per pull request, with merge paths taken from its first-parent diff. Use squash or merge commits when the goal is to count distinct pull requests. The local default-branch ref comes from `origin/HEAD`, with fallbacks to `origin/main`, `origin/master`, `main`, and `master`.
 
 Use `--ref <local-ref>`, `--limit <commits>`, `--interval-hours <hours>`, and `--min-touches <count>` to adjust the sample. Anyone running the same options against the same commit and available history gets the same result. `--blocking` exits 1 for findings, and usage or Git errors exit 2.
 
@@ -32,7 +32,7 @@ A November replay in a sibling repo found zero simulated conflicts for a frequen
 
 ## Cost
 
-On swarmready at `2f3e6da`, the compiled CLI took a median 40.3 ms over 15 warm runs and printed 38 lines (5,156 bytes). Oxlint wall-time medians were 220.3 ms before and 222.8 ms after across nine alternating pairs using `--threads=2 --debug=timings`. The check runs on demand without a shared registry or network requests.
+On swarmready at `2f3e6da`, the compiled `@swarm-ax/swarmready` CLI took a median 40.3 ms over 15 warm runs and printed 38 lines (5,156 bytes). Oxlint wall-time medians were 220.3 ms before and 222.8 ms after across nine alternating pairs using `--threads=2 --debug=timings`. The check runs on demand without a shared registry or network requests.
 
 ## Exceptions
 
