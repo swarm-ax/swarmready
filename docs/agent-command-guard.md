@@ -81,8 +81,12 @@ printf '%s\n' '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{
   ./node_modules/.bin/swarmready agent-guard
 ```
 
-Expect exit code 2 and one line on stderr. Substitute `gh pr checks 12` to verify
-exit code 0 and empty output. The CLI only reads and inspects these payloads.
+Expect exit code 2 and empty stdout. A native install writes one line to stderr.
+On the [Node.js or Bun fallback](adopt.md#move-to-the-cli-tools-package), such as
+Intel macOS or an install with `--no-optional`, the launcher writes its own notice
+line first, so expect two. Substitute `gh pr checks 12` to verify exit code 0 and
+empty stdout: stderr is empty on a native install and holds only the launcher
+notice on the fallback. The CLI only reads and inspects these payloads.
 To check the harness wiring itself, submit `pkill -0 -x sr-hook-smoke` as a Bash
 tool call and confirm the harness reports the guard's diagnostic before running
 it. Signal 0 only checks for matching processes.

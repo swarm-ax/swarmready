@@ -40,7 +40,11 @@ For a blocked process signal, `swarmready agent-guard` (from
 `@swarm-ax/swarmready-tools`) emits one stderr
 line identifying the blocked command segment and the shared host risk. It
 directs the agent to stop only a process it started with `kill <recorded-pid>`
-or `kill -- -<owned-pgid>`.
+or `kill -- -<owned-pgid>`. A native install writes nothing else and is silent
+when it allows a call. On the Node.js or Bun fallback (no native package, as on
+Intel macOS or with `--no-optional`), the launcher adds one stderr notice line to
+every call: an allowed call then has one stderr line and a blocked call two.
+Stdout stays empty.
 
 ## Evidence
 

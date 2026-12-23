@@ -71,17 +71,31 @@ JavaScript callers can pass the result of `parseSignatures(json)` as the optiona
 
 ## Enable recovery in GitHub Actions
 
-Copy the template and runtime files from the same pinned installation. These commands assume a root installation of `@swarm-ax/swarmready-tools`. To move an existing setup, run the two `cp` commands again:
+Take the workflow template and runtime files from the same pinned installation. These commands assume a root installation of `@swarm-ax/swarmready-tools`. Copy the runtime files, both for a new setup and to move an existing one:
 
 ```sh
 pkg=node_modules/@swarm-ax/swarmready-tools
-mkdir -p .github/workflows .github/swarmready/ci-recovery
-cp "$pkg/templates/ci-recovery.yml" .github/workflows/ci-recovery.yml
+mkdir -p .github/swarmready/ci-recovery
 cp "$pkg/dist/ci-recovery/classifier.js" "$pkg/dist/ci-recovery/github.js" .github/swarmready/ci-recovery/
 printf '%s\n' '{"type":"module"}' > .github/swarmready/ci-recovery/package.json
 ```
 
-1. In `ci-recovery.yml`, replace `workflows: [CI]` with the selected workflow names and set `SWARMREADY_CI_WORKFLOW_PATHS` to their exact, comma-separated paths, for example `.github/workflows/ci.yml,.github/workflows/windows.yml`. Leave the recovery workflow itself out of the list.
+For a new setup only, copy the workflow template:
+
+```sh
+mkdir -p .github/workflows
+cp "$pkg/templates/ci-recovery.yml" .github/workflows/ci-recovery.yml
+```
+
+If `.github/workflows/ci-recovery.yml` already exists, do not copy over it: that discards your `workflows: [...]` triggers and other settings. Compare it with the template and merge any changes into your file:
+
+```sh
+diff -u .github/workflows/ci-recovery.yml "$pkg/templates/ci-recovery.yml"
+```
+
+The template is unchanged between `@swarm-ax/swarmready@0.8.0` and `@swarm-ax/swarmready-tools@0.9.1`, so moving from the former to the latter needs no workflow change.
+
+1. In a new `ci-recovery.yml`, replace `workflows: [CI]` with the selected workflow names and set `SWARMREADY_CI_WORKFLOW_PATHS` to their exact, comma-separated paths, for example `.github/workflows/ci.yml,.github/workflows/windows.yml`. Leave the recovery workflow itself out of the list.
 2. Commit the workflow, runtime files, and any consumer signature file to the default branch. Under **Settings → Secrets and variables → Actions → Variables**, set the repository variable `SWARMREADY_CI_RECOVERY` to `true`. It defaults to disabled. Remove the variable or set it to `false` to disable recovery.
 3. The default retry classes are infrastructure, environment, and intermittent test. To limit them, set the job step's `SWARMREADY_CI_RETRY_CLASSES` environment variable in the workflow to a comma-separated subset, for example `infrastructure`.
 
