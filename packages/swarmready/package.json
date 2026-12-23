@@ -1,6 +1,6 @@
 {
   "name": "@swarm-ax/swarmready",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Make your repo swarm-ready with an Oxlint plugin and generated presets.",
   "keywords": [
     "agents",
