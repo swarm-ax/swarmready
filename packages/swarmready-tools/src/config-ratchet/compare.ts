@@ -36,7 +36,8 @@ export type Change =
   | ["ignore-line-order", base: string[], head: string[]]
   | ["lint-flag-added" | "lint-flag-removed", flag: string, value: string | null]
   | ["protected", rule: string, files?: string[], excludeFiles?: string[]]
-  | ["setting", setting: TypeOption];
+  | ["setting", setting: TypeOption]
+  | ["executable-config", file: string, mode: string, oid: string];
 
 function scopeOf({ files, excludeFiles }: Override): Scope {
   return [files, excludeFiles];
@@ -295,6 +296,8 @@ export function describe(change: Change): string {
       return `rules[${JSON.stringify(change[1])}] changed from error to ${change[2]}`;
     case "setting":
       return `options.${change[1]} disabled`;
+    case "executable-config":
+      return "executable Oxlint config added or modified, and it is not executed here: keep its policy in tracked JSON and review the file under CODEOWNERS";
     case "override":
       return `overrides sets ${JSON.stringify(change[1])} to ${change[2]} for files ${JSON.stringify(change[3])} excluding ${JSON.stringify(change[4])}`;
     case "override-order":
