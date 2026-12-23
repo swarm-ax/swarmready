@@ -2,15 +2,24 @@
 
 On a shared host, record the PID when starting a process so you can stop that
 process later. Use a one-shot GitHub status check or harness notifications to
-preserve the shared API quota. The `swarmready-agent-guard` CLI enforces these
+preserve the shared API quota. The `swarmready agent-guard` CLI enforces these
 practices on Bash calls before they execute.
 
 ## Install the hook
 
-Use Node.js 22.17.0 or later and install a pinned release of
-`@swarm-ax/swarmready` that includes the guard. Merge the relevant
+Use Linux or macOS with Node.js 22.17.0 or later and install a pinned release of
+the [CLI tools package](adopt.md#move-to-the-cli-tools-package) at the project
+root:
+
+```sh
+pnpm add -DE @swarm-ax/swarmready-tools@0.9.1
+```
+
+Merge the relevant
 `PreToolUse` entry into your existing hook configuration. Both entries invoke
-the locally installed CLI directly.
+the locally installed CLI directly. Replace any hook that runs
+`node_modules/@swarm-ax/swarmready/dist/agent-guard/cli.js`: that copy is
+deprecated.
 
 ### Claude Code
 
@@ -25,7 +34,7 @@ In `.claude/settings.json`:
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$CLAUDE_PROJECT_DIR/node_modules/@swarm-ax/swarmready/dist/agent-guard/cli.js\""
+            "command": "\"$CLAUDE_PROJECT_DIR/node_modules/.bin/swarmready\" agent-guard"
           }
         ]
       }
@@ -50,7 +59,7 @@ In `.codex/hooks.json`:
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$(git rev-parse --show-toplevel)/node_modules/@swarm-ax/swarmready/dist/agent-guard/cli.js\""
+            "command": "\"$(git rev-parse --show-toplevel)/node_modules/.bin/swarmready\" agent-guard"
           }
         ]
       }
@@ -69,7 +78,7 @@ From the project root, pipe a sample payload into the installed CLI:
 
 ```sh
 printf '%s\n' '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pkill -x sleep"}}' |
-  ./node_modules/.bin/swarmready-agent-guard
+  ./node_modules/.bin/swarmready agent-guard
 ```
 
 Expect exit code 2 and one line on stderr. Substitute `gh pr checks 12` to verify
@@ -77,6 +86,9 @@ exit code 0 and empty output. The CLI only reads and inspects these payloads.
 To check the harness wiring itself, submit `pkill -0 -x sr-hook-smoke` as a Bash
 tool call and confirm the harness reports the guard's diagnostic before running
 it. Signal 0 only checks for matching processes.
+
+A hook command that cannot be found exits 127, which lets the Bash call run.
+Run the wiring check after installing dependencies and after changing the hook.
 
 ## Malformed hook input and recovery
 
@@ -91,7 +103,7 @@ Other hook events and tools are ignored.
 If a harness changes its hook payload schema, inspect the diagnostic and the
 harness hook documentation. Temporarily disable or update the guard's hook entry
 in `.claude/settings.json` or `.codex/hooks.json` as appropriate, and upgrade
-`@swarm-ax/swarmready` to a pinned release compatible with the new schema.
+`@swarm-ax/swarmready-tools` to a pinned release compatible with the new schema.
 Restore the hook and run the wiring check above before relying on it again. While
 the hook is disabled, follow the shared-host practices manually.
 

@@ -4,15 +4,21 @@ The classifier scans **all failed jobs from one attempt**, including failed matr
 
 Every failed job must have identifiable failing steps, and every such step must match a transient signature for the run to be eligible for retry. Otherwise the result is `functional-defect`. When all failures are transient, the first class with a match wins in this order: `infrastructure`, `environment`, `intermittent-test`. Missing, empty, unreadable, and invalid UTF-8 logs make a sample incomplete. If a complete sample has no recognizable failing step in a job, the result is still `functional-defect` and `complete` remains `true`.
 
+The CLI, classifier, and workflow files come from `@swarm-ax/swarmready-tools`, which runs on Linux and macOS. The copies in `@swarm-ax/swarmready` are deprecated; see [the migration notes](adopt.md#move-to-the-cli-tools-package).
+
+```sh
+pnpm add -DE @swarm-ax/swarmready-tools@0.9.1
+```
+
 ## Validate a sample locally
 
 Save each failed job's full log as a separate file. With logs alone, a nonzero process exit or any `##[error]` line is evidence that a step failed. An unmarked `Run` group makes the sample ambiguous because its conclusion is unknown. Local validation can therefore suppress retries that the workflow can safely classify with its timeline. Use `--complete` only when you have every failed job's full log. Omit it when inspecting excerpts or when GitHub reports truncated logs.
 
 ```sh
-pnpm exec swarmready-ci-classify --complete job-build.log job-tests.log > result.json
+pnpm exec swarmready ci-classify --complete job-build.log job-tests.log > result.json
 ```
 
-The CLI writes one JSON record to stdout and one human summary to stderr. The record includes `classification`, `complete`, the winning class's signature IDs, and sorted, unique `testIds`. Test IDs are present only when `intermittent-test` wins. The classification is available to JavaScript via `import { classifyFailure } from "@swarm-ax/swarmready/ci-recovery"`. Pass `{ complete, logs }` with one string per failed job and `null` for unavailable logs. The classifier operates on these inputs alone. To use the same evidence as the workflow, pass `jobSteps` with the jobs API's ordered steps for each corresponding log.
+The CLI writes one JSON record to stdout and one human summary to stderr. The record includes `classification`, `complete`, the winning class's signature IDs, and sorted, unique `testIds`. Test IDs are present only when `intermittent-test` wins. The classification is available to JavaScript via `import { classifyFailure } from "@swarm-ax/swarmready-tools/ci-recovery"`. Pass `{ complete, logs }` with one string per failed job and `null` for unavailable logs. The classifier operates on these inputs alone. To use the same evidence as the workflow, pass `jobSteps` with the jobs API's ordered steps for each corresponding log.
 
 The built-in patterns cover explicit runner or package network failures, Docker registry failures, Git remote failures (including curl diagnostics from Git RPCs), disk exhaustion, container memory exhaustion, and an explicit test-runner marker. A recognized assertion or test failure after a transient signature in the same failing step takes precedence over the transient match.
 
@@ -65,10 +71,10 @@ JavaScript callers can pass the result of `parseSignatures(json)` as the optiona
 
 ## Enable recovery in GitHub Actions
 
-Copy the template and runtime files from the same pinned installation. These commands assume a root installation of `@swarm-ax/swarmready`:
+Copy the template and runtime files from the same pinned installation. These commands assume a root installation of `@swarm-ax/swarmready-tools`. To move an existing setup, run the two `cp` commands again:
 
 ```sh
-pkg=node_modules/@swarm-ax/swarmready
+pkg=node_modules/@swarm-ax/swarmready-tools
 mkdir -p .github/workflows .github/swarmready/ci-recovery
 cp "$pkg/templates/ci-recovery.yml" .github/workflows/ci-recovery.yml
 cp "$pkg/dist/ci-recovery/classifier.js" "$pkg/dist/ci-recovery/github.js" .github/swarmready/ci-recovery/

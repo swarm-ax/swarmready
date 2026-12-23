@@ -36,7 +36,8 @@ its coverage and limitations.
 
 ## Message contract
 
-For a blocked process signal, `swarmready-agent-guard` emits one stderr
+For a blocked process signal, `swarmready agent-guard` (from
+`@swarm-ax/swarmready-tools`) emits one stderr
 line identifying the blocked command segment and the shared host risk. It
 directs the agent to stop only a process it started with `kill <recorded-pid>`
 or `kill -- -<owned-pgid>`.

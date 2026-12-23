@@ -19,4 +19,6 @@ Add the preset to `.oxlintrc.json` alongside your project `tsconfig.json`:
 
 Use `node-cli.json` for Node.js libraries and CLIs. Extend `strict.json` after either preset to opt into strict rules; see the [adoption guide](https://github.com/swarm-ax/swarmready/blob/main/docs/adopt.md#opt-into-strict-rules). See the [preset options](https://github.com/swarm-ax/swarmready#oxlint-presets) and the included `catalog.md` for guardrails of all kinds, or browse [rules](https://github.com/swarm-ax/swarmready/tree/main/rules) on GitHub.
 
-The package includes the `swarmready-ci-classify` CLI, a reusable classifier, and an opt-in GitHub Actions workflow. See the [CI recovery setup](https://github.com/swarm-ax/swarmready/blob/main/docs/ci-recovery.md).
+## Deprecated CLIs
+
+The `swarmready-agent-guard`, `swarmready-hotspots`, `swarmready-config-ratchet`, and `swarmready-ci-classify` CLIs, the `./ci-recovery` export, `dist/agent-guard/cli.js`, `dist/ci-recovery/github.js`, and `templates/ci-recovery.yml` are deprecated in this package and a later release removes them. Use [`@swarm-ax/swarmready-tools@0.9.1`](https://www.npmjs.com/package/@swarm-ax/swarmready-tools) on Linux or macOS. Follow the [migration notes](https://github.com/swarm-ax/swarmready/blob/main/docs/adopt.md#move-to-the-cli-tools-package) before installing both packages in one project.
