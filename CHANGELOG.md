@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+
+- Add an opt-in rule for shared-target browser emulation.
+
+### Changed
+
+- Add fast checks and bound test concurrency.
+
+### Deprecated
+
+- Deprecate the `swarmready-agent-guard`, `swarmready-hotspots`, `swarmready-config-ratchet`, and `swarmready-ci-classify` CLIs, `./ci-recovery`, `dist/agent-guard/cli.js`, `dist/ci-recovery/github.js`, and `templates/ci-recovery.yml`; use `@swarm-ax/swarmready-tools@0.9.1`, following https://github.com/swarm-ax/swarmready/blob/main/docs/adopt.md#move-to-the-cli-tools-package.
+
+### Fixed
+
+- Recognize transient pnpm registry and Git HTTP(S) network failures in CI recovery.
+- Require config ratchet exceptions for new external ignore patterns and changes to lint flag counts across root package scripts.
+- CI recovery detects failures from colored Vitest output, pytest, node:test spec, and Playwright after a transient signature in the same failed step. Failure markers also veto a retry when they appear in a passing pytest rerun's traceback (`--rerun-show-tracebacks`) or captured output (`-rA` or `-rP`). Terminal control stripping handles long sequences in linear time.
+- Detect reordering of overlapping Oxlint overrides that can weaken a protected rule.
+- Include rules newly protected by scoped policies when comparing Oxlint configurations.
+- The config ratchet escapes line and paragraph separators so each applied exception prints one line.
+- Deleting a protected rule entry with options now needs one config ratchet exception, as turning it off does.
+- Recognize the named runner form of the lost-communication message, such as `The hosted runner: <name> lost communication with the server.`, as an infrastructure failure in CI recovery.
+
 ## 0.8.0
 
 ### Added
