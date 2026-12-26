@@ -88,6 +88,27 @@ void test("WL-bulk-preview makes zero mutations, prints scoped --apply, and writ
   assert.equal(cachedAfterApply?.count, 2);
 });
 
+void test("unfiltered retire publishes the default and explicit idle thresholds", async (t) => {
+  const fx = makeFixture(t);
+  fx.addDetached("wt-advisory-idle");
+  const flags = fx.baseFlags();
+  flags.splice(flags.indexOf("--min-idle-hours"), 2);
+  const commonBytes = utf8PathBytes(fx.common);
+
+  for (const minIdleHours of [undefined, 0, 1]) {
+    const idleFlags = minIdleHours === undefined ? [] : ["--min-idle-hours", String(minIdleHours)];
+    const expectedMinIdleHours = minIdleHours ?? 24;
+    await retire([...flags, ...idleFlags], true, fx.env, fx.baseOverrides());
+
+    const cached = readAdvisoryCache({
+      commonBytes,
+      expectedMinIdleHours,
+      stateDir: fx.advisoryDir,
+    });
+    assert.equal(cached?.min_idle_hours, expectedMinIdleHours);
+  }
+});
+
 // =========================================================================
 // 11. WL-invalid-advisory-cache (retire never reads advisory cache, even FIFO / bad mode)
 // =========================================================================

@@ -2,7 +2,7 @@ import { lstatSync, readdirSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 
 import { shellQuote } from "../../shared/output.ts";
-import type { TreeStat } from "../gate.ts";
+import { defaultMinIdleHours, type TreeStat } from "../gate.ts";
 import { mountReadOnly } from "../mounts.ts";
 import { treeGate } from "../tree.ts";
 
@@ -105,7 +105,8 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
   const walkDeadline = clock() + (options.walkBudgetMs ?? 1000);
   const deadline =
     options.deadlineMs === undefined ? walkDeadline : Math.min(walkDeadline, options.deadlineMs);
-  const cutoff = (options.now ?? Date.now)() - (options.minIdleHours ?? 24) * 3600000;
+  const cutoff =
+    (options.now ?? Date.now)() - (options.minIdleHours ?? defaultMinIdleHours) * 3600000;
   const incomplete = { reason: "inspection-incomplete", next: retry };
   const unremovable = { reason: "unremovable-entry", next: unremovableNext(target) };
   const euid = process.geteuid?.();
