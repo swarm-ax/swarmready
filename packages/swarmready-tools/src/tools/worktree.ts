@@ -33,6 +33,7 @@ export const schema = {
     "--json",
     "--repo-dir DIR",
     "--path DIR",
+    "--detached",
     "--apply",
     "--branch NAME",
     "--mode advise|auto",
@@ -75,9 +76,14 @@ export function parseOptions(args: string[]): Options {
   const evidenceProof: EvidenceProofCliSpec = {};
   let repository: string | undefined;
   let maxAge = 60000;
-  for (let i = 0; i < args.length; i += 2) {
-    const flag = args[i],
-      value = args[i + 1];
+  for (let i = 0; i < args.length;) {
+    const flag = args[i++];
+    if (flag === "--detached") {
+      if (options.detached === true) usage();
+      options.detached = true;
+      continue;
+    }
+    const value = args[i++];
     if (
       value === undefined ||
       (value === "" && flag !== "--ignored-disposable") ||
@@ -144,6 +150,7 @@ export function parseOptions(args: string[]): Options {
     )
       usage();
   }
+  if (options.detached === true && options.inventoryPath !== undefined) usage();
   if (hasEvidenceProofCli(evidenceProof)) options.evidenceProofCli = evidenceProof;
   options.proof = resolveEvidenceProofPolicy(options.evidenceProofCli, undefined, {
     now: () => Date.now(),

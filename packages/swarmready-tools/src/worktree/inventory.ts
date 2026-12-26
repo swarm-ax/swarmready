@@ -30,7 +30,7 @@ import { processObservation } from "./observation.ts";
 import { ownershipPass } from "./ownership.ts";
 import type { StallWitnessProvider } from "./platform.ts";
 import { displayIdForRecord, scanOrphanJournal } from "./recovery.ts";
-import { registrations, type Registration } from "./registrations.ts";
+import { isDetachedLinked, registrations, type Registration } from "./registrations.ts";
 import { hasUserinfo } from "./remote-url.ts";
 import {
   reconcileProjectResources,
@@ -514,8 +514,13 @@ async function inspectInventoryBody(
           sparseSkipWorktree: undefined,
         };
       });
-      activeContexts =
-        selectedIndex === undefined ? contexts : contexts.slice(selectedIndex, selectedIndex + 1);
+      const rowIndices = new Map<number, number>();
+      activeContexts = contexts.filter(({ entry }, index) => {
+        if (selectedIndex !== undefined && index !== selectedIndex) return false;
+        if (options.detached === true && !isDetachedLinked(entry)) return false;
+        rowIndices.set(index, rowIndices.size);
+        return true;
+      });
       const decisions = await gateVerdicts(activeContexts);
       const secondaryReasons = await secondaryWorkingTreeReasons(activeContexts, decisions);
       const rows: Verdict[] = activeContexts.map((context): Verdict => {
@@ -567,7 +572,15 @@ async function inspectInventoryBody(
           !(registeredIndex === undefined && selectedTargetHashes.has(finding.targetHash))
         )
           continue;
-        const rowIndex = selectedIndex === undefined ? registeredIndex : 0;
+        let rowIndex = selectedIndex === undefined ? registeredIndex : 0;
+        if (options.detached === true) {
+          if (registeredIndex !== undefined) {
+            rowIndex = rowIndices.get(registeredIndex);
+            if (rowIndex === undefined) continue;
+          } else if ("record" in finding && finding.record.branch !== null) {
+            continue;
+          }
+        }
         const safeNext = hasUserinfo(finding.next) ? "swarmready help worktree" : finding.next;
         if (
           finding.kind === "branch-1-intact" ||
@@ -662,7 +675,11 @@ async function inspectInventoryBody(
     if (error instanceof StalledWitnessError)
       return {
         rows: entries
-          .filter((_, index) => selectedIndex === undefined || index === selectedIndex)
+          .filter(
+            (entry, index) =>
+              (selectedIndex === undefined || index === selectedIndex) &&
+              (options.detached !== true || isDetachedLinked(entry)),
+          )
           .map(({ id, path, head, branch }): Verdict => ({
             id,
             path,

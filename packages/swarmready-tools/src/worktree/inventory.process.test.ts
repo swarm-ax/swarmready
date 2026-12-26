@@ -105,6 +105,37 @@ function fixture(t: TestContext, parent = tmpdir()) {
   return { repo, root, topic, git, cli, list, rows, reason, runInventory, stateHome };
 }
 
+void test("inventory --detached selects linked detached checkouts without branch policy", (t) => {
+  const { root, git, list, runInventory } = fixture(t);
+  git("switch", "--detach");
+  assert.deepEqual(list(root, "--detached"), []);
+
+  const detached = join(root, "detached");
+  git("worktree", "add", "--detach", detached);
+  const rows = list(root, "--detached", "--ownership", "none");
+  assert.deepEqual(
+    rows.map(({ path, branch }) => [path, branch]),
+    [[detached, null]],
+  );
+  const row = rows.at(0);
+  assert.ok(row);
+  assert.equal(row.reason, "recent-activity");
+  assert.match(row.next, /--detached/u);
+  assert.doesNotMatch(row.next, /--default-branch/u);
+  assert.equal(list(root).find(({ path }) => path === detached)?.reason, "unverified-policy");
+
+  for (const args of [
+    ["--detached", "--detached"],
+    ["--detached", "true"],
+    ["--path", detached, "--detached"],
+    ["--detached", "--path", detached],
+  ]) {
+    const result = runInventory([...args, "--json"]);
+    assert.equal(result.status, 2, args.join(" "));
+    assert.match(result.stdout + result.stderr, /WORKTREE_USAGE/u);
+  }
+});
+
 void test("inventory --path selects the registered checkout by canonical path", (t) => {
   const { repo, root, topic, git, rows } = fixture(t);
   symlinkSync(topic, join(root, "alias"));

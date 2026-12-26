@@ -170,9 +170,10 @@ interface CliEnvelope {
   } | null;
 }
 
-void test("worktree schema includes resource command and --slot N under 1024 bytes", () => {
+void test("worktree schema includes resource and detached selectors under 1024 bytes", () => {
   assert.ok(schema.commands.includes("resource"));
   assert.ok(schema.flags.includes("--slot N"));
+  assert.ok(schema.flags.includes("--detached"));
   assert.ok(Buffer.byteLength(JSON.stringify(schema), "utf8") < 1024);
 });
 

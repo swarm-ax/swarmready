@@ -47,6 +47,7 @@ export interface Options {
   repo: string;
   cwd: string;
   inventoryPath?: string | undefined;
+  detached?: boolean | undefined;
   defaultBranch?: string | undefined;
   refs: string[];
   patterns: string[];
@@ -97,6 +98,7 @@ export function emptyOptions(repo: string, cwd: string): Options {
     repo,
     cwd,
     inventoryPath: undefined,
+    detached: undefined,
     defaultBranch: undefined,
     refs: [],
     patterns: [],
@@ -141,6 +143,7 @@ export function createOptions(base: Options): Options {
     repo: base.repo,
     cwd: base.cwd,
     inventoryPath: base.inventoryPath,
+    detached: base.detached,
     defaultBranch: base.defaultBranch,
     refs: base.refs,
     patterns: base.patterns,

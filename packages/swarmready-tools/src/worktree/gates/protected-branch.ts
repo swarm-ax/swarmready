@@ -45,8 +45,10 @@ export function policyRetry(options: Options): string {
   return [
     "swarmready worktree inventory --repo-dir",
     shellQuote(repo),
-    "--default-branch",
-    argument(defaultBranch, "DEFAULT_BRANCH"),
+    ...(options.detached === true ? ["--detached"] : []),
+    ...(options.detached === true && defaultBranch === undefined
+      ? []
+      : ["--default-branch", argument(defaultBranch, "DEFAULT_BRANCH")]),
     ...refs.map((ref, i) => "--protected-ref " + argument(ref, "PROTECTED_REF_" + (i + 1))),
     ...patterns.map(
       (pattern, i) => "--protected-pattern " + argument(pattern, "PROTECTED_PATTERN_" + (i + 1)),
@@ -89,6 +91,7 @@ export const gate: Gate = {
   reasons: ["unverified-policy", "default-branch", "protected-branch"],
   check({ entry, options, gitRepo, retry }) {
     const { defaultBranch, refs, patterns } = options;
+    if (options.detached === true && entry.branch === null) return undefined;
     if (defaultBranch === undefined)
       return {
         reason: "unverified-policy",

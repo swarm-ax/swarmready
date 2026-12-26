@@ -24,7 +24,7 @@ import {
   createLinuxProcessMountProvider,
   type LinuxProcessMountProvider,
 } from "./process-mount.ts";
-import { registrations, type Registration } from "./registrations.ts";
+import { isDetachedLinked, registrations, type Registration } from "./registrations.ts";
 import { hasUserinfo } from "./remote-url.ts";
 import {
   createLinuxStallWitness,
@@ -98,6 +98,7 @@ function verifyValidationSubtrees(
   targets: readonly (string | undefined)[],
   identities: readonly Identity[],
   common: string,
+  detached: boolean | undefined,
 ): Map<string, string[]> {
   const verified = new Map<string, string[]>();
   if (declared === undefined || declared.size === 0) return verified;
@@ -110,6 +111,7 @@ function verifyValidationSubtrees(
     if (
       entry !== undefined &&
       !entry.primary &&
+      (detached !== true || isDetachedLinked(entry)) &&
       target !== undefined &&
       candidate !== undefined &&
       candidate.target === target &&
@@ -135,7 +137,7 @@ function verifyValidationSubtrees(
 }
 
 // Step 3 (and Step 5 revalidation): establish live eligibility directly under
-// the active withGitSelection pass, sharing gateVerdicts(contexts) without ever
+// the active withGitSelection pass, sharing gateVerdicts without ever
 // calling inventory() or reading any advisory cache (WL-live-retirement).
 export async function evaluateEligibility(options: EligibilityOptions): Promise<EligibilityResult> {
   checkIndex();
@@ -253,6 +255,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     effective.identityLookup = options.identityLookup;
     effective.releasedAt = options.releasedAt;
     effective.processes = options.processes;
+    effective.detached = options.detached;
     effective.defaultBranch = options.defaultBranch;
     effective.refs = options.refs;
     effective.patterns = options.patterns;
@@ -294,6 +297,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       targets,
       identities,
       common,
+      options.detached,
     );
     if (verifiedExcluded.size > 0) effective.excludedSubtrees = verifiedExcluded;
 
@@ -331,13 +335,16 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         sparseSkipWorktree: undefined,
       };
     });
-    activeContexts = contexts;
+    activeContexts =
+      options.detached === true
+        ? contexts.filter(({ entry }) => isDetachedLinked(entry))
+        : contexts;
 
     let decisions: Map<Context, EligibilityDecision>;
     if (monotonic() >= deadlineMs) {
       decisions = new Map<Context, EligibilityDecision>();
       const timeoutNext = hasUserinfo(effectiveRetry) ? "swarmready help worktree" : effectiveRetry;
-      for (const context of contexts) {
+      for (const context of activeContexts) {
         decisions.set(context, {
           verdict: "keep",
           reason: "inspection-timeout",
@@ -346,13 +353,13 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       }
     } else {
       try {
-        decisions = await gateVerdicts(contexts);
+        decisions = await gateVerdicts(activeContexts);
       } catch (error) {
         const reason =
           error instanceof StalledWitnessError ? "inspection-timeout" : "inspection-incomplete";
         const errNext = hasUserinfo(effectiveRetry) ? "swarmready help worktree" : effectiveRetry;
         decisions = new Map<Context, EligibilityDecision>();
-        for (const context of contexts) {
+        for (const context of activeContexts) {
           decisions.set(context, {
             verdict: "keep",
             reason,
@@ -369,7 +376,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       try {
         mountTable = processMount.readMountSnapshot();
         effective.mountTable = mountTable;
-        for (const ctx of contexts) ctx.mountTable = mountTable;
+        for (const ctx of activeContexts) ctx.mountTable = mountTable;
       } catch {
         // Leave mountTable undefined so the fail-closed check below keeps passing candidates.
       }
@@ -377,7 +384,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
 
     // On Linux, if no mountinfo snapshot could be captured, fail closed on any passing candidate.
     if (process.platform === "linux" && mountTable === undefined) {
-      for (const context of contexts) {
+      for (const context of activeContexts) {
         if (decisions.get(context)?.verdict === "pass") {
           const retryNext = options.singlePathRetry?.(context) ?? context.retry;
           decisions.set(context, {
@@ -392,7 +399,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     // If local monotonic deadline expired during gate evaluation, downgrade any
     // pass to inspection-timeout -> R.
     if (monotonic() >= deadlineMs) {
-      for (const context of contexts) {
+      for (const context of activeContexts) {
         if (decisions.get(context)?.verdict === "pass") {
           const retryNext = options.singlePathRetry?.(context) ?? context.retry;
           decisions.set(context, {
@@ -407,11 +414,11 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     let peerGitBaseline: PeerGitBaseline | undefined;
     if (
       options.capturePeerGitBaseline === true &&
-      contexts.some((context) => decisions.get(context)?.verdict === "pass")
+      activeContexts.some((context) => decisions.get(context)?.verdict === "pass")
     ) {
       const cap = remainingTimeout();
       if (cap <= 0) {
-        for (const context of contexts) {
+        for (const context of activeContexts) {
           if (decisions.get(context)?.verdict === "pass") {
             const retryNext = options.singlePathRetry?.(context) ?? context.retry;
             decisions.set(context, {
@@ -428,11 +435,15 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       }
     }
 
+    // Keep registration indices stable for journal matching and direct keep rows.
     const candidates: CandidateEligibility[] = contexts.map((context) => {
       context.processScanObservedAt = processScanObservedAt;
       const decision = decisions.get(context) ?? {
         verdict: "keep",
-        reason: "inspection-incomplete",
+        reason:
+          options.detached === true && !isDetachedLinked(context.entry)
+            ? "checkout-changed"
+            : "inspection-incomplete",
         next: hasUserinfo(effectiveRetry) ? "swarmready help worktree" : effectiveRetry,
       };
       return {
