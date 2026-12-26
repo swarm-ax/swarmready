@@ -28,6 +28,8 @@ export interface ProcessMountSnapshotter {
   }>;
 }
 
+export const defaultMinIdleHours = 24;
+
 export interface Options {
   ignored?: IgnoredPolicy | undefined;
   proof?: ProofPolicy | undefined;

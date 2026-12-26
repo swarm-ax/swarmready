@@ -21,7 +21,13 @@ import {
   pathAdmissionKey,
 } from "./admission.ts";
 import { exported, exportedHashedSet, hashLeaf, statPin, withNeededUntil } from "./export-proof.ts";
-import { createOptions, type Context, type Pass, type Options } from "./gate.ts";
+import {
+  createOptions,
+  defaultMinIdleHours,
+  type Context,
+  type Pass,
+  type Options,
+} from "./gate.ts";
 import { gate as processes } from "./gates/checkout-process.ts";
 import { gate as branch, validPolicy } from "./gates/protected-branch.ts";
 import { gate as checkout } from "./gates/protected-checkout.ts";
@@ -513,7 +519,7 @@ async function verifyTree(
   const entries = new Map<string, string>();
   const deadline = Math.min(verifyDeadline, clock() + (ctx.options.walkBudgetMs ?? 1000));
   const now = ctx.options.now ?? Date.now;
-  const cutoff = now() - (ctx.options.minIdleHours ?? 24) * 3600000;
+  const cutoff = now() - (ctx.options.minIdleHours ?? defaultMinIdleHours) * 3600000;
 
   const members: { path: string; bytes: number; sha256: string }[] = [];
   const expected = new Set<string>();

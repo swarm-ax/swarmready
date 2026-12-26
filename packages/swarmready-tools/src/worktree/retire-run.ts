@@ -31,7 +31,13 @@ import {
   type EvidenceProofCliSpec,
 } from "./evidence-proof-cli.ts";
 import { github } from "./forge.ts";
-import { createOptions, emptyOptions, type Context, type Options } from "./gate.ts";
+import {
+  createOptions,
+  defaultMinIdleHours,
+  emptyOptions,
+  type Context,
+  type Options,
+} from "./gate.ts";
 import { gitProgram, requireProgram, withGitSelection } from "./git-program.ts";
 import {
   discoverGit,
@@ -1084,7 +1090,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     const pub = publishAdvisoryCache({
       commonBytes,
       eligiblePaths: eligibleDetachedPaths,
-      minIdleHours: options.minIdleHours ?? 0,
+      minIdleHours: options.minIdleHours ?? defaultMinIdleHours,
       completeUnfilteredRun: true,
       ...(overrides.advisoryDir === undefined ? {} : { stateDir: overrides.advisoryDir }),
       env: processEnv,
