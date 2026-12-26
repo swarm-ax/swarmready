@@ -37,10 +37,11 @@ ASSET=swarmready-tools-linux-x64-gnu
 DEST="$HOME/.local/bin"
 gh release download "tools-v$VERSION" --repo swarm-ax/swarmready \
   --pattern SHA256SUMS --pattern "$ASSET" &&
+  checksum=$(grep "  $ASSET\$" SHA256SUMS) &&
   { if command -v sha256sum >/dev/null 2>&1; then
-    grep "  $ASSET\$" SHA256SUMS | sha256sum --check -
+    printf '%s\n' "$checksum" | sha256sum --check -
   else
-    grep "  $ASSET\$" SHA256SUMS | shasum -a 256 -c -
+    printf '%s\n' "$checksum" | shasum -a 256 -c -
   fi; } &&
   gh attestation verify "$ASSET" --repo swarm-ax/swarmready \
     --signer-workflow swarm-ax/swarmready/.github/workflows/tools-release.yml \
