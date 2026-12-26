@@ -14,6 +14,44 @@ native package on macOS, the launcher runs every `worktree` command except
 never Bun, and prints no notice. Without `node` these commands exit 127.
 `retire` follows [Worktree retire](#worktree-retire).
 
+### Standalone binaries (without npm)
+
+Every `tools-v*` GitHub Release attaches the five standalone native
+executables alongside `SHA256SUMS` and SLSA provenance attestations:
+
+- `swarmready-tools-linux-x64-gnu`
+- `swarmready-tools-linux-x64-musl`
+- `swarmready-tools-linux-arm64-gnu`
+- `swarmready-tools-linux-arm64-musl`
+- `swarmready-tools-darwin-arm64`
+
+To install a pinned release without npm, `pnpm`, or `node_modules`, download
+the matching binary and `SHA256SUMS`, verify both the checksum and the GitHub
+build attestation, mark the binary executable, and place it on `PATH` as
+`swarmready`:
+
+```sh
+VERSION=0.9.1
+ASSET=swarmready-tools-linux-x64-gnu
+gh release download "tools-v$VERSION" --repo swarm-ax/swarmready \
+  --pattern SHA256SUMS --pattern "$ASSET"
+grep "  $ASSET\$" SHA256SUMS | sha256sum --check -
+gh attestation verify "$ASSET" --repo swarm-ax/swarmready \
+  --signer-workflow swarm-ax/swarmready/.github/workflows/tools-release.yml \
+  --source-ref "refs/tags/tools-v$VERSION"
+install -m 0755 "$ASSET" "$HOME/.local/bin/swarmready"
+```
+
+The standalone binary dispatches tool aliases by basename: symlink
+`swarmready-agent-guard`, `swarmready-ci-classify`,
+`swarmready-config-ratchet`, `swarmready-evidence`, or `swarmready-hotspots`
+to the installed `swarmready` binary. No Node.js runtime is required for
+`schema`, `help`, `agent-guard`, `ci-classify`, `config-ratchet`, `evidence`,
+`hotspots`, `worktree contract`, or Linux `worktree inventory`.
+`worktree retire`, `setup`, `resource`, and `recover` (and macOS `worktree`
+commands) still require Node.js 22.17 or later until native/macOS support
+lands.
+
 ## Durable evidence
 
 Import `createEvidenceStore` from `@swarm-ax/swarmready-tools/evidence` and call it
