@@ -242,7 +242,9 @@ jobs:
       - name: Check unprivileged retirement
         run: node packages/swarmready-tools/npm/retire-smoke.ts unprivileged
       - name: Check strict retirement in Linux
-        run: bash packages/swarmready-tools/npm/retire-vm/hosted.sh
+        run: |
+          pnpm --filter @swarm-ax/swarmready-tools build
+          bash packages/swarmready-tools/npm/retire-vm/hosted.sh
       - name: Restore the native smoke compiler cache
         id: smoke-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -91,7 +91,14 @@ jobs:
         run: node "$TOOLS/retire-smoke.ts" unprivileged
       - name: Check strict retirement in Linux
         if: matrix.node == '24.17.0'
-        run: bash "$TOOLS/retire-vm/hosted.sh"
+        id: retire-guest
+        run: |
+          tar -xzf assets/swarm-ax-swarmready-tools-[0-9]*.tgz -C "$TOOLS/.." --strip-components=1 package/dist
+          bash "$TOOLS/retire-vm/hosted.sh"
+      - name: Measure strict retirement on the hosted arm64 runner
+        if: failure() && steps.retire-guest.outcome == 'failure' && matrix.os == 'ubuntu-24.04-arm' && github.event.pull_request.number == 783 && github.event.pull_request.draft == true
+        run: |
+          sudo -n env -i PATH=/usr/bin:/bin HOME=/root timeout 180 "$(command -v node)" "$TOOLS/retire-smoke.ts" strict
       - name: Run both bins natively and without optional packages
         env:
           RUNTIME: ${{ matrix.node == 'bun' && 'bun' || 'node' }}
