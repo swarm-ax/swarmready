@@ -40,13 +40,16 @@ static int fixture_clock(clockid_t clock, struct timespec *now) {
 #define proc_pidinfo fixture_info
 #define proc_pidfdinfo fixture_fd
 #include "darwin-process.c"
+static struct evidence observe_darwin(uint64_t end, path_match match, void *context) {
+  return observe_anchored(end, match, context, -1, -1);
+}
 #undef clock_gettime
 #undef proc_listpids
 #undef proc_pidinfo
 #undef proc_pidfdinfo
 
 enum scenario {
-  NORMAL, OTHER, DENIED, EXITED, SHORT_ID, REUSED, LOST_ID, BAD_CWD, NO_CWD,
+  NORMAL, ANCHORS, PEER_ANCHOR, OTHER, DENIED, EXITED, SHORT_ID, REUSED, LOST_ID, BAD_CWD, NO_CWD,
   EMPTY, SHORT_LIST, FD_CAP, FD_CHANGE, FD_DENIED, FD_ERROR, BAD_PATH, FULL_PATH,
   PID_CAP, PID_CHANGE, PID_SHORT, DUPLICATE, PEER_DENIED, NO_CANARY, CLOSED, MOVED, REOPENED,
   REAL_UID, SAVED_UID, EFFECTIVE_UID, RECYCLED, SELF_DENIED, SELF_OTHER, BAD_PID,
@@ -73,7 +76,7 @@ static int fixture_list(unsigned type, unsigned arg, void *buffer, int size) {
   }
 #endif
   list[0] = mode == MISSING_SELF ? 0 : getpid();
-  if (mode == OTHER || mode == DENIED || mode == PEER_DENIED || mode == NO_CANARY ||
+  if (mode == PEER_ANCHOR || mode == OTHER || mode == DENIED || mode == PEER_DENIED || mode == NO_CANARY ||
       mode == PEER_EXIT || mode == LATE_EXIT) {
     list[1] = 0;
     return 2 * sizeof(pid_t);
@@ -121,6 +124,7 @@ static int fixture_info(pid_t pid, int flavor, uint64_t arg, void *buffer, int s
   if (mode == SHORT_LIST) return 1;
   if (mode == FD_CAP) return size;
   f->proc_fd = (mode == FD_CHANGE || mode == CLOSED) ? (int)descriptors_read : 1;
+  if (mode == ANCHORS || mode == PEER_ANCHOR) f->proc_fd = 5;
   f->proc_fdtype = mode == NO_CANARY && pid ? 0 : PROX_FDTYPE_VNODE;
   if (mode == BAD_FDS) { f[1] = f[0]; return 2 * sizeof *f; }
   return sizeof *f;
@@ -169,6 +173,12 @@ int main(int argc, char **argv) {
   assert(e.same_uid == 1 && e.cwd == 2 && e.vnode == 2 && lists == 2);
   check(NORMAL, ACTIVE, "/cwd", NULL);
   check(NORMAL, ACTIVE, NULL, "/file");
+  const char *wanted[] = {"/file", NULL};
+  mode = ANCHORS;
+  assert(observe_anchored(deadline, matches, wanted, 5, 6).status == SCOPED_SAMPLE);
+  assert(observe_anchored(deadline, matches, wanted, 3, 4).status == ACTIVE);
+  mode = PEER_ANCHOR;
+  assert(observe_anchored(deadline, matches, wanted, 5, 6).status == ACTIVE);
   assert(check(OTHER, SCOPED_SAMPLE, NULL, NULL).other_uid == 1 && descriptors_read == 2);
   assert(check(DENIED, SCOPED_SAMPLE, NULL, NULL).denied_identity == 1 && descriptors_read == 2);
   assert(check(EXITED, READ_FAILED, NULL, NULL).exited == 0);

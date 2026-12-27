@@ -38,6 +38,7 @@ void test("macOS keeps with platform-unsupported before any runtime check", asyn
     const row = res.rows[0];
     assert.ok(row !== undefined);
     assert.equal(row.reason, "platform-unsupported");
+    assert.match(row.message ?? "", /evidence discard and missing-admin cleanup/u);
     assert.equal(row.next, inventoryNext);
     assert.equal(reasonExit(row.reason), 1);
   }

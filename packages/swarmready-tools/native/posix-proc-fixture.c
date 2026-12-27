@@ -603,6 +603,23 @@ int main(int argc, char **argv) {
   const char *mode = argv[1];
   const char *arg = argc > 2 ? argv[2] : "";
   if (!strcmp(mode, "ok")) return 0;
+  if (!strcmp(mode, "contend")) {
+    int fd = open(arg, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    require(fd >= 0, "open existing lock");
+    int rc = flock(fd, LOCK_SH | LOCK_NB);
+    require(!rc || errno == EWOULDBLOCK, "probe exclusive lock");
+    return rc ? 1 : 0;
+  }
+  if (!strcmp(mode, "observe-witness")) {
+    struct stat st;
+    require(!fstat(3, &st) && S_ISREG(st.st_mode), "observer inherits witness");
+    int copy = dup(3);
+    require(copy >= 0 && close(3) == 0, "duplicate witness");
+    ready(arg, 0);
+    await_release(arg);
+    require(!close(copy), "release witness");
+    return 0;
+  }
   if (!strcmp(mode, "echo")) write_all(STDOUT_FILENO, (const uint8_t *)arg, strlen(arg));
   else if (!strcmp(mode, "closed-stdin") || !strcmp(mode, "short-stdin")) {
     close(STDIN_FILENO);

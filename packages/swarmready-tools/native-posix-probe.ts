@@ -7,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readdirSync,
   readlinkSync,
   statSync,
 } from "node:fs";
@@ -17,6 +18,7 @@ import {
   createLinuxAdmissionProvider,
   pathAdmissionKey,
 } from "./src/worktree/admission.ts";
+import { darwinFlag, writeDarwinInspection } from "./src/worktree/darwin.ts";
 import {
   gitProgram,
   requireProgram,
@@ -46,6 +48,7 @@ import {
   writeDispatchRecord,
 } from "./src/worktree/journal.ts";
 import { closeOnExec } from "./src/worktree/lock-dir.ts";
+import { platformSeams, missingSeam } from "./src/worktree/platform.ts";
 import { createLinuxProcessMountProvider } from "./src/worktree/process-mount.ts";
 import { captureCheckoutPins, reconcileJournalUnderAdmission } from "./src/worktree/recovery.ts";
 import {
@@ -58,12 +61,13 @@ import { removeCandidate } from "./src/worktree/remove.ts";
 import { defaultRunProfileCommand } from "./src/worktree/resource-profile.ts";
 import { computeCheckoutId, type ResourceOwnerRecord } from "./src/worktree/resource-registry.ts";
 import { loadSetupConfig } from "./src/worktree/setup-config.ts";
+import { createLinuxStallWitness } from "./src/worktree/stall-witness.ts";
 import { superviseProcess, type SuperviseOptions } from "./src/worktree/supervise-process.ts";
 import { readUserRetireConfig } from "./src/worktree/user-config.ts";
 import { runWithWitnessContext } from "./src/worktree/witness-context.ts";
 
 const [mode = "", fixture = "", marker = "", group = ""] = process.argv.slice(2);
-if (mode !== ioFlag && mode !== peerGitFlag && !fixture.startsWith("/"))
+if (mode !== darwinFlag && mode !== ioFlag && mode !== peerGitFlag && !fixture.startsWith("/"))
   throw new Error("Pass an absolute fixture path.");
 
 function requireResult(condition: boolean, name: string): void {
@@ -396,7 +400,9 @@ async function configuredWitness(exe: string, root: string): Promise<void> {
   requireResult(result.ok && result.stdout.toString() === "{}", "return clean witness hook stdout");
 }
 
-if (mode === ioFlag) {
+if (mode === darwinFlag) {
+  writeDarwinInspection(process.argv.slice(3));
+} else if (mode === ioFlag) {
   writeOutside(process.argv.slice(3));
 } else if (mode === peerGitFlag) {
   writePeerGitSnapshot(process.argv.slice(3));
@@ -515,8 +521,19 @@ if (mode === ioFlag) {
     "poll through grace after reaping the leader of a live group",
   );
 } else if (mode === "mutator-admission") {
-  requireResult(readlinkSync("/proc/self/fd/30") === "/dev/null", "ambient FD reaches supervisor");
-  const provider = createLinuxAdmissionProvider({ lockDir: join(marker, "locks") });
+  if (process.platform === "linux")
+    requireResult(
+      readlinkSync("/proc/self/fd/30") === "/dev/null",
+      "ambient FD reaches supervisor",
+    );
+  const seams = platformSeams();
+  if (!seams.admission.supported) throw new Error("Expected native admission.");
+  const lockDir = join(marker, "locks");
+  const provider = seams.admission.create({
+    lockDir,
+    monotonic: () => performance.now(),
+    now: Date.now,
+  });
   const first = pathAdmissionKey("/", "/checkout");
   const second = adminAdmissionKey("/", "/admin");
   const hold = await provider.acquire([second, first], "exclusive", performance.now() + 5000);
@@ -528,6 +545,13 @@ if (mode === ioFlag) {
     requireResult(
       fds.length === 2 && fds.every(nativeCloseOnExec) && nativeCloseOnExec(other),
       "F_GETFD confirms actual close-on-exec flags on runtime-opened FDs",
+    );
+    requireResult(
+      hold.keys[0]?.rank === 0 &&
+        hold.keys[1]?.rank === 1 &&
+        (await provider.verifyHeldExclusive?.(hold, [first, second])) === true &&
+        (await seams.admission.probe([first, second], { lockDir, env: process.env })) === "busy",
+      "verify sorted locks and independent contention",
     );
     const result = await mutate(["admission-child", join(marker, "admitted"), ...paths], 8000, fds);
     requireResult(fds.every(nativeCloseOnExec), "fork preserves the parent's flags");
@@ -623,6 +647,74 @@ if (mode === ioFlag) {
   const env = pinnedGitEnvironment();
   requireResult(env.DYLD_SWARMREADY_FIXTURE === undefined, "omit Darwin loader overrides");
   requireResult(env.SWARMREADY_FIXTURE === "fixture-value", "preserve ordinary environment");
+} else if (mode === "native-witness") {
+  const seams = platformSeams();
+  const witnessDir = join(marker, "witness");
+  if (!seams.stallWitness.supported) throw new Error("Expected a stall witness.");
+  const witness =
+    process.platform === "darwin"
+      ? seams.stallWitness.create({ witnessDir })
+      : createLinuxStallWitness({ witnessDir, flock: "native" });
+  const output = await witness.wrapHelper("proc-global", () =>
+    observe(["observe-witness", join(marker, "observer")], { rejectStderr: true }, 7000),
+  );
+  requireResult(
+    output?.length === 0 && readdirSync(witnessDir).length === 0,
+    "release the active witness",
+  );
+  const stalled = join(witnessDir, "stalled-proc-global-123-1-abcdef01.lock");
+  const owner = openSync(
+    stalled,
+    constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | closeOnExec,
+    0o600,
+  );
+  try {
+    requireResult(
+      nativeLockFd(owner, stalled, "exclusive") === "ok" &&
+        (await witness.probeStalled("proc-global")) === "stalled" &&
+        existsSync(stalled),
+      "refuse reuse while a stalled observer holds the witness",
+    );
+  } finally {
+    closeSync(owner);
+  }
+  requireResult(
+    (await witness.probeStalled("proc-global")) === "clear" && !existsSync(stalled),
+    "clean up a stalled witness only after its last holder exits",
+  );
+  if (process.platform === "darwin") {
+    if (missingSeam(seams) !== "platform-unsupported" || !seams.inspectDarwin)
+      throw new Error("Keep retirement gated while exercising the native observer.");
+    const checkout = join(marker, "checkout"),
+      admin = join(marker, "admin");
+    mkdirSync(checkout);
+    mkdirSync(admin);
+    requireResult(
+      (await seams.inspectDarwin(witness, "strict", checkout, admin)) === undefined &&
+        (await seams.inspectDarwin(witness, "same-uid-visible", checkout, undefined)) === undefined,
+      "refuse missing consent or admin",
+    );
+    const busy = openSync(checkout, constants.O_RDONLY | constants.O_DIRECTORY | closeOnExec);
+    try {
+      const result = await seams.inspectDarwin(witness, "same-uid-visible", checkout, admin);
+      requireResult(
+        result !== undefined &&
+          result.mount === "sample" &&
+          result.processStatus !== "sample" &&
+          result.processStatus !== "excluded-paths",
+        "a visible open checkout or an incomplete process scan must veto retirement",
+      );
+    } finally {
+      closeSync(busy);
+    }
+    const missing = await seams.inspectDarwin(
+      witness,
+      "same-uid-visible",
+      checkout,
+      admin + "-missing",
+    );
+    requireResult(missing !== undefined && missing.mount !== "sample", "reject unverifiable admin");
+  }
 } else if (mode === "configured-platform") {
   requireResult(process.platform === "darwin", "run the platform boundary on Darwin");
   const output = await superviseProcess(shellProgram(), ["-c", "printf unexpected"], 2000, true, {
@@ -657,4 +749,5 @@ if (mode === ioFlag) {
 } else {
   throw new Error("Select a POSIX transport probe.");
 }
-if (mode !== ioFlag && mode !== peerGitFlag && mode !== "peer-snapshot") console.log(mode + " ok");
+if (mode !== darwinFlag && mode !== ioFlag && mode !== peerGitFlag && mode !== "peer-snapshot")
+  console.log(mode + " ok");

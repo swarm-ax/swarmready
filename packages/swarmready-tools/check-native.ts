@@ -91,7 +91,7 @@ export function irEntries(dir: string, entries: string[]): Set<string> {
   const cli = readFileSync(join(dir, "src/cli.ts"));
   if (
     createHash("sha256").update(cli).digest("hex") !==
-    "2c2d73b0d13d0979346998d5722e60dd30d5241e9cf98a3fd080d8f4784ff938"
+    "0b188ecca1fd4416ea6ab9efd9fa0f8f4cb1f3d96033dab0e51f803996c04f17"
   )
     return selected;
   for (const entry of entries) {

@@ -2,6 +2,19 @@
   "ffi_format": 6,
   "libraries": [],
   "functions": [
+    { "name": "__srDarwinArm64", "symbol": "sr_darwin_arm64", "params": [], "returns": "i32" },
+    {
+      "name": "__srDarwinDirectory",
+      "symbol": "sr_darwin_directory",
+      "params": ["i32", "bytes", "bytes", "mutable-bytes"],
+      "returns": "i32"
+    },
+    {
+      "name": "__srDarwinInspect",
+      "symbol": "sr_darwin_inspect",
+      "params": ["bytes", "bytes", "mutable-bytes"],
+      "returns": "i32"
+    },
     {
       "name": "__srProcStart",
       "symbol": "sr_proc_start",

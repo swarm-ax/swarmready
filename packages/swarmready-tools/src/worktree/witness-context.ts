@@ -16,7 +16,7 @@ export const noopStallWitness: StallWitnessProvider = {
 // Kept in a small leaf module so supervise-process.ts never imports the full
 // witness implementation and tests without an active witness pay zero cost.
 export interface HelperWitnessLaunch {
-  readonly program: ResolvedProgram;
+  readonly program: ResolvedProgram | "native";
   readonly args: readonly string[];
   readonly file: string;
 }

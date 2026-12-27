@@ -273,10 +273,7 @@ export function hashLeaf(
     return undefined;
   const fd = openSync(
     path,
-    constants.O_RDONLY |
-      constants.O_NONBLOCK |
-      constants.O_NOFOLLOW |
-      (process.platform === "linux" ? closeOnExec : 0),
+    constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW | closeOnExec,
   );
   try {
     const matches = (s: BigIntStats) =>

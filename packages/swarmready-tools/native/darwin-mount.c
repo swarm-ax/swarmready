@@ -216,3 +216,15 @@ static enum mount_result compare_mounts(const struct mount_sample *a,
     if (!same_mount(&a->mounts[i], &b->mounts[i])) return MOUNT_CHANGED;
   return MOUNT_SAMPLE;
 }
+
+static bool below(const char *path, const char *root) {
+  size_t n = strlen(root);
+  return !strncmp(path, root, n) && (!path[n] || path[n] == '/');
+}
+
+static bool active_path(const char *path, bool cwd, void *context) {
+  (void)cwd;
+  const struct mount_sample *s = context;
+  return below(path, s->checkout.logical) || below(path, s->checkout.physical) ||
+         below(path, s->admin.logical) || below(path, s->admin.physical);
+}

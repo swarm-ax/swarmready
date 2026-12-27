@@ -664,9 +664,11 @@ export function selectRetireSeams(
         verdict: "keep",
         reason,
         message:
-          platform !== "linux"
-            ? "worktree retire runs only on Linux; this is " + platform + "."
-            : "worktree retire lacks a required platform provider.",
+          platform === "darwin"
+            ? "macOS retirement is disabled, including evidence discard and missing-admin cleanup. Use inventory to inspect the checkout."
+            : platform !== "linux"
+              ? "worktree retire runs only on Linux; this is " + platform + "."
+              : "worktree retire lacks a required platform provider.",
         next: /\p{Cc}/u.test(repo)
           ? "swarmready help worktree"
           : safeNext("swarmready worktree inventory --repo-dir " + shellQuote(repo) + " --json"),

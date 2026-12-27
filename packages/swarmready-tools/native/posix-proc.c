@@ -120,7 +120,7 @@ static int parse_spec(struct spec *s, const uint8_t *frame, size_t size, size_t 
   const uint32_t configured = SR_UMASK_077 | SR_STDERR_NULL | SR_OVERFLOW_GRACE | SR_WITNESS_FILE;
 #if defined(__APPLE__)
   // The deferred shell must not receive the configured command's environment.
-  if (s->flags & configured) return ENOTSUP;
+  if (s->flags & (configured & ~SR_WITNESS_FILE)) return ENOTSUP;
 #endif
   if (s->mode > SR_MUTATOR || (s->flags & ~(SR_STRICT | SR_INPUT | SR_STDIN_FD | configured)) ||
       (s->mode == SR_MUTATOR && (s->flags & configured)) ||
@@ -327,15 +327,6 @@ static int close_extra(int floor, int error_fd) {
   return close_fd(&dir);
 }
 
-static int local_witness(const char *path) {
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-  if (fd == -1) return -errno;
-  int result = lock_description(fd, LOCK_EX, path);
-  if (!result) return fd;
-  close_fd(&fd);
-  return result == 1 ? -EWOULDBLOCK : result;
-}
-
 static int spawn_child(struct proc *p, const struct spec *s, int fds[], int error_fd) {
   sigset_t all, old;
   sigfillset(&all);
@@ -392,7 +383,7 @@ static int spawn_child(struct proc *p, const struct spec *s, int fds[], int erro
   if (!error) error = posix_spawnattr_setsigmask(&attr, &empty);
   if (!error) error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID |
                       POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
-  for (int i = 0; !error && i < 3 + (int)s->keep; ++i)
+  for (int i = 0; !error && i < 3 + (int)s->keep + (s->witness != NULL); ++i)
     error = fds[i] < 0 ? posix_spawn_file_actions_addopen(&actions, i, "/dev/null", O_RDONLY, 0) :
                          posix_spawn_file_actions_adddup2(&actions, fds[i], i);
   // Spawn only a local executable. The shell changes directory and execs the
@@ -487,6 +478,15 @@ int32_t sr_proc_reap(void) {
   return pending;
 }
 
+static int local_witness(const char *path) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd == -1) return -errno;
+  int result = lock_description(fd, LOCK_EX, path);
+  if (!result) return fd;
+  close_fd(&fd);
+  return result == 1 ? -EWOULDBLOCK : result;
+}
+
 static int start_child(struct proc *p, const struct spec *s) {
   int pipes[CHANNELS][2] = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}};
   int fds[3 + MAX_FDS + 1];
@@ -506,7 +506,6 @@ static int start_child(struct proc *p, const struct spec *s) {
       goto cleanup;
     }
   }
-#if defined(__linux__)
   if (s->witness != NULL) {
     int fd = local_witness(s->witness);
     if (fd < 0) {
@@ -517,7 +516,6 @@ static int start_child(struct proc *p, const struct spec *s) {
     error = relocate(&fds[floor - 1], floor);
     if (error) goto cleanup;
   }
-#endif
   for (int i = 0; i < CHANNELS; ++i) {
 #if defined(__APPLE__)
     if (i == EXEC) continue;
@@ -859,3 +857,5 @@ void sr_proc_kill_all(void) {
   }
   sr_proc_reap();
 }
+
+#include "darwin-inspect.c"

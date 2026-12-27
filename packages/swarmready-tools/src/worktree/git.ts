@@ -1336,8 +1336,10 @@ function observerLaunch(executable: ResolvedProgram, args: string[], witness?: O
   const path = programPath(executable);
   const baseEnv = launches.get(args)?.env ?? { LC_ALL: "C", PATH: inspectionPath };
   const env =
-    witness?.keepLockEnv === true ? { ...baseEnv, SWARMREADY_WITNESS_LOCK: witness.file } : baseEnv;
-  return witness === undefined
+    witness?.keepLockEnv === true && witness.program !== "native"
+      ? { ...baseEnv, SWARMREADY_WITNESS_LOCK: witness.file }
+      : baseEnv;
+  return witness === undefined || witness.program === "native"
     ? { path, args, env }
     : { path: programPath(witness.program), args: [...witness.args, path, ...args], env };
 }
@@ -1454,7 +1456,10 @@ export async function superviseNativeObserver(
   try {
     const launch = launches.get(args);
     const { configured } = options;
-    const witnessFile = configured === undefined ? undefined : options.witness?.file;
+    const witnessFile =
+      configured === undefined && options.witness?.program !== "native"
+        ? undefined
+        : options.witness?.file;
     const flags =
       (options.rejectStderr ? nativeStrictStderr : 0) |
       (options.input === undefined ? 0 : nativeInput);
@@ -1550,6 +1555,8 @@ export function launchObserver(
   witness?: ObserverWitness,
 ): { child: ChildProcess; stop: () => boolean } {
   const launch = launches.get(args);
+  if (witness?.program === "native")
+    throw new Error("Native witness requires the linked supervisor.");
   const { path: spawnPath, args: spawnArgs, env } = observerLaunch(executable, args, witness);
   let child: ChildProcess;
   if (input) {

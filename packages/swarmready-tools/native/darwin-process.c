@@ -34,6 +34,7 @@ struct scratch {
   // Reuse one bounded path buffer per slot across processes.
   char paths[FD_LIMIT][sizeof(((struct vnode_info_path *)0)->vip_path)];
   bool canary;
+  int checkout_fd, admin_fd;
   pid_t initial[PID_LIMIT + 2], final[PID_LIMIT + 2];
   struct proc_fdinfo first[FD_LIMIT + 2], last[FD_LIMIT + 2];
   unsigned remaining;
@@ -170,6 +171,11 @@ static enum observation inspect(pid_t pid, struct scratch *s, struct evidence *e
     for (int i = 0; i < count; i++) {
       if (expired(deadline)) return TIMED_OUT;
       if (s->first[i].proc_fdtype != PROX_FDTYPE_VNODE) continue;
+      // Only the two descriptors opened by this single-threaded observer
+      // for its bracketed mount samples are self-induced activity.
+      if (pid == getpid() && s->checkout_fd >= 3 &&
+          (s->first[i].proc_fd == s->checkout_fd || s->first[i].proc_fd == s->admin_fd))
+        continue;
       struct vnode_fdinfowithpath fd = {0};
       errno = 0;
       int n = proc_pidfdinfo(pid, s->first[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &fd, sizeof fd);
@@ -240,19 +246,19 @@ static enum observation scan(struct scratch *s, struct evidence *e, uint64_t dea
   return s->canary ? EXCLUDED_PATHS : READ_FAILED;
 }
 
-// This collector still needs supervised launch and a matcher for checkout,
-// admin and verified APFS firmlink views. Keep the platform gate closed
-// through mount revalidation, admission, witness, seal and packaged tests.
 // Only SCOPED_SAMPLE and EXCLUDED_PATHS are scoped samples. For the latter,
 // report denied_path explicitly under same-uid-visible. A readable self vnode
 // must survive both passes. All other statuses require Keep. cwd and vnode
 // count successful reads, denied_path counts excluded slots. Neither sample
 // proves global absence.
-struct evidence observe_darwin(uint64_t deadline, path_match match, void *context) {
+static struct evidence observe_anchored(uint64_t deadline, path_match match, void *context,
+                                        int checkout_fd, int admin_fd) {
   struct evidence e = {.status = READ_FAILED};
   if (!match || getuid() != geteuid()) return e;
   struct scratch *s = calloc(1, sizeof *s);
   if (!s) return e;
+  s->checkout_fd = checkout_fd;
+  s->admin_fd = admin_fd;
   s->remaining = TOTAL_FDS;
   e.status = scan(s, &e, deadline, match, context);
   free(s);

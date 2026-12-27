@@ -141,6 +141,12 @@ int main(void) {
   }
   assert(sample(NONE) == MOUNT_SAMPLE);
   before = after;
+  assert(active_path("/checkout", true, &before));
+  assert(active_path("/admin/index", false, &before));
+  assert(active_path(DATA_ROOT "/checkout/file", false, &before));
+  assert(active_path(DATA_ROOT "/admin", true, &before));
+  assert(!active_path("/checkout-other/file", false, &before));
+  assert(!active_path(DATA_ROOT "/administrator", true, &before));
   assert(sample(PHYSICAL) == MOUNT_SAMPLE && compare_mounts(&before, &after) == MOUNT_SAMPLE);
   assert(sample(RENAMED) == MOUNT_SAMPLE && compare_mounts(&before, &after) == MOUNT_CHANGED);
   enum fault failed[] = {SHORT, GROW, UNREADABLE, DIFFERENT, REPLACED, SAME, ALIAS_FS, NO_PATH};
