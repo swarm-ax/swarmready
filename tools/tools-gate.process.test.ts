@@ -797,7 +797,7 @@ await test("main keeps all matrix legs and runs the reporter for every matrix re
   assert.deepEqual(mainMatrix.needs, ["reuse", "build"]);
   assert.equal(
     matrixWorkflow.jobs.smoke?.strategy?.["fail-fast"],
-    "${{ github.ref != 'refs/heads/main' }}",
+    "${{ github.ref != 'refs/heads/main' && github.event.pull_request.draft != true }}",
   );
   const reporter = mainWorkflow.jobs["report-macos"];
   assert.ok(reporter !== undefined);

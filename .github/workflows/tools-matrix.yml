@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 10
     strategy:
       # Main runs report every leg. Only push, schedule and dispatch run on main.
-      fail-fast: ${{ github.ref != 'refs/heads/main' }}
+      fail-fast: ${{ github.ref != 'refs/heads/main' && github.event.pull_request.draft != true }}
       matrix:
         os: ["ubuntu-24.04", "ubuntu-24.04-arm"]
         node: ["24.17.0", "26.15.0", bun]
@@ -86,6 +86,24 @@ jobs:
             node "$TOOLS/../native/transport-smoke.ts" transport "$target" "assets/swarmready-tools-$target" || failed=1
           done
           exit "$failed"
+      - name: Check unprivileged retirement
+        if: matrix.node == '24.17.0'
+        run: node "$TOOLS/retire-smoke.ts" unprivileged
+      - name: Check strict retirement in Linux
+        if: matrix.node == '24.17.0'
+        run: |
+          case "$(uname -m)" in
+            x86_64) package=qemu-system-x86 ;;
+            aarch64) package=qemu-system-arm ;;
+            *) exit 1 ;;
+          esac
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends "$package" cpio
+          if [[ -c /dev/kvm && ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+            trap 'sudo setfacl -x "u:$(id -u)" /dev/kvm' EXIT
+          fi
+          time bash "$TOOLS/retire-vm/run.sh"
       - name: Run both bins natively and without optional packages
         env:
           RUNTIME: ${{ matrix.node == 'bun' && 'bun' || 'node' }}
