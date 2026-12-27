@@ -52,6 +52,7 @@ export const schema = {
     "--github-repo REPO",
     "--forge-max-age-ms N",
     "--trusted-remote NAME=URL",
+    "--remote-reachability trusted-remote|local-tracking",
     "--lookup-timeout-ms N",
     "--config FILE",
     "--target DIR",
@@ -112,6 +113,13 @@ export function parseOptions(args: string[]): Options {
     else if (flag === "--github-repo") {
       if (!/^[\w-]+\/[\w.-]+$/u.test(value) || repository !== undefined) usage();
       repository = value;
+    } else if (flag === "--remote-reachability") {
+      if (
+        options.remoteReachability !== undefined ||
+        (value !== "trusted-remote" && value !== "local-tracking")
+      )
+        usage();
+      options.remoteReachability = value;
     } else if (flag === "--trusted-remote") {
       const split = value.indexOf("=");
       const name = value.slice(0, split),
@@ -150,6 +158,8 @@ export function parseOptions(args: string[]): Options {
     )
       usage();
   }
+  if (options.remoteReachability === "local-tracking" && options.trustedRemotes !== undefined)
+    usage();
   if (options.detached === true && options.inventoryPath !== undefined) usage();
   if (hasEvidenceProofCli(evidenceProof)) options.evidenceProofCli = evidenceProof;
   options.proof = resolveEvidenceProofPolicy(options.evidenceProofCli, undefined, {

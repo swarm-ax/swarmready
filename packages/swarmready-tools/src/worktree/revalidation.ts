@@ -55,6 +55,7 @@ export async function revalidateCandidates(
     now: options.now,
     forge: options.forge,
     remoteLookup: options.remoteLookup,
+    remoteReachability: options.remoteReachability,
     trustedRemotes: options.trustedRemotes,
     lookupTimeoutMs: options.lookupTimeoutMs,
     identityLookup: options.identityLookup,

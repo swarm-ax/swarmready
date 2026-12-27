@@ -39,6 +39,7 @@ export interface Options {
   now?: (() => number) | undefined;
   forge?: Forge | undefined;
   remoteLookup?: RemoteLookup | undefined;
+  remoteReachability?: "trusted-remote" | "local-tracking" | undefined;
   trustedRemotes?: Map<string, string> | undefined;
   lookupTimeoutMs?: number | undefined;
   identityLookup?: Lookup | undefined;
@@ -91,6 +92,7 @@ export function emptyOptions(repo: string, cwd: string): Options {
     now: undefined,
     forge: undefined,
     remoteLookup: undefined,
+    remoteReachability: undefined,
     trustedRemotes: undefined,
     lookupTimeoutMs: 15000,
     identityLookup: undefined,
@@ -137,6 +139,7 @@ export function createOptions(base: Options): Options {
     now: base.now,
     forge: base.forge,
     remoteLookup: base.remoteLookup,
+    remoteReachability: base.remoteReachability,
     trustedRemotes: base.trustedRemotes,
     lookupTimeoutMs: base.lookupTimeoutMs,
     identityLookup: base.identityLookup,

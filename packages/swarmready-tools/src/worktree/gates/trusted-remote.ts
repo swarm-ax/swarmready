@@ -99,44 +99,15 @@ async function contains({ git, options }: Context, sha: string, tip: string) {
   }
 }
 
-async function verify(contexts: Context[]) {
-  const failures = new Map<Context, Failure>();
-  const first = contexts[0];
-  if (!first) return failures;
+async function verifyTrustedRemotes(
+  first: Context,
+  needed: Map<Context, Set<string>>,
+  tracking: Map<string, string[]>,
+) {
   const {
     git,
-    gitRepo,
     options: { repo, trustedRemotes, lookupTimeoutMs = 15000 },
   } = first;
-  const needed = new Map<Context, Set<string>>();
-  const tracking = new Map<string, string[]>();
-  for (const context of contexts) {
-    try {
-      const shas = await commits(context);
-      for (const sha of shas) {
-        if (!tracking.has(sha))
-          tracking.set(
-            sha,
-            lines(
-              await git(repo, [
-                "-c",
-                "core.commitGraph=false",
-                "for-each-ref",
-                "--contains=" + sha,
-                "--format=%(refname)%09%(objectname)",
-                "refs/remotes/",
-              ]),
-            ),
-          );
-      }
-      if (shas.size) needed.set(context, shas);
-    } catch {
-      failures.set(context, {
-        reason: "unpublished-commit",
-        next: "git -C " + shellQuote(context.entry.path) + " for-each-ref refs/worktree/",
-      });
-    }
-  }
   const retries = new Map<string, Set<string>>();
   for (const [remote, url] of trustedRemotes ?? []) {
     if (hasUserinfo(url) || !needed.size || !/^[\w][\w.-]*$/u.test(remote)) continue;
@@ -228,12 +199,68 @@ async function verify(contexts: Context[]) {
       continue;
     }
   }
+  return retries;
+}
+
+async function verifyMode(contexts: Context[]) {
+  const failures = new Map<Context, Failure>();
+  const first = contexts[0];
+  if (!first) return failures;
+  const {
+    git,
+    gitRepo,
+    options: { repo, remoteReachability },
+  } = first;
+  const needed = new Map<Context, Set<string>>();
+  const tracking = new Map<string, string[]>();
+  for (const context of contexts) {
+    try {
+      const shas = await commits(context);
+      for (const sha of shas) {
+        if (!tracking.has(sha))
+          tracking.set(
+            sha,
+            lines(
+              await git(repo, [
+                "-c",
+                "core.commitGraph=false",
+                "for-each-ref",
+                "--contains=" + sha,
+                "--format=%(refname)%09%(objectname)",
+                "refs/remotes/",
+              ]),
+            ),
+          );
+      }
+      if (shas.size) needed.set(context, shas);
+    } catch {
+      failures.set(context, {
+        reason: "unpublished-commit",
+        next: "git -C " + shellQuote(context.entry.path) + " for-each-ref refs/worktree/",
+      });
+    }
+  }
+  let retries: Map<string, Set<string>> | undefined;
+  if (remoteReachability === "local-tracking") {
+    const reachable = new Set<string>();
+    for (const [sha, rows] of tracking) {
+      if (rows.some((row) => /^refs\/remotes\/[^\t]+\t(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(row)))
+        reachable.add(sha);
+    }
+    for (const shas of needed.values()) {
+      for (const sha of shas) {
+        if (reachable.has(sha)) shas.delete(sha);
+      }
+    }
+  } else {
+    retries = await verifyTrustedRemotes(first, needed, tracking);
+  }
   for (const [context, shas] of needed) {
     for (const sha of shas) {
       failures.set(context, {
         reason: "unpublished-commit",
         next:
-          [...(retries.get(sha) ?? new Set<string>())].join("; ") ||
+          [...(retries?.get(sha) ?? new Set<string>())].join("; ") ||
           gitRepo + " branch -r --contains " + sha,
       });
       break;
@@ -241,6 +268,14 @@ async function verify(contexts: Context[]) {
   }
   return failures;
 }
+async function verify(contexts: Context[]) {
+  const local = contexts.filter(({ options }) => options.remoteReachability === "local-tracking");
+  if (local.length === 0 || local.length === contexts.length) return verifyMode(contexts);
+  const trusted = contexts.filter(({ options }) => options.remoteReachability !== "local-tracking");
+  const results = await Promise.all([verifyMode(local), verifyMode(trusted)]);
+  return new Map(results.flatMap((failures) => [...failures]));
+}
+
 export const gate: Gate = {
   order: 210,
   reasons: ["unpublished-commit"],

@@ -62,6 +62,9 @@ export function policyRetry(options: Options): string {
       : ["--walk-budget-ms", String(options.walkBudgetMs)]),
     ...ignoredRetry(options.ignored),
     ...evidenceProofRetry(options.evidenceProofCli),
+    ...(options.remoteReachability === undefined
+      ? []
+      : ["--remote-reachability", options.remoteReachability]),
     ...remotes,
     ...(options.forge === undefined
       ? []

@@ -248,6 +248,26 @@ and prints the exact `--apply --path ...` command; `--path`, `--apply --path`,
 `--branch`, and `--mode auto` retire eligible checkouts after admission, live
 revalidation, sealing, and unforced Git removal.
 
+For offline use in plain Git repositories, opt in with
+`--remote-reachability local-tracking` on `inventory` or `retire`. This
+checks detached `HEAD` and `refs/worktree/*` commits against local
+`refs/remotes/*`. These refs reflect the last local update. The default
+`trusted-remote` mode requires `--trusted-remote NAME=URL` and a live
+`git ls-remote` lookup for those commits.
+
+An external orchestrator can pass `--user-config /path/to/worktree.json`
+with `--mode auto` and use its existing preference file in place of
+`~/.config/swarmready/worktree.json`. Keep the file outside every repository
+and checkout, set its permissions to `0600`, and include:
+
+```json
+{ "retire": "auto", "autoRetireEnabled": true }
+```
+
+Repo-controlled files, symlinks, and group- or world-writable files fail
+closed with `unknown-retirement-preference` and can never enable
+auto-retirement.
+
 ## Development
 
 Add one lowercase module per gate in `src/worktree/gates/` exporting a
