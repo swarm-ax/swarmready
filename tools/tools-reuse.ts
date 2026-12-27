@@ -68,7 +68,13 @@ export const requiredJobs = new Map<string, readonly string[]>([
         [
           `matrix / ${os} / ${runtime}`,
           [
-            ...(runtime === runtimes[0] ? ["Run the optimized GNU and musl transports"] : []),
+            ...(runtime === runtimes[0]
+              ? [
+                  "Run the optimized GNU and musl transports",
+                  "Check unprivileged retirement",
+                  "Check strict retirement in Linux",
+                ]
+              : []),
             "Run both bins natively and without optional packages",
           ],
         ] as const,

@@ -525,6 +525,40 @@ await test("tools path detection compares the event base to HEAD, including rena
   }
 });
 
+await test("strict retirement runs as root only on hosted arm64 and uses KVM on x64", (t) => {
+  const retirement = matrixWorkflow.jobs.smoke?.steps.find(
+    (step) => step.name === "Check strict retirement in Linux",
+  );
+  assert.equal(retirement?.if, "matrix.node == '24.17.0'");
+  const dir = mkdtempSync(join(tmpdir(), "retirement-runner-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runRetirement = (arch: string, environment: string) =>
+    runCommand(
+      "env",
+      [
+        "-i",
+        "AGENT_EVIDENCE_ROOT_WITHIN=" + dir,
+        "PATH=/nonexistent",
+        "TOOLS=tools",
+        "RUNNER_ARCH=" + arch,
+        "RUNNER_ENVIRONMENT=" + environment,
+        "/bin/bash",
+        "-ec",
+        'tar() { :; }; sudo() { echo "sudo $*"; }; bash() { echo "bash $*"; };\n' + retirement.run,
+      ],
+      dir,
+    );
+  const shared = runRetirement("ARM64", "self-hosted");
+  assert.equal(shared.status, 1);
+  assert.equal(shared.stdout, "");
+  assert.match(shared.stderr, /GitHub-hosted arm64 runner/u);
+  assert.match(
+    runRetirement("ARM64", "github-hosted").stdout,
+    /^sudo -n env -i .*retire-smoke\.ts strict/u,
+  );
+  assert.equal(runRetirement("X64", "github-hosted").stdout, "bash tools/retire-vm/hosted.sh\n");
+});
+
 await test("one macOS job runs every runtime and fails when any runtime fails", () => {
   const { smoke, "smoke-macos": macOS } = matrixWorkflow.jobs;
   assert.ok(smoke?.strategy !== undefined && macOS !== undefined);

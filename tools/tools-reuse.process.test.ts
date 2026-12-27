@@ -539,6 +539,23 @@ await test("reuse accepts a successful Darwin transport matrix and requires both
   assert.equal(run("probe", {}, data.responses).output, "linux=false\n");
 });
 
+await test("reuse requires strict retirement on both Linux architectures", (t) => {
+  const { base, head, run } = fixture(t);
+  const key = markerKey(run("mark").output);
+  for (const os of linuxImages) {
+    const data = records(key, base, head);
+    const leg = jobNamed(data.jobs, `matrix / ${os} / 24.17.0`);
+    const index = leg.steps.findIndex((step) => step.name === "Check strict retirement in Linux");
+    const step = leg.steps[index];
+    assert.ok(step);
+    assert.equal(run("probe", {}, data.responses).output, "linux=true\n");
+    step.conclusion = "skipped";
+    assert.equal(run("probe", {}, data.responses).output, "linux=false\n");
+    leg.steps.splice(index, 1);
+    assert.equal(run("probe", {}, data.responses).output, "linux=false\n");
+  }
+});
+
 await test("every required PR job and step matches the workflows", () => {
   const release = readWorkflow("tools-release");
   const { native, package: pack } = readWorkflow("tools-build").jobs;

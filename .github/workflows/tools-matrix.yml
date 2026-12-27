@@ -86,6 +86,25 @@ jobs:
             node "$TOOLS/../native/transport-smoke.ts" transport "$target" "assets/swarmready-tools-$target" || failed=1
           done
           exit "$failed"
+      - name: Check unprivileged retirement
+        if: matrix.node == '24.17.0'
+        run: node "$TOOLS/retire-smoke.ts" unprivileged
+      - name: Check strict retirement in Linux
+        if: matrix.node == '24.17.0'
+        run: |
+          tar -xzf assets/swarm-ax-swarmready-tools-[0-9]*.tgz -C "$TOOLS/.." --strip-components=1 package/dist
+          # Software emulation on hosted arm64 missed the inspection deadlines.
+          # Only the disposable arm64 runner runs the fixture as root. Keep runner
+          # credentials out of its environment and leave host permissions alone.
+          if [[ $RUNNER_ARCH == ARM64 ]]; then
+            if [[ $RUNNER_ENVIRONMENT != github-hosted ]]; then
+              echo "Strict retirement requires a GitHub-hosted arm64 runner. Use ubuntu-24.04-arm." >&2
+              exit 1
+            fi
+            sudo -n env -i PATH=/usr/bin:/bin HOME=/root timeout 180 "$(command -v node)" "$TOOLS/retire-smoke.ts" strict
+          else
+            bash "$TOOLS/retire-vm/hosted.sh"
+          fi
       - name: Run both bins natively and without optional packages
         env:
           RUNTIME: ${{ matrix.node == 'bun' && 'bun' || 'node' }}

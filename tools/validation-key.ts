@@ -31,6 +31,10 @@ export const trustedProducerFiles: readonly string[] = [
   ".github/actions/validate/action.yml",
   ".github/actions/private-terms/action.yml",
   "tools/tools-changed.sh",
+  "packages/swarmready-tools/npm/retire-smoke.ts",
+  "packages/swarmready-tools/npm/retire-vm/amd64.lock",
+  "packages/swarmready-tools/npm/retire-vm/run.sh",
+  "packages/swarmready-tools/npm/retire-vm/hosted.sh",
   "tools/validation-key.ts",
   "tools/ci-plan.ts",
   "tools/module-graph.ts",
@@ -73,7 +77,11 @@ export const fastGatesMergeGroupSteps: readonly string[] = [
 
 export const testShardStep = "Run test shard";
 export const nativeBuildStep = "Check native build";
-export const nativeSmokeStep = "Run native smoke tests";
+export const nativeSmokeSteps = [
+  "Run native smoke tests",
+  "Check unprivileged retirement",
+  "Check strict retirement in Linux",
+];
 export const packLintStep = "Run lint package pack tests";
 export const packToolsStep = "Run tools package pack tests";
 export const validateGateStep = "Require every applicable validation lane";
@@ -392,7 +400,7 @@ function requiredJobSteps(
     ...testShardJobs.map((job) => [job, [testShardStep]] as const),
     ["validate", [validateGateStep, prepareMarkerStep, uploadMarkerStep]],
   ]);
-  if (expected.tools) map.set("native-smoke", [nativeSmokeStep]);
+  if (expected.tools) map.set("native-smoke", nativeSmokeSteps);
   if (!expected.docsOnly) {
     map.set("pack-lint", [packLintStep]);
     if (expected.tools) map.set("pack-tools", [packToolsStep]);
@@ -403,12 +411,12 @@ function requiredJobSteps(
 function rejectOptionalJob(
   name: string,
   job: WorkflowJob | undefined,
-  requiredStep: string,
+  requiredSteps: readonly string[],
 ): string | undefined {
   if (job === undefined) return `run has no ${name} job`;
   if (job.status === "completed" && job.conclusion === "skipped") return undefined;
   if (job.status === "completed" && job.conclusion === "success") {
-    return rejectSteps(job, [requiredStep]);
+    return rejectSteps(job, requiredSteps);
   }
   return `${name} is ${job.status}/${job.conclusion}`;
 }
@@ -494,7 +502,7 @@ export function rejectRun(
     const nativeReason = rejectOptionalJob(
       "native-smoke",
       latest.get("native-smoke"),
-      nativeSmokeStep,
+      nativeSmokeSteps,
     );
     if (nativeReason !== undefined) return nativeReason;
   }
