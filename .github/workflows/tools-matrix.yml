@@ -77,6 +77,8 @@ jobs:
       - name: Run the optimized GNU and musl transports
         if: matrix.node == '24.17.0'
         run: |
+          # The musl comparison uses the source CLI as its Node reference.
+          node "$TOOLS/../registry.ts"
           platform=$(node -p 'process.platform+"-"+process.arch')
           failed=0
           for libc in gnu musl; do

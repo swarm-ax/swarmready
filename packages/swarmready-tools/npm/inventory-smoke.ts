@@ -42,7 +42,12 @@ export async function inventorySmoke(native: string, nodeCli: string): Promise<v
     const topic = join(root, "topic 雨");
     function command(executable: string, args: string[], environment: Record<string, string>) {
       const entries = Object.entries(environment).map(([name, value]) => name + "=" + value);
-      return runCommandAsync("/usr/bin/env", ["-i", ...entries, executable, ...args], root, 15000);
+      return runCommandAsync(
+        "/usr/bin/env",
+        ["-i", ...entries, "AGENT_EVIDENCE_ROOT_WITHIN=" + root, executable, ...args],
+        root,
+        15000,
+      );
     }
     async function git(...args: string[]): Promise<string> {
       const result = await command(join(path, "git"), args, env);
