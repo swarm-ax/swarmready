@@ -393,6 +393,19 @@ try {
     if (target.endsWith("-musl"))
       await inventorySmoke(cli, fileURLToPath(new URL("../src/cli.ts", import.meta.url)));
   }
+  if (target === "darwin-arm64" || target.endsWith("-gnu")) {
+    const scanner = join(root, "darwin-process");
+    const control = join(root, "process-control");
+    mkdirSync(control);
+    const testSource = fileURLToPath(new URL("./darwin-process-fixture.c", import.meta.url));
+    command(
+      "/usr/bin/cc",
+      ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", testSource, "-o", scanner],
+      0,
+      { PATH: "/usr/bin:/bin", TMPDIR: root },
+    );
+    assert.equal(command(scanner, [control]), "");
+  }
   peerSnapshot(cliPath === undefined ? undefined : resolve(cliPath));
   command(probe, ["child-primitives", fixture]);
   for (const mode of ["round-trip", "bounds", "adapter", "rapid"]) {
