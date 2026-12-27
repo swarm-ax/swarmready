@@ -62,6 +62,8 @@ export async function revalidateCandidates(
     processes: options.processes,
     repo: options.repo,
     cwd: options.cwd,
+    detached: options.detached,
+    allowDetachedWithoutPolicy: options.allowDetachedWithoutPolicy,
     defaultBranch: options.defaultBranch,
     refs: options.refs,
     patterns: options.patterns,

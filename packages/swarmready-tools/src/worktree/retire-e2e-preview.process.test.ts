@@ -3,7 +3,14 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSyn
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { first, makeFixture } from "../test/retire-e2e-fixture.ts";
+import { shellQuote } from "../shared/output.ts";
+import {
+  ageTree,
+  cliPath,
+  first,
+  makeFixture,
+  makeMergedForge,
+} from "../test/retire-e2e-fixture.ts";
 import { childProcess } from "../test/worktree-process.ts";
 import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { advisoryCachePath, publishAdvisoryCache, readAdvisoryCache } from "./advisory.ts";
@@ -16,9 +23,219 @@ import {
 } from "./journal.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
 import { captureCheckoutPins } from "./recovery.ts";
-import { retire } from "./retire.ts";
+import { retire, type RetireRow } from "./retire.ts";
 
 const { execFileSync } = childProcess;
+
+const detachedTestBudgets = {
+  passBudgetMs: 30_000,
+  finalBudgetMs: 30_000,
+  sealBudgetMs: 30_000,
+};
+
+void test("retire --detached previews and automatically retires only eligible linked detached checkouts", async (t) => {
+  const fx = makeFixture(t);
+  const attached = fx.addBranch("wt-attached", "feature");
+  fx.git(fx.repo, "switch", "--detach");
+  const clean = fx.addDetached("wt-clean");
+  const dirty = fx.addDetached("wt-dirty");
+  const unpublished = fx.addDetached("wt-unpublished");
+  const recent = fx.addDetached("wt-recent");
+  writeFileSync(join(dirty.target, "README.md"), "local edit\n");
+  fx.git(
+    unpublished.target,
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@localhost",
+    "commit",
+    "--allow-empty",
+    "-m",
+    "Local commit",
+  );
+  ageTree(unpublished.target, unpublished.admin);
+  writeFileSync(join(recent.target, "README.md"), "hello\n");
+  const userConfig = join(fx.configDir, "retire.json");
+  writeFileSync(userConfig, JSON.stringify({ retire: "auto", autoRetireEnabled: true }), {
+    mode: 0o600,
+  });
+  const flags = fx.baseFlags([
+    "--detached",
+    "--user-config",
+    userConfig,
+    "--walk-budget-ms",
+    "10000",
+  ]);
+  flags.splice(flags.indexOf("--default-branch"), 2);
+  const { forge, calls } = makeMergedForge("example/project", {
+    feature: { head: attached.head },
+  });
+  const overrides = fx.baseOverrides({ forge, ...detachedTestBudgets });
+  const cache = () =>
+    readAdvisoryCache({
+      commonBytes: utf8PathBytes(fx.common),
+      expectedMinIdleHours: 1,
+      stateDir: fx.advisoryDir,
+    });
+
+  const preview = await retire(flags, true, fx.env, overrides);
+  const byPath = new Map(preview.rows.map((row) => [row.path, row]));
+  assert.equal(byPath.size, 4);
+  assert.equal(byPath.has(attached.target), false);
+  assert.equal(byPath.has(fx.repo), false);
+  assert.equal(byPath.get(clean.target)?.verdict, "retire", byPath.get(clean.target)?.reason);
+  const next = byPath.get(clean.target)?.next ?? "";
+  assert.match(next, /--apply/u);
+  assert.ok(next.includes(clean.target));
+  for (const target of [attached.target, dirty.target, unpublished.target, recent.target])
+    assert.equal(next.includes(target), false);
+  assert.doesNotMatch(next, /--detached/u);
+  assert.equal(cache()?.count, 1);
+  assert.deepEqual(calls, []);
+
+  const auto = await retire([...flags, "--mode", "auto"], true, fx.env, overrides);
+  const autoByPath = new Map(auto.rows.map((row) => [row.path, row]));
+  assert.equal(autoByPath.size, 4);
+  assert.equal(
+    autoByPath.get(clean.target)?.verdict,
+    "retired",
+    autoByPath.get(clean.target)?.reason,
+  );
+  assert.equal(autoByPath.get(dirty.target)?.reason, "tracked-edits");
+  assert.equal(autoByPath.get(unpublished.target)?.reason, "unpublished-commit");
+  assert.equal(autoByPath.get(recent.target)?.reason, "recent-activity");
+  assert.equal(existsSync(clean.target), false);
+  for (const target of [fx.repo, attached.target, dirty.target, unpublished.target, recent.target])
+    assert.equal(existsSync(target), true);
+  assert.equal(cache()?.count, 0);
+  assert.deepEqual(calls, []);
+
+  const withoutOwnership = flags.toSpliced(flags.indexOf("--ownership"), 2);
+  const unknownOwner = await retire(withoutOwnership, true, fx.env, overrides);
+  assert.equal(
+    unknownOwner.rows.find(({ path }) => path === unpublished.target)?.reason,
+    "unknown-orchestration-owner",
+  );
+
+  const discard = await retire(
+    [...flags, "--path", dirty.target, "--discard-evidence", "file=" + "a".repeat(64)],
+    true,
+    fx.env,
+    overrides,
+  );
+  assert.equal(first(discard.rows).reason, "discard-rejected");
+});
+
+void test("retire --detached keeps a checkout that attaches to a branch before revalidation", async (t) => {
+  const fx = makeFixture(t);
+  const converted = fx.addDetached("wt-converted");
+  const userConfig = join(fx.configDir, "retire.json");
+  writeFileSync(userConfig, JSON.stringify({ retire: "auto", autoRetireEnabled: true }), {
+    mode: 0o600,
+  });
+  const { forge, calls } = makeMergedForge("example/project", {
+    converted: { head: fx.head },
+  });
+
+  const result = await retire(
+    fx.baseFlags([
+      "--detached",
+      "--mode",
+      "auto",
+      "--user-config",
+      userConfig,
+      "--walk-budget-ms",
+      "10000",
+    ]),
+    true,
+    fx.env,
+    fx.baseOverrides({
+      forge,
+      ...detachedTestBudgets,
+      onAfterRelease: () => {
+        fx.git(converted.target, "switch", "-q", "-c", "converted");
+      },
+    }),
+  );
+  assert.equal(result.rows.length, 1);
+  assert.equal(first(result.rows).branch, null);
+  assert.equal(first(result.rows).reason, "checkout-changed");
+  assert.equal(fx.git(converted.target, "branch", "--show-current"), "converted");
+  assert.deepEqual(calls, []);
+});
+
+for (const attaches of [false, true]) {
+  void test(
+    attaches
+      ? "retire --detached next keeps a checkout that attaches without branch policy"
+      : "retire --detached next removes an eligible checkout without branch policy",
+    (t) => {
+      const fx = makeFixture(t);
+      const { target } = fx.addDetached("wt-preview");
+      const cli = [
+        process.execPath,
+        "--import",
+        new URL("../test/idle-process.ts", import.meta.url).href,
+        cliPath,
+      ];
+      writeFileSync(
+        join(fx.root, "swarmready"),
+        "#!/bin/sh\nexec " + cli.map(shellQuote).join(" ") + ' "$@"\n',
+        { mode: 0o755 },
+      );
+      const env = {
+        ...fx.env.env,
+        PATH: fx.root + ":" + process.env.PATH,
+        AGENT_EVIDENCE_ROOT_WITHIN: fx.root,
+      };
+      const flags = fx.baseFlags(["--detached", "--walk-budget-ms", "10000", "--json"]);
+      flags.splice(flags.indexOf("--default-branch"), 2);
+      const preview = childProcess.spawnSync("swarmready", ["worktree", "retire", ...flags], {
+        cwd: fx.repo,
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(preview.status, 0, preview.stdout + preview.stderr);
+      const row = first((JSON.parse(preview.stdout) as { data: RetireRow[] }).data);
+      assert.equal(row.path, target);
+      assert.equal(row.verdict, "retire", preview.stdout);
+      assert.equal(row.reason, "eligible");
+
+      if (attaches) fx.git(target, "switch", "-q", "-c", "switched");
+      const applied = childProcess.spawnSync("/bin/sh", ["-c", row.next], {
+        cwd: fx.repo,
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+      const result = first((JSON.parse(applied.stdout) as { data: RetireRow[] }).data);
+      assert.equal(result.path, target);
+      assert.equal(result.verdict, attaches ? "keep" : "retired", applied.stdout);
+      if (attaches) assert.equal(result.reason, "unverified-policy");
+      assert.equal(existsSync(target), attaches);
+    },
+  );
+}
+
+void test("retire --detached rejects conflicting flags and values with exit 2", (t) => {
+  const fx = makeFixture(t);
+  const env = { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root };
+  for (const args of [
+    ["--detached", "--branch", "feat"],
+    ["--path", "/x", "--detached"],
+    ["--detached", "--apply", "--path", "/x"],
+    ["--detached", "--detached"],
+    ["--detached", "true"],
+  ]) {
+    const usage = childProcess.spawnSync(
+      process.execPath,
+      [cliPath, "worktree", "retire", ...args],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(usage.status, 2, args.join(" "));
+    assert.match(usage.stderr, /^WORKTREE_USAGE /u);
+  }
+});
 
 // =========================================================================
 // 10. WL-bulk-preview (zero mutations, scoped --apply --path ..., advisory only on complete unfiltered)

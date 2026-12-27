@@ -99,6 +99,10 @@ export function registrations(bytes: Buffer): Registration[] {
     return { ...entry, id };
   });
 }
+export function isDetachedLinked(entry: Registration): boolean {
+  return entry.branch === null && !entry.primary;
+}
+
 export interface Registration {
   id: string;
   path: string;

@@ -78,7 +78,7 @@ import {
   reconcileJournalUnderAdmission,
   scanOrphanJournal,
 } from "./recovery.ts";
-import { registrations, type Registration } from "./registrations.ts";
+import { isDetachedLinked, registrations, type Registration } from "./registrations.ts";
 import {
   defaultReleaseBudgetMs,
   executeResourceRelease,
@@ -246,7 +246,7 @@ function usage(): never {
 
 // Parse all retire CLI options. Rejects malformed or mutually exclusive
 // combinations with WORKTREE_USAGE (exit 2), while keeping --discard-evidence
-// combinations with --mode auto / --branch / --apply structured so Step 1.2
+// combinations with selectors or automatic mode structured so Step 1.2
 // returns discard-rejected -> E per WL-evidence-discard.
 export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRetireArgs {
   const options: Options = emptyOptions(cwd, cwd);
@@ -277,6 +277,12 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
     if (flag === "--preserve-volumes") {
       if (preserveVolumes) usage();
       preserveVolumes = true;
+      i++;
+      continue;
+    }
+    if (flag === "--detached") {
+      if (options.detached === true) usage();
+      options.detached = true;
       i++;
       continue;
     }
@@ -401,11 +407,12 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
   }
 
   // Selector grammar validation (F35b: invalid flag combinations exit 2).
-  // Preserve --discard-evidence combinations with --apply / --branch so Step 1.2
+  // Preserve --discard-evidence combinations with conflicting selectors so Step 1.2
   // emits discard-rejected -> E per WL-evidence-discard.
   if (discardEvidence.length === 0) {
     if (apply && paths.length === 0) usage();
     if (branch !== undefined && (paths.length > 0 || apply)) usage();
+    if (options.detached === true && (branch !== undefined || paths.length > 0 || apply)) usage();
   }
 
   if (repository !== undefined)
@@ -630,14 +637,14 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
 
   // Manual discard sidebar guard: forbidden on automatic, bulk apply, or multi/missing path.
   if (parsed.discardEvidence.length > 0) {
-    if (isAutomatic || parsed.apply || parsed.paths.length !== 1) {
+    if (isAutomatic || options.detached === true || parsed.apply || parsed.paths.length !== 1) {
       return {
         rows: [
           {
             verdict: "keep",
             reason: "discard-rejected",
             message:
-              "Manual evidence discard requires a single explicit --path without --mode auto, --branch, or --apply.",
+              "Manual evidence discard requires a single explicit --path without --mode auto, --branch, --detached, or --apply.",
             next: exportCmd,
           },
         ],
@@ -1006,6 +1013,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     processes: options.processes,
     repo: options.repo,
     cwd,
+    detached: options.detached,
+    allowDetachedWithoutPolicy: true,
     defaultBranch: options.defaultBranch,
     refs: options.refs,
     patterns: options.patterns,
@@ -1056,6 +1065,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     processes: options.processes,
     repo: options.repo,
     cwd,
+    detached: options.detached,
+    allowDetachedWithoutPolicy: true,
     defaultBranch: options.defaultBranch,
     refs: options.refs,
     patterns: options.patterns,
@@ -1159,7 +1170,14 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   if (isAutomatic && effectiveAutoEnabled !== true) {
     const { targets } = await resolveEntries();
     const paths = await Promise.all(parsed.paths.map(canonicalPath));
-    const matchedIndices = selectMatchedIndices(entries, targets, paths, parsed.branch, cwd);
+    const matchedIndices = selectMatchedIndices(
+      entries,
+      targets,
+      paths,
+      parsed.branch,
+      cwd,
+      options.detached,
+    );
     const reason =
       effectiveAutoEnabled === false ? "automatic-retirement-opt-out" : "unverified-policy";
     const rows: RetireRow[] =
@@ -1333,12 +1351,21 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     const targets = step3.candidates.map((c) => c.target);
     const selected = new Set<number>();
     if (parsed.paths.length === 0) {
-      for (const index of selectMatchedIndices(registrations, targets, [], parsed.branch, cwd))
+      for (const index of selectMatchedIndices(
+        registrations,
+        targets,
+        [],
+        parsed.branch,
+        cwd,
+        options.detached,
+      ))
         selected.add(index);
-      if (parsed.branch !== undefined)
+      if (parsed.branch !== undefined || options.detached === true) {
+        const branch = options.detached === true ? null : parsed.branch;
         for (let index = registrations.length; index < rows.length; index++) {
-          if (rows[index]?.branch === parsed.branch) selected.add(index);
+          if (rows[index]?.branch === branch) selected.add(index);
         }
+      }
     } else {
       for (const reqPath of parsed.paths) {
         const path = await canonicalPath(reqPath);
@@ -1415,17 +1442,24 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       };
     }
 
-    if (!orphanScanHasErrors(orphanScan) && !hasIncompleteRows(rows)) {
+    const selectedRows =
+      isUnfiltered && options.detached !== true
+        ? rows
+        : rows.filter((_, index) => selected.has(index));
+    if (!orphanScanHasErrors(orphanScan) && !hasIncompleteRows(selectedRows)) {
       const eligibleDetached = step3.candidates
         .filter(
           (c, index) =>
-            rows[index]?.verdict === "retire" && c.entry.branch === null && c.target !== undefined,
+            selected.has(index) &&
+            rows[index]?.verdict === "retire" &&
+            isDetachedLinked(c.entry) &&
+            c.target !== undefined,
         )
         .map((c) => utf8PathBytes(c.target as string));
       publishAdvisoryIfUnfiltered(eligibleDetached);
     }
     return {
-      rows: isUnfiltered ? rows : rows.filter((_, index) => selected.has(index)),
+      rows: selectedRows,
       warnings,
       configuredPreview: !isUnfiltered,
     };
@@ -1436,7 +1470,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   const admittedItems: CandidateItem[] = [];
   const directKeepIndices: number[] = [];
 
-  // Select candidates by --path, --branch, or unfiltered (--mode auto).
+  // Select candidates by --path, --branch, --detached, or unfiltered (--mode auto).
   let activeOrphanScanIncomplete = false;
   if (parsed.paths.length > 0) {
     const seenIndices = new Set<number>();
@@ -1491,16 +1525,26 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       }
     }
   } else {
-    const matchedIndices = selectMatchedIndices(entries, targets, [], parsed.branch, cwd);
+    const matchedIndices = selectMatchedIndices(
+      entries,
+      targets,
+      [],
+      parsed.branch,
+      cwd,
+      options.detached,
+    );
     // Collect verified validation child targets so they are owned by their parent's group.
     const childOwnedTargets = new Set<string>();
     if (overrides.validationChildren !== undefined) {
       for (const [parentTarget, declaredChildren] of overrides.validationChildren) {
+        if (options.detached === true && !matchedIndices.some((i) => targets[i] === parentTarget))
+          continue;
         for (const childTarget of declaredChildren) {
           if (childTarget !== parentTarget && childTarget.startsWith(parentTarget + "/")) {
             const ci = entries.findIndex(
               (e, i) =>
                 !e.primary &&
+                (options.detached !== true || isDetachedLinked(e)) &&
                 targets[i] === childTarget &&
                 identities[i]?.candidate?.admin.startsWith(common + "/worktrees/") === true,
             );
@@ -1530,6 +1574,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           witness,
           singlePathRetry(target),
           overrides.validationChildren,
+          options.detached,
         );
         if ("earlyRow" in item) finalRows.push(item.earlyRow);
         else admittedItems.push(item.candidate);
@@ -1561,6 +1606,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       });
       if (orphanScanHasErrors(orphanScan)) activeOrphanScanIncomplete = true;
       for (const finding of orphanScan.findings) {
+        if (options.detached === true && "record" in finding && finding.record.branch !== null)
+          continue;
         if (finding.kind === "recovery-required" && finding.registeredIndex === undefined) {
           finalRows.push({
             id: displayIdForRecord(finding.record),
@@ -1812,7 +1859,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       const step3 = await evaluateEligibility(buildEvalOptions(passBudgetMs, true));
       const byTargetStep3 = new Map<string, CandidateEligibility>();
       for (const c of step3.candidates) {
-        if (c.target !== undefined) byTargetStep3.set(c.target, c);
+        if (c.target !== undefined && (options.detached !== true || isDetachedLinked(c.entry)))
+          byTargetStep3.set(c.target, c);
       }
 
       const step4Candidates: {
@@ -2342,7 +2390,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       const reval = await revalidateCandidates(buildRevalOptions(releasedAt, expectedPinsByTarget));
       const byTargetStep5 = new Map<string, CandidateEligibility>();
       for (const c of reval.candidates) {
-        if (c.target !== undefined) byTargetStep5.set(c.target, c);
+        if (c.target !== undefined && (options.detached !== true || isDetachedLinked(c.entry)))
+          byTargetStep5.set(c.target, c);
       }
 
       const step6Candidates: {
@@ -2675,8 +2724,15 @@ function selectMatchedIndices(
   paths: readonly string[],
   branch: string | undefined,
   cwd: string,
+  detached?: boolean,
 ): number[] {
   const result: number[] = [];
+  if (detached === true) {
+    for (const [index, entry] of entries.entries()) {
+      if (isDetachedLinked(entry)) result.push(index);
+    }
+    return result;
+  }
   if (paths.length > 0) {
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i] as Registration;
@@ -2717,6 +2773,7 @@ async function buildCandidateItem(
   witness: StallWitnessProvider,
   retryNext: string,
   validationChildren?: ReadonlyMap<string, readonly string[]>,
+  detached?: boolean,
 ): Promise<{ readonly candidate: CandidateItem } | { readonly earlyRow: RetireRow }> {
   const pinRes = await captureCheckoutPins(utf8PathBytes(target), utf8PathBytes(admin), {
     commonBytes,
@@ -2744,6 +2801,7 @@ async function buildCandidateItem(
       const ci = entries.findIndex(
         (e, i) =>
           !e.primary &&
+          (detached !== true || isDetachedLinked(e)) &&
           targets[i] === childTarget &&
           identities[i]?.candidate?.admin.startsWith(expectedAdminParent) === true,
       );
