@@ -33,6 +33,10 @@ void sr_proc_close(int32_t);
 int32_t sr_proc_reap(void);
 void sr_proc_kill_all(void);
 int32_t sr_fd_cloexec(int32_t);
+// Borrow a fresh CLOEXEC description. Return 0 for acquired, 1 for busy,
+// or negative errno. Close on any failure: verification can fail after flock.
+// Never LOCK_UN a description shared with a protected child.
+int32_t sr_lock_fd(int32_t fd, int32_t exclusive, const uint8_t *path, size_t length);
 int32_t sr_process_group(int32_t);
 
 #endif

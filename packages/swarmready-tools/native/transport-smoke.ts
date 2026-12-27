@@ -152,11 +152,10 @@ async function group(mode: string): Promise<void> {
 
 async function inherited(mode: string): Promise<void> {
   const prefix = join(root, mode);
-  const { child, done } = start(fixture, [
-    "lock-parent",
-    prefix,
-    ...(mode === "swap" ? ["swap"] : []),
-  ]);
+  const { child, done } =
+    mode === "protected-locks"
+      ? start(probe, [mode, fixture, prefix])
+      : start(fixture, ["lock-parent", prefix, ...(mode === "swap" ? ["swap"] : [])]);
   try {
     const [pid] = await readiness(prefix, done);
     assert.ok(Number(pid) > 1 && pid !== child.pid);
@@ -407,7 +406,8 @@ try {
   const groupSignal = command(fixture, ["zombie-group"]).trim();
   assert.match(groupSignal, /^lone leader group signal errno \d+$/u);
   for (const mode of ["deadline", "zero", "one", "signal", "adapter", "escaped"]) await group(mode);
-  for (const mode of ["same", "swap"]) await inherited(mode);
+  command(fixture, ["locks", join(root, "locks")]);
+  for (const mode of ["same", "swap", "protected-locks"]) await inherited(mode);
   const mutatorTimeout = join(root, "mutator-timeout");
   assert.equal(command(probe, ["mutator", fixture, mutatorTimeout]), "mutator ok\n");
   assert.ok(existsSync(mutatorTimeout + ".ready"));

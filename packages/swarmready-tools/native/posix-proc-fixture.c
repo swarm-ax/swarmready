@@ -506,11 +506,44 @@ static void test_reap_only(const char *exe, const char *prefix) {
   }
 }
 
+static int try_lock(int fd, int exclusive, const char *prefix, const char *name) {
+  char path[PATH_MAX];
+  path_for(path, prefix, name);
+  return sr_lock_fd(fd, exclusive, (const uint8_t *)path, strlen(path) + 1);
+}
+
+static void test_locks(const char *prefix) {
+  int a = lock_for(prefix, "active"), b = lock_for(prefix, "active");
+  require(try_lock(a, 0, prefix, "active") == 0 && try_lock(b, 0, prefix, "active") == 0,
+          "independent shared locks coexist");
+  require(close(b) == 0 && lock_held(prefix, "active"), "shared lock excludes writers");
+  require(close(a) == 0 && !lock_held(prefix, "active"), "last close releases shared lock");
+  a = lock_for(prefix, "active");
+  b = lock_for(prefix, "active");
+  int copy = dup(a);
+  require(copy >= 0 && try_lock(copy, 1, prefix, "active") < 0, "reject inheritable descriptor");
+  require(!lock_held(prefix, "active"), "rejected request leaves file free");
+  require(try_lock(a, 1, prefix, "active") == 0 && close(a) == 0,
+          "acquire exclusive witness on original description");
+  require(try_lock(b, 0, prefix, "active") == 1 && try_lock(b, 1, prefix, "active") == 1,
+          "duplicate keeps witness busy for readers and writers");
+  require(close(copy) == 0 && try_lock(b, 0, prefix, "active") == 0,
+          "shared witness probe succeeds after last close");
+  require(close(b) == 0, "close witness probe");
+  a = lock_for(prefix, "other");
+  require(try_lock(a, 1, prefix, "active") < 0 && sr_fd_cloexec(a) == 1,
+          "reject mismatched inode and preserve caller ownership");
+  require(close(a) == 0 && !lock_held(prefix, "other"), "caller releases rejected description");
+  a = lock_for(prefix, "other");
+  require(fchmod(a, 0644) == 0 && try_lock(a, 1, prefix, "other") < 0 && close(a) == 0,
+          "reject nonprivate lock file");
+}
+
 static void lock_parent(const char *exe, const char *prefix, bool swap) {
   const char *names[2] = {swap ? "lock-b" : "lock-a", swap ? "lock-a" : "lock-b"};
   for (int i = 0; i < 2; ++i) {
     int fd = lock_for(prefix, names[i]);
-    require(fd == i + 3 && flock(fd, LOCK_EX | LOCK_NB) == 0, "parent slot and lock");
+    require(fd == i + 3 && try_lock(fd, 1, prefix, names[i]) == 0, "parent slot and lock");
   }
   int control[2];
   require(pipe(control) == 0, "fixture stdin descriptor");
@@ -593,6 +626,7 @@ int main(int argc, char **argv) {
     refuse_group_kill(argv + 2);
   }
 #endif
+  else if (!strcmp(mode, "locks")) test_locks(arg);
   else if (!strcmp(mode, "lock-parent")) lock_parent(argv[0], arg, argc == 4);
   else if (!strcmp(mode, "busy")) {
     require(argc == 4, "fixture lock state arguments");

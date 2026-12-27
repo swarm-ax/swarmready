@@ -15,13 +15,13 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #if defined(__linux__)
-#include <sys/file.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
@@ -202,6 +202,28 @@ static int relocate(int *fd, int floor) {
   return 0;
 }
 
+static int lock_description(int fd, int mode, const char *path) {
+  struct stat opened, listed;
+  if (fstat(fd, &opened) == -1) return -errno;
+  if (!S_ISREG(opened.st_mode) || opened.st_uid != geteuid() || (opened.st_mode & 0077))
+    return -EACCES;
+  if (flock(fd, mode | LOCK_NB) == -1) return errno == EWOULDBLOCK ? 1 : -errno;
+  if (lstat(path, &listed) == -1) return -errno;
+  if (listed.st_dev != opened.st_dev || listed.st_ino != opened.st_ino ||
+      listed.st_uid != opened.st_uid || listed.st_mode != opened.st_mode)
+    return -EAGAIN;
+  return 0;
+}
+
+int32_t sr_lock_fd(int32_t fd, int32_t exclusive, const uint8_t *path, size_t length) {
+  if (fd < 3 || (exclusive != 0 && exclusive != 1) || !path || length < 2 ||
+      path[0] != '/' || memchr(path, 0, length) != path + length - 1)
+    return -EINVAL;
+  int flags = sr_fd_cloexec(fd);
+  if (flags != 1) return flags < 0 ? flags : -EINVAL;
+  return lock_description(fd, exclusive ? LOCK_EX : LOCK_SH, (const char *)path);
+}
+
 #if defined(__linux__)
 static void child_fail(int fd, int error) {
   // Only one int fits in an otherwise empty pipe. Closing or killing the
@@ -259,19 +281,10 @@ static int close_extra(int floor, int error_fd) {
 static int local_witness(const char *path) {
   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd == -1) return -errno;
-  struct stat opened, listed;
-  int error = 0;
-  if (fstat(fd, &opened) == -1) error = errno;
-  else if (!S_ISREG(opened.st_mode) || opened.st_uid != geteuid() || (opened.st_mode & 0077))
-    error = EACCES;
-  else if (flock(fd, LOCK_EX | LOCK_NB) == -1 || lstat(path, &listed) == -1)
-    error = errno;
-  else if (listed.st_dev != opened.st_dev || listed.st_ino != opened.st_ino ||
-           listed.st_uid != opened.st_uid || listed.st_mode != opened.st_mode)
-    error = EAGAIN;
-  if (!error) return fd;
+  int result = lock_description(fd, LOCK_EX, path);
+  if (!result) return fd;
   close_fd(&fd);
-  return -error;
+  return result == 1 ? -EWOULDBLOCK : result;
 }
 
 static int spawn_child(struct proc *p, const struct spec *s, int fds[], int error_fd) {

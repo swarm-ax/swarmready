@@ -27,6 +27,7 @@ import {
   adapter,
   ioFlag,
   nativeCloseOnExec,
+  nativeLockFd,
   peerGitSnapshot,
   pinnedGitEnvironment,
   pinnedGitSettings,
@@ -563,6 +564,25 @@ if (mode === ioFlag) {
   await configuredLaunches(fixture, marker);
 } else if (mode === "configured-witness") {
   await configuredWitness(fixture, marker);
+} else if (mode === "protected-locks") {
+  const lock = marker + ".lock-a";
+  const witness = marker + ".lock-b";
+  const flags = constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | closeOnExec;
+  const first = openSync(lock, flags, 0o600);
+  const second = openSync(witness, flags, 0o600);
+  const probe = openSync(witness, constants.O_RDONLY | constants.O_NOFOLLOW | closeOnExec);
+  try {
+    requireResult(nativeLockFd(first, lock, "exclusive") === "ok", "lock admission FD");
+    requireResult(nativeLockFd(second, witness, "exclusive") === "ok", "lock active witness FD");
+    requireResult(nativeLockFd(probe, witness, "shared") === "busy", "detect busy witness");
+    requireResult(nativeLockFd(probe, witness + "\0extra", "shared") === "error", "reject NUL");
+    await mutate(["admission-child", marker, lock, witness], 8000, [first, second]);
+    throw new Error("Kill the supervisor after the protected child reports readiness.");
+  } finally {
+    closeSync(probe);
+    closeSync(second);
+    closeSync(first);
+  }
 } else if (mode === "child-primitives") {
   const fd = openSync(fixture, constants.O_RDONLY | constants.O_NOFOLLOW | closeOnExec);
   try {
