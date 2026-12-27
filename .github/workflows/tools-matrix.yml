@@ -155,6 +155,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Measure Darwin retirement visibility (draft only)
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft && endsWith(github.head_ref, '/probe-769-macos-retirement-visibility') && github.event.pull_request.head.repo.full_name == github.repository && runner.environment == 'github-hosted'
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+          csrutil status
+          clang -Wall -Wextra -O2 tools/darwin-visibility.c -o "$RUNNER_TEMP/visibility"
+          "$RUNNER_TEMP/visibility"
+          sudo -n "$RUNNER_TEMP/visibility"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         id: macos-artifact
         continue-on-error: ${{ env.TOOLS_VALIDATION == 'true' }}
