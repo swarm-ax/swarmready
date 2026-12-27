@@ -845,7 +845,7 @@ void test("defaultRunReleaseHookCommand enforces umask 077, closes inherited non
     "});",
     "const r = flockBin === null ? await run() : await runWithWitnessContext({",
     '  scope: "test",',
-    "  prepareHelper: () => Promise.resolve({ action: 'launch', launch: { flock: flockProgram(flockBin), file: witnessFile } }),",
+    "  prepareHelper: () => Promise.resolve({ action: 'launch', launch: { program: flockProgram(flockBin), args: ['-n', '-F', '--', witnessFile], file: witnessFile } }),",
     "  finishHelper: () => Promise.resolve(),",
     "}, run);",
     "if (!r.ok) { console.error(JSON.stringify(r)); process.exit(2); }",

@@ -2,8 +2,7 @@ name: Tools on main
 on:
   push:
     branches: [main]
-  # Main is the only place where pull requests and merge groups get macOS
-  # runtime smokes. A daily run retests the main head when no merge did.
+  # Test the macOS runtime after each merge. A daily run retests idle main.
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:

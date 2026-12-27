@@ -1,0 +1,30 @@
+#ifndef SWARMREADY_POSIX_PROC_H
+#define SWARMREADY_POSIX_PROC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// All integers in the FFI buffers are little-endian, independent of alignment.
+// The start frame is nine u32s: mode, flags, stdin fd (-1 if absent), stdout
+// limit, stderr tail limit, timeout in ms, fd count, argc and envc. Next come
+// the source fd numbers, then cwd, executable, argv and envp as strings. Each
+// string is a u32 byte count (including the trailing NUL) followed by its bytes.
+enum { SR_OBSERVER, SR_MUTATOR };
+enum { SR_STRICT = 1, SR_INPUT = 2, SR_STDIN_FD = 4 };
+enum { SR_RUNNING, SR_DONE, SR_FAILED };
+enum { SR_TIMEOUT = 1, SR_GROUP_SURVIVED = 2 };
+
+// step metadata: state, flags, exit code (-1 if unavailable), signal, errno,
+// stdout size, stderr size, and whether this step made progress.
+enum { SR_META_SIZE = 32 };
+int32_t sr_proc_start(const uint8_t *, size_t, const uint8_t *, size_t);
+int32_t sr_proc_pid(int32_t);
+int32_t sr_proc_step(int32_t, uint8_t *, size_t);
+int32_t sr_proc_read_stdout(int32_t, uint8_t *, size_t, uint32_t);
+int32_t sr_proc_read_stderr(int32_t, uint8_t *, size_t, uint32_t);
+int32_t sr_proc_cancel(int32_t);
+void sr_proc_close(int32_t);
+int32_t sr_proc_reap(void);
+void sr_proc_kill_all(void);
+
+#endif

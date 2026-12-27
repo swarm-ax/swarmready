@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 2
     outputs:
       tools: ${{ steps.paths.outputs.tools }}
+      transport: ${{ steps.paths.outputs.transport }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.TOOLS_VALIDATION == 'true'
@@ -46,6 +47,21 @@ jobs:
             exit 0
           fi
           bash -e tools/tools-changed.sh
+          # Run the cross-linked transport fixtures before these changes land,
+          # including on drafts. Unrelated drafts keep the lightweight path.
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            status=0
+            git diff --quiet --no-ext-diff --no-renames "$BASE_SHA" HEAD -- \
+              packages/swarmready-tools/native/ packages/swarmready-tools/native-posix-probe.ts \
+              packages/swarmready-tools/npm/build.sh packages/swarmready-tools/src/worktree/git.ts \
+              packages/swarmready-tools/src/worktree/supervise-process.ts \
+              packages/swarmready-tools/src/worktree/witness-context.ts || status=$?
+            case "$status" in
+              0) echo 'transport=false' >> "$GITHUB_OUTPUT" ;;
+              1) echo 'transport=true' >> "$GITHUB_OUTPUT" ;;
+              *) exit "$status" ;;
+            esac
+          fi
 
   reuse:
     needs: changes
@@ -76,22 +92,24 @@ jobs:
   build:
     needs: [changes, reuse]
     if: |
-      !cancelled() && inputs.mode != 'reserved' && github.event.pull_request.draft != true &&
+      !cancelled() && inputs.mode != 'reserved' &&
+      (github.event.pull_request.draft != true || needs.changes.outputs.transport == 'true') &&
       needs.changes.result == 'success' && needs.changes.outputs.tools == 'true' &&
       !(github.event_name == 'merge_group' && needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true')
     uses: ./.github/workflows/tools-build.yml
     # Pull requests still cross-compile and rehearse the macOS package on Linux.
     with:
       linux-only: ${{ github.event_name == 'merge_group' }}
+      transport: ${{ needs.changes.outputs.transport == 'true' }}
 
-  # Pull requests and merge groups run only the Linux runtime smokes. Main
-  # tests macOS after each merge and daily, and tag releases require it.
+  # Transport changes exercise the cross-linked binary on macOS before landing.
   matrix:
-    needs: build
+    needs: [changes, build]
     if: "!cancelled() && needs.build.result == 'success'"
     uses: ./.github/workflows/tools-matrix.yml
     with:
-      linux-only: ${{ github.event_name == 'merge_group' || github.event_name == 'pull_request' }}
+      linux-only: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.changes.outputs.transport != 'true') }}
+      transport: ${{ needs.changes.outputs.transport == 'true' }}
 
   tools-gate:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
@@ -102,13 +120,14 @@ jobs:
       - name: Require build and matrix for tools changes
         env:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          TRANSPORT_CHANGED: ${{ needs.changes.outputs.transport }}
           TOOLS_CHANGED: ${{ needs.changes.outputs.tools }}
           DETECTION_RESULT: ${{ needs.changes.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           MATRIX_RESULT: ${{ needs.matrix.result }}
           REUSED_LINUX: ${{ github.event_name == 'merge_group' && needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true' }}
         run: |
-          if [[ $PR_DRAFT == true ]]; then
+          if [[ $PR_DRAFT == true && $TRANSPORT_CHANGED != true ]]; then
             echo "::error::Mark this pull request as ready for review to run Tools validation."
             exit 1
           fi
@@ -124,6 +143,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: >-
           github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' &&
+          github.event.pull_request.draft != true &&
           github.event.pull_request.head.repo.id == github.repository_id &&
           needs.changes.outputs.tools == 'true' &&
           needs.build.result == 'success' && needs.matrix.result == 'success'

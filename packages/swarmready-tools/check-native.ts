@@ -10,6 +10,15 @@ function targets(value: unknown): string[] {
   return Object.values(value).flatMap(targets);
 }
 
+function coverageFlags(entry: string): string[] {
+  const flags = ["--node-islands", "off", "--fail-on", "divergences"];
+  // CLI aliases import the same worktree router. scriptc reports unbound
+  // manifest functions as divergences for standalone library entries.
+  if (/^(?:src\/(?:cli\.ts$|aliases\/)|native-(?:posix-)?probe\.ts$)/u.test(entry))
+    flags.push("--ffi", "native/ffi.coverage.json");
+  return flags;
+}
+
 // Gate every compiled bin and export, plus native-*probe.ts files that reach
 // shared helpers no entry uses yet. dist/<path>.js maps to src/<path>.ts, and
 // .mjs/.cjs map to .mts/.cts.
@@ -78,9 +87,10 @@ if (import.meta.main) {
   const { entries, problems: targetProblems } = nativeEntries(dir);
   problems.push(...targetProblems);
   if (problems.length === 0) {
-    const flags = ["--node-islands", "off", "--fail-on", "divergences"];
     const results = await Promise.all(
-      entries.map((entry) => runCommandAsync(compiler, ["coverage", entry, ...flags], dir)),
+      entries.map((entry) =>
+        runCommandAsync(compiler, ["coverage", entry, ...coverageFlags(entry)], dir),
+      ),
     );
     for (const [index, result] of results.entries()) {
       if (result.status === 0) continue;
@@ -93,7 +103,7 @@ if (import.meta.main) {
             " fails native coverage. Reproduce: pnpm --filter @swarm-ax/swarmready-tools exec scriptc coverage " +
             entry +
             " " +
-            flags.join(" "),
+            coverageFlags(entry).join(" "),
           ...(findings.length > 0 ? findings : output),
         ].join("\n"),
       );

@@ -44,22 +44,6 @@ void test("expired budgets create no file and launch no child", async (t) => {
   }
 });
 
-void test("native input and rejectStderr keep before launch", async (t) => {
-  const launch = t.mock.method(childProcess, "spawn");
-  syncBuiltinESMExports();
-  try {
-    for (const options of [{ input: Buffer.from("x") }, { rejectStderr: true }])
-      assert.equal(
-        await superviseProcess(shellProgram(), ["-c", "exit 0"], 2000, true, options),
-        undefined,
-      );
-    assert.equal(launch.mock.callCount(), 0);
-  } finally {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  }
-});
-
 void test("rejectStderr rejects even one byte after stdout closes", async () => {
   const args = ["-c", "exec 1>&-; printf x >&2"];
   assert.equal((await superviseProcess(shellProgram(), args))?.length, 0);
@@ -239,40 +223,24 @@ for (const gitChild of [false, true])
       },
     );
 
-for (const phase of ["setup", "file"] as const)
-  void test(
-    "deadline expires during " + phase,
-    { skip: process.platform !== "linux" },
-    async (t) => {
-      let now = 0;
-      t.mock.method(performance, "now", () => now);
-      const original = fs.mkdtempSync;
-      const create = t.mock.method(fs, "mkdtempSync", (prefix: string) => {
-        now = 100;
-        return original(prefix);
-      });
-      const launch = t.mock.method(childProcess, "spawn");
-      if (phase === "setup") {
-        const install = process.once.bind(process);
-        t.mock.method(process, "once", (event: string, fn: () => void) => {
-          now = 100;
-          return install(event, fn);
-        });
-      }
-      syncBuiltinESMExports();
-      try {
-        assert.equal(
-          await superviseProcess(shellProgram(), ["-c", "exit 0"], 100, true),
-          undefined,
-        );
-        assert.equal(create.mock.callCount(), phase === "file" ? 1 : 0);
-        assert.equal(launch.mock.callCount(), 0);
-      } finally {
-        t.mock.restoreAll();
-        syncBuiltinESMExports();
-      }
-    },
-  );
+void test("deadline expires while installing handlers before spawn", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const launch = t.mock.method(childProcess, "spawn");
+  const install = process.once.bind(process);
+  t.mock.method(process, "once", (event: string, fn: () => void) => {
+    now = 100;
+    return install(event, fn);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(await superviseProcess(shellProgram(), ["-c", "exit 0"], 100), undefined);
+    assert.equal(launch.mock.callCount(), 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
 
 // Deliver exit before the last stream event without depending on kernel pipe sizes.
 function observerFixture(t: TestContext, onSpawn?: () => void) {
@@ -347,95 +315,6 @@ void test("EPERM on exit-time group stop keeps even after zero exit and stdout E
   assert.equal(await result, undefined);
   assert.equal(kill.mock.callCount(), 1);
 });
-
-void test(
-  "native shell → grandchild stops group on deadline",
-  { skip: process.platform !== "linux", timeout: 10000 },
-  async (t) => {
-    const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "supervise-native-")));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const ready = join(dir, "ready");
-    const script = join(dir, "block");
-    fs.writeFileSync(
-      script,
-      '#!/bin/sh\necho $$ > "$0.tmp" && mv "$0.tmp" "' + ready + '"\nexec sleep 15\n',
-      { mode: 0o700 },
-    );
-    const watcher = fs.watch(dir);
-    t.after(() => watcher.close());
-    const published = new Promise<void>((resolve) => {
-      watcher.on("change", (_event, name) => {
-        if (name === "ready") resolve();
-      });
-    });
-    const pending = superviseProcess(
-      shellProgram(),
-      ["-c", '"$1" & wait', "test", script],
-      1500,
-      true,
-    );
-    await Promise.race([published, pending]);
-    const leaf = Number(fs.readFileSync(ready, "utf8"));
-    assert.ok(Number.isInteger(leaf) && leaf > 1);
-    const leafStat = stat(leaf);
-    const leader =
-      leafStat !== undefined && leafStat.parent > 1 && stat(leafStat.parent)?.parent === process.pid
-        ? leafStat.parent
-        : undefined;
-    assert.ok(leader !== undefined && leader > 1);
-    const pids = [leaf, leader];
-    t.after(() => {
-      for (const pid of pids) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          // Already gone.
-        }
-      }
-    });
-    const groups = pids.map((pid) => stat(pid)?.group);
-    assert.equal(await pending, undefined);
-    const end = performance.now() + 1000;
-    while (pids.some(stat) && performance.now() < end) await setImmediate();
-    assert.deepEqual(pids.filter(stat), []);
-    assert.deepEqual(groups, [leader, leader]);
-  },
-);
-
-void test(
-  "native shell leader exiting 1 stops grandchild in group",
-  { skip: process.platform !== "linux", timeout: 10000 },
-  async (t) => {
-    const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "supervise-native-exit-")));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const ready = join(dir, "ready");
-    const script = join(dir, "block");
-    fs.writeFileSync(
-      script,
-      '#!/bin/sh\necho $$ > "$0.tmp" && mv "$0.tmp" "' + ready + '"\nexec sleep 15\n',
-      { mode: 0o700 },
-    );
-    const result = await superviseProcess(
-      shellProgram(),
-      ["-c", '"$1" & while [ ! -f "$2" ]; do sleep 0.01; done; exit 1', "test", script, ready],
-      5000,
-      true,
-    );
-    assert.equal(result, undefined);
-    const leaf = Number(fs.readFileSync(ready, "utf8"));
-    assert.ok(Number.isInteger(leaf) && leaf > 1);
-    t.after(() => {
-      try {
-        process.kill(leaf, "SIGKILL");
-      } catch {
-        // Already gone.
-      }
-    });
-    const end = performance.now() + 1000;
-    while (stat(leaf) !== undefined && performance.now() < end) await setImmediate();
-    assert.equal(stat(leaf), undefined);
-  },
-);
 
 void test(
   "stderr.destroy() at timeout lets parent exit while setsid grandchild holds stderr",

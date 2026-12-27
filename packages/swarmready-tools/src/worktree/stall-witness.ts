@@ -632,7 +632,10 @@ export function createLinuxStallWitness(
               ? { action: "bypass" }
               : { action: "blocked", diagnostic: undefined };
           latestActive.set(helperScope, { file, pgid: undefined });
-          return { action: "launch", launch: { flock: currentFlock, file } };
+          return {
+            action: "launch",
+            launch: { program: currentFlock, args: ["-n", "-F", "--", file], file },
+          };
         },
         async finishHelper(helperScope, file, timedOut, pid) {
           latestActive.set(helperScope, { file, pgid: pid });

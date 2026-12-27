@@ -87,9 +87,9 @@ await test("tag pushes and dispatch dry-runs have a successful changes ancestor 
   assert.equal(build.uses, "./.github/workflows/tools-build.yml");
   assert.equal(
     build.if?.trim().replaceAll(/\s+/gu, " "),
-    "!cancelled() && inputs.mode != 'reserved' && github.event.pull_request.draft != true && needs.changes.result == 'success' && needs.changes.outputs.tools == 'true' && !(github.event_name == 'merge_group' && needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true')",
+    "!cancelled() && inputs.mode != 'reserved' && (github.event.pull_request.draft != true || needs.changes.outputs.transport == 'true') && needs.changes.result == 'success' && needs.changes.outputs.tools == 'true' && !(github.event_name == 'merge_group' && needs.reuse.result == 'success' && needs.reuse.outputs.linux == 'true')",
   );
-  assert.equal(matrix.needs, "build");
+  assert.deepEqual(matrix.needs, ["changes", "build"]);
   assert.equal(matrix.if, "!cancelled() && needs.build.result == 'success'");
   assert.equal(matrix.uses, "./.github/workflows/tools-matrix.yml");
   assert.equal(release.needs, "matrix");
@@ -135,6 +135,7 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
     inputs: {
       "linux-only": { type: "boolean", default: false },
       "macos-only": { type: "boolean", default: false },
+      transport: { type: "boolean", default: false },
     },
     outputs: { version: { value: "${{ jobs.package.outputs.version }}" } },
   });
@@ -152,11 +153,12 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
   assert.ok(gate !== undefined);
   assert.deepEqual(gate.needs, ["changes", "reuse", "build", "matrix"]);
   assert.match(gate.if ?? "", /^always\(\)/u);
-  // Pull requests skip the scarce macOS runners; tag pushes and dispatches still require them.
   assert.equal(
     workflow.jobs.matrix?.with?.["linux-only"],
-    "${{ github.event_name == 'merge_group' || github.event_name == 'pull_request' }}",
+    "${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.changes.outputs.transport != 'true') }}",
   );
+  for (const job of [workflow.jobs.build, workflow.jobs.matrix])
+    assert.equal(job.with?.transport, "${{ needs.changes.outputs.transport == 'true' }}");
   assert.equal(gate.permissions, undefined);
 });
 
@@ -172,10 +174,17 @@ await test("native builds fan out by target and publish one tools artifact after
     native.steps.find((step) => step.name === "Build native targets")?.env?.TOOLS_BUILD_TARGET,
     "${{ matrix.target }}",
   );
-  assert.deepEqual(native.steps.at(-1)?.with, {
+  assert.deepEqual(native.steps.at(-2)?.with, {
     name: "tools-native-${{ matrix.target }}",
     path: "swarmready-tools-${{ matrix.target }}*",
     "retention-days": "${{ startsWith(github.ref, 'refs/tags/tools-v') && 7 || 1 }}",
+    "if-no-files-found": "error",
+  });
+  assert.equal(native.steps.at(-1)?.if, "inputs.transport");
+  assert.deepEqual(native.steps.at(-1)?.with, {
+    name: "tools-transport-${{ matrix.target }}",
+    path: "transport/",
+    "retention-days": 1,
     "if-no-files-found": "error",
   });
   assert.equal(pack.needs, "native");
@@ -244,6 +253,7 @@ await test("draft tools-gate fails even when path detection reports no tools cha
     "env",
     [
       "PR_DRAFT=true",
+      "TRANSPORT_CHANGED=false",
       "DETECTION_RESULT=success",
       "TOOLS_CHANGED=false",
       "BUILD_RESULT=skipped",
@@ -258,6 +268,34 @@ await test("draft tools-gate fails even when path detection reports no tools cha
   );
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stdout, /::error::.*ready for review/u);
+});
+
+await test("a transport draft reports the result of the pre-merge matrix", () => {
+  const step = workflow.jobs["tools-gate"]?.steps[0];
+  assert.ok(step?.run !== undefined);
+  for (const [matrix, expected] of [
+    ["success", 0],
+    ["failure", 1],
+  ] as const) {
+    const result = runCommand(
+      "env",
+      [
+        "PR_DRAFT=true",
+        "TRANSPORT_CHANGED=true",
+        "DETECTION_RESULT=success",
+        "TOOLS_CHANGED=true",
+        "BUILD_RESULT=success",
+        `MATRIX_RESULT=${matrix}`,
+        "REUSED_LINUX=false",
+        "bash",
+        "-e",
+        "-c",
+        step.run,
+      ],
+      process.cwd(),
+    );
+    assert.equal(result.status, expected, result.stdout + result.stderr);
+  }
 });
 
 const gateRows = [
@@ -293,6 +331,7 @@ for (const [
     assert.ok(step?.run !== undefined);
     assert.deepEqual(step.env, {
       PR_DRAFT: "${{ github.event.pull_request.draft }}",
+      TRANSPORT_CHANGED: "${{ needs.changes.outputs.transport }}",
       TOOLS_CHANGED: "${{ needs.changes.outputs.tools }}",
       DETECTION_RESULT: "${{ needs.changes.result }}",
       BUILD_RESULT: "${{ needs.build.result }}",
@@ -304,6 +343,7 @@ for (const [
       "env",
       [
         "PR_DRAFT=false",
+        "TRANSPORT_CHANGED=false",
         `DETECTION_RESULT=${DETECTION_RESULT}`,
         `TOOLS_CHANGED=${TOOLS_CHANGED}`,
         `BUILD_RESULT=${BUILD_RESULT}`,
@@ -368,7 +408,7 @@ await test("tools path detection compares the event base to HEAD, including rena
     "tools/package-assets.ts",
     "templates/workflows/ci-recovery.yml",
   ]);
-  assert.match(step.run, /bash -e tools\/tools-changed\.sh\s*$/u);
+  assert.match(step.run, /bash -e tools\/tools-changed\.sh\n/u);
   assert.equal(
     step.env?.BASE_SHA,
     "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
@@ -441,6 +481,34 @@ await test("tools path detection compares the event base to HEAD, including rena
   commit("template only");
   detect(moreDocs, "tools=true\n");
   detect("missing-base", "");
+  const template = git("rev-parse", "HEAD");
+  mkdirSync(join(dir, "tools"), { recursive: true });
+  writeFileSync(join(dir, "tools/tools-changed.sh"), readFileSync(script));
+  mkdirSync(join(dir, "packages/swarmready-tools/native"), { recursive: true });
+  writeFileSync(join(dir, "packages/swarmready-tools/native/posix-proc.c"), "/* fixture */\n");
+  commit("transport");
+  for (const [ref, changed] of [
+    [template, true],
+    ["HEAD", false],
+  ] as const) {
+    const result = runCommand(
+      "env",
+      [
+        "TOOLS_VALIDATION=true",
+        "GITHUB_EVENT_NAME=pull_request",
+        `BASE_SHA=${ref}`,
+        `GITHUB_OUTPUT=${output}`,
+        "bash",
+        "-e",
+        "-c",
+        step.run,
+      ],
+      dir,
+    );
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(readFileSync(output, "utf8"), `tools=${changed}\ntransport=${changed}\n`);
+    rmSync(output);
+  }
 });
 
 await test("one macOS job runs every runtime and fails when any runtime fails", () => {
@@ -455,7 +523,7 @@ await test("one macOS job runs every runtime and fails when any runtime fails", 
   assert.equal(macOS["runs-on"], "macos-15");
   assert.equal(
     macOS.steps.filter((step) => step.uses?.includes("download-artifact") === true).length,
-    2,
+    3,
   );
 
   const smokes = macOS.steps.flatMap((step, index) =>
@@ -482,7 +550,11 @@ await test("one macOS job runs every runtime and fails when any runtime fails", 
   const firstNodeSetup = macOS.steps.findIndex(
     (step) => step.uses?.startsWith("actions/setup-node@") === true,
   );
-  assert.ok(removal < pnpmSetup && pnpmSetup < firstNodeSetup);
+  const transport = macOS.steps.findIndex(
+    (step) => step.name === "Run the cross-linked Darwin arm64 transport",
+  );
+  assert.ok(pnpmSetup < firstNodeSetup && firstNodeSetup < transport && transport < removal);
+  assert.equal(macOS.steps[transport]?.if, "inputs.transport");
   assert.equal(macOS.steps.filter((step) => step.run?.includes("rm -rf") === true).length, 1);
   const [node24, node26, bun] = smokes;
   assert.ok(node24 !== undefined && node26 !== undefined && bun !== undefined);
