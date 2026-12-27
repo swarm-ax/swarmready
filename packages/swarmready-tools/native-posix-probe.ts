@@ -1,24 +1,73 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Buffer } from "node:buffer";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  statSync,
+} from "node:fs";
+import { join } from "node:path";
 
-import { shellProgram } from "./src/worktree/git-program.ts";
-import { adapter, peerGitSnapshot } from "./src/worktree/git.ts";
+import {
+  adminAdmissionKey,
+  createLinuxAdmissionProvider,
+  pathAdmissionKey,
+} from "./src/worktree/admission.ts";
+import {
+  gitProgram,
+  requireProgram,
+  shellProgram,
+  withGitSelection,
+} from "./src/worktree/git-program.ts";
+import {
+  adapter,
+  ioFlag,
+  nativeCloseOnExec,
+  peerGitSnapshot,
+  pinnedGitEnvironment,
+  pinnedGitSettings,
+  resolveFlock,
+  superviseMutator,
+  writeOutside,
+} from "./src/worktree/git.ts";
 import { peerGitFlag, writePeerGitSnapshot } from "./src/worktree/identity-worker.ts";
-import { superviseProcess } from "./src/worktree/supervise-process.ts";
+import {
+  createDispatchRecord,
+  dispatchRecordPath,
+  readDispatchRecord,
+  readTerminalRecord,
+  terminalRecordPath,
+  utf8PathBytes,
+  writeDispatchRecord,
+} from "./src/worktree/journal.ts";
+import { closeOnExec } from "./src/worktree/lock-dir.ts";
+import { createLinuxProcessMountProvider } from "./src/worktree/process-mount.ts";
+import { captureCheckoutPins, reconcileJournalUnderAdmission } from "./src/worktree/recovery.ts";
+import {
+  computeClosePlanSha256,
+  defaultRunReleaseHookCommand,
+  executeReleaseHook,
+  type ClosePlan,
+} from "./src/worktree/release-hook.ts";
+import { removeCandidate } from "./src/worktree/remove.ts";
+import { defaultRunProfileCommand } from "./src/worktree/resource-profile.ts";
+import { computeCheckoutId, type ResourceOwnerRecord } from "./src/worktree/resource-registry.ts";
+import { superviseProcess, type SuperviseOptions } from "./src/worktree/supervise-process.ts";
+import { runWithWitnessContext } from "./src/worktree/witness-context.ts";
 
 const [mode = "", fixture = "", marker = "", group = ""] = process.argv.slice(2);
-if (mode !== peerGitFlag && !fixture.startsWith("/"))
+if (mode !== ioFlag && mode !== peerGitFlag && !fixture.startsWith("/"))
   throw new Error("Pass an absolute fixture path.");
 
 function requireResult(condition: boolean, name: string): void {
   if (!condition) throw new Error("Native POSIX transport: " + name);
 }
 
-function observe(
-  args: string[],
-  options?: { input?: Buffer; rejectStderr?: boolean },
-  timeout = 2000,
-) {
+function observe(args: string[], options?: SuperviseOptions, timeout = 2000) {
   return superviseProcess(
     shellProgram(),
     ["-c", 'exec "$@"', "fixture", fixture, ...args],
@@ -28,7 +77,317 @@ function observe(
   );
 }
 
-if (mode === peerGitFlag) {
+function mutate(args: string[], timeoutMs = 2000, lockFds?: readonly number[]) {
+  return superviseMutator(shellProgram(), ["-c", 'exec "$@"', "fixture", fixture, ...args], {
+    cwd: "/",
+    env: {},
+    timeoutMs,
+    ...(lockFds === undefined ? {} : { lockFds }),
+  });
+}
+
+async function step7(root: string, head: string, action: string): Promise<void> {
+  const repo = join(root, "repo");
+  const common = join(repo, ".git");
+  const target = join(root, "topic");
+  const admin = join(common, "worktrees", "topic");
+  const journalDir = join(root, "journal");
+  const admission = createLinuxAdmissionProvider({ lockDir: join(root, "locks") });
+  const keys = [pathAdmissionKey(common, target), adminAdmissionKey(common, admin)];
+  const hold = await admission.acquire(keys, "exclusive", performance.now() + 5000);
+  if (hold === undefined) throw new Error("Expected admission for the Step 7 fixture.");
+  const commonBytes = utf8PathBytes(common);
+  const targetBytes = utf8PathBytes(target);
+  const adminBytes = utf8PathBytes(admin);
+  const marker = dispatchRecordPath(journalDir, commonBytes, targetBytes);
+  try {
+    if (action === "reconcile") {
+      requireResult(
+        readDispatchRecord(marker).status === "ok",
+        "read durable dispatch after restart",
+      );
+      const result = await reconcileJournalUnderAdmission({
+        repo,
+        commonBytes,
+        canonicalTargetBytes: targetBytes,
+        liveAdminBytes: adminBytes,
+        registered: true,
+        admission,
+        hold,
+        journalDir,
+      });
+      requireResult(result.outcome === "aborted" && !existsSync(marker), JSON.stringify(result));
+      return;
+    }
+    const observed = await captureCheckoutPins(targetBytes, adminBytes);
+    if (!observed.ok) throw new Error("Could not pin Step 7 checkout: " + observed.reason);
+    const dispatchRecord = createDispatchRecord({
+      commonBytes,
+      canonicalTargetBytes: targetBytes,
+      rawTargetBytes: targetBytes,
+      canonicalAdminBytes: adminBytes,
+      branch: null,
+      headOid: head,
+      pins: observed.pins,
+      lockFiles: admission.lockPaths(hold),
+    });
+    requireResult(
+      writeDispatchRecord(journalDir, dispatchRecord).ok,
+      "persist dispatch before Git",
+    );
+    if (action === "dispatch") return;
+
+    const processMount = createLinuxProcessMountProvider();
+    const baselineMountTable = processMount.readMountSnapshot();
+    const result = await withGitSelection(() =>
+      removeCandidate({
+        repo,
+        common,
+        program: requireProgram(gitProgram()),
+        payload: {
+          cwd: common,
+          argv: [
+            ...pinnedGitSettings,
+            "-C",
+            common,
+            "--git-dir=" + common,
+            "worktree",
+            "remove",
+            "--",
+            target,
+          ],
+          env: pinnedGitEnvironment(),
+          lockFds: admission.mutatorFds(hold),
+          canonicalTarget: target,
+          canonicalAdmin: admin,
+          headOid: head,
+          branch: null,
+          attemptId: dispatchRecord.attemptId,
+        },
+        dispatchRecord,
+        baselineMountTable,
+        admission,
+        hold,
+        processMount,
+        journalDir,
+        retryCommand: "swarmready worktree retire",
+      }),
+    );
+    const terminal = action === "remove" ? "completed" : "aborted";
+    requireResult(
+      action === "remove"
+        ? result.ok && !existsSync(target)
+        : !result.ok && result.branch === 1 && existsSync(target),
+      JSON.stringify(result),
+    );
+    requireResult(
+      !existsSync(marker) &&
+        readTerminalRecord(
+          terminalRecordPath(journalDir, commonBytes, targetBytes, terminal),
+          terminal,
+        ).status === "ok",
+      "persist terminal record and retire dispatch",
+    );
+    requireResult(!(await admission.verifyHeld(hold)), "release the candidate admission hold");
+  } finally {
+    await admission.release(hold);
+  }
+}
+
+async function configuredLaunches(root: string, exe: string): Promise<void> {
+  const cwd = join(root, "checkout");
+  const repoCommon = join(root, "repo", ".git");
+  const adminDir = join(repoCommon, "worktrees", "checkout");
+  mkdirSync(cwd, { mode: 0o700 });
+  mkdirSync(adminDir, { recursive: true, mode: 0o700 });
+  const identity = { projectId: "fixture", repoCommon, canonicalTarget: cwd, adminDir };
+  const ownerRecord: ResourceOwnerRecord = {
+    version: 1,
+    projectId: identity.projectId,
+    checkoutId: computeCheckoutId(cwd, repoCommon),
+    repoCommon,
+    canonicalTarget: cwd,
+    adminDir,
+    slot: 1,
+    ports: { api: 4001 },
+    configDigest: "a".repeat(64),
+    status: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    allocatedBy: "worktree-resource",
+  };
+  const plan: ClosePlan = { ownerTarget: cwd, steps: [{ id: "stop" }] };
+  const planSha256 = computeClosePlanSha256(plan);
+  const commands = {
+    releaseRetry: "swarmready worktree retire --retry-release",
+    inspectResource: "swarmready worktree resource inspect",
+  };
+  requireResult(process.env.PATH !== undefined && process.env.PATH !== "", "test a sanitized PATH");
+  const path = process.env.PATH ?? "";
+  const env: NodeJS.ProcessEnv = { PATH: path, AMBIENT_SECRET: "omit" };
+  const runConfigured = (command: readonly [string, ...string[]], veto = false) =>
+    executeReleaseHook({
+      identity,
+      ownerRecord,
+      plan,
+      expectedPlanSha256: planSha256,
+      commands,
+      env,
+      preserveVolumes: false,
+      beforeSpawn: () => !veto,
+      hook: {
+        outputFormat: "json",
+        timeoutMs: 5000,
+        command,
+      },
+    });
+  const runHook = (reply: string, veto = false) =>
+    runConfigured(
+      [
+        "/bin/sh",
+        "-c",
+        'test "${AMBIENT_SECRET-unset}" = unset && test "${SWARMREADY_WITNESS_LOCK-unset}" = unset && ' +
+          'test "$LC_ALL" = C && /bin/cat > "$1" && printf %s "$2"',
+        "hook",
+        veto ? "vetoed" : "request",
+        reply,
+      ],
+      veto,
+    );
+  const reply = JSON.stringify({
+    schema: 1,
+    planSha256,
+    status: "released",
+    steps: [{ id: "stop", status: "completed" }],
+    remainingStepIds: [],
+  });
+  const released = await runHook(reply);
+  requireResult(released.ok && !released.retainOwnerRecord, JSON.stringify(released));
+  const exact = await runHook(reply.padEnd(65536, " "));
+  requireResult(exact.ok && !exact.retainOwnerRecord, "accept 64 KiB of valid hook stdout");
+  const request = {
+    schema: 1 as const,
+    repoCommon,
+    canonicalTarget: cwd,
+    adminDir,
+    planSha256,
+    preserveVolumes: false,
+    outstandingStepIds: ["stop"],
+  };
+  const requestFile = join(cwd, "request");
+  requireResult(
+    readFileSync(requestFile, "utf8") === JSON.stringify(request) + "\n" &&
+      (statSync(requestFile).mode & 0o777) === 0o600,
+    "pass the exact private request in the configured cwd with umask 077",
+  );
+  const vetoed = await runHook(reply, true);
+  requireResult(
+    vetoed.retainOwnerRecord && !vetoed.ok && !existsSync(join(cwd, "vetoed")),
+    "veto before configured spawn",
+  );
+  const declined = await runHook(
+    JSON.stringify({
+      schema: 1,
+      planSha256,
+      status: "retryable-failure",
+      steps: [{ id: "stop", status: "blocked" }],
+      remainingStepIds: ["stop"],
+      retryable: true,
+    }),
+  );
+  requireResult(declined.retainOwnerRecord && !declined.ok, "keep the owner on hook retry");
+  const floodStart = performance.now();
+  for (const args of [["group", join(root, "overflow"), "overflow"], ["overflow-ongoing"]]) {
+    const overflow = await runConfigured([exe, ...args]);
+    requireResult(
+      overflow.retainOwnerRecord && !overflow.ok && overflow.reason === "release-plan-invalid",
+      "fail closed with an overflow receipt: " + JSON.stringify(overflow),
+    );
+  }
+  requireResult(
+    performance.now() - floodStart < 3000,
+    "stop overflow group before the hook timeout",
+  );
+  const failedFlood = await runConfigured([exe, "overflow-exit"]);
+  requireResult(
+    !failedFlood.ok && failedFlood.reason === "release-failed",
+    "keep a real nonzero exit on oversize output",
+  );
+  const early = await defaultRunReleaseHookCommand({
+    command: ["/bin/sh", "-c", "exec 0<&-; printf {}"],
+    cwd,
+    env: { PATH: path },
+    timeoutMs: 5000,
+    request,
+    requestJson: "x".repeat(512 * 1024),
+    monotonic: () => performance.now(),
+  });
+  requireResult(!early.ok, "refuse a partial stdin write even after exit 0");
+  const profile = await defaultRunProfileCommand({
+    command: [
+      "/bin/sh",
+      "-c",
+      'test "$SWARMREADY_TEST_PROFILE" = exact && test "${SWARMREADY_WITNESS_LOCK-unset}" = unset && ' +
+        'test "${AMBIENT_SECRET-unset}" = unset && ! read -r ignored && printf ok > profile',
+    ],
+    cwd,
+    env: { PATH: path, SWARMREADY_TEST_PROFILE: "exact", SWARMREADY_WITNESS_LOCK: "never" },
+    timeoutMs: 5000,
+    slot: 1,
+    ports: {},
+    monotonic: () => performance.now(),
+  });
+  requireResult(
+    profile.ok &&
+      readFileSync(join(cwd, "profile"), "utf8") === "ok" &&
+      (statSync(join(cwd, "profile")).mode & 0o777) === 0o600,
+    "run the configured profile in its checkout with filtered env and EOF",
+  );
+}
+
+async function configuredWitness(exe: string, root: string): Promise<void> {
+  const file = join(root, "witness.lock");
+  const flock = requireProgram(resolveFlock());
+  const digest = "a".repeat(64);
+  const result = await runWithWitnessContext(
+    {
+      scope: "fixture",
+      prepareHelper: () =>
+        Promise.resolve({
+          action: "launch",
+          launch: { program: flock, args: ["-n", "-F", "--", file], file },
+        }),
+      finishHelper: () => Promise.resolve(),
+    },
+    () =>
+      defaultRunReleaseHookCommand({
+        command: [exe, "hook-witness", join(root, "hook"), file],
+        cwd: root,
+        timeoutMs: 7000,
+        monotonic: () => performance.now(),
+        env: {
+          PATH: process.env.PATH ?? "",
+          SWARMREADY_TEST_PRIVATE: "fixture-environment-token",
+          SWARMREADY_WITNESS_LOCK: "omit",
+        },
+        request: {
+          schema: 1,
+          repoCommon: root,
+          canonicalTarget: root,
+          adminDir: root,
+          planSha256: digest,
+          preserveVolumes: false,
+          outstandingStepIds: [],
+        },
+        requestJson: "x".repeat(512 * 1024),
+      }),
+  );
+  requireResult(result.ok && result.stdout.toString() === "{}", "return clean witness hook stdout");
+}
+
+if (mode === ioFlag) {
+  writeOutside(process.argv.slice(3));
+} else if (mode === peerGitFlag) {
   writePeerGitSnapshot(process.argv.slice(3));
 } else if (mode === "peer-snapshot") {
   const paths = process.argv.slice(4).map((hex) => Buffer.from(hex, "hex"));
@@ -94,6 +453,85 @@ if (mode === peerGitFlag) {
       "refuse a surviving process group",
     );
   }
+} else if (mode === "mutator") {
+  for (const fd of [0, 2147483647]) {
+    const invalid = await mutate(["ok"], 2000, [fd]);
+    requireResult(!invalid.ok && !invalid.groupSurvived, "refuse invalid admission FDs");
+  }
+  const ok = await mutate(["ok"]);
+  requireResult(ok.ok && ok.exitCode === 0 && !ok.groupSurvived, "clean mutator exit");
+  const failed = await mutate(["noisy"]);
+  const expected = Buffer.alloc(65536);
+  for (let i = 0; i < expected.length; ++i) expected[i] = (81920 - expected.length + i) % 251;
+  requireResult(
+    !failed.ok &&
+      failed.exitCode === 7 &&
+      !failed.groupSurvived &&
+      failed.stderrTail === expected.toString(),
+    "drain noisy mutator and keep the exact stderr byte tail",
+  );
+  const signaled = await mutate(["mutator-signal"]);
+  requireResult(
+    !signaled.ok &&
+      signaled.exitCode === null &&
+      signaled.signal === "SIGTERM" &&
+      !signaled.groupSurvived,
+    "preserve the actual exit signal",
+  );
+  const timedOut = await mutate(["mutator-timeout", marker], 1000);
+  requireResult(
+    !timedOut.ok &&
+      timedOut.timedOut &&
+      timedOut.signal === "SIGKILL" &&
+      !timedOut.groupSurvived &&
+      timedOut.stderrTail === expected.toString(),
+    "keep tail pressure bounded and reap a timed-out group",
+  );
+} else if (mode === "mutator-survivor") {
+  const started = performance.now();
+  const result = await mutate(["group", marker, "mutator"]);
+  requireResult(
+    !result.ok &&
+      !result.timedOut &&
+      result.exitCode === 0 &&
+      result.groupSurvived &&
+      performance.now() - started >= 180,
+    "poll through grace after reaping the leader of a live group",
+  );
+} else if (mode === "mutator-admission") {
+  requireResult(readlinkSync("/proc/self/fd/30") === "/dev/null", "ambient FD reaches supervisor");
+  const provider = createLinuxAdmissionProvider({ lockDir: join(marker, "locks") });
+  const first = pathAdmissionKey("/", "/checkout");
+  const second = adminAdmissionKey("/", "/admin");
+  const hold = await provider.acquire([second, first], "exclusive", performance.now() + 5000);
+  if (hold === undefined) throw new Error("Expected an exclusive admission hold.");
+  const fds = provider.mutatorFds(hold);
+  const paths = provider.lockPaths(hold);
+  const other = openSync("/dev/null", constants.O_RDONLY | closeOnExec);
+  try {
+    requireResult(
+      fds.length === 2 && fds.every(nativeCloseOnExec) && nativeCloseOnExec(other),
+      "F_GETFD confirms actual close-on-exec flags on runtime-opened FDs",
+    );
+    const result = await mutate(["admission-child", join(marker, "admitted"), ...paths], 8000, fds);
+    requireResult(fds.every(nativeCloseOnExec), "fork preserves the parent's flags");
+    requireResult(result.ok, "admission fixture exits cleanly: " + JSON.stringify(result));
+  } finally {
+    closeSync(other);
+    await provider.release(hold);
+  }
+} else if (mode === "step7") {
+  await step7(fixture, marker, group);
+} else if (mode === "configured") {
+  await configuredLaunches(fixture, marker);
+} else if (mode === "configured-witness") {
+  await configuredWitness(fixture, marker);
+} else if (mode === "configured-platform") {
+  requireResult(process.platform === "darwin", "run the platform boundary on Darwin");
+  const output = await superviseProcess(shellProgram(), ["-c", "printf unexpected"], 2000, true, {
+    configured: { cwd: "/", env: { LC_ALL: "C" } },
+  });
+  requireResult(output === undefined, "keep configured launches outside the Darwin shell");
 } else if (mode === "adapter") {
   const parse = (data: string) =>
     adapter(shellProgram(), ["-c", 'printf %s "$1"', "fixture", data], 2000);
@@ -120,6 +558,6 @@ if (mode === peerGitFlag) {
   await Promise.all([run("left"), run("right")]);
   requireResult(store.getStore() === undefined, "release async context");
 } else {
-  throw new Error("Select round-trip, bounds, group, adapter, rapid or peer-snapshot.");
+  throw new Error("Select a POSIX transport probe.");
 }
-if (mode !== peerGitFlag && mode !== "peer-snapshot") console.log(mode + " ok");
+if (mode !== ioFlag && mode !== peerGitFlag && mode !== "peer-snapshot") console.log(mode + " ok");

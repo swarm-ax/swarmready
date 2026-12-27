@@ -5,7 +5,6 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -898,12 +897,9 @@ void test("defaultRunReleaseHookCommand enforces umask 077, closes inherited non
   assert.equal(observed.witnessEnv, null);
 });
 
-void test("B1: native scriptc temp-file request handoff delivers stdin without argv leak, cleans up on success/failure/timeout, and fails fast when launcher is unavailable", async (t) => {
+void test("B1: Node launcher passes the request on stdin and reports an unavailable launcher", async (t) => {
   const scratch = makeScratchDir(t);
-  const fixture = makeFixture(scratch, "wt-native-handoff");
-  const tempBase = join(scratch, "native-tmp");
-  mkdirSync(tempBase, { recursive: true, mode: 0o700 });
-
+  const fixture = makeFixture(scratch, "wt-hook-stdin");
   const request: ReleaseHookRequest = {
     schema: 1,
     repoCommon: fixture.identity.repoCommon,
@@ -914,106 +910,30 @@ void test("B1: native scriptc temp-file request handoff delivers stdin without a
     outstandingStepIds: ["stop-container"],
   };
   const requestJson = JSON.stringify(request) + "\n";
-
-  // Exercise the native request-file protocol on Node. The linked binaries
-  // cover the native transport independently.
-  const supervise: typeof superviseProcess = (program, args, timeout, _native, options) =>
-    superviseProcess(program, args, timeout, false, options);
-
-  // 1. Success path under nativeRuntime: true
-  const okScript = `
-    const fs = require("node:fs");
-    const raw = fs.readFileSync(0, "utf8");
-    const req = JSON.parse(raw);
-    const argvJoined = process.argv.join(" ");
-    const remainingFiles = fs.readdirSync(${JSON.stringify(tempBase)})
-      .flatMap((d) => {
-        try { return fs.readdirSync(${JSON.stringify(tempBase)} + "/" + d); } catch { return []; }
-      });
-    process.stdout.write(JSON.stringify({
-      planSha256: req.planSha256,
-      argvHasPlan: argvJoined.includes(req.planSha256),
-      remainingFiles,
-    }));
-  `;
-  const okRes = await defaultRunReleaseHookCommand({
-    command: [process.execPath, "-e", okScript],
+  const ctx = {
+    command: [
+      process.execPath,
+      "-e",
+      'const raw = require("node:fs").readFileSync(0, "utf8"); ' +
+        "process.stdout.write(JSON.stringify({ raw, inArgv: process.argv.includes(raw) }));",
+    ] as const,
     cwd: fixture.targetDir,
     timeoutMs: 5000,
     request,
     requestJson,
     env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
     monotonic: () => performance.now(),
-    nativeRuntime: true,
-    requestTempBaseDir: tempBase,
-    supervise,
-  });
-  assert.equal(okRes.ok, true, okRes.ok ? "" : okRes.detail);
-  const parsed = JSON.parse(
-    Buffer.isBuffer(okRes.stdout) ? okRes.stdout.toString("utf8") : okRes.stdout,
-  ) as { planSha256: string; argvHasPlan: boolean; remainingFiles: string[] };
-  assert.equal(parsed.planSha256, fixture.planSha256);
-  assert.equal(parsed.argvHasPlan, false);
-  // Launcher must unlink the 0600 request file before spawning child.
-  assert.deepEqual(parsed.remainingFiles, []);
-  // Parent finally must remove the private 0700 directory.
-  assert.deepEqual(readdirSync(tempBase), []);
+  };
+  const result = await defaultRunReleaseHookCommand(ctx);
+  assert.ok(result.ok);
+  assert.deepEqual(JSON.parse(String(result.stdout)), { raw: requestJson, inArgv: false });
 
-  // 2. Non-zero failure cleans up temp file and dir.
-  const failRes = await defaultRunReleaseHookCommand({
-    command: [process.execPath, "-e", "process.exit(2);"],
-    cwd: fixture.targetDir,
-    timeoutMs: 5000,
-    request,
-    requestJson,
-    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
-    monotonic: () => performance.now(),
-    nativeRuntime: true,
-    requestTempBaseDir: tempBase,
-    supervise,
-  });
-  assert.equal(failRes.ok, false);
-  assert.deepEqual(readdirSync(tempBase), []);
-
-  // 3. Timeout cleans up temp file and dir.
-  let elapsed = 0;
-  const tmoRes = await defaultRunReleaseHookCommand({
-    command: [process.execPath, "-e", "setTimeout(() => {}, 10000);"],
-    cwd: fixture.targetDir,
-    timeoutMs: 300,
-    request,
-    requestJson,
-    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
-    monotonic: () => elapsed,
-    nativeRuntime: true,
-    requestTempBaseDir: tempBase,
-    supervise: () => {
-      assert.equal(readdirSync(tempBase).length, 1);
-      elapsed = 300;
-      return Promise.resolve(undefined);
-    },
-  });
-  assert.equal(tmoRes.ok, false);
-  assert.equal(tmoRes.timedOut, true);
-  assert.deepEqual(readdirSync(tempBase), []);
-
-  // 4. Unsupported runtime (no Node launcher) fails fast with clear diagnostic.
-  const noLauncherRes = await defaultRunReleaseHookCommand({
-    command: [process.execPath, "-e", "process.exit(0);"],
-    cwd: fixture.targetDir,
-    timeoutMs: 5000,
-    request,
-    requestJson,
-    env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
-    monotonic: () => performance.now(),
-    nativeRuntime: true,
-    requestTempBaseDir: tempBase,
+  const missing = await defaultRunReleaseHookCommand({
+    ...ctx,
     resolveLauncher: () => Promise.resolve(undefined),
   });
-  assert.equal(noLauncherRes.ok, false);
-  assert.match(noLauncherRes.detail ?? "", /unsupported|runtime/iu);
-  assert.equal((noLauncherRes.detail ?? "").includes("exceeded its timeout"), false);
-  assert.deepEqual(readdirSync(tempBase), []);
+  assert.equal(missing.ok, false);
+  assert.match(missing.detail ?? "", /unsupported|runtime/iu);
 });
 
 void test("B3 + M8 + M9: enforce ReleaseStep.preserveByPolicy, preservedStepIds, preserveVolumes retry skip, and boolean preserveVolumes guard", async (t) => {
@@ -2054,7 +1974,7 @@ void test("R3-4: validation diagnostics never echo untrusted stdout keys or unkn
   }
 });
 
-void test("#676 N1+N2+N3+N5+N6: timeout clamp, stacked /dev/shm rejection, native stdin EPIPE parity, zombie peer skip, and pre-launch deadline fail-fast", async (t) => {
+void test("#676 N1+N3+N5+N6: timeout clamp, stdin EPIPE, zombie peer skip, and pre-launch deadline", async (t) => {
   const scratch = makeScratchDir(t);
   const fixture = makeFixture(scratch, "wt-676");
   const request: ReleaseHookRequest = {
@@ -2091,40 +2011,7 @@ void test("#676 N1+N2+N3+N5+N6: timeout clamp, stacked /dev/shm rejection, nativ
   assert.equal(observedSuperviseTimeoutMs, 2147483647);
   assert.equal(n1Res.ok, true, n1Res.ok ? "" : n1Res.detail);
 
-  // N2: stacked /dev/shm mountinfo is rejected by requireTmpfs when falling back to /dev/shm.
-  const prevXdg = process.env.XDG_STATE_HOME;
-  const prevHome = process.env.HOME;
-  const stackedMountinfo = [
-    "22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw",
-    "24 1 0:22 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw",
-    "25 24 0:23 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw",
-  ].join("\n");
-  try {
-    process.env.XDG_STATE_HOME = "/tmp/blocked";
-    process.env.HOME = "/tmp/blocked";
-    const n2Res = await defaultRunReleaseHookCommand({
-      command: [process.execPath, "-e", "process.exit(0);"],
-      cwd: fixture.targetDir,
-      timeoutMs: 5000,
-      request,
-      requestJson,
-      env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
-      monotonic: () => performance.now(),
-      nativeRuntime: true,
-      readMountinfo: () => stackedMountinfo,
-    });
-    assert.equal(n2Res.ok, false);
-    assert.match(n2Res.detail ?? "", /private directory/iu);
-  } finally {
-    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
-    else process.env.XDG_STATE_HOME = prevXdg;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
-  }
-
-  // N3: native launcher propagates child.stdin write errors (EPIPE) when child closes stdin without reading large input.
-  const tempBase = join(scratch, "n3-tmp");
-  mkdirSync(tempBase, { recursive: true, mode: 0o700 });
+  // N3: closing stdin early must fail even when the command exits zero.
   const largePayload = JSON.stringify({ ...request, pad: "x".repeat(512 * 1024) }) + "\n";
   const closeStdinScript =
     'const fs = require("node:fs"); try { fs.closeSync(0); } catch {} process.stdout.write("{\\"early\\":true}\\n"); process.exit(0);';
@@ -2136,11 +2023,8 @@ void test("#676 N1+N2+N3+N5+N6: timeout clamp, stacked /dev/shm rejection, nativ
     requestJson: largePayload,
     env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
     monotonic: () => performance.now(),
-    nativeRuntime: true,
-    requestTempBaseDir: tempBase,
   });
   assert.equal(n3Res.ok, false);
-  assert.deepEqual(readdirSync(tempBase), []);
 
   // N5: deterministically verify the launcher's exact killGroupPeers implementation
   // against controlled /proc data: skips zombie (state === "Z"), pid <= 1, self, ppid,
@@ -2277,11 +2161,9 @@ void test("#676 N1+N2+N3+N5+N6: timeout clamp, stacked /dev/shm rejection, nativ
   assert.equal(n6Abs.detail, "release hook timed out before launch");
 });
 
-void test("beforeSpawn rejects false and exceptions, cleans native requests and charges callback time", async (t) => {
+void test("beforeSpawn rejects false and exceptions, sends stdin only when allowed, and charges callback time", async (t) => {
   const scratch = makeScratchDir(t);
   const fixture = makeFixture(scratch);
-  const tempBase = join(scratch, "requests");
-  mkdirSync(tempBase, { mode: 0o700 });
   const request: ReleaseHookRequest = {
     schema: 1,
     repoCommon: fixture.identity.repoCommon,
@@ -2294,7 +2176,6 @@ void test("beforeSpawn rejects false and exceptions, cleans native requests and 
   const timeouts: Array<number | undefined> = [];
   for (const outcome of ["deny", "throw", "expire", "allow"]) {
     let clock = 100;
-    let stagedRequest: string | undefined;
     const result = await defaultRunReleaseHookCommand({
       command: [process.execPath, "-e", "process.exit(0)"],
       cwd: fixture.targetDir,
@@ -2304,26 +2185,18 @@ void test("beforeSpawn rejects false and exceptions, cleans native requests and 
       requestJson: JSON.stringify(request),
       env: { PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
       monotonic: () => clock,
-      nativeRuntime: true,
-      requestTempBaseDir: tempBase,
       beforeSpawn: async () => {
-        const [dir] = readdirSync(tempBase);
-        if (dir !== undefined) {
-          const [file] = readdirSync(join(tempBase, dir));
-          if (file !== undefined) stagedRequest = readFileSync(join(tempBase, dir, file), "utf8");
-        }
         if (outcome === "throw") throw new Error("verification failed");
         await Promise.resolve();
         clock = outcome === "expire" ? 1100 : 800;
         return outcome !== "deny";
       },
-      supervise: (_executable, _args, timeout) => {
+      supervise: (_executable, _args, timeout, _native, options) => {
+        assert.deepEqual(options?.input, Buffer.from(JSON.stringify(request)));
         timeouts.push(timeout);
         return Promise.resolve(Buffer.from("ok"));
       },
     });
-    assert.equal(stagedRequest, JSON.stringify(request));
-    assert.deepEqual(readdirSync(tempBase), []);
     if (outcome === "allow") {
       assert.equal(result.ok, true);
       assert.deepEqual(timeouts, [301]);

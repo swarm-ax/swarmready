@@ -14,6 +14,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
+
 static int broken_read = -1;
 static bool read_first_chunk;
 static bool fail_alloc;
@@ -117,6 +124,8 @@ static void ready(const char *prefix, pid_t child) {
   require(close(fd) == 0 && rename(tmp, path) == 0, "fixture readiness publish");
 }
 
+static void emit(size_t count);
+
 static void group_child(const char *prefix, const char *mode) {
   require(getpid() == getpgrp() && getpid() == getsid(0), "isolated session and group");
   int hold = lock_for(prefix, "leader");
@@ -129,6 +138,10 @@ static void group_child(const char *prefix, const char *mode) {
   if (!leaf) {
     close(notify[0]);
     close(hold);
+    if (!strcmp(mode, "mutator")) {
+      close(STDOUT_FILENO);
+      close(STDERR_FILENO);
+    }
     if (!strcmp(mode, "escaped"))
       require(setsid() == getpid(), "escaped grandchild session");
     else
@@ -146,8 +159,12 @@ static void group_child(const char *prefix, const char *mode) {
   require(read(notify[0], &byte, 1) == 1 && byte == 'r', "fixture grandchild readiness");
   close(notify[0]);
   ready(prefix, leaf);
+  if (!strcmp(mode, "overflow")) {
+    emit(70000);
+    exit(0);
+  }
   if (!strcmp(mode, "zero") || !strcmp(mode, "one") || !strcmp(mode, "escaped") ||
-      !strcmp(mode, "adapter")) {
+      !strcmp(mode, "adapter") || !strcmp(mode, "mutator")) {
     if (!strcmp(mode, "escaped") || !strcmp(mode, "adapter"))
       write_all(STDOUT_FILENO, (const uint8_t *)"{}", 2);
     exit(!strcmp(mode, "one"));
@@ -156,13 +173,17 @@ static void group_child(const char *prefix, const char *mode) {
   require(waitpid(leaf, NULL, 0) == leaf, "fixture wait");
 }
 
-static void check_file(int fd, const char *prefix, const char *name) {
-  char path[PATH_MAX];
-  path_for(path, prefix, name);
+static void check_file_path(int fd, const char *path) {
   struct stat inherited, reference;
   require(fstat(fd, &inherited) == 0 && stat(path, &reference) == 0 &&
           inherited.st_dev == reference.st_dev && inherited.st_ino == reference.st_ino,
           "fixture inherited inode");
+}
+
+static void check_file(int fd, const char *prefix, const char *name) {
+  char path[PATH_MAX];
+  path_for(path, prefix, name);
+  check_file_path(fd, path);
 }
 
 static void lock_child(const char *prefix) {
@@ -238,6 +259,62 @@ static void noisy_child(void) {
   }
 }
 
+static void admission_child(const char *prefix, const char *first, const char *second) {
+  check_file_path(3, first);
+  check_file_path(4, second);
+  for (int fd = 5; fd < 64; ++fd)
+    require(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "only admission FDs survive exec");
+  ready(prefix, 0);
+  await_release(prefix);
+}
+
+static void hook_with_witness(const char *prefix, const char *witness) {
+  check_file_path(3, witness);
+  for (int fd = 4; fd <= 142; ++fd)
+    require(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "only witness FD survives exec");
+  const char *secret = getenv("SWARMREADY_TEST_PRIVATE");
+  require(secret && !strcmp(secret, "fixture-environment-token") &&
+          !getenv("SWARMREADY_WITNESS_LOCK"), "configured hook environment");
+  uint8_t buf[4096];
+  size_t received = 0;
+  ssize_t n;
+  while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0) {
+    for (ssize_t i = 0; i < n; ++i) require(buf[i] == 'x', "exact hook stdin byte");
+    received += (size_t)n;
+  }
+  require(n == 0 && received == 512 * 1024, "complete hook stdin then EOF");
+  struct sigaction action;
+  require(sigaction(SIGPIPE, NULL, &action) == 0 && action.sa_handler == SIG_DFL,
+          "hook gets the default SIGPIPE disposition");
+  write_all(STDERR_FILENO, (const uint8_t *)"fixture stderr token", 20);
+  ready(prefix, 0);
+  await_release(prefix);
+  write_all(STDOUT_FILENO, (const uint8_t *)"{}", 2);
+}
+
+#if defined(__linux__)
+// Keep a real same-group child alive during the supervisor's grace period.
+// Fault only the supervisor's group SIGKILL; liveness probes, reaping, and
+// all signals sent by the separate test harness still use the kernel.
+static void refuse_group_kill(char *const argv[]) {
+  struct sock_filter filter[] = {
+    BPF_STMT(BPF_LD | BPF_ABS | BPF_W, offsetof(struct seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kill, 0, 5),
+    BPF_STMT(BPF_LD | BPF_ABS | BPF_W, offsetof(struct seccomp_data, args[1])),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIGKILL, 0, 3),
+    BPF_STMT(BPF_LD | BPF_ABS | BPF_W, offsetof(struct seccomp_data, args[0])),
+    BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x80000000U, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog program = { .len = sizeof(filter) / sizeof(*filter), .filter = filter };
+  require(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0, "fixture no-new-privileges");
+  require(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) == 0, "fixture seccomp");
+  execv(argv[0], argv);
+  require(false, "exec supervisor with group kill refusal");
+}
+#endif
+
 static void test_faults(const char *exe, const char *prefix) {
   uint8_t meta[SR_META_SIZE];
   struct sigaction ignored = {.sa_handler = SIG_IGN}, old;
@@ -276,7 +353,8 @@ static void test_faults(const char *exe, const char *prefix) {
   require(id > 0, "start timeout fixture");
   unkillable = sr_proc_pid(id);
   drive(id, meta);
-  require(get_u32(meta) == SR_FAILED && get_u32(meta + 4) == SR_TIMEOUT,
+  require(get_u32(meta) == SR_FAILED &&
+          get_u32(meta + 4) == (SR_TIMEOUT | SR_SIGNAL_FAILED),
           "report a timeout even when the mutator cannot yet exit");
   char path[PATH_MAX];
   path_for(path, prefix, "ready");
@@ -385,6 +463,16 @@ int main(int argc, char **argv) {
   else if (!strcmp(mode, "noisy")) {
     noisy_child();
     return 7;
+  } else if (!strcmp(mode, "mutator-timeout")) {
+    noisy_child();
+    group_child(arg, "deadline");
+  } else if (!strcmp(mode, "mutator-signal")) {
+    raise(SIGTERM);
+  } else if (!strcmp(mode, "overflow-exit")) {
+    emit(70000);
+    return 2;
+  } else if (!strcmp(mode, "overflow-ongoing")) {
+    for (;;) emit(8192);
   } else if (!strcmp(mode, "group")) {
     require(argc == 4, "fixture group arguments");
     group_child(arg, argv[3]);
@@ -392,6 +480,19 @@ int main(int argc, char **argv) {
     ready(arg, 0);
     await_release(arg);
   } else if (!strcmp(mode, "locked")) lock_child(arg);
+  else if (!strcmp(mode, "admission-child")) {
+    require(argc == 5, "fixture admission arguments");
+    admission_child(arg, argv[3], argv[4]);
+  } else if (!strcmp(mode, "hook-witness")) {
+    require(argc == 4, "fixture witness arguments");
+    hook_with_witness(arg, argv[3]);
+  }
+#if defined(__linux__)
+  else if (!strcmp(mode, "refuse-group-kill")) {
+    require(argc >= 3, "fixture supervisor arguments");
+    refuse_group_kill(argv + 2);
+  }
+#endif
   else if (!strcmp(mode, "lock-parent")) lock_parent(argv[0], arg, argc == 4);
   else if (!strcmp(mode, "busy")) {
     require(argc == 4, "fixture lock state arguments");

@@ -13,7 +13,7 @@ import { join } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
 import type { ResolvedProgram } from "./git-program.ts";
-import { flockFd, resolveFlock, type FlockOutcome } from "./git.ts";
+import { flockFd, nativeCloseOnExec, resolveFlock, type FlockOutcome } from "./git.ts";
 import {
   closeOnExec,
   currentUid,
@@ -144,6 +144,15 @@ export type FlockRunner = (
   mode: "shared" | "exclusive",
 ) => Promise<FlockOutcome>;
 
+function admissionFlock(run: FlockRunner = flockFd): FlockRunner {
+  // scriptc's numeric fs flags depend on lowering. Confirm the actual FD
+  // flag before any spawn can inherit this open description implicitly.
+  return (program, fd, mode) =>
+    process.argv[0] === "scriptc" && !nativeCloseOnExec(fd)
+      ? Promise.resolve("error")
+      : run(program, fd, mode);
+}
+
 export interface LinuxAdmissionOptions {
   readonly lockDir?: string;
   readonly flock?: ResolvedProgram | null;
@@ -198,7 +207,7 @@ export function createLinuxAdmissionProvider(
   const now = options.now ?? (() => Date.now());
   const sleep = options.sleep ?? defaultSleep;
   const gcMaxAgeMs = options.gcMaxAgeMs ?? defaultAdmissionGcMaxAgeMs;
-  const runFlock: FlockRunner = options.flockRunner ?? flockFd;
+  const runFlock = admissionFlock(options.flockRunner);
   const dirCheckOptions = options.dirCheck ?? {};
   const euid = dirCheckOptions.euid ?? currentUid;
 
@@ -733,7 +742,7 @@ export async function probeAdmissionHeld(
   const euid = dirCheckOptions.euid ?? currentUid;
   const uid = euid();
   if (uid === undefined) return "unknown";
-  const runFlock: FlockRunner = options.flockRunner ?? flockFd;
+  const runFlock = admissionFlock(options.flockRunner);
   const openFlags =
     constants.O_RDONLY | constants.O_NOFOLLOW | (process.platform === "linux" ? closeOnExec : 0);
   const sorted = sortAdmissionKeys(keys);

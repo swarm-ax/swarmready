@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { requireProgram, resolveProgram, runtimeProgram } from "./git-program.ts";
-import { closeInherited, requireTmpfs, superviseProcess } from "./supervise-process.ts";
+import { closeInherited, superviseProcess } from "./supervise-process.ts";
 
 void test("superviseProcess isolates pipe, arguments and environment", async () => {
   const source = `
@@ -91,17 +91,4 @@ void test("superviseProcess bounds pipe output", async () => {
   const limit = 16 * 1024 * 1024;
   assert.equal((await run(limit))?.length, limit);
   assert.equal((await run(limit + 1))?.length, undefined);
-});
-
-const shm = "42 1 0:9 / /dev/shm rw - tmpfs shm rw\n";
-void test("release-hook fallback requires one tmpfs mount at /dev/shm", () => {
-  requireTmpfs(shm);
-  for (const table of [
-    "",
-    shm.replace("/dev/shm", "/dev/shm-other"),
-    shm + shm.replace("42 ", "43 "),
-    shm.replace("tmpfs shm", "fuse tmpfs"),
-    shm.replace("tmpfs", "ext4"),
-  ])
-    assert.throws(() => requireTmpfs(table), /Missing tmpfs/u, table);
 });

@@ -8,6 +8,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 
 import { readOptional } from "../shared/files.ts";
@@ -31,6 +32,7 @@ import {
   workerFileLimit,
   writeIdentityBatch,
 } from "./identity-worker.ts";
+import type { SuperviseOptions } from "./supervise-process.ts";
 import { withoutWitnessContext, type HelperWitnessLaunch } from "./witness-context.ts";
 
 const settings = [
@@ -58,6 +60,17 @@ const checkoutSettings = [
 export const inspectionTimeout = 2000;
 const limit = 16 * 1024 * 1024;
 const stderrLimit = 64 * 1024;
+// Frame and result flags in native/posix-proc.h.
+const nativeStrictStderr = 1;
+const nativeInput = 2;
+const nativeConfigured = 8 | 16;
+const nativeOverflowGrace = 32;
+const nativeWitnessFile = 64;
+const nativeTimedOut = 1;
+const nativeReaped = 2;
+const nativeSignalFailed = 4;
+const nativeOverflowResult = 8;
+const groupGraceMs = 200;
 
 declare function __srProcStart(spec: Buffer, input: Buffer): number;
 declare function __srProcPid(handle: number): number;
@@ -68,6 +81,12 @@ declare function __srProcCancel(handle: number): number;
 declare function __srProcClose(handle: number): void;
 declare function __srProcReap(): number;
 declare function __srProcKillAll(): void;
+declare function __srFdCloexec(fd: number): number;
+declare function __srProcessGroup(pid: number): number;
+
+export function nativeCloseOnExec(fd: number): boolean {
+  return __srFdCloexec(fd) === 1;
+}
 
 // Ignore repositories inherited from hooks. Only identity checks and credential
 // reads need the caller's Git configuration.
@@ -403,7 +422,7 @@ async function run(
   timeout: number,
   env: NodeJS.ProcessEnv,
   cwd = "/",
-  options?: { input?: Buffer; rejectStderr?: boolean; keepLockEnv?: boolean },
+  options?: SuperviseOptions,
   native = process.argv[0] === "scriptc",
 ) {
   const path = programPath(program);
@@ -1278,6 +1297,12 @@ export function flockFd(
 
 type ObserverWitness = HelperWitnessLaunch & { readonly keepLockEnv?: boolean };
 
+export interface NativeConfiguredCommand {
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly overflowLimit?: number;
+}
+
 function observerLaunch(executable: ResolvedProgram, args: string[], witness?: ObserverWitness) {
   const path = programPath(executable);
   const baseEnv = launches.get(args)?.env ?? { LC_ALL: "C", PATH: inspectionPath };
@@ -1288,35 +1313,60 @@ function observerLaunch(executable: ResolvedProgram, args: string[], witness?: O
     : { path: programPath(witness.program), args: [...witness.args, path, ...args], env };
 }
 
-function observerFrame(
-  path: string,
-  args: string[],
-  env: NodeJS.ProcessEnv,
-  flags: number,
-  tail: number,
+function processFrame(
+  launch: { path: string; args: string[]; env: NodeJS.ProcessEnv; cwd: string },
+  {
+    flags = 0,
+    tail = 0,
+    stdoutLimit = limit,
+    lockFds,
+    witnessFile,
+  }: {
+    flags?: number;
+    tail?: number;
+    stdoutLimit?: number;
+    lockFds?: readonly number[];
+    witnessFile?: string | undefined;
+  },
 ): Buffer {
   const entries: string[] = [];
-  for (const [name, value] of Object.entries(env))
+  for (const [name, value] of Object.entries(launch.env))
     if (value !== undefined) entries.push(name + "=" + value);
-  const strings = ["/", path, path, ...args, ...entries];
+  const strings = [
+    launch.cwd,
+    launch.path,
+    ...(witnessFile === undefined ? [] : [witnessFile]),
+    launch.path,
+    ...launch.args,
+    ...entries,
+  ];
   const fields: { value: string; bytes: number }[] = [];
-  let size = 36;
+  const fdCount = lockFds?.length ?? 0;
+  let size = 36 + 4 * fdCount;
   for (const value of strings) {
-    if (value.includes("\0")) throw new Error("Observer argument contains NUL");
+    if (value.includes("\0")) throw new Error("Process argument contains NUL");
     const bytes = Buffer.byteLength(value);
     size += 5 + bytes;
-    if (size > 1024 * 1024) throw new Error("Observer arguments exceed 1 MiB");
+    if (size > 1024 * 1024) throw new Error("Process arguments exceed 1 MiB");
     fields.push({ value, bytes });
   }
   const frame = Buffer.alloc(size);
   // See native/posix-proc.h for the frame and result layout.
+  frame.writeUInt32LE(lockFds === undefined ? 0 : 1, 0);
   frame.writeUInt32LE(flags, 4);
   frame.writeInt32LE(-1, 8);
-  frame.writeUInt32LE(limit, 12);
+  frame.writeUInt32LE(stdoutLimit, 12);
   frame.writeUInt32LE(tail, 16);
-  frame.writeUInt32LE(1 + args.length, 28);
+  frame.writeUInt32LE(fdCount, 24);
+  frame.writeUInt32LE(1 + launch.args.length, 28);
   frame.writeUInt32LE(entries.length, 32);
   let offset = 36;
+  if (lockFds !== undefined) {
+    for (const fd of lockFds) {
+      frame.writeUInt32LE(fd, offset);
+      offset += 4;
+    }
+  }
   for (const field of fields) {
     const { value, bytes } = field;
     frame.writeUInt32LE(1 + bytes, offset);
@@ -1328,20 +1378,44 @@ function observerFrame(
 
 let reapTimer: ReturnType<typeof setTimeout> | undefined;
 
-function reapObservers(): void {
+function reapTransports(): void {
   if (__srProcReap() === 0 || reapTimer !== undefined) return;
   reapTimer = setTimeout(() => {
     reapTimer = undefined;
-    reapObservers();
+    reapTransports();
   }, 25);
   reapTimer.unref();
+}
+
+async function nativeGroupSurvived(
+  handle: number,
+  pid: number,
+  meta: Buffer,
+  deadline: number,
+  groupAlive?: (pgid: number) => boolean,
+): Promise<boolean> {
+  for (;;) {
+    if (__srProcStep(handle, meta) !== 0) throw new Error("Cannot poll native process group.");
+    const flags = meta.readUInt32LE(4);
+    const reaped = (flags & nativeReaped) !== 0;
+    const alive = !reaped || (groupAlive?.(pid) ?? nativeGroupHasLiveMembers(pid, deadline));
+    if (!alive && (flags & nativeSignalFailed) === 0) return false;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return true;
+    await new Promise<void>((resume) => setTimeout(resume, Math.min(10, remaining)));
+  }
 }
 
 export async function superviseNativeObserver(
   executable: ResolvedProgram,
   args: string[],
   deadline: number,
-  options: { input?: Buffer | undefined; rejectStderr: boolean; witness?: ObserverWitness },
+  options: {
+    input?: Buffer | undefined;
+    rejectStderr: boolean;
+    witness?: ObserverWitness;
+    configured?: NativeConfiguredCommand;
+  },
 ): Promise<{ output?: Buffer; pid?: number; timedOut: boolean }> {
   let handle = 0;
   let pid: number | undefined;
@@ -1350,14 +1424,27 @@ export async function superviseNativeObserver(
   const cleanup = protectTransports();
   try {
     const launch = launches.get(args);
-    const plan = observerLaunch(executable, args, options.witness);
-    const flags = (options.rejectStderr ? 1 : 0) | (options.input === undefined ? 0 : 2);
-    const frame = observerFrame(
-      plan.path,
-      plan.args,
-      plan.env,
-      flags,
-      launch?.diagnostic === undefined ? 0 : stderrLimit,
+    const { configured } = options;
+    const witnessFile = configured === undefined ? undefined : options.witness?.file;
+    const flags =
+      (options.rejectStderr ? nativeStrictStderr : 0) |
+      (options.input === undefined ? 0 : nativeInput);
+    const plan =
+      configured === undefined
+        ? observerLaunch(executable, args, options.witness)
+        : { path: programPath(executable), args, env: configured.env };
+    const frame = processFrame(
+      { ...plan, cwd: configured?.cwd ?? "/" },
+      {
+        flags:
+          flags |
+          (configured === undefined ? 0 : nativeConfigured) |
+          (configured?.overflowLimit === undefined ? 0 : nativeOverflowGrace) |
+          (witnessFile === undefined ? 0 : nativeWitnessFile),
+        tail: launch?.diagnostic === undefined ? 0 : stderrLimit,
+        stdoutLimit: configured?.overflowLimit ?? limit,
+        witnessFile,
+      },
     );
     const remaining = Math.floor(deadline - performance.now());
     if (remaining < 1) return { timedOut: true };
@@ -1371,13 +1458,28 @@ export async function superviseNativeObserver(
       if (__srProcStep(handle, meta) !== 0) break;
       const state = meta.readUInt32LE(0);
       if (state !== 0) {
-        timedOut = (meta.readUInt32LE(4) & 1) !== 0;
+        const resultFlags = meta.readUInt32LE(4);
+        timedOut = (resultFlags & nativeTimedOut) !== 0;
         if (launch?.diagnostic !== undefined) {
           const tail = Buffer.alloc(meta.readUInt32LE(24));
           if (__srProcReadStderr(handle, tail, 0) === tail.length)
             launch.diagnostic = tail.toString();
         }
-        if (state === 1 && meta.readInt32LE(8) === 0 && meta.readUInt32LE(12) === 0) {
+        const overflow = state === 1 && (resultFlags & nativeOverflowResult) !== 0;
+        if (
+          overflow &&
+          (await nativeGroupSurvived(
+            handle,
+            pid,
+            meta,
+            Math.min(deadline, performance.now() + groupGraceMs),
+          ))
+        )
+          break;
+        if (
+          state === 1 &&
+          (overflow || (meta.readInt32LE(8) === 0 && meta.readUInt32LE(12) === 0))
+        ) {
           const output = Buffer.alloc(meta.readUInt32LE(20));
           if (
             __srProcReadStdout(handle, output, 0) === output.length &&
@@ -1401,7 +1503,7 @@ export async function superviseNativeObserver(
       if (performance.now() >= deadline) __srProcCancel(handle);
       __srProcClose(handle);
     }
-    if (process.argv[0] === "scriptc") reapObservers();
+    if (process.argv[0] === "scriptc") reapTransports();
     cleanup();
   }
   return {
@@ -1621,6 +1723,8 @@ export interface GroupProbeDeps {
   readonly readFile?: (path: string, encoding: "latin1") => string;
   readonly readMountinfo?: () => string;
   readonly platform?: NodeJS.Platform;
+  readonly deadline?: number;
+  readonly processGroup?: (pid: number) => number;
 }
 
 function parseProcStatStateAndPgrp(raw: string): { state: string; pgrp: number } | undefined {
@@ -1633,7 +1737,8 @@ function parseProcStatStateAndPgrp(raw: string): { state: string; pgrp: number }
   if (state === undefined || state.length !== 1 || pgrpStr === undefined || !/^\d+$/u.test(pgrpStr))
     return undefined;
   const pgrp = Number(pgrpStr);
-  if (!Number.isSafeInteger(pgrp) || pgrp <= 0) return undefined;
+  // Linux kernel threads can have group 0. They cannot belong to this group.
+  if (!Number.isSafeInteger(pgrp)) return undefined;
   return { state, pgrp };
 }
 
@@ -1673,9 +1778,8 @@ function procHidesPeers(readMountinfo: () => string): boolean {
 // /proc/<pid>/stat ONLY when /proc/self/mountinfo confirms a single proc mount
 // with full peer visibility (no active hidepid). Fails closed (returns true) on
 // non-Linux platforms, EPERM, unreadable /proc entries, parse errors, active
-// hidepid / unreadable mountinfo, or invisible members still reported alive by
-// kill(-pgid, 0). Precondition: callers (superviseMutator) have already sent
-// SIGKILL to -pgid before polling across graceMs.
+// hidepid / unreadable mountinfo, expired budgets, or invisible members still
+// reported alive by kill(-pgid, 0).
 export function groupHasLiveMembers(pgid: number, deps: GroupProbeDeps = {}): boolean {
   if (!Number.isInteger(pgid) || pgid <= 1) return false;
   const probeKill = deps.kill ?? ((target: number, sig: 0) => process.kill(target, sig));
@@ -1693,6 +1797,8 @@ export function groupHasLiveMembers(pgid: number, deps: GroupProbeDeps = {}): bo
 
   const plat = deps.platform ?? process.platform;
   if (plat !== "linux") return true;
+  const deadline = deps.deadline ?? Infinity;
+  if (performance.now() >= deadline) return true;
 
   const readDir = deps.readdir ?? ((p: string) => readdirSync(p));
   const readText = deps.readFile ?? ((p: string, enc: "latin1") => readFileSync(p, enc));
@@ -1707,7 +1813,13 @@ export function groupHasLiveMembers(pgid: number, deps: GroupProbeDeps = {}): bo
 
   let sawDeadMember = false;
   for (const entry of entries) {
+    if (performance.now() >= deadline) return true;
     if (!/^\d+$/u.test(entry)) continue;
+    // The pinned leader makes a group presence check succeed even without
+    // peers. Use getpgid to exclude unrelated processes before reading stat.
+    const pid = Number(entry);
+    const group = pid > 0 && pid <= 2147483647 ? deps.processGroup?.(pid) : undefined;
+    if (group === -1 || (group !== undefined && group >= 0 && group !== pgid)) continue;
     let raw: string;
     try {
       raw = readText("/proc/" + entry + "/stat", "latin1");
@@ -1717,7 +1829,10 @@ export function groupHasLiveMembers(pgid: number, deps: GroupProbeDeps = {}): bo
       return true;
     }
     const parsed = parseProcStatStateAndPgrp(raw);
-    if (parsed === undefined) return true;
+    if (parsed === undefined) {
+      if (group !== undefined && deps.processGroup?.(pid) === -1) continue;
+      return true;
+    }
     if (parsed.pgrp !== pgid) continue;
     if (parsed.state === "Z" || parsed.state === "X" || parsed.state === "x") {
       sawDeadMember = true;
@@ -1729,10 +1844,15 @@ export function groupHasLiveMembers(pgid: number, deps: GroupProbeDeps = {}): bo
   if (sawDeadMember) {
     // Only trust a Z/X-only scan when /proc does not hide peer processes via hidepid;
     // if hidepid is non-zero or unreadable, a live hidden peer can coexist with a visible Z leader.
-    if (procHidesPeers(readMountinfo)) return checkPgrp() !== "esrch";
+    if (performance.now() >= deadline || procHidesPeers(readMountinfo))
+      return checkPgrp() !== "esrch";
     return false;
   }
   return checkPgrp() !== "esrch";
+}
+
+function nativeGroupHasLiveMembers(pgid: number, deadline: number): boolean {
+  return groupHasLiveMembers(pgid, { deadline, processGroup: (pid) => __srProcessGroup(pid) });
 }
 
 function signalGroupSigkill(pgid: number): boolean {
@@ -1744,10 +1864,105 @@ function signalGroupSigkill(pgid: number): boolean {
   return true;
 }
 
-// Node-only mutator supervisor (Step 4 release hooks & Step 7 removal).
-// Lint-restricted to release.ts, remove.ts and retire.ts (#586). Inherits only
-// the candidate's admission lock FDs on stdio[3], stdio[4] and kills -pgid on
-// timeout or parent termination without waiting for a D-state child (F19, F31).
+function mutatorFailure(stderrTail: string, groupSurvived = false): MutatorResult {
+  return { ok: false, exitCode: null, signal: null, timedOut: false, groupSurvived, stderrTail };
+}
+
+async function superviseNativeMutator(
+  path: string,
+  args: string[],
+  options: MutatorOptions,
+  fds: readonly number[],
+  graceMs: number,
+): Promise<MutatorResult> {
+  const deadline = performance.now() + options.timeoutMs;
+  const cleanup = protectTransports();
+  let handle = 0;
+  let timedOut = false;
+  try {
+    const frame = processFrame(
+      { path, args, cwd: options.cwd, env: options.env },
+      {
+        tail: stderrLimit,
+        stdoutLimit: 0,
+        lockFds: fds,
+      },
+    );
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining < 1) return { ...mutatorFailure("Mutator deadline expired."), timedOut: true };
+    frame.writeUInt32LE(remaining, 20);
+    handle = __srProcStart(frame, Buffer.alloc(0));
+    if (handle <= 0) return mutatorFailure("Cannot launch native mutator (errno " + -handle + ").");
+    const pid = __srProcPid(handle);
+    const meta = Buffer.alloc(32);
+    const step = (): void => {
+      if (__srProcStep(handle, meta) !== 0) throw new Error("Cannot poll native mutator.");
+    };
+    let idle = 0;
+    step();
+    while (meta.readUInt32LE(0) === 0 && performance.now() < deadline) {
+      idle = meta.readUInt32LE(28) !== 0 ? 0 : Math.min(10, idle + 2);
+      await new Promise<void>((resume) => {
+        setTimeout(resume, Math.min(idle, Math.max(0, deadline - performance.now())));
+      });
+      step();
+    }
+    const finish = meta.readUInt32LE(0) === 1;
+    timedOut = (meta.readUInt32LE(4) & nativeTimedOut) !== 0 || performance.now() >= deadline;
+    // The linked helper pins the waitable leader until cancellation. Linux
+    // can check for live peers while ignoring that zombie. Darwin can verify
+    // group absence once the leader has been reaped.
+    const livePeers =
+      finish &&
+      !timedOut &&
+      process.platform === "linux" &&
+      (options.groupAlive?.(pid) ?? nativeGroupHasLiveMembers(pid, deadline));
+    timedOut ||= performance.now() >= deadline;
+    if (__srProcCancel(handle) !== 0) throw new Error("Cannot terminate native mutator.");
+    const groupSurvived = await nativeGroupSurvived(
+      handle,
+      pid,
+      meta,
+      performance.now() + graceMs,
+      options.groupAlive,
+    );
+    const tail = Buffer.alloc(meta.readUInt32LE(24));
+    if (__srProcReadStderr(handle, tail, 0) !== tail.length)
+      throw new Error("Cannot read native mutator stderr.");
+    const code = meta.readInt32LE(8);
+    const signum = meta.readUInt32LE(12);
+    let signal: NodeJS.Signals | null = null;
+    if (signum !== 0) {
+      for (const [name, value] of Object.entries(osConstants.signals))
+        if (signum === value) {
+          signal = name as NodeJS.Signals;
+          break;
+        }
+    }
+    const error = meta.readInt32LE(16);
+    return {
+      ok: finish && !timedOut && !livePeers && !groupSurvived && code === 0 && signum === 0,
+      exitCode: code === -1 ? null : code,
+      signal,
+      timedOut,
+      groupSurvived,
+      stderrTail:
+        tail.length === 0 && error !== 0 && !timedOut
+          ? "Native mutator failed (errno " + error + ")."
+          : tail.toString(),
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ...mutatorFailure(message, handle > 0), timedOut };
+  } finally {
+    if (handle > 0) __srProcClose(handle);
+    reapTransports();
+    cleanup();
+  }
+}
+
+// Step 4 release and Step 7 removal inherit only the candidate's admission
+// lock FDs. Both supervisors bound the group cleanup before releasing locks.
 export async function superviseMutator(
   executable: ResolvedProgram,
   args: string[],
@@ -1758,25 +1973,25 @@ export async function superviseMutator(
   const graceMs =
     options.graceMs !== undefined && Number.isFinite(options.graceMs) && options.graceMs >= 0
       ? options.graceMs
-      : 200;
-  const fail = (stderrTail: string, groupSurvived = false): MutatorResult => ({
-    ok: false,
-    exitCode: null,
-    signal: null,
-    timedOut: false,
-    groupSurvived,
-    stderrTail,
-  });
+      : groupGraceMs;
   if (
-    process.argv[0] === "scriptc" ||
     process.versions.bun !== undefined ||
     !(options.timeoutMs > 0) ||
     options.timeoutMs > 2147483647
   )
-    return fail("Mutator supervisor requires Node.js and a valid timeout.");
+    return mutatorFailure(
+      "Mutator supervisor requires Node.js or the native build and a valid timeout.",
+    );
 
   const fds = options.lockFds ?? [];
-  for (const fd of fds) if (!Number.isInteger(fd) || fd < 0) return fail("Invalid lock fd.");
+  for (const fd of fds)
+    if (!Number.isInteger(fd) || fd < 0) return mutatorFailure("Invalid lock fd.");
+  if (process.argv[0] === "scriptc") {
+    if (fds.length > 16) return mutatorFailure("Native mutators support at most 16 lock fds.");
+    if (fds.some((fd) => fd < 3 || fd > 2147483647))
+      return mutatorFailure("Invalid native lock fd.");
+    return superviseNativeMutator(path, args, options, fds, graceMs);
+  }
 
   // Keep scriptc static analysis clean by using a 3-slot literal tuple when no
   // extra FDs are passed, and passing lock FDs via stdio array on Node.js.
@@ -1795,7 +2010,7 @@ export async function superviseMutator(
       child = spawn(path, args, spawnOptions);
     } catch (error) {
       cleanup();
-      resolve(fail(error instanceof Error ? error.message : String(error)));
+      resolve(mutatorFailure(error instanceof Error ? error.message : String(error)));
       return;
     }
     const pid = child.pid;

@@ -1,16 +1,34 @@
 import { closeSync, readFileSync, readlinkSync, readdirSync } from "node:fs";
 
 import type { ResolvedProgram } from "./git-program.ts";
-import { launchObserver, protectTransports, superviseNativeObserver } from "./git.ts";
+import {
+  launchObserver,
+  protectTransports,
+  superviseNativeObserver,
+  type NativeConfiguredCommand,
+} from "./git.ts";
 import { activeWitness, type HelperWitnessLaunch } from "./witness-context.ts";
 
 const limit = 16 * 1024 * 1024;
 
-// The release-hook fallback verifies the mount before touching it.
-export function requireTmpfs(mountinfo: string): void {
-  const mounts = mountinfo.split("\n").filter((line) => line.split(" ")[4] === "/dev/shm");
-  if (mounts.length !== 1 || mounts[0]?.split(" - ")[1]?.startsWith("tmpfs ") !== true)
-    throw new Error("Missing tmpfs");
+export function configuredEnvironment(
+  env: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv | undefined {
+  const filtered = Object.create(null) as NodeJS.ProcessEnv;
+  for (const [key, value] of Object.entries(env)) {
+    if (key === "SWARMREADY_WITNESS_LOCK" || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) continue;
+    if (value.includes("\0")) return undefined;
+    filtered[key] = value;
+  }
+  return filtered;
+}
+
+export interface SuperviseOptions {
+  input?: Buffer;
+  rejectStderr?: boolean;
+  keepLockEnv?: boolean;
+  witnessed?: boolean;
+  configured?: NativeConfiguredCommand;
 }
 
 // Accept only a complete result and a successful exit within one deadline.
@@ -25,12 +43,14 @@ export async function superviseProcess(
     rejectStderr = false,
     keepLockEnv = false,
     witnessed = true,
-  }: { input?: Buffer; rejectStderr?: boolean; keepLockEnv?: boolean; witnessed?: boolean } = {},
+    configured,
+  }: SuperviseOptions = {},
 ): Promise<Buffer | undefined> {
   const deadline = performance.now() + timeout;
   if (
     timeout > 2147483647 ||
     !(timeout > 0) ||
+    (configured !== undefined && (!native || process.platform !== "linux")) ||
     !Number.isFinite(deadline) ||
     (input && input.length > limit) ||
     performance.now() >= deadline
@@ -55,6 +75,7 @@ export async function superviseProcess(
       input,
       rejectStderr,
       ...(launch === undefined ? {} : { witness: launch }),
+      ...(configured === undefined ? {} : { configured }),
     });
     if (witness !== undefined && witnessLaunch !== undefined)
       await witness

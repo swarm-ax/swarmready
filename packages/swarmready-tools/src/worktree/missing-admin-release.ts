@@ -764,14 +764,18 @@ export async function recover(
                 // The runner can still time out after beforeSpawn. Once the
                 // supervisor takes over, a crash requires reconciliation.
                 runCommand: (ctx) =>
-                  defaultRunReleaseHookCommand({
-                    ...ctx,
-                    supervise: (...args) => {
-                      launch.dispatched = true;
-                      mutated = true;
-                      return superviseProcess(...args);
+                  defaultRunReleaseHookCommand(
+                    {
+                      ...ctx,
+                      supervise: (...args) => {
+                        launch.dispatched = true;
+                        mutated = true;
+                        return superviseProcess(...args);
+                      },
                     },
-                  }),
+                    // The public recover command still requires the Node launcher.
+                    false,
+                  ),
               });
               if (!launch.dispatched) {
                 // Undo only our own pending write, including a failed directory sync.

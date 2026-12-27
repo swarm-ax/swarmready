@@ -5,7 +5,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  closeSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -16,7 +19,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { inventorySmoke } from "../npm/inventory-smoke.ts";
-import { childProcess, spawn } from "../src/test/worktree-process.ts";
+import {
+  childProcess,
+  persistentFixtureRoot,
+  restoreGitTemplate,
+  spawn,
+  testGitPath,
+} from "../src/test/worktree-process.ts";
 import { peerGitFlag } from "../src/worktree/identity-worker.ts";
 
 const [directory = "", target = "", cliPath] = process.argv.slice(2);
@@ -31,8 +40,12 @@ const env = {
   AGENT_EVIDENCE_ROOT_WITHIN: root,
 };
 
-function command(exe: string, args: string[], expected = 0): string {
-  const result = childProcess.spawnSync(exe, args, { env, encoding: "utf8", timeout: 10000 });
+function command(exe: string, args: string[], expected = 0, commandEnv = env): string {
+  const result = childProcess.spawnSync(exe, args, {
+    env: { ...commandEnv, AGENT_EVIDENCE_ROOT_WITHIN: root },
+    encoding: "utf8",
+    timeout: 10000,
+  });
   assert.ifError(result.error);
   assert.equal(result.signal, null);
   assert.equal(result.status, expected, exe + " " + args.join(" ") + "\n" + result.stderr);
@@ -40,8 +53,16 @@ function command(exe: string, args: string[], expected = 0): string {
   return result.stdout;
 }
 
-function start(exe: string, args: string[]) {
-  const child = spawn(exe, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+function start(exe: string, args: string[], ambientFd?: number, slots = [30]) {
+  const stdio: ("ignore" | "pipe" | number)[] = ["ignore", "pipe", "pipe"];
+  if (ambientFd !== undefined) {
+    for (const slot of slots) {
+      while (stdio.length <= slot) stdio.push("ignore");
+      stdio[slot] = ambientFd;
+    }
+  }
+  const child = spawn(exe, args, { env, stdio });
+  assert.ok(child.stderr !== null && child.stdout !== null);
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (text: string) => (stderr += text));
   child.stdout.resume();
@@ -129,6 +150,130 @@ async function inherited(mode: string): Promise<void> {
   }
 }
 
+async function mutatorAdmission(parentDies: boolean): Promise<void> {
+  const dir = mkdtempSync(join(persistentFixtureRoot(), "swarmready-admission-"));
+  const fd = openSync("/dev/null", "r");
+  const prefix = join(dir, "admitted");
+  const { child, done } = start(probe, ["mutator-admission", fixture, dir], fd);
+  closeSync(fd);
+  try {
+    const [pid] = await readiness(prefix, done);
+    assert.ok(Number(pid) > 1);
+    const lockDir = join(dir, "locks");
+    const locks = readdirSync(lockDir).sort();
+    assert.equal(locks.length, 2);
+    assert.match(locks[0] ?? "", /^0-/u);
+    assert.match(locks[1] ?? "", /^1-/u);
+    const contention = () =>
+      locks.map((name) => {
+        const result = childProcess.spawnSync(
+          "/usr/bin/flock",
+          ["-n", "--", join(lockDir, name), "/bin/true"],
+          { env, timeout: 1000 },
+        );
+        assert.ifError(result.error);
+        return result.status;
+      });
+    assert.deepEqual(contention(), [1, 1]);
+    if (parentDies) {
+      assert.ok(child.kill("SIGKILL"));
+      assert.deepEqual(await done, [null, "SIGKILL"]);
+      assert.deepEqual(contention(), [1, 1]);
+    }
+    writeFileSync(prefix + ".release", "");
+    if (!parentDies) assert.deepEqual(await done, [0, null]);
+    const until = performance.now() + 2000;
+    while (contention().some((status) => status !== 0)) {
+      assert.ok(performance.now() < until, "Admission was not released when the holder exited");
+      await delay(5);
+    }
+  } finally {
+    release(child, prefix);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function mutatorSurvivor(): Promise<void> {
+  const prefix = join(root, "mutator-survivor");
+  const { child, done } = start(fixture, [
+    "refuse-group-kill",
+    probe,
+    "mutator-survivor",
+    fixture,
+    prefix,
+  ]);
+  try {
+    const [leader, leaf] = await readiness(prefix, done);
+    assert.ok(leader !== undefined && leaf !== undefined && leader > 1 && leaf > 1);
+    assert.deepEqual(await done, [0, null]);
+    assert.equal(busy(prefix, "leader"), false, "leader exited");
+    assert.equal(busy(prefix, "leaf"), true, "a real member still holds the witness lock");
+    process.kill(leaf, "SIGKILL");
+    await releases(prefix, ["leaf"]);
+  } finally {
+    release(child, prefix);
+  }
+}
+
+async function step7(): Promise<void> {
+  const git = await testGitPath();
+  assert.ok(git !== undefined && git !== "", "Git is needed for Step 7");
+  const path = join(root, "git-only");
+  mkdirSync(path);
+  symlinkSync(git, join(path, "git"));
+  const gitEnv = { ...env, PATH: path, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  const template = { commit: { message: "initial", files: { tracked: "hello\n" } } };
+  const base = mkdtempSync(join(persistentFixtureRoot(), "swarmready-step7-"));
+  try {
+    for (const action of ["remove", "dirty", "dispatch"]) {
+      const dir = join(base, action);
+      const repo = join(dir, "repo");
+      const topic = join(dir, "topic");
+      mkdirSync(dir, { mode: 0o700 });
+      restoreGitTemplate(repo, template);
+      const head = command(git, ["-C", repo, "rev-parse", "HEAD"], 0, gitEnv).trim();
+      command(git, ["-C", repo, "worktree", "add", "-q", "--detach", topic, head], 0, gitEnv);
+      if (action === "dirty") writeFileSync(join(topic, "tracked"), "edited\n");
+      assert.equal(command(probe, ["step7", dir, head, action], 0, gitEnv), "step7 ok\n");
+      if (action === "dispatch")
+        assert.equal(command(probe, ["step7", dir, head, "reconcile"], 0, gitEnv), "step7 ok\n");
+      assert.equal(existsSync(topic), action !== "remove");
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+async function configured(): Promise<void> {
+  const dir = join(root, "configured");
+  mkdirSync(dir, { mode: 0o700 });
+  assert.equal(command(probe, ["configured", dir, fixture]), "configured ok\n");
+  assert.ok(existsSync(join(dir, "overflow.ready")));
+  await releases(join(dir, "overflow"), ["leader", "leaf"]);
+
+  const file = join(dir, "witness.lock");
+  const prefix = join(dir, "hook");
+  writeFileSync(file, "", { mode: 0o600 });
+  const fd = openSync("/dev/null", "r");
+  const { child, done } = start(probe, ["configured-witness", fixture, dir], fd, [4, 42, 142]);
+  closeSync(fd);
+  try {
+    const [pid] = await readiness(prefix, done);
+    assert.ok(Number(pid) > 1);
+    const argv = readFileSync("/proc/" + pid + "/cmdline", "utf8");
+    assert.equal(argv.includes("fixture-environment-token"), false);
+    assert.equal(argv.includes("x".repeat(32)), false);
+    const contend = (status: number) =>
+      command("/usr/bin/flock", ["-n", "--", file, "/bin/true"], status);
+    contend(1);
+    writeFileSync(prefix + ".release", "");
+    assert.deepEqual(await done, [0, null]);
+    contend(0);
+  } finally {
+    release(child, prefix);
+  }
+}
+
 function peerSnapshot(cli: string | undefined): void {
   const paths = ["file", "directory", "symlink", "empty", "missing"].map((name) =>
     join(root, name),
@@ -190,6 +335,19 @@ try {
   assert.match(groupSignal, /^lone leader group signal errno \d+$/u);
   for (const mode of ["deadline", "zero", "one", "signal", "adapter", "escaped"]) await group(mode);
   for (const mode of ["same", "swap"]) await inherited(mode);
+  const mutatorTimeout = join(root, "mutator-timeout");
+  assert.equal(command(probe, ["mutator", fixture, mutatorTimeout]), "mutator ok\n");
+  assert.ok(existsSync(mutatorTimeout + ".ready"));
+  await releases(mutatorTimeout, ["leader", "leaf"]);
+  if (target.startsWith("linux-")) {
+    await mutatorAdmission(false);
+    await mutatorAdmission(true);
+    await mutatorSurvivor();
+    await step7();
+    await configured();
+  } else if (target === "darwin-arm64") {
+    assert.equal(command(probe, ["configured-platform", fixture]), "configured-platform ok\n");
+  }
   const observations = [groupSignal];
   if (deferredExec !== "") observations.push(deferredExec);
   console.log(target + " POSIX transport ok (" + observations.join(", ") + ")");
