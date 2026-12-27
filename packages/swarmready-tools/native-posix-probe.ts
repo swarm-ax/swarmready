@@ -563,6 +563,18 @@ if (mode === ioFlag) {
   await configuredLaunches(fixture, marker);
 } else if (mode === "configured-witness") {
   await configuredWitness(fixture, marker);
+} else if (mode === "child-primitives") {
+  const fd = openSync(fixture, constants.O_RDONLY | constants.O_NOFOLLOW | closeOnExec);
+  try {
+    requireResult(nativeCloseOnExec(fd), "numeric open sets FD_CLOEXEC");
+  } finally {
+    closeSync(fd);
+  }
+  process.env.DYLD_SWARMREADY_FIXTURE = "fixture-value";
+  process.env.SWARMREADY_FIXTURE = "fixture-value";
+  const env = pinnedGitEnvironment();
+  requireResult(env.DYLD_SWARMREADY_FIXTURE === undefined, "omit Darwin loader overrides");
+  requireResult(env.SWARMREADY_FIXTURE === "fixture-value", "preserve ordinary environment");
 } else if (mode === "configured-platform") {
   requireResult(process.platform === "darwin", "run the platform boundary on Darwin");
   const output = await superviseProcess(shellProgram(), ["-c", "printf unexpected"], 2000, true, {

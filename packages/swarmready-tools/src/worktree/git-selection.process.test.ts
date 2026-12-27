@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { AsyncLocalStorage } from "node:async_hooks";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -31,6 +31,33 @@ import {
 import { gateVerdicts, inventory } from "./inventory.ts";
 
 const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+
+void test("supervised Git omits Darwin loader variables", async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "git-child-env-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const previous = {
+    PATH: process.env.PATH,
+    DYLD_SWARMREADY_FIXTURE: process.env.DYLD_SWARMREADY_FIXTURE,
+  };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  writeFileSync(join(dir, "git"), '#!/bin/sh\nprintf "%s" "${DYLD_SWARMREADY_FIXTURE-unset}"\n', {
+    mode: 0o700,
+  });
+  process.env.PATH = dir;
+  process.env.DYLD_SWARMREADY_FIXTURE = "fixture-value";
+  await withGitSelection(async () => {
+    const git = requireProgram(gitProgram());
+    assert.equal((await inspectGit(git, dir, ["--version"])).toString(), "unset");
+    assert.equal((await inspectRemote(git, dir, ["--version"], 2000)).toString(), "unset");
+  });
+  assert.equal((await discoverGit(undefined, dir, dir, "registrations")).toString(), "unset");
+});
+
 function fixture(t: TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "git-selection-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));

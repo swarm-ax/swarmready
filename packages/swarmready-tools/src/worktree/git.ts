@@ -89,6 +89,10 @@ export function nativeCloseOnExec(fd: number): boolean {
   return __srFdCloexec(fd) === 1;
 }
 
+export function isDarwinLoaderEnvKey(key: string): boolean {
+  return key.startsWith("DYLD_");
+}
+
 // Ignore repositories inherited from hooks. Only identity checks and credential
 // reads need the caller's Git configuration.
 function callerEnvironment() {
@@ -96,6 +100,14 @@ function callerEnvironment() {
   for (const [key, value] of Object.entries(process.env))
     if (!key.startsWith("GIT_")) env[key] = value;
   env.PATH = absoluteSearchPath(env.PATH ?? "");
+  return env;
+}
+
+function gitCallerEnvironment(): NodeJS.ProcessEnv {
+  const env = callerEnvironment();
+  for (const key of Object.keys(env)) {
+    if (isDarwinLoaderEnvKey(key)) delete env[key];
+  }
   return env;
 }
 // No Git, SSH or credential call may prompt.
@@ -116,7 +128,7 @@ const transportSettings = {
   GIT_CONFIG_NOSYSTEM: "1",
 };
 function environment(readConfig: boolean, ceiling?: string): NodeJS.ProcessEnv {
-  const env = callerEnvironment();
+  const env = gitCallerEnvironment();
   if (!readConfig) {
     env.XDG_CONFIG_HOME = "/dev/null";
     env.GIT_ATTR_NOSYSTEM = "1";
@@ -1171,7 +1183,7 @@ export async function inspectRemote(
     cwd,
     timeout,
     {
-      ...callerEnvironment(),
+      ...gitCallerEnvironment(),
       GIT_OPTIONAL_LOCKS: "0",
       GIT_NO_LAZY_FETCH: "1",
       ...transportSettings,

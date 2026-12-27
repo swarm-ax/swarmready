@@ -395,6 +395,7 @@ try {
       await inventorySmoke(cli, fileURLToPath(new URL("../src/cli.ts", import.meta.url)));
   }
   peerSnapshot(cliPath === undefined ? undefined : resolve(cliPath));
+  command(probe, ["child-primitives", fixture]);
   for (const mode of ["round-trip", "bounds", "adapter", "rapid"]) {
     const expected = command(process.execPath, [source, mode, fixture]);
     assert.equal(command(probe, [mode, fixture]), expected);
