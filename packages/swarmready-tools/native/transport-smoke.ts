@@ -132,12 +132,15 @@ try {
     assert.equal(command(probe, [mode, fixture]), expected);
     assert.equal(expected, mode + " ok\n");
   }
-  for (const mode of ["emfile", "tail", "faults"]) command(fixture, [mode, join(root, mode)]);
+  for (const mode of ["emfile", "tail"]) command(fixture, [mode]);
+  const deferredExec = command(fixture, ["faults", join(root, "faults")]).trim();
   const groupSignal = command(fixture, ["zombie-group"]).trim();
   assert.match(groupSignal, /^lone leader group signal errno \d+$/u);
   for (const mode of ["deadline", "zero", "one", "signal", "adapter", "escaped"]) await group(mode);
   for (const mode of ["same", "swap"]) await inherited(mode);
-  console.log(target + " POSIX transport ok (" + groupSignal + ")");
+  const observations = [groupSignal];
+  if (deferredExec !== "") observations.push(deferredExec);
+  console.log(target + " POSIX transport ok (" + observations.join(", ") + ")");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

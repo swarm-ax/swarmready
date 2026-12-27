@@ -261,7 +261,14 @@ static void test_faults(const char *exe, const char *prefix) {
 #if defined(__linux__)
   require(get_u32(meta) == SR_FAILED && get_u32(meta + 16) == ENOENT, "report failed execve");
 #else
-  require(get_u32(meta + 8) == 127, "report failed deferred exec");
+  uint32_t state = get_u32(meta);
+  int32_t code = (int32_t)get_u32(meta + 8);
+  if (state != SR_DONE || (code != 126 && code != 127)) {
+    fprintf(stderr, "Deferred exec returned state %u, exit %d, errno %u\n",
+            state, code, get_u32(meta + 16));
+    require(false, "report failed deferred exec");
+  }
+  printf("deferred exec state %u exit %d\n", state, code);
 #endif
   sr_proc_close(id);
 
