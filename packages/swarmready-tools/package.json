@@ -47,7 +47,7 @@
   },
   "devDependencies": {
     "ajv": "8.18.0",
-    "scriptc": "0.5.2"
+    "scriptc": "0.6.0"
   },
   "engines": {
     "node": ">=22.17.0"
