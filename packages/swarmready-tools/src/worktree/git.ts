@@ -82,6 +82,7 @@ declare function __srProcReapOnly(handle: number): number;
 declare function __srProcClose(handle: number): void;
 declare function __srProcReap(): number;
 declare function __srProcKillAll(): void;
+declare function __srLockFd(fd: number, exclusive: number, path: Buffer): number;
 declare function __srFdCloexec(fd: number): number;
 declare function __srProcessGroup(pid: number): number;
 
@@ -1257,6 +1258,14 @@ export function resolveFlock(
 }
 
 export type FlockOutcome = "ok" | "busy" | "error";
+
+// Borrow a fresh descriptor. On error the caller must close it, since the
+// directory entry can change between flock and the final identity check.
+export function nativeLockFd(fd: number, path: string, mode: "shared" | "exclusive"): FlockOutcome {
+  if (!Number.isInteger(fd) || fd < 3 || fd > 2147483647) return "error";
+  const result = __srLockFd(fd, mode === "exclusive" ? 1 : 0, Buffer.from(path + "\0"));
+  return result === 0 ? "ok" : result === 1 ? "busy" : "error";
+}
 
 // Run a non-blocking flock(2) operation against an already-open descriptor
 // passed on fd 1 so the 3-slot stdio tuple works in both Node and scriptc.

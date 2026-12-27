@@ -37,6 +37,12 @@
     { "name": "__srProcClose", "symbol": "sr_proc_close", "params": ["i32"], "returns": "void" },
     { "name": "__srProcReap", "symbol": "sr_proc_reap", "params": [], "returns": "i32" },
     { "name": "__srProcKillAll", "symbol": "sr_proc_kill_all", "params": [], "returns": "void" },
+    {
+      "name": "__srLockFd",
+      "symbol": "sr_lock_fd",
+      "params": ["i32", "i32", "bytes"],
+      "returns": "i32"
+    },
     { "name": "__srFdCloexec", "symbol": "sr_fd_cloexec", "params": ["i32"], "returns": "i32" },
     {
       "name": "__srProcessGroup",
