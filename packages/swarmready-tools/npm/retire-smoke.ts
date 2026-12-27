@@ -11,7 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 
 import { runCommand, runCommandAsync } from "../../../tools/git.ts";
 
@@ -27,6 +27,7 @@ async function exercise(command: string[], scenario: Scenario, strict: boolean) 
   const bin = join(root, "bin");
   const config = join(root, "preferences");
   const baseline = join(root, "baseline-status");
+  const recheck = join(root, "recheck-status");
   const tracked = join(topic, "tracked.txt");
   let fd: number | undefined;
   try {
@@ -103,6 +104,7 @@ async function exercise(command: string[], scenario: Scenario, strict: boolean) 
           "for arg do",
           '  if [ "$arg" = status ]; then',
           `    if [ -f ${quote(baseline)} ]; then`,
+          `      : > ${quote(recheck)} || exit 1`,
           `      printf '%s\\n' changed > ${quote(tracked)} || exit 1`,
           "    else",
           `      : > ${quote(baseline)} || exit 1`,
@@ -158,8 +160,25 @@ async function exercise(command: string[], scenario: Scenario, strict: boolean) 
     if (scenario === "active") assert.equal(row.reason, "checkout-process", result.stdout);
     else if (!strict) assert.equal(row.reason, "unknown-checkout-process", result.stdout);
     else if (scenario === "revalidation") {
-      assert.equal(readFileSync(tracked, "utf8"), "changed\n");
-      assert.equal(row.reason, "tracked-edits", result.stdout);
+      // A Keep can precede either status. Preserve the decision and wrapper
+      // progress even if the tracked file is unchanged or already missing.
+      const firstStatus = existsSync(baseline);
+      const repeatStatus = existsSync(recheck);
+      const trackedExists = existsSync(tracked);
+      const detail = JSON.stringify({
+        scenario,
+        launcher: basename(command[0] ?? ""),
+        reason: row.reason,
+        verdict: row.verdict,
+        mutated: row.mutated,
+        firstStatus,
+        repeatStatus,
+        trackedExists,
+        elapsedMs: Math.round(performance.now() - start),
+      });
+      assert.equal(row.reason, "tracked-edits", detail);
+      assert.ok(firstStatus && repeatStatus && trackedExists, detail);
+      assert.equal(readFileSync(tracked, "utf8"), "changed\n", detail);
     } else assert.equal(row.reason, scenario === "preview" ? "eligible" : "retired", result.stdout);
     const removed = strict && (scenario === "apply" || scenario === "auto");
     assert.equal(row.verdict, removed ? "retired" : row.reason === "eligible" ? "retire" : "keep");
