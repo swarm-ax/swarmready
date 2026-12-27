@@ -7,12 +7,11 @@ import {
   admitBatch,
   AdmissionUnavailableError,
   compareAdmissionKeys,
-  createLinuxAdmissionProvider,
   defaultAdmitBudgetMs,
   pathAdmissionKey,
   type AdmissionGroup,
   type AdmittedGroup,
-  type LinuxAdmissionLockProvider,
+  type RetireAdmissionProvider,
 } from "./admission.ts";
 import { publishAdvisoryCache } from "./advisory.ts";
 import { executeManualEvidenceDiscard } from "./discard.ts";
@@ -66,17 +65,23 @@ import {
 } from "./lock-dir.ts";
 import { loadRetireProject, releaseRegistered } from "./missing-admin-release.ts";
 import { recoveryHint, removeSealedCandidate } from "./missing-admin-retire.ts";
-import type { AdmissionHold, AdmissionKey, StallWitnessProvider } from "./platform.ts";
 import {
-  createLinuxProcessMountProvider,
-  type LinuxProcessMountProvider,
-} from "./process-mount.ts";
+  missingSeam,
+  platformSeams,
+  type AdmissionHold,
+  type AdmissionKey,
+  type CreateAdmission,
+  type PlatformSeams,
+  type StallWitnessProvider,
+} from "./platform.ts";
+import type { SnapshotProvider } from "./process-mount.ts";
 import {
   captureCheckoutPins,
   checkExplicitOrphanJournal,
   displayIdForRecord,
   reconcileJournalUnderAdmission,
   scanOrphanJournal,
+  type AdmissionProbeFn,
 } from "./recovery.ts";
 import { isDetachedLinked, registrations, type Registration } from "./registrations.ts";
 import {
@@ -95,12 +100,7 @@ import {
   revalidateCandidates,
 } from "./revalidation.ts";
 import { hashIndexSnapshot, sealCandidate, type Step7LaunchPayload } from "./seal.ts";
-import {
-  createLinuxStallWitness,
-  discoverWitnessScope,
-  pathWitnessScope,
-  StalledWitnessError,
-} from "./stall-witness.ts";
+import { discoverWitnessScope, pathWitnessScope, StalledWitnessError } from "./stall-witness.ts";
 import { defaultUserConfigPath, readUserRetireConfig } from "./user-config.ts";
 import { withoutWitnessContext } from "./witness-context.ts";
 
@@ -174,11 +174,12 @@ export interface CandidateReleaseConfig {
 }
 
 export interface RetireRuntimeOverrides {
+  readonly seams?: PlatformSeams;
   readonly forge?: Options["forge"];
   readonly remoteLookup?: Options["remoteLookup"];
   readonly processes?: Options["processes"];
-  readonly processMount?: LinuxProcessMountProvider;
-  readonly admission?: LinuxAdmissionLockProvider;
+  readonly processMount?: SnapshotProvider;
+  readonly admission?: RetireAdmissionProvider;
   readonly stallWitness?: StallWitnessProvider;
   readonly runner?: GitInspection;
   readonly now?: () => number;
@@ -540,12 +541,12 @@ function buildBulkApplyCommand(
 // validation children so each member's mutator receives ONLY its own [pathFd, adminFd]
 // and child completion does not release the parent's admission).
 function memberAdmissionView(
-  admission: LinuxAdmissionLockProvider,
+  admission: RetireAdmissionProvider,
   groupHold: AdmissionHold,
   pathKey: AdmissionKey,
   adminKey: AdmissionKey,
   releaseUnderlying: boolean,
-): LinuxAdmissionLockProvider {
+): RetireAdmissionProvider {
   const allFds = admission.mutatorFds(groupHold);
   const allPaths = admission.lockPaths(groupHold);
   const memberFds: number[] = [];
@@ -598,10 +599,56 @@ export interface ExecuteRetireOptions {
   readonly overrides?: RetireRuntimeOverrides;
 }
 
+export function selectRetireSeams(
+  platform: NodeJS.Platform,
+  repo: string,
+  injected?: PlatformSeams,
+):
+  | { readonly supported: false; readonly result: RetireResult }
+  | {
+      readonly supported: true;
+      readonly admission: Extract<PlatformSeams["admission"], { supported: true }>;
+      readonly processMount: Extract<PlatformSeams["processMount"], { supported: true }>;
+      readonly stallWitness: Extract<PlatformSeams["stallWitness"], { supported: true }>;
+    } {
+  const native = platformSeams(platform);
+  const seams = injected ?? native;
+  const { admission, processMount, stallWitness } = seams;
+  const unavailable =
+    missingSeam(native) ?? (seams.platform !== platform ? "platform-unsupported" : undefined);
+  if (
+    unavailable === undefined &&
+    admission.supported &&
+    processMount.supported &&
+    stallWitness.supported
+  )
+    return { supported: true, admission, processMount, stallWitness };
+  const reason = unavailable ?? missingSeam(seams) ?? "retire-unavailable";
+  const result: RetireResult = {
+    rows: [
+      {
+        verdict: "keep",
+        reason,
+        message:
+          platform !== "linux"
+            ? "worktree retire runs only on Linux; this is " + platform + "."
+            : "worktree retire lacks a required platform provider.",
+        next: /\p{Cc}/u.test(repo)
+          ? "swarmready help worktree"
+          : safeNext("swarmready worktree inventory --repo-dir " + shellQuote(repo) + " --json"),
+      },
+    ],
+    warnings: [],
+  };
+  return { supported: false, result };
+}
+
 // Full W6 Steps 1-7 worktree retirement orchestration.
 export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<RetireResult> {
   const { parsed, env } = execOptions;
   const overrides = execOptions.overrides ?? {};
+  const seams = selectRetireSeams(env.platform, parsed.options.repo, overrides.seams);
+  if (!seams.supported) return seams.result;
   const now = overrides.now ?? Date.now;
   const monotonic = overrides.monotonic ?? (() => performance.now());
   const processEnv = env.env ?? process.env;
@@ -620,6 +667,15 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const resolvedLockDir = overrides.lockDir ?? defaultLockDir(processEnv);
   if (resolvedLockDir !== undefined) options.lockDir = resolvedLockDir;
   if (overrides.recoveryCommand !== undefined) options.recoveryCommand = overrides.recoveryCommand;
+
+  const admissionProbe: AdmissionProbeFn =
+    options.admissionProbe ??
+    ((keys) =>
+      seams.admission.probe(keys, {
+        env: processEnv,
+        ...(options.lockDir === undefined ? {} : { lockDir: options.lockDir }),
+        ...(options.journalDirCheck === undefined ? {} : { dirCheck: options.journalDirCheck }),
+      }));
 
   const commitBudgetMs = overrides.commitBudgetMs ?? parsed.commitTimeoutMs;
   const postBudgetMs = overrides.postBudgetMs ?? defaultPostBudgetMs;
@@ -710,20 +766,20 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const witnessDir = defaultWitnessDir(options.lockDir, processEnv);
   const witness: StallWitnessProvider =
     overrides.stallWitness ??
-    createLinuxStallWitness({
+    seams.stallWitness.create({
       witnessDir: witnessDir ?? "",
       ...(overrides.lockDirCheck === undefined ? {} : { dirCheck: overrides.lockDirCheck }),
     });
-  const provider: LinuxProcessMountProvider =
+  const provider: SnapshotProvider =
     overrides.processMount ??
-    createLinuxProcessMountProvider({
+    seams.processMount.create({
       ...(options.processes === undefined ? {} : { processSource: options.processes }),
       witness,
       monotonic,
       containersConfig,
     });
 
-  const createProcessMount = (common: string): LinuxProcessMountProvider => ({
+  const createProcessMount = (common: string): SnapshotProvider => ({
     diffDetailed: (before, after, targets, mode) =>
       provider.diffDetailed(before, after, targets, mode),
     diffMountSnapshot: (before, after, paths) => provider.diffMountSnapshot(before, after, paths),
@@ -795,6 +851,8 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     effectiveOptOutLabels,
     containersConfig,
     witness,
+    admissionProbe,
+    createAdmission: seams.admission.create,
     createProcessMount,
   };
 
@@ -871,7 +929,9 @@ interface RetireSelectionContext {
   readonly effectiveOptOutLabels: readonly string[];
   readonly containersConfig: "default" | "none";
   readonly witness: StallWitnessProvider;
-  readonly createProcessMount: (common: string) => LinuxProcessMountProvider;
+  readonly admissionProbe: AdmissionProbeFn;
+  readonly createAdmission: CreateAdmission;
+  readonly createProcessMount: (common: string) => SnapshotProvider;
 }
 
 async function retireInsideSelection(ctx: RetireSelectionContext): Promise<RetireResult> {
@@ -908,6 +968,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     effectiveOptOutLabels,
     containersConfig,
     witness,
+    admissionProbe,
+    createAdmission,
     createProcessMount,
   } = ctx;
   const program = gitProgram();
@@ -1283,7 +1345,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       ...(options.lockDir === undefined ? {} : { lockDir: options.lockDir }),
       ...(options.recoveryCommand === undefined ? {} : { configuredH: options.recoveryCommand }),
       ...(options.journalDirCheck === undefined ? {} : { dirCheck: options.journalDirCheck }),
-      ...(options.admissionProbe === undefined ? {} : { admissionProbe: options.admissionProbe }),
+      admissionProbe,
       ...(options.journalLstat === undefined ? {} : { lstatBatch: options.journalLstat }),
     });
     for (const finding of orphanScan.findings) {
@@ -1614,7 +1676,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         ...(options.lockDir === undefined ? {} : { lockDir: options.lockDir }),
         ...(options.recoveryCommand === undefined ? {} : { configuredH: options.recoveryCommand }),
         ...(options.journalDirCheck === undefined ? {} : { dirCheck: options.journalDirCheck }),
-        ...(options.admissionProbe === undefined ? {} : { admissionProbe: options.admissionProbe }),
+        admissionProbe,
         ...(options.journalLstat === undefined ? {} : { lstatBatch: options.journalLstat }),
       });
       if (orphanScanHasErrors(orphanScan)) activeOrphanScanIncomplete = true;
@@ -1680,7 +1742,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   if (admittedItems.length > 0) {
     const admission =
       overrides.admission ??
-      createLinuxAdmissionProvider({
+      createAdmission({
         ...(options.lockDir === undefined ? {} : { lockDir: options.lockDir }),
         ...(overrides.lockDirCheck === undefined ? {} : { dirCheck: overrides.lockDirCheck }),
         monotonic,

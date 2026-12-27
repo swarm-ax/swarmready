@@ -29,6 +29,7 @@ import {
   utf8PathBytes,
   writeDispatchRecord,
 } from "./journal.ts";
+import { platformSeams } from "./platform.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { retire, type RetireRow } from "./retire.ts";
@@ -637,18 +638,24 @@ void test("rev662-r1 F4: incomplete bulk preview and partial --mode auto do not 
       stateDir: fx.advisoryDir,
     });
     assert.equal(pub.ok, true);
+    let mountReads = 0;
     const brokenPM = createLinuxProcessMountProvider({
       readMountinfo: () => {
+        mountReads++;
         throw new Error("EACCES");
       },
       processSource: () => ({ paths: [], complete: false, partial: true }),
     });
-    const res = await retire(
-      fx.baseFlags(),
-      true,
-      fx.env,
-      fx.baseOverrides({ processMount: brokenPM }),
-    );
+    const res = await retire(fx.baseFlags(), true, fx.env, {
+      lockDir: fx.lockDir,
+      journalDir: fx.journalDir,
+      advisoryDir: fx.advisoryDir,
+      seams: {
+        ...platformSeams("linux"),
+        processMount: { supported: true, create: () => brokenPM },
+      },
+    });
+    assert.ok(mountReads > 0);
     const row = res.rows.find((r) => r.path === wt1.target);
     assert.equal(row?.reason, "unknown-checkout-process");
     const after = readAdvisoryCache({
@@ -737,4 +744,53 @@ void test("rev662-r1 F4: incomplete bulk preview and partial --mode auto do not 
       await adm.release(holdB);
     }
   }
+});
+
+void test("preview and unfiltered auto probe orphan admission through the platform", async (t) => {
+  const fx = makeFixture(t);
+  const { target, admin } = fx.addDetached("wt-probe");
+  const pins = await captureCheckoutPins(utf8PathBytes(target), utf8PathBytes(admin));
+  assert.ok(pins.ok);
+  const record = createDispatchRecord({
+    commonBytes: utf8PathBytes(fx.common),
+    canonicalTargetBytes: utf8PathBytes(target),
+    rawTargetBytes: utf8PathBytes(target),
+    canonicalAdminBytes: utf8PathBytes(admin),
+    branch: null,
+    headOid: fx.head,
+    pins: pins.pins,
+  });
+  assert.ok(writeDispatchRecord(fx.journalDir, record).ok);
+  fx.git(fx.repo, "worktree", "remove", target);
+  const linux = platformSeams("linux");
+  assert.ok(linux.admission.supported);
+  const expected = {
+    lockDir: fx.lockDir,
+    keys: [pathAdmissionKey(fx.common, target), adminAdmissionKey(fx.common, admin)],
+  };
+  const probes: unknown[] = [];
+  const overrides = fx.baseOverrides({
+    autoRetireEnabled: true,
+    seams: {
+      ...linux,
+      admission: {
+        ...linux.admission,
+        async probe(keys, options) {
+          probes.push({ lockDir: options.lockDir, keys });
+          return "busy";
+        },
+      },
+      processMount: {
+        supported: true,
+        create() {
+          assert.fail("explicit provider takes precedence");
+        },
+      },
+    },
+  });
+  const preview = await retire(fx.baseFlags(), true, fx.env, overrides);
+  assert.equal(preview.rows.find((row) => row.path === target)?.reason, "retirement-in-progress");
+  assert.deepEqual(probes, [expected]);
+  await retire(fx.baseFlags(["--mode", "auto"]), true, fx.env, overrides);
+  assert.deepEqual(probes, [expected, expected]);
 });

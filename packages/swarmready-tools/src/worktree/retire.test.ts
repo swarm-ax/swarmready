@@ -134,3 +134,29 @@ void test("the repository is found after boolean flags and never after --", asyn
       args.join(" "),
     );
 });
+
+void test("retire rejects mismatched or unavailable seams before parsing", async () => {
+  const linux = platformSeams("linux");
+  const darwin = platformSeams("darwin");
+  for (const [platform, seams, reason] of [
+    ["linux", darwin, "platform-unsupported"],
+    ["darwin", { ...linux, platform: "darwin" }, "platform-unsupported"],
+    [
+      "linux",
+      { ...linux, processMount: { supported: false, reason: "retire-unavailable" } },
+      "retire-unavailable",
+    ],
+  ] as const) {
+    const result = await retire(
+      ["--repo-dir", "/repo a", "--unknown"],
+      true,
+      { ...linuxNode, platform },
+      { seams },
+    );
+    const row = result.rows[0];
+    assert.equal(row?.reason, reason);
+    assert.equal(row.verdict, "keep");
+    assert.ok(row.message !== undefined && row.message.length > 0);
+    assert.equal(row.next, inventoryNext);
+  }
+});

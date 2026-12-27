@@ -164,7 +164,9 @@ export interface LinuxAdmissionOptions {
   readonly dirCheck?: DirectoryCheckOptions;
 }
 
-export interface LinuxAdmissionLockProvider extends AdmissionLockProvider {
+export type LinuxAdmissionLockProvider = RetireAdmissionProvider;
+
+export interface RetireAdmissionProvider extends AdmissionLockProvider {
   readonly lockDir: string | undefined;
   diagnoseDirectory(dir: string): DirectoryCheck;
   lockPaths(hold: AdmissionHold): readonly string[];

@@ -26,7 +26,9 @@ export interface ScanBatchOptions {
   readonly containersConfig?: "default" | "none";
 }
 
-export interface LinuxProcessMountProvider extends ProcessMountProvider {
+export type LinuxProcessMountProvider = SnapshotProvider;
+
+export interface SnapshotProvider extends ProcessMountProvider {
   readonly hasMountExceptions?: boolean;
   diffDetailed(
     before: Table,

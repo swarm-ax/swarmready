@@ -19,10 +19,77 @@ import {
   utf8PathBytes,
   writeDispatchRecord,
 } from "./journal.ts";
+import { platformSeams } from "./platform.ts";
 import { alias, extendedAcl, privacyFixture } from "./process-privacy.test.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { retire } from "./retire.ts";
-import { StalledWitnessError } from "./stall-witness.ts";
+import { createLinuxStallWitness, StalledWitnessError } from "./stall-witness.ts";
+
+void test("retire uses the platform snapshot before and after resource release", async (t) => {
+  const fx = makeFixture(t);
+  const { target } = fx.addDetached("wt-platform");
+  const idle = idleProcessMount();
+  const linux = platformSeams("linux");
+  assert.ok(linux.admission.supported);
+  const events: string[] = [];
+  const processes = () => [];
+  const monotonic = () => performance.now();
+  let released = false;
+  const result = await retire(fx.baseFlags(["--path", target]), true, fx.env, {
+    lockDir: fx.lockDir,
+    journalDir: fx.journalDir,
+    advisoryDir: fx.advisoryDir,
+    processes,
+    monotonic,
+    seams: {
+      ...linux,
+      stallWitness: {
+        supported: true,
+        create(options) {
+          events.push("witness");
+          assert.equal(options.witnessDir, join(fx.lockDir, "witness"));
+          return createLinuxStallWitness(options);
+        },
+      },
+      admission: {
+        ...linux.admission,
+        create(options) {
+          events.push("admission");
+          assert.equal(options.lockDir, fx.lockDir);
+          return createLinuxAdmissionProvider(options);
+        },
+      },
+      processMount: {
+        supported: true,
+        create(options) {
+          assert.equal(options.processSource, processes);
+          assert.equal(options.monotonic, monotonic);
+          events.push("create");
+          return {
+            ...idle,
+            async scanBatchWithSnapshot(candidates, allowlist) {
+              events.push("scan");
+              const scan = await idle.scanBatchWithSnapshot(candidates, allowlist);
+              return {
+                ...scan,
+                view: { ...scan.view, match: () => ({ active: released, exposed: false }) },
+              };
+            },
+          };
+        },
+      },
+    },
+    onAfterRelease() {
+      events.push("release");
+      released = true;
+    },
+  });
+  assert.deepEqual(events, ["witness", "create", "admission", "scan", "release", "scan"]);
+  const row = first(result.rows);
+  assert.equal(row.verdict, "keep");
+  assert.equal(row.reason, "checkout-process");
+  assert.ok(existsSync(target));
+});
 
 void test("WL-process-container-revalidation keeps a checkout when a runtime reports a new bind", async (t) => {
   const fx = makeFixture(t);

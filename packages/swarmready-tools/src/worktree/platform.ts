@@ -1,17 +1,21 @@
-import { createLinuxAdmissionProvider } from "./admission.ts";
+import {
+  createLinuxAdmissionProvider,
+  probeAdmissionHeld,
+  type AdmissionProbeResult,
+  type RetireAdmissionProvider,
+} from "./admission.ts";
+import type { DirectoryCheckOptions } from "./lock-dir.ts";
 import type { Table } from "./mounts.ts";
 import type { View } from "./observation.ts";
-import { createLinuxProcessMountProvider } from "./process-mount.ts";
+import { createLinuxProcessMountProvider, type SnapshotProvider } from "./process-mount.ts";
 import { createLinuxStallWitness } from "./stall-witness.ts";
 import { noopStallWitness } from "./witness-context.ts";
 
 export { noopStallWitness };
 
-// Platform seams for worktree retire. Retirement reaches a provider only
-// through these interfaces, so a macOS provider can plug in later without
-// changing the retire sequence. Inventory never requires a provider: it keeps
-// its own read-only scan and uses the no-op stall witness where the Linux one
-// is unavailable.
+// These factories cover retirement and its orphan journal scans. Inventory,
+// recovery, setup and resource commands retain their own provider defaults.
+// Standalone eligibility and revalidation callers can still omit providers.
 
 // One admission key. Batches take keys in (rank, scope, key) order:
 // rank 0 is the checkout path, 1 the admin directory, 2 a resource pool.
@@ -59,28 +63,67 @@ export interface StallWitnessProvider {
 
 // A seam without a provider names the Keep reason retire reports for it.
 export type SeamReason = "platform-unsupported" | "retire-unavailable";
-export type Seam<T> =
-  | { readonly supported: true; readonly provider: T }
-  | { readonly supported: false; readonly reason: SeamReason };
+type Missing = { readonly supported: false; readonly reason: SeamReason };
+
+interface LockOptions {
+  readonly lockDir?: string;
+  readonly dirCheck?: DirectoryCheckOptions;
+}
+
+export type CreateAdmission = (
+  options: LockOptions & {
+    readonly monotonic: () => number;
+    readonly now: () => number;
+  },
+) => RetireAdmissionProvider;
 
 export interface PlatformSeams {
   readonly platform: NodeJS.Platform;
-  readonly admission: Seam<AdmissionLockProvider>;
-  readonly processMount: Seam<ProcessMountProvider>;
-  readonly stallWitness: Seam<StallWitnessProvider>;
+  readonly admission:
+    | Missing
+    | {
+        readonly supported: true;
+        readonly create: CreateAdmission;
+        probe(
+          keys: readonly AdmissionKey[],
+          options: LockOptions & { readonly env: NodeJS.ProcessEnv },
+        ): Promise<AdmissionProbeResult>;
+      };
+  readonly processMount:
+    | Missing
+    | {
+        readonly supported: true;
+        create(options: {
+          readonly processSource?: () => string[] | View;
+          readonly witness: StallWitnessProvider;
+          readonly monotonic: () => number;
+          readonly containersConfig: "default" | "none";
+        }): SnapshotProvider;
+      };
+  readonly stallWitness:
+    | Missing
+    | {
+        readonly supported: true;
+        create(options: {
+          readonly witnessDir: string;
+          readonly dirCheck?: DirectoryCheckOptions;
+        }): StallWitnessProvider;
+      };
 }
 
-// Linux providers land with their retire slices: admission and the stall
-// witness in S2, then the process and mount provider in S4. Until retire is
-// wired in S5, worktree retire keeps returning retire-unavailable so deletion
-// stays unreachable. Other platforms keep with platform-unsupported.
+// Construct providers only when retirement has resolved the directories,
+// clocks and inspection preferences for this run.
 export function platformSeams(platform: NodeJS.Platform = process.platform): PlatformSeams {
   if (platform === "linux")
     return {
       platform,
-      admission: { supported: true, provider: createLinuxAdmissionProvider() },
-      processMount: { supported: true, provider: createLinuxProcessMountProvider() },
-      stallWitness: { supported: true, provider: createLinuxStallWitness() },
+      admission: {
+        supported: true,
+        create: createLinuxAdmissionProvider,
+        probe: probeAdmissionHeld,
+      },
+      processMount: { supported: true, create: createLinuxProcessMountProvider },
+      stallWitness: { supported: true, create: createLinuxStallWitness },
     };
   const missing = { supported: false, reason: "platform-unsupported" } as const;
   return { platform, admission: missing, processMount: missing, stallWitness: missing };
