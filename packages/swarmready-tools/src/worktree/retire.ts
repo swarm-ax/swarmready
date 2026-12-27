@@ -128,5 +128,5 @@ export async function retire(
       warnings: [],
     };
   }
-  return runRetire(args, json, env, overrides);
+  return runRetire(args, json, env, { seams, ...overrides });
 }

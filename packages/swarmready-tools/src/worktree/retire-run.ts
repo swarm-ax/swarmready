@@ -7,7 +7,6 @@ import {
   admitBatch,
   AdmissionUnavailableError,
   compareAdmissionKeys,
-  createLinuxAdmissionProvider,
   defaultAdmitBudgetMs,
   pathAdmissionKey,
   type AdmissionGroup,
@@ -66,11 +65,16 @@ import {
 } from "./lock-dir.ts";
 import { loadRetireProject, releaseRegistered } from "./missing-admin-release.ts";
 import { recoveryHint, removeSealedCandidate } from "./missing-admin-retire.ts";
-import type { AdmissionHold, AdmissionKey, StallWitnessProvider } from "./platform.ts";
 import {
-  createLinuxProcessMountProvider,
-  type LinuxProcessMountProvider,
-} from "./process-mount.ts";
+  missingSeam,
+  platformSeams,
+  type AdmissionHold,
+  type AdmissionKey,
+  type CreateAdmission,
+  type PlatformSeams,
+  type StallWitnessProvider,
+} from "./platform.ts";
+import type { LinuxProcessMountProvider } from "./process-mount.ts";
 import {
   captureCheckoutPins,
   checkExplicitOrphanJournal,
@@ -95,12 +99,7 @@ import {
   revalidateCandidates,
 } from "./revalidation.ts";
 import { hashIndexSnapshot, sealCandidate, type Step7LaunchPayload } from "./seal.ts";
-import {
-  createLinuxStallWitness,
-  discoverWitnessScope,
-  pathWitnessScope,
-  StalledWitnessError,
-} from "./stall-witness.ts";
+import { discoverWitnessScope, pathWitnessScope, StalledWitnessError } from "./stall-witness.ts";
 import { defaultUserConfigPath, readUserRetireConfig } from "./user-config.ts";
 import { withoutWitnessContext } from "./witness-context.ts";
 
@@ -174,6 +173,7 @@ export interface CandidateReleaseConfig {
 }
 
 export interface RetireRuntimeOverrides {
+  readonly seams?: PlatformSeams;
   readonly forge?: Options["forge"];
   readonly remoteLookup?: Options["remoteLookup"];
   readonly processes?: Options["processes"];
@@ -602,6 +602,27 @@ export interface ExecuteRetireOptions {
 export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<RetireResult> {
   const { parsed, env } = execOptions;
   const overrides = execOptions.overrides ?? {};
+  const seams =
+    overrides.seams?.platform === env.platform ? overrides.seams : platformSeams(env.platform);
+  if (
+    !seams.admission.supported ||
+    !seams.processMount.supported ||
+    !seams.stallWitness.supported
+  ) {
+    return {
+      rows: [
+        {
+          verdict: "keep",
+          reason: missingSeam(seams) ?? "retire-unavailable",
+          next:
+            "swarmready worktree inventory --repo-dir " +
+            shellQuote(parsed.options.repo) +
+            " --json",
+        },
+      ],
+      warnings: [],
+    };
+  }
   const now = overrides.now ?? Date.now;
   const monotonic = overrides.monotonic ?? (() => performance.now());
   const processEnv = env.env ?? process.env;
@@ -710,13 +731,13 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const witnessDir = defaultWitnessDir(options.lockDir, processEnv);
   const witness: StallWitnessProvider =
     overrides.stallWitness ??
-    createLinuxStallWitness({
+    seams.stallWitness.create({
       witnessDir: witnessDir ?? "",
       ...(overrides.lockDirCheck === undefined ? {} : { dirCheck: overrides.lockDirCheck }),
     });
   const provider: LinuxProcessMountProvider =
     overrides.processMount ??
-    createLinuxProcessMountProvider({
+    seams.processMount.create({
       ...(options.processes === undefined ? {} : { processSource: options.processes }),
       witness,
       monotonic,
@@ -795,6 +816,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     effectiveOptOutLabels,
     containersConfig,
     witness,
+    createAdmission: seams.admission.create,
     createProcessMount,
   };
 
@@ -871,6 +893,7 @@ interface RetireSelectionContext {
   readonly effectiveOptOutLabels: readonly string[];
   readonly containersConfig: "default" | "none";
   readonly witness: StallWitnessProvider;
+  readonly createAdmission: CreateAdmission;
   readonly createProcessMount: (common: string) => LinuxProcessMountProvider;
 }
 
@@ -908,6 +931,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     effectiveOptOutLabels,
     containersConfig,
     witness,
+    createAdmission,
     createProcessMount,
   } = ctx;
   const program = gitProgram();
@@ -1680,7 +1704,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   if (admittedItems.length > 0) {
     const admission =
       overrides.admission ??
-      createLinuxAdmissionProvider({
+      createAdmission({
         ...(options.lockDir === undefined ? {} : { lockDir: options.lockDir }),
         ...(overrides.lockDirCheck === undefined ? {} : { dirCheck: overrides.lockDirCheck }),
         monotonic,

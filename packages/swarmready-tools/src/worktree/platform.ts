@@ -60,27 +60,27 @@ export interface StallWitnessProvider {
 // A seam without a provider names the Keep reason retire reports for it.
 export type SeamReason = "platform-unsupported" | "retire-unavailable";
 export type Seam<T> =
-  | { readonly supported: true; readonly provider: T }
+  | { readonly supported: true; readonly create: T }
   | { readonly supported: false; readonly reason: SeamReason };
+
+export type CreateAdmission = typeof createLinuxAdmissionProvider;
 
 export interface PlatformSeams {
   readonly platform: NodeJS.Platform;
-  readonly admission: Seam<AdmissionLockProvider>;
-  readonly processMount: Seam<ProcessMountProvider>;
-  readonly stallWitness: Seam<StallWitnessProvider>;
+  readonly admission: Seam<CreateAdmission>;
+  readonly processMount: Seam<typeof createLinuxProcessMountProvider>;
+  readonly stallWitness: Seam<typeof createLinuxStallWitness>;
 }
 
-// Linux providers land with their retire slices: admission and the stall
-// witness in S2, then the process and mount provider in S4. Until retire is
-// wired in S5, worktree retire keeps returning retire-unavailable so deletion
-// stays unreachable. Other platforms keep with platform-unsupported.
+// Construct providers only when retirement has resolved the directories,
+// clocks and inspection preferences for this run.
 export function platformSeams(platform: NodeJS.Platform = process.platform): PlatformSeams {
   if (platform === "linux")
     return {
       platform,
-      admission: { supported: true, provider: createLinuxAdmissionProvider() },
-      processMount: { supported: true, provider: createLinuxProcessMountProvider() },
-      stallWitness: { supported: true, provider: createLinuxStallWitness() },
+      admission: { supported: true, create: createLinuxAdmissionProvider },
+      processMount: { supported: true, create: createLinuxProcessMountProvider },
+      stallWitness: { supported: true, create: createLinuxStallWitness },
     };
   const missing = { supported: false, reason: "platform-unsupported" } as const;
   return { platform, admission: missing, processMount: missing, stallWitness: missing };
