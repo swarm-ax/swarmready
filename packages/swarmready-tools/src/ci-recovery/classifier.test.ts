@@ -633,3 +633,23 @@ await test("a consumer intermittent signature without testId never classifies", 
   const result = classifyFailure({ complete: true, logs: [failedStep("FLAKY x")] }, signatures);
   assert.equal(result.classification, "functional-defect");
 });
+
+await test("Actions diagnostics require a failed step and preserve functional vetoes", () => {
+  for (const line of [
+    "Failed to resolve action download info",
+    "HTTP request timed out",
+    "Failed to resolve action download info. The HTTP request timed out after 00:01:40.",
+  ]) {
+    const classify = (output: string) =>
+      classifyFailure({ complete: true, logs: [failedStep(output)] }).classification;
+    assert.equal(classify(line), "infrastructure");
+    for (const other of [
+      "+ " + line,
+      "  " + line,
+      JSON.stringify(line),
+      line + "\nAssertionError: mismatch",
+      line + "\nFAILED a.py::test",
+    ])
+      assert.equal(classify(other), "functional-defect");
+  }
+});

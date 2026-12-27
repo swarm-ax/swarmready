@@ -13,6 +13,8 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { parse } from "yaml";
+
 import { evidenceSmoke } from "../packages/swarmready-tools/evidence-smoke.ts";
 import { repositoryRoot, runCommand } from "./git.ts";
 import { reusePack, swarmreadyToolsPack } from "./pack-cache.ts";
@@ -29,7 +31,33 @@ function verifyCiRecovery(project: string, bin: string): void {
   const template = readFileSync(join(root, "templates", "ci-recovery.yml"), "utf8");
   assert.match(template, /workflow_run:/u);
   assert.match(template, /node \.github\/swarmready\/ci-recovery\/github\.js/u);
+  const workflow = parse(template) as {
+    jobs: Record<string, { concurrency: { group: string; queue: string } }>;
+  };
+  const writers = workflow.jobs;
+  assert.deepEqual(writers["record-flaky"]?.concurrency, {
+    group: "swarmready-ci-recovery-report",
+    queue: "max",
+  });
+  assert.equal(writers.recover?.concurrency.queue, "max");
+  assert.match(writers.recover.concurrency.group, /swarmready-ci-recovery-report/u);
+  assert.ok(!("cancel-in-progress" in writers.recover.concurrency));
+  const recorder = template.split("  record-flaky:")[1] ?? "";
+  assert.match(recorder, /if:[^]*run_attempt > 1[^]*SWARMREADY_CI_RECORD_GREEN[^]*runs-on:/u);
+  assert.match(recorder, /actions: read/u);
+  assert.doesNotMatch(recorder, /actions: write/u);
+  assert.match(template, /event != 'merge_group'/u);
+  assert.match(template, /conclusion == 'timed_out'/u);
+  for (const gate of [
+    "head_repository.full_name == github.repository",
+    "workflow_run.path ==",
+    "persist-credentials: false",
+    "ref: ${{ github.sha }}",
+  ])
+    assert.equal(template.split(gate).length, 3);
   const types = readFileSync(join(root, "dist", "ci-recovery", "index.d.ts"), "utf8");
+  assert.match(types, /export declare function parseFlakyRecoveryArtifact\(/u);
+  assert.match(types, /export interface FlakyRecoveryEntry /u);
   assert.match(types, /export declare function classifyFailure\(/u);
   assert.match(types, /export declare function parseSignatures\(/u);
   assert.match(types, /export declare function classifyTimeouts\(/u);
@@ -41,7 +69,7 @@ function verifyCiRecovery(project: string, bin: string): void {
   assert.match(types, /export interface FailureResult \{/u);
   const copied = join(project, "adopter");
   mkdirSync(copied);
-  for (const file of ["classifier.js", "github.js"])
+  for (const file of ["classifier.js", "flaky-artifact.js", "github-zip.js", "github.js"])
     copyFileSync(join(root, "dist", "ci-recovery", file), join(copied, file));
   writeFileSync(join(copied, "package.json"), '{"type":"module"}');
   // Without its workflow environment the adapter stops at its first check.
@@ -73,7 +101,7 @@ function verifyCiRecovery(project: string, bin: string): void {
     [
       "--input-type=module",
       "--eval",
-      'import { classifyFailure, classifyTimeouts, createContentionSampler, sampleContentionWindow, DEFAULT_CONTENTION_THRESHOLDS } from "@swarm-ax/swarmready-tools/ci-recovery"; ' +
+      'import { parseFlakyRecoveryArtifact, classifyFailure, classifyTimeouts, createContentionSampler, sampleContentionWindow, DEFAULT_CONTENTION_THRESHOLDS } from "@swarm-ax/swarmready-tools/ci-recovery"; ' +
         "console.log(JSON.stringify(classifyFailure({ complete: true, logs: [process.argv[1]] })));",
       readFileSync(log, "utf8"),
     ],

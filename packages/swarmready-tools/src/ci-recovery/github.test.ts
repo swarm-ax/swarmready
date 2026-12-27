@@ -121,7 +121,9 @@ async function simulate(logs: readonly (Buffer | null)[], scenario: Scenario = {
             : [candidate];
         return Promise.resolve(Response.json({ total_count: runs.length, workflow_runs: runs }));
       }
-      assert.match(path, /^\/issues\?state=open&per_page=100&page=\d+$/u);
+      if (path.includes("/artifacts?"))
+        return Promise.resolve(Response.json({ total_count: 0, artifacts: [] }));
+      assert.match(path, /^\/issues\?state=all&labels=flaky-test&per_page=100&page=\d+$/u);
       return Promise.resolve(Response.json(path.endsWith("page=1") ? (scenario.issues ?? []) : []));
     },
     (id) => {
@@ -221,9 +223,13 @@ await test("a runner shutdown annotation cannot turn a job failure or cancellati
 });
 
 await test("reports accepted test IDs from a default-branch push and deduplicates across open issues", async () => {
-  const testId = "checkout.test.ts::loads-cart";
+  const testId = "checkout.test.ts";
   const hash = createHash("sha256").update(testId).digest("hex");
-  const issue = { body: `<!-- swarmready-ci-test:${hash} -->` };
+  const issue = {
+    number: 4,
+    state: "open",
+    body: "<!-- swarmready-ci-test:" + hash + " -->\n<!-- flaky-occurrence:42:1:" + hash + " -->",
+  };
   const flaky = log("intermittent-test");
   const { writes } = await simulate([flaky, flaky]);
   assert.deepEqual(
@@ -231,7 +237,7 @@ await test("reports accepted test IDs from a default-branch push and deduplicate
     ["/actions/runs/42/rerun-failed-jobs", "/issues"],
   );
   assert.match(JSON.stringify(writes[1]?.data), new RegExp(hash, "u"));
-  assert.match(JSON.stringify(writes[1]?.data), /Flaky test: checkout\.test\.ts::loads-cart/u);
+  assert.match(JSON.stringify(writes[1]?.data), /Flaky test: checkout\.test\.ts/u);
   const existing = await simulate([flaky], { issues: [issue] });
   assert.deepEqual(
     existing.writes.map(({ path }) => path),
@@ -243,20 +249,18 @@ await test("reports accepted test IDs from a default-branch push and deduplicate
   assert.ok(pr.reads.every((path) => !path.startsWith("/issues")));
 });
 
-for (const event of ["merge_group", "schedule", "workflow_dispatch"]) {
+for (const event of ["schedule", "workflow_dispatch"]) {
   await test(`retries a current ${event} run and skips a superseded one`, async () => {
     const eventRun = {
       event,
-      head_branch: event === "merge_group" ? "gh-readonly-queue/main/pr-5-abcdef" : "main",
+      head_branch: "main",
     };
     const current = await simulate([log("infrastructure")], { run: eventRun });
     assert.deepEqual(current.writes, [{ path: "/actions/runs/42/rerun-failed-jobs", data: {} }]);
     const superseded = await simulate([log("infrastructure")], { run: eventRun, newerRun: true });
     assert.deepEqual(superseded.writes, []);
     assert.match(superseded.summaries[0] ?? "", /newer.*run 43/u);
-    if (event !== "merge_group") {
-      assert.ok(current.reads.every((path) => !path.startsWith("/branches/")));
-    }
+    assert.ok(current.reads.every((path) => !path.startsWith("/branches/")));
   });
 }
 
@@ -310,17 +314,62 @@ await test("a Run group inside a failing step causes disagreement with the jobs 
   assert.deepEqual(writes, []);
 });
 
-await test("a merge-group run whose queue branch moved is stale", async () => {
-  const { writes, summaries } = await simulate([log("infrastructure")], {
-    run: { event: "merge_group" },
-    headSha: "b".repeat(40),
-  });
-  assert.deepEqual(writes, []);
-  assert.match(summaries[0] ?? "", /branch now has head/u);
-  const removed = await simulate([log("infrastructure")], {
-    run: { event: "merge_group", head_branch: "gh-readonly-queue/main/pr-5-abcdef" },
-    missingBranch: true,
-  });
-  assert.deepEqual(removed.writes, []);
-  assert.match(removed.summaries[0] ?? "", /could not be verified/u);
+await test("merge groups never retry even with a current branch", async () => {
+  for (const conclusion of ["failure", "timed_out"]) {
+    const result = await simulate([log("infrastructure")], {
+      run: { event: "merge_group", conclusion },
+    });
+    assert.deepEqual(result.reads, ["/actions/runs/42"]);
+    assert.deepEqual(result.writes, []);
+  }
+});
+
+await test("only current first PR timeouts with complete transient evidence retry", async () => {
+  const timed = { event: "pull_request", conclusion: "timed_out" };
+  const infra = log("infrastructure");
+  const result = await simulate([infra], { run: timed });
+  assert.deepEqual(result.writes, [{ path: "/actions/runs/42/rerun-failed-jobs", data: {} }]);
+  for (const extra of [
+    { headSha: "b".repeat(40) },
+    { newerRun: true },
+    { current: { run_attempt: 2 } },
+    { retryClasses: ["environment"] as ["environment"] },
+  ])
+    assert.deepEqual((await simulate([infra], { run: timed, ...extra })).writes, []);
+  for (const other of [
+    { event: "push" },
+    { event: "schedule" },
+    { event: "workflow_dispatch" },
+    { run_attempt: 2 },
+    { head_repository: { full_name: "fork/sample" } },
+  ])
+    assert.deepEqual((await simulate([infra], { run: { ...timed, ...other } })).writes, []);
+  for (const sample of [null, log("functional-defect")])
+    assert.deepEqual((await simulate([sample], { run: timed })).writes, []);
+});
+
+await test("only failed setup timelines admit timestamped setup output without cleanup", async () => {
+  const setup = { ...step, name: "Set up job", number: 1 };
+  const line =
+    stepTime +
+    " ##[error]Failed to resolve action download info. The HTTP request timed out after 00:01:40.";
+  for (const conclusion of ["failure", "timed_out"])
+    assert.equal(
+      (await simulate([Buffer.from(line)], { steps: [{ ...setup, conclusion }] })).writes.length,
+      1,
+    );
+  for (const sample of [
+    line.slice(21),
+    line.replace("00:00:00", "00:00:09"),
+    line + "\n" + stepTime + " AssertionError: mismatch",
+  ])
+    assert.deepEqual((await simulate([Buffer.from(sample)], { steps: [setup] })).writes, []);
+  assert.deepEqual(
+    (
+      await simulate([Buffer.from(line + "\n" + log("infrastructure").toString())], {
+        steps: [{ ...setup, conclusion: "success" }, step],
+      })
+    ).writes,
+    [],
+  );
 });

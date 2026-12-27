@@ -117,6 +117,18 @@ function tableSignature(
 
 const signatures: readonly TableSignature[] = [
   tableSignature(
+    "actions-download-info",
+    "infrastructure",
+    /^Failed to resolve action download info(?:\.|$|\s)/u,
+    false,
+  ),
+  tableSignature(
+    "actions-http-timeout",
+    "infrastructure",
+    /^(?:The )?HTTP request timed out(?: after \d{2}:\d{2}:\d{2})?\.?\s*$/u,
+    false,
+  ),
+  tableSignature(
     "registry-connection",
     "infrastructure",
     /^Error response from daemon: (?:Get|Head)[^\r\n]{0,2048}(?:connection reset by peer|TLS handshake timeout|(?:502|503|504) (?:Bad Gateway|Service Unavailable|Gateway Timeout))\s*$/iu,
@@ -188,9 +200,19 @@ interface LogStep {
   hasError: boolean;
 }
 
-function logSteps(log: string, hasTimeline: boolean): LogStep[] | null {
+function logSteps(log: string, hasTimeline: boolean, setup: JobStep | null): LogStep[] | null {
   const steps: LogStep[] = [];
   let step: LogStep | undefined;
+  const setupEnd = Date.parse(setup?.completed_at ?? "");
+  if (setup !== null) {
+    step = {
+      header: "Set up job",
+      time: Date.parse(setup.started_at ?? ""),
+      output: [],
+      hasError: false,
+    };
+    steps.push(step);
+  }
   let headerOpen = false;
   let ended = false;
   for (const raw of log.split(/\r?\n/u)) {
@@ -220,16 +242,28 @@ function logSteps(log: string, hasTimeline: boolean): LogStep[] | null {
       const isFailure = isError || nonzeroExit.test(message);
       if (step === undefined && isFailure) return null;
       if (step !== undefined) {
+        if (step.header === "Set up job") {
+          const time = Date.parse(`${prefix?.[1]}Z`);
+          if (!(step.time <= time && time <= setupEnd)) return null;
+        }
         step.hasError ||= isFailure;
         step.output.push(message);
       }
     }
   }
-  return headerOpen || (hasTimeline && !ended) ? null : steps;
+  return headerOpen || (hasTimeline && !ended && !(setup !== null && steps.length === 1))
+    ? null
+    : steps;
 }
 
 function failedLogSteps(log: string, timeline: readonly (JobStep | null)[] | undefined): LogStep[] {
-  const steps = logSteps(log, timeline !== undefined);
+  const first = timeline?.[0];
+  const setup =
+    first?.name === "Set up job" &&
+    (first.conclusion === "failure" || first.conclusion === "timed_out")
+      ? first
+      : null;
+  const steps = logSteps(log, timeline !== undefined, setup);
   if (steps === null) return [];
   if (timeline === undefined) {
     if (steps.some(({ header, hasError }) => header.startsWith(runGroup) && !hasError)) return [];
@@ -257,7 +291,12 @@ function failedLogSteps(log: string, timeline: readonly (JobStep | null)[] | und
       (position === 0 && step.name === "Set up job") ||
       (position === timeline.length - 1 && step.name === "Complete job")
     ) {
-      if (failed) return [];
+      if (failed) {
+        const block = steps[index++];
+        if (position !== 0 || setup === null || block === undefined || block.output.length === 0)
+          return [];
+        failing.push(block);
+      }
       continue;
     }
 

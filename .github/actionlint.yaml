@@ -1,0 +1,6 @@
+# actionlint 1.7.12 predates GitHub's queue: max. The package test checks
+# the exact policy on both issue writers until the parser supports it.
+paths:
+  templates/workflows/ci-recovery.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

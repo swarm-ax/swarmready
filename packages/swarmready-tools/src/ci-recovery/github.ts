@@ -3,8 +3,12 @@ import { readFile } from "node:fs/promises";
 
 import { classifyFailure, parseSignatures } from "./classifier.ts";
 import type { FailureClass, FailureSignature, JobStep } from "./classifier.ts";
+import { safeFile } from "./flaky-artifact.ts";
+import { artifactLimit, decodeArtifact } from "./github-zip.ts";
 
 interface Run {
+  readonly run_started_at?: string;
+  readonly updated_at?: string;
   readonly id: number;
   readonly workflow_id: number;
   readonly run_number: number;
@@ -37,11 +41,17 @@ interface Job {
 }
 
 interface Issue {
+  readonly number: number;
+  readonly title: string;
+  readonly state: string;
   readonly body: string | null;
   readonly pull_request?: object;
 }
 
 interface RecoveryOptions {
+  readonly attempt?: number;
+  readonly recordGreenArtifacts?: boolean;
+  readonly operation?: "recover" | "record";
   readonly runId: number;
   readonly repository: string;
   readonly defaultBranch: string;
@@ -50,12 +60,12 @@ interface RecoveryOptions {
   readonly retryClasses?: readonly FailureClass[];
 }
 
-type Request = (path: string, data?: object) => Promise<Response>;
-type DownloadLog = (jobId: number, maxBytes: number) => Promise<Uint8Array | null>;
+type Request = (path: string, data?: object, method?: "PATCH") => Promise<Response>;
+type Download = (id: number, maxBytes: number) => Promise<Uint8Array | null>;
 
 const pageSize = 100;
 const sampleBytes = 16 * 1024 * 1024;
-const issueLimit = 10;
+
 const transientClasses = ["infrastructure", "environment", "intermittent-test"] as const;
 
 async function readJson<T>(request: Request, path: string): Promise<T> {
@@ -63,13 +73,13 @@ async function readJson<T>(request: Request, path: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-async function failedJobs(request: Request, run: string): Promise<Job[] | null> {
+async function failedJobs(request: Request, run: string, attempt: number): Promise<Job[] | null> {
   const jobs = new Map<number, Job>();
   for (let page = 1; ; page++) {
     const { jobs: batch, total_count: totalCount } = await readJson<{
       jobs: Job[];
       total_count: number;
-    }>(request, `${run}/attempts/1/jobs?per_page=${pageSize}&page=${page}`);
+    }>(request, `${run}/attempts/${attempt}/jobs?per_page=${pageSize}&page=${page}`);
     for (const job of batch) {
       if (!Number.isSafeInteger(job.id) || job.status !== "completed" || jobs.has(job.id))
         return null;
@@ -86,9 +96,10 @@ async function failedJobs(request: Request, run: string): Promise<Job[] | null> 
 async function collectLogs(
   request: Request,
   run: string,
-  download: DownloadLog,
+  download: Download,
+  attempt = 1,
 ): Promise<{ logs: string[]; jobSteps: (readonly JobStep[])[] } | null> {
-  const jobs = await failedJobs(request, run);
+  const jobs = await failedJobs(request, run, attempt);
   if (jobs === null) return null;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const logs = [];
@@ -109,48 +120,186 @@ async function collectLogs(
   return { logs, jobSteps };
 }
 
-async function reportTests(
+interface Artifact {
+  readonly id: number;
+  readonly name: string;
+  readonly size_in_bytes: number;
+  readonly expired: boolean;
+  readonly created_at: string;
+}
+
+// Artifact listings span attempts. Count older files toward the run-wide
+// guard, but only the current attempt can contribute artifact occurrences.
+async function artifactFiles(
   request: Request,
-  testIds: readonly string[],
-  runId: number,
-): Promise<void> {
-  const reports = new Map(
-    testIds.slice(0, issueLimit).map((id) => {
-      const hash = createHash("sha256").update(id).digest("hex");
-      return [`<!-- swarmready-ci-test:${hash} -->`, id];
-    }),
-  );
-  for (let page = 1; reports.size > 0; page++) {
-    const issues = await readJson<Issue[]>(
+  run: Run,
+  download: Download,
+  files: Set<string>,
+  all: Set<string>,
+): Promise<boolean> {
+  const seen = new Set<number>();
+  let count = 0;
+  let total: number | undefined;
+  for (let page = 1; ; page++) {
+    const response = await readJson<{ total_count: number; artifacts: Artifact[] }>(
       request,
-      `/issues?state=open&per_page=${pageSize}&page=${page}`,
+      `/actions/runs/${run.id}/artifacts?per_page=${pageSize}&page=${page}`,
     );
-    for (const issue of issues) {
-      if (issue.pull_request !== undefined) continue;
-      const lines = issue.body?.split(/\r?\n/u) ?? [];
-      for (const marker of reports.keys()) {
-        if (lines.includes(marker)) reports.delete(marker);
+    total ??= response.total_count;
+    if (
+      !Number.isSafeInteger(total) ||
+      total !== response.total_count ||
+      response.artifacts.length > pageSize
+    )
+      return false;
+    for (const item of response.artifacts) {
+      if (!Number.isSafeInteger(item.id) || item.id < 1 || seen.has(item.id)) return false;
+      seen.add(item.id);
+      if (!/^swarmready-flaky-recovery(?:-[A-Za-z0-9._-]{1,64})?$/u.test(item.name)) continue;
+      if (
+        ++count > 32 ||
+        item.expired !== false ||
+        !Number.isSafeInteger(item.size_in_bytes) ||
+        item.size_in_bytes < 1 ||
+        item.size_in_bytes > artifactLimit
+      )
+        return false;
+      const created = Date.parse(item.created_at);
+      // A newer attempt could start during pagination or just after a push retry.
+      if (!(created >= Date.parse(run.created_at) && created <= Date.parse(run.updated_at ?? "")))
+        return false;
+      const started = Date.parse(run.run_started_at ?? "");
+      if (run.run_attempt > 1 && !(started > Date.parse(run.created_at) && created !== started))
+        return false;
+      const bytes = await download(item.id, artifactLimit);
+      if (bytes === null || bytes.length !== item.size_in_bytes) return false;
+      const artifact = decodeArtifact(bytes);
+      if (artifact === null) return false;
+      for (const { file } of artifact.entries) {
+        all.add(file);
+        if (run.run_attempt === 1 || created > started) files.add(file);
       }
     }
-    if (issues.length < pageSize) break;
+    if (seen.size === total) return true;
+    if (response.artifacts.length < pageSize || seen.size > total) return false;
   }
-  for (const [marker, id] of Array.from(reports)) {
-    await request("/issues", {
-      title: `Flaky test: ${id}`,
-      body: `${marker}\n\nThe test runner reported intermittent behavior for \`${id}\` in Actions run ${runId}. Check that run's test output for details.`,
-    });
+}
+
+function marked(body: string | null, marker: string): boolean {
+  return body?.split(/\r?\n/u).includes(marker) === true;
+}
+
+async function* pages<T>(request: Request, path: string): AsyncGenerator<T> {
+  for (let page = 1; ; page++) {
+    const batch = await readJson<T[]>(request, `${path}per_page=${pageSize}&page=${page}`);
+    yield* batch;
+    if (batch.length < pageSize) return;
   }
+}
+
+async function reportFiles(request: Request, run: Run, files: Set<string>): Promise<void> {
+  if (files.size === 0) return;
+  const reports = [...files].sort().map((file) => {
+    const hash = createHash("sha256").update(file).digest("hex");
+    return {
+      title: `Flaky test: ${file}`,
+      marker: `<!-- swarmready-ci-test:${hash} -->`,
+      occurrence: `<!-- flaky-occurrence:${run.id}:${run.run_attempt}:${hash} -->`,
+      issue: null as Issue | null,
+    };
+  });
+  for await (const issue of pages<Issue>(request, "/issues?state=all&labels=flaky-test&")) {
+    if (issue.pull_request !== undefined) continue;
+    for (const report of reports) {
+      if (issue.title !== report.title && !marked(issue.body, report.marker)) continue;
+      const previous = report.issue;
+      if (
+        previous === null ||
+        (previous.state === "closed" && issue.state === "open") ||
+        (previous.state === issue.state && previous.number > issue.number)
+      )
+        report.issue = issue;
+    }
+  }
+  for (const { title, marker, occurrence, issue } of reports) {
+    const body = `${occurrence}\n\nReview intermittent test evidence in Actions run ${run.id}, attempt ${run.run_attempt}.`;
+    if (issue === null) {
+      await request("/issues", { title, labels: ["flaky-test"], body: `${marker}\n${body}` });
+      continue;
+    }
+    if (marked(issue.body, occurrence)) continue;
+    const path = `/issues/${issue.number}`;
+    let duplicate = false;
+    for await (const comment of pages<{ body: string | null }>(request, path + "/comments?")) {
+      if (marked(comment.body, occurrence)) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+    if (issue.state === "closed") await request(path, { state: "open" }, "PATCH");
+    await request(path + "/comments", { body });
+  }
+}
+
+async function record(
+  run: Run,
+  request: Request,
+  download: Download,
+  summarize: (line: string) => void,
+  testIds: readonly string[],
+): Promise<void> {
+  const files = new Set<string>();
+  for (const id of testIds) {
+    const file = id.split("::")[0];
+    if (!safeFile(file)) {
+      summarize(`Skipped flaky-test reporting for run ${run.id}. Check the test ID paths.`);
+      return;
+    }
+    files.add(file);
+  }
+  const all = new Set(files);
+  try {
+    if (!(await artifactFiles(request, run, download, files, all))) {
+      summarize(
+        `Skipped flaky-test reporting for run ${run.id}. Check artifact sizes, attempts and schema.`,
+      );
+      return;
+    }
+  } catch {
+    summarize(`Skipped flaky-test reporting for run ${run.id}. Check artifact access.`);
+    return;
+  }
+  if (all.size > 5) {
+    summarize(
+      `Skipped flaky-test reporting for run ${run.id}. Inspect the systemic failure across ${all.size} files (limit 5).`,
+    );
+    return;
+  }
+  await reportFiles(request, run, files);
+}
+
+function trusted(run: Run, options: RecoveryOptions): boolean {
+  return (
+    run.id === options.runId &&
+    Number.isSafeInteger(run.id) &&
+    run.id > 0 &&
+    run.status === "completed" &&
+    Number.isSafeInteger(run.run_attempt) &&
+    run.run_attempt >= 1 &&
+    (options.attempt === undefined || options.attempt === run.run_attempt) &&
+    run.head_repository?.full_name === options.repository &&
+    options.workflowPaths.includes(run.path)
+  );
 }
 
 function isFirstFailure(run: Run, options: RecoveryOptions): boolean {
   return (
-    run.id === options.runId &&
+    trusted(run, options) &&
     run.run_attempt === 1 &&
-    run.status === "completed" &&
-    run.conclusion === "failure" &&
-    // Runs from forks carry attacker-controlled logs; never spend write access on them.
-    run.head_repository?.full_name === options.repository &&
-    options.workflowPaths.includes(run.path)
+    run.event !== "merge_group" &&
+    (run.conclusion === "failure" ||
+      (run.conclusion === "timed_out" && run.event === "pull_request"))
   );
 }
 
@@ -173,7 +322,7 @@ async function headSkipReason(run: Run, branch: string, request: Request): Promi
     }
     return head.sha === run.head_sha ? null : `PR #${pr} now has head ${head.sha}`;
   }
-  if (run.event === "push" || run.event === "merge_group") {
+  if (run.event === "push") {
     const { commit } = await readJson<{ commit: { sha: string } }>(
       request,
       `/branches/${encodeURIComponent(branch)}`,
@@ -241,11 +390,44 @@ async function freshnessSkipReason(run: Run, request: Request): Promise<string |
 export async function recover(
   options: RecoveryOptions,
   request: Request,
-  download: DownloadLog,
+  download: Download,
   summarize: (line: string) => void,
+  downloadArtifact: Download = () => Promise.resolve(null),
 ): Promise<void> {
   const path = `/actions/runs/${options.runId}`;
   const run = await readJson<Run>(request, path);
+  if (!trusted(run, options)) return;
+  // Green first attempts cost a runner only with explicit opt-in. A successful
+  // rerun can also confirm intermittent evidence from the preceding attempt.
+  if (run.conclusion === "success") {
+    if (
+      options.operation === "recover" ||
+      (run.run_attempt === 1 && options.recordGreenArtifacts !== true) ||
+      !(
+        run.event === "pull_request" ||
+        run.event === "merge_group" ||
+        (run.event === "push" && run.head_branch === options.defaultBranch)
+      )
+    )
+      return;
+    let ids: readonly string[] = [];
+    if (run.run_attempt > 1) {
+      const prior = await collectLogs(request, path, download, run.run_attempt - 1);
+      if (prior === null) {
+        summarize("Skipped flaky-test reporting. Check previous attempt logs.");
+        return;
+      }
+      const result = classifyFailure({ complete: true, ...prior }, options.signatures);
+      if (result.classification === "intermittent-test") ids = result.testIds;
+    }
+    await record(run, request, downloadArtifact, summarize, ids);
+    return;
+  }
+  if (options.operation === "record") return;
+  if (run.event === "merge_group") {
+    summarize("Skipped post-run recovery. Requeue the pull request after merge queue eviction.");
+    return;
+  }
   if (!isFirstFailure(run, options)) return;
 
   const sample = await collectLogs(request, path, download);
@@ -262,7 +444,13 @@ export async function recover(
   }
 
   const current = await readJson<Run>(request, path);
-  if (!isFirstFailure(current, options)) {
+  if (
+    !isFirstFailure(current, options) ||
+    current.event !== run.event ||
+    current.conclusion !== run.conclusion ||
+    current.head_sha !== run.head_sha ||
+    current.path !== run.path
+  ) {
     summarize(result.summary);
     return;
   }
@@ -279,7 +467,7 @@ export async function recover(
     current.head_branch === options.defaultBranch &&
     current.head_repository?.full_name === options.repository
   ) {
-    await reportTests(request, result.testIds, options.runId);
+    await record(current, request, downloadArtifact, summarize, result.testIds);
   }
 }
 
@@ -333,18 +521,21 @@ async function main(): Promise<void> {
     repository: { default_branch: string };
     workflow_run: Run;
   };
+  const operation = process.env.SWARMREADY_CI_OPERATION ?? "recover";
+  if (operation !== "recover" && operation !== "record")
+    throw new Error("Set SWARMREADY_CI_OPERATION to recover or record.");
   if (
     event.action !== "completed" ||
-    event.workflow_run.run_attempt !== 1 ||
-    event.workflow_run.conclusion !== "failure"
+    event.workflow_run.head_repository?.full_name !== GITHUB_REPOSITORY ||
+    !Number.isSafeInteger(event.workflow_run.run_attempt)
   )
     return;
   if (!Number.isSafeInteger(event.workflow_run.id) || event.workflow_run.id < 1) {
     throw new Error("Use a workflow_run completion event with a valid run ID.");
   }
-  const request: Request = async (path, data) => {
+  const request: Request = async (path, data, method) => {
     const response = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}${path}`, {
-      method: data === undefined ? "GET" : "POST",
+      method: method ?? (data === undefined ? "GET" : "POST"),
       headers: {
         accept: "application/vnd.github+json",
         authorization: `Bearer ${GH_TOKEN}`,
@@ -355,7 +546,10 @@ async function main(): Promise<void> {
       redirect: "manual",
       signal: AbortSignal.timeout(15_000),
     });
-    if (!response.ok && !(path.endsWith("/logs") && response.status === 302)) {
+    if (
+      !response.ok &&
+      !((path.endsWith("/logs") || path.endsWith("/zip")) && response.status === 302)
+    ) {
       await response.body?.cancel();
       throw new Error(
         `GitHub API returned HTTP ${response.status}. Check run access and the template permissions.`,
@@ -363,12 +557,13 @@ async function main(): Promise<void> {
     }
     return response;
   };
-  const download: DownloadLog = async (jobId, maxBytes) => {
-    const response = await request(`/actions/jobs/${jobId}/logs`);
-    if (response.status === 200) return readBytes(response, maxBytes);
+  const download = async (path: string, maxBytes: number) => {
+    const response = await request(path);
+    if (response.status === 200 && path.endsWith("/logs")) return readBytes(response, maxBytes);
     const location = response.headers.get("location");
     await response.body?.cancel();
-    if (location === null || new URL(location).protocol !== "https:") return null;
+    if (response.status !== 302 || location === null || new URL(location).protocol !== "https:")
+      return null;
     const log = await fetch(location, { redirect: "error", signal: AbortSignal.timeout(30_000) });
     if (log.status === 200) return readBytes(log, maxBytes);
     await log.body?.cancel();
@@ -391,6 +586,9 @@ async function main(): Promise<void> {
   }
   await recover(
     {
+      operation,
+      attempt: event.workflow_run.run_attempt,
+      recordGreenArtifacts: process.env.SWARMREADY_CI_RECORD_GREEN === "true",
       runId: event.workflow_run.id,
       repository: GITHUB_REPOSITORY,
       defaultBranch: event.repository.default_branch,
@@ -399,8 +597,9 @@ async function main(): Promise<void> {
       retryClasses,
     },
     request,
-    download,
+    (id, max) => download(`/actions/jobs/${id}/logs`, max),
     console.log,
+    (id, max) => download(`/actions/artifacts/${id}/zip`, max),
   );
 }
 
