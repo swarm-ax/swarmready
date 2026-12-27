@@ -1,6 +1,7 @@
 // Read-only helper for ordinary directories on the startup Data volume.
 // Keep the descriptors open across both samples. A supervisor must still
 // interrupt blocked filesystem calls. Never serialize these private paths.
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -9,6 +10,7 @@
 #include <time.h>
 #ifdef __APPLE__
 #include <fcntl.h>
+#include <sys/param.h>
 #include <sys/mount.h>
 #endif
 
@@ -32,6 +34,12 @@ struct mount_sample {
   bool verified;
   struct directory checkout, admin;
 };
+
+#ifdef __APPLE__
+_Static_assert(PATH_CAP == MAXPATHLEN, "F_GETPATH buffer size");
+_Static_assert(sizeof(((struct statfs *)0)->f_mntonname) == PATH_CAP, "mount path size");
+_Static_assert(sizeof(((struct mount_sample *)0)->mounts) <= INT_MAX, "getfsstat byte count");
+#endif
 
 static bool mount_expired(uint64_t deadline) {
   struct timespec t;
@@ -127,8 +135,38 @@ static bool same_directory(const struct directory *a, const struct directory *b)
   return a->device == b->device && a->inode == b->inode && !strcmp(a->logical, b->logical);
 }
 
+// Accept ordinary disk-backed APFS records, including the sealed startup
+// snapshot. A source label is not proof of disjointness for a stacked FS:
+// XNU nullfs saves the mount-time path but retains a lower vnode, which
+// can move. Even a currently unrelated path cannot verify that reference.
+static bool known_origin(const struct statfs *m) {
+  if (m->f_flags & MNT_UNION) return false;
+  const char *source = m->f_mntfromname;
+  if (!strcmp(m->f_fstypename, "devfs"))
+    return !strcmp(source, "devfs") && !strcmp(m->f_mntonname, "/dev");
+  if (!strcmp(m->f_fstypename, "autofs"))
+    return !strcmp(source, "map auto_home") &&
+           (!strcmp(m->f_mntonname, DATA_ROOT "/home") || !strcmp(m->f_mntonname, "/home"));
+  if (strcmp(m->f_fstypename, "apfs")) return false;
+  if (!strcmp(m->f_mntonname, "/") && !strncmp(source, "com.apple.os.update-", 20)) {
+    source = strchr(source, '@');
+    if (!source) return false;
+    source++;
+  }
+  if (strncmp(source, "/dev/disk", 9)) return false;
+  source += 9;
+  for (;;) {
+    size_t digits = strspn(source, "0123456789");
+    if (!digits) return false;
+    source += digits;
+    if (!*source) return true;
+    if (*source++ != 's') return false;
+  }
+}
+
 static enum mount_result sample_mounts(struct mount_sample *s, struct anchor target,
                                        struct anchor admin, uint64_t deadline) {
+  if (!s) return MOUNT_UNKNOWN;
   s->verified = false;
   if (mount_expired(deadline)) return MOUNT_EXPIRED;
   int n = getfsstat(NULL, 0, MNT_NOWAIT);
@@ -141,6 +179,7 @@ static enum mount_result sample_mounts(struct mount_sample *s, struct anchor tar
   for (int i = 0; i < n; i++) {
     const struct statfs *m = &s->mounts[i];
     if (!valid_mount(m)) return MOUNT_UNKNOWN;
+    if (!known_origin(m)) return MOUNT_UNSUPPORTED;
     for (int j = 0; j < i; j++)
       if (same_id(m, &s->mounts[j]) ||
           !strcmp(m->f_mntonname, s->mounts[j].f_mntonname)) return MOUNT_UNKNOWN;
@@ -149,7 +188,7 @@ static enum mount_result sample_mounts(struct mount_sample *s, struct anchor tar
   }
   if (!root || !data) return MOUNT_UNKNOWN;
   if (strcmp(data->f_fstypename, "apfs") || !(data->f_flags & MNT_LOCAL) ||
-      (data->f_flags & MNT_RDONLY)) return MOUNT_UNSUPPORTED;
+      (data->f_flags & (MNT_RDONLY | MNT_EXPORTED | MNT_UNION))) return MOUNT_UNSUPPORTED;
   enum mount_result result = verify_directory(target, &s->checkout, data);
   if (result != MOUNT_SAMPLE) return result;
   result = verify_directory(admin, &s->admin, data);
@@ -170,7 +209,7 @@ static enum mount_result sample_mounts(struct mount_sample *s, struct anchor tar
 // Conservative even for unrelated changes or reordered records.
 static enum mount_result compare_mounts(const struct mount_sample *a,
                                         const struct mount_sample *b) {
-  if (a == b || !a->verified || !b->verified) return MOUNT_UNKNOWN;
+  if (!a || !b || a == b || !a->verified || !b->verified) return MOUNT_UNKNOWN;
   if (a->count != b->count || !same_directory(&a->checkout, &b->checkout) ||
       !same_directory(&a->admin, &b->admin)) return MOUNT_CHANGED;
   for (int i = 0; i < a->count; i++)

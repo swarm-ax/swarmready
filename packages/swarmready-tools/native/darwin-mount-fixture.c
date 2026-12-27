@@ -15,7 +15,8 @@
 #ifdef __APPLE__
 #include <sys/mount.h>
 #else
-enum { MNT_NOWAIT, MNT_LOCAL, MNT_RDONLY, F_GETPATH };
+enum { MNT_NOWAIT = 2, MNT_LOCAL = 0x1000, MNT_RDONLY = 1, MNT_UNION = 0x20,
+       MNT_EXPORTED = 0x100, F_GETPATH = 50 };
 struct statfs {
   struct { int val[2]; } f_fsid;
   unsigned f_flags;
@@ -134,7 +135,8 @@ int main(void) {
     records[i].f_fsid.val[0] = i + 1;
     records[i].f_flags = MNT_LOCAL;
     strcpy(records[i].f_fstypename, "apfs");
-    strcpy(records[i].f_mntfromname, "disk");
+    strcpy(records[i].f_mntfromname, i == 0 ? "com.apple.os.update-ABC@/dev/disk3s1" :
+           i == 1 ? "/dev/disk3s5" : "/dev/disk3s2");
     strcpy(records[i].f_mntonname, i == 0 ? "/" : i == 1 ? DATA_ROOT : "/other");
   }
   assert(sample(NONE) == MOUNT_SAMPLE);
@@ -147,8 +149,12 @@ int main(void) {
     assert(compare_mounts(&before, &after) == MOUNT_UNKNOWN);
   }
   assert(sample(DEDICATED) == MOUNT_UNSUPPORTED);
-  records[1].f_flags |= MNT_RDONLY;
-  assert(sample(NONE) == MOUNT_UNSUPPORTED);
+  assert(compare_mounts(&before, &before) == MOUNT_UNKNOWN);
+  unsigned flags[] = {0, MNT_LOCAL | MNT_RDONLY, MNT_LOCAL | MNT_UNION, MNT_LOCAL | MNT_EXPORTED};
+  for (unsigned i = 0; i < sizeof flags / sizeof *flags; i++) {
+    records[1].f_flags = flags[i];
+    assert(sample(NONE) == MOUNT_UNSUPPORTED);
+  }
   records[1].f_flags = MNT_LOCAL;
   strcpy(records[1].f_fstypename, "hfs");
   assert(sample(NONE) == MOUNT_UNSUPPORTED);
@@ -162,6 +168,32 @@ int main(void) {
   assert(sample(NONE) == MOUNT_UNKNOWN);
   count = 3;
   assert(sample(NONE) == MOUNT_SAMPLE && compare_mounts(&before, &after) == MOUNT_CHANGED);
+  struct statfs original = records[2];
+  records[2].f_flags |= MNT_UNION;
+  assert(sample(NONE) == MOUNT_UNSUPPORTED);
+  records[2] = original;
+  const char *sources[] = {"/checkout", DATA_ROOT "/admin/sub", "/CHECKOUT/sub", "/",
+                           "/Applications/Other.app", "opaque", "/dev/disk3s5"};
+  const char *types[] = {"nullfs", "macfuse", "unknown"};
+  for (unsigned i = 0; i < sizeof types / sizeof *types; i++) {
+    strcpy(records[2].f_fstypename, types[i]);
+    for (unsigned j = 0; j < sizeof sources / sizeof *sources; j++) {
+      strcpy(records[2].f_mntfromname, sources[j]);
+      assert(sample(NONE) == MOUNT_UNSUPPORTED);
+    }
+  }
+  records[2] = original;
+  strcpy(records[2].f_mntfromname, "/dev/disk3s2/checkout");
+  assert(sample(NONE) == MOUNT_UNSUPPORTED);
+  strcpy(records[2].f_fstypename, "devfs");
+  strcpy(records[2].f_mntonname, "/dev");
+  strcpy(records[2].f_mntfromname, "devfs");
+  assert(sample(NONE) == MOUNT_SAMPLE);
+  strcpy(records[2].f_fstypename, "autofs");
+  strcpy(records[2].f_mntonname, DATA_ROOT "/home");
+  strcpy(records[2].f_mntfromname, "map auto_home");
+  assert(sample(NONE) == MOUNT_SAMPLE);
+  records[2] = original;
   records[2].f_fsid = records[1].f_fsid;
   assert(sample(NONE) == MOUNT_UNKNOWN);
   records[2].f_fsid.val[0] = 3;
@@ -197,6 +229,16 @@ int main(void) {
   struct anchor other = {alias, before.checkout.physical};
   assert(alias >= 0 && sample_mounts(&after, other, b, deadline) == MOUNT_SAMPLE);
   assert(compare_mounts(&before, &after) == MOUNT_SAMPLE);
+  struct anchor dev = {open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC), "/dev"};
+  assert(dev.fd >= 0 && sample_mounts(&after, dev, b, deadline) == MOUNT_UNSUPPORTED);
+  assert(!close(dev.fd));
+  assert(!symlink("checkout", "link"));
+  char link_path[PATH_CAP];
+  assert(getcwd(link_path, sizeof link_path) && strlen(link_path) + 6 <= sizeof link_path);
+  strcat(link_path, "/link");
+  assert(sample_mounts(&after, (struct anchor){a.fd, link_path}, b, deadline) == MOUNT_UNKNOWN);
+  assert(sample_mounts(&after, a, a, deadline) == MOUNT_UNKNOWN);
+  assert(sample_mounts(&after, (struct anchor){-1, target}, b, deadline) == MOUNT_UNKNOWN);
   assert(!rename("admin", "moved") && !mkdir("admin", 0700));
   assert(sample_mounts(&after, a, b, deadline) == MOUNT_UNKNOWN);
   assert(!close(alias) && !close(a.fd) && !close(b.fd));

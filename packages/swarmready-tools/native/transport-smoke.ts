@@ -45,14 +45,16 @@ function command(
   args: string[],
   expected = 0,
   commandEnv: NodeJS.ProcessEnv = env,
+  cwd?: string,
 ): string {
   const result = childProcess.spawnSync(exe, args, {
+    cwd,
     env: { ...commandEnv, AGENT_EVIDENCE_ROOT_WITHIN: root },
     encoding: "utf8",
     timeout: 10000,
   });
   assert.ifError(result.error);
-  assert.equal(result.signal, null);
+  assert.equal(result.signal, null, String(result.signal) + "\n" + result.stderr);
   assert.equal(result.status, expected, exe + " " + args.join(" ") + "\n" + result.stderr);
   assert.equal(result.stderr, "");
   return result.stdout;
@@ -413,14 +415,7 @@ try {
       0,
       { PATH: "/usr/bin:/bin", TMPDIR: root },
     );
-    const result = childProcess.spawnSync(mounts, [], {
-      cwd: control,
-      env,
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    assert.equal(result.status, 0, "Verify APFS mount evidence in the disposable directory");
-    assert.equal(result.stderr.length + result.stdout.length, 0);
+    assert.equal(command(mounts, [], 0, env, control), "");
   }
   peerSnapshot(cliPath === undefined ? undefined : resolve(cliPath));
   command(probe, ["child-primitives", fixture]);
