@@ -124,7 +124,10 @@ static void group_child(const char *prefix, const char *mode) {
   if (!leaf) {
     close(notify[0]);
     close(hold);
-    require(getpgrp() == leader && getsid(0) == leader, "grandchild group identity");
+    if (!strcmp(mode, "escaped"))
+      require(setsid() == getpid(), "escaped grandchild session");
+    else
+      require(getpgrp() == leader && getsid(0) == leader, "grandchild group identity");
     int lock = lock_for(prefix, "leaf");
     require(flock(lock, LOCK_EX | LOCK_NB) == 0, "fixture grandchild lock");
     write_all(notify[1], (const uint8_t *)"r", 1);
@@ -138,7 +141,12 @@ static void group_child(const char *prefix, const char *mode) {
   require(read(notify[0], &byte, 1) == 1 && byte == 'r', "fixture grandchild readiness");
   close(notify[0]);
   ready(prefix, leaf);
-  if (!strcmp(mode, "zero") || !strcmp(mode, "one")) exit(!strcmp(mode, "one"));
+  if (!strcmp(mode, "zero") || !strcmp(mode, "one") || !strcmp(mode, "escaped") ||
+      !strcmp(mode, "adapter")) {
+    if (!strcmp(mode, "escaped") || !strcmp(mode, "adapter"))
+      write_all(STDOUT_FILENO, (const uint8_t *)"{}", 2);
+    exit(!strcmp(mode, "one"));
+  }
   await_release(prefix);
   require(waitpid(leaf, NULL, 0) == leaf, "fixture wait");
 }

@@ -14,7 +14,11 @@ const probe = resolve(directory, "probe-" + target);
 const fixture = resolve(directory, "fixture-" + target);
 const source = fileURLToPath(new URL("../native-posix-probe.ts", import.meta.url));
 const root = mkdtempSync(join(tmpdir(), "transport-"));
-const env = { PATH: join(root, "empty-path"), TMPDIR: join(root, "unavailable") };
+const env = {
+  PATH: join(root, "empty-path"),
+  TMPDIR: join(root, "unavailable"),
+  AGENT_EVIDENCE_ROOT_WITHIN: root,
+};
 
 function command(exe: string, args: string[], expected = 0): string {
   const result = childProcess.spawnSync(exe, args, { env, encoding: "utf8", timeout: 10000 });
@@ -83,6 +87,10 @@ async function group(mode: string): Promise<void> {
     }
     const status = await Promise.race([done, delay(1500, null, { ref: false })]);
     assert.deepEqual(status, mode === "signal" ? [null, "SIGTERM"] : [0, null]);
+    if (mode === "escaped") {
+      assert.ok(busy(prefix, "leaf"));
+      writeFileSync(prefix + ".release", "");
+    }
     // A zombie can retain its PID but cannot hold these locks.
     await releases(prefix, ["leader", "leaf"]);
   } finally {
@@ -119,13 +127,13 @@ try {
     const reply = JSON.parse(command(cli, ["worktree", "contract", "--json"])) as { ok: boolean };
     assert.equal(reply.ok, true);
   }
-  for (const mode of ["round-trip", "bounds", "rapid"]) {
+  for (const mode of ["round-trip", "bounds", "adapter", "rapid"]) {
     const expected = command(process.execPath, [source, mode, fixture]);
     assert.equal(command(probe, [mode, fixture]), expected);
     assert.equal(expected, mode + " ok\n");
   }
   for (const mode of ["emfile", "tail", "faults"]) command(fixture, [mode, join(root, mode)]);
-  for (const mode of ["deadline", "zero", "one", "signal"]) await group(mode);
+  for (const mode of ["deadline", "zero", "one", "signal", "adapter", "escaped"]) await group(mode);
   for (const mode of ["same", "swap"]) await inherited(mode);
   console.log(target + " POSIX transport ok");
 } finally {

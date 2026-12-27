@@ -16,7 +16,6 @@ import { test } from "node:test";
 import { adaptiveTestTimeout, childProcess } from "../test/worktree-process.ts";
 import {
   shellProgram,
-  runtimeProgram,
   gitProgram,
   requireProgram,
   withGitSelection,
@@ -67,91 +66,91 @@ for (const [site, run] of Object.entries<(git: GitProgram) => unknown>({
       });
     });
 
-for (const native of [true, false]) {
-  for (const escaped of [true, false]) {
-    void test(
-      "WL-unknown-orchestration-owner " +
-        (native ? "native" : "Node") +
-        " adapter with " +
-        (escaped ? "setsid" : "group") +
-        " writer",
-      { skip: process.platform !== "linux", timeout: adaptiveTestTimeout(10000) },
-      async (t) => {
-        const root = mkdtempSync(join(tmpdir(), "adapter-"));
-        const ready = join(root, "ready");
-        const release = join(root, "release");
-        const done = join(root, "done");
-        const watcher = watch(root);
-        const finished = new Promise<void>((resolve) =>
-          watcher.on("change", (_event, name) => {
-            if (name === "done") resolve();
-          }),
-        );
-        t.after(() => {
-          watcher.close();
-          rmSync(root, { recursive: true, force: true });
-        });
-        // The child publishes readiness before the leader exits. The parent
-        // releases an escaped writer only after observing the runner result.
-        const writer = `
-        const fs=require("node:fs");
-        const [root,ready,release,done]=process.argv.slice(1);
-        const timer=setTimeout(()=>process.exit(1),8000);
-        const watcher=fs.watch(root,()=>{
-          if(!fs.existsSync(release))return;
-          watcher.close();
-          try{fs.writeSync(1,"late");}catch{}
-          fs.writeFileSync(done,"");
-          clearTimeout(timer);
-        });
-        fs.writeFileSync(ready,String(process.pid));
-        process.send("ready");
-        process.disconnect();
-      `;
-        const leader = `
-        const child=require("node:child_process").spawn(process.execPath,["-e",process.argv[1],...process.argv.slice(2)],{detached:${String(escaped)},stdio:["ignore","inherit","ignore","ipc"]});
-        child.once("message",()=>{process.stdout.write('{"ok":true}');child.unref();});
-      `;
-        const signals = t.mock.method(process, "kill");
-        const result = runner.adapter(
-          runtimeProgram(),
-          ["-e", leader, writer, root, ready, release, done],
-          1500,
-          native,
-        );
-        try {
-          if (native && escaped) assert.deepEqual(await result, { ok: true });
-          else await assert.rejects(result, /failed/u);
-          if (native) {
-            const sent = signals.mock.calls.map((call) => call.arguments[1]);
-            assert.deepEqual(sent, escaped ? [0] : [0, "SIGKILL"]);
-          }
-          assert.ok(existsSync(ready));
-          const pid = Number(readFileSync(ready, "utf8"));
-          assert.ok(pid > 1);
-          if (escaped) assert.ok(existsSync("/proc/" + pid));
-        } finally {
-          if (escaped) {
-            writeFileSync(release, "");
-            await finished;
-          }
-        }
-      },
-    );
-  }
+for (const escaped of [true, false]) {
   void test(
-    "WL-unknown-orchestration-owner one JSON document native=" + String(native),
-    { skip: native && process.platform !== "linux" },
-    async () => {
-      assert.deepEqual(await runner.adapter(program, ["-c", "echo '{}'"], 2000, native), {});
-      for (const data of ["{", "{}{}", "{} extra"])
-        await assert.rejects(
-          runner.adapter(program, ["-c", 'printf %s "$1"', "test", data], 2000, native),
-          SyntaxError,
-        );
+    "WL-unknown-orchestration-owner " +
+      "Node adapter with " +
+      (escaped ? "setsid" : "group") +
+      " writer",
+    { skip: process.platform !== "linux", timeout: adaptiveTestTimeout(10000) },
+    async (t) => {
+      const root = mkdtempSync(join(tmpdir(), "adapter-"));
+      const ready = join(root, "ready");
+      const release = join(root, "release");
+      const done = join(root, "done");
+      const watcher = watch(root);
+      const finished = new Promise<void>((resolve) =>
+        watcher.on("change", (_event, name) => {
+          if (name === "done") resolve();
+        }),
+      );
+      t.after(() => {
+        watcher.close();
+        rmSync(root, { recursive: true, force: true });
+      });
+      // The child publishes readiness before the leader exits. The parent
+      // releases an escaped writer only after observing the runner result.
+      const writer = `
+      const fs=require("node:fs");
+      const [root,ready,release,done]=process.argv.slice(1);
+      const timer=setTimeout(()=>process.exit(1),8000);
+      const watcher=fs.watch(root,()=>{
+        if(!fs.existsSync(release))return;
+        watcher.close();
+        try{fs.writeSync(1,"late");}catch{}
+        fs.writeFileSync(done,"");
+        clearTimeout(timer);
+      });
+      fs.writeFileSync(ready + ".tmp",String(process.pid));
+      fs.renameSync(ready + ".tmp",ready);
+    `;
+      const leader = `
+      separate=$1
+      shift
+      if [ "$separate" = yes ]; then setsid "$@" & else "$@" & fi
+      while [ ! -s "$5" ]; do sleep 0.01; done
+      printf '%s' '{"ok":true}'
+    `;
+      const result = runner.adapter(
+        program,
+        [
+          "-c",
+          leader,
+          "leader",
+          escaped ? "yes" : "no",
+          process.execPath,
+          "-e",
+          writer,
+          root,
+          ready,
+          release,
+          done,
+        ],
+        1500,
+      );
+      try {
+        await assert.rejects(result, /failed/u);
+        assert.ok(existsSync(ready));
+        const pid = Number(readFileSync(ready, "utf8"));
+        assert.ok(pid > 1);
+        if (escaped) assert.ok(existsSync("/proc/" + pid));
+      } finally {
+        if (escaped && existsSync(ready)) {
+          writeFileSync(release, "");
+          await finished;
+        }
+      }
     },
   );
 }
+void test("WL-unknown-orchestration-owner accepts one JSON document from the Node adapter", async () => {
+  assert.deepEqual(await runner.adapter(program, ["-c", "echo '{}'"], 2000), {});
+  for (const data of ["{", "{}{}", "{} extra"])
+    await assert.rejects(
+      runner.adapter(program, ["-c", 'printf %s "$1"', "test", data], 2000),
+      SyntaxError,
+    );
+});
 
 void test("WL-stalled-fuse unexpected PATH error stops Git selection", async (t) => {
   const path = "/" + "a".repeat(4096) + ":/usr/bin";

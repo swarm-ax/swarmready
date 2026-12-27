@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Buffer } from "node:buffer";
 
 import { shellProgram } from "./src/worktree/git-program.ts";
+import { adapter } from "./src/worktree/git.ts";
 import { superviseProcess } from "./src/worktree/supervise-process.ts";
 
 const [mode = "", fixture = "", marker = "", group = ""] = process.argv.slice(2);
@@ -63,10 +64,37 @@ if (mode === "round-trip") {
   );
 } else if (mode === "group") {
   const timeout = group === "deadline" ? 200 : group === "signal" ? 15000 : 5000;
-  requireResult(
-    (await observe(["group", marker, group], { rejectStderr: true }, timeout)) === undefined,
-    "refuse a surviving process group",
-  );
+  if (group === "escaped" || group === "adapter") {
+    let rejected = false;
+    try {
+      await adapter(
+        shellProgram(),
+        ["-c", 'exec "$@"', "fixture", fixture, "group", marker, group],
+        timeout,
+      );
+    } catch (error) {
+      rejected = error instanceof Error && error.message.includes("Inspection failed");
+    }
+    requireResult(rejected, "refuse an incomplete adapter response");
+  } else {
+    requireResult(
+      (await observe(["group", marker, group], { rejectStderr: true }, timeout)) === undefined,
+      "refuse a surviving process group",
+    );
+  }
+} else if (mode === "adapter") {
+  const parse = (data: string) =>
+    adapter(shellProgram(), ["-c", 'printf %s "$1"', "fixture", data], 2000);
+  requireResult(JSON.stringify(await parse("{}")) === "{}", "accept one JSON document");
+  for (const data of ["{", "{}{}", "{} extra"]) {
+    let rejected = false;
+    try {
+      await parse(data);
+    } catch (error) {
+      rejected = error instanceof SyntaxError;
+    }
+    requireResult(rejected, "reject an incomplete or additional JSON document");
+  }
 } else if (mode === "rapid") {
   const store = new AsyncLocalStorage<string>();
   const run = (tag: string) =>
@@ -80,6 +108,6 @@ if (mode === "round-trip") {
   await Promise.all([run("left"), run("right")]);
   requireResult(store.getStore() === undefined, "release async context");
 } else {
-  throw new Error("Select round-trip, bounds, group or rapid.");
+  throw new Error("Select round-trip, bounds, group, adapter or rapid.");
 }
 console.log(mode + " ok");
