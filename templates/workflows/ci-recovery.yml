@@ -4,21 +4,29 @@ on:
     workflows: [CI]
     types: [completed]
 
-permissions:
-  actions: write
-  issues: write
-  contents: read
+permissions: {}
+env:
+  SWARMREADY_CI_WORKFLOW_PATHS: .github/workflows/ci.yml
 
 jobs:
+  # A failed required check already evicted the merge group. Requeue the PR.
   recover:
     if: >-
       vars.SWARMREADY_CI_RECOVERY == 'true' &&
-      github.event.workflow_run.run_attempt == 1 &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.conclusion == 'failure'
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.event != 'merge_group' &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       (github.event.workflow_run.conclusion == 'timed_out' && github.event.workflow_run.event == 'pull_request'))
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+      issues: write # Default-branch push reports after an accepted retry.
     concurrency:
       group: ${{ github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch && 'swarmready-ci-recovery-report' || format('swarmready-ci-recovery-{0}', github.event.workflow_run.id) }}
-      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -34,5 +42,44 @@ jobs:
       - name: Classify failed jobs and recover
         env:
           GH_TOKEN: ${{ github.token }}
-          SWARMREADY_CI_WORKFLOW_PATHS: .github/workflows/ci.yml
+        run: node .github/swarmready/ci-recovery/github.js
+
+  # Each successful rerun starts one recorder. Opting in adds one runner
+  # per first success, even when the run uploaded no recovery artifact.
+  record-flaky:
+    if: >-
+      vars.SWARMREADY_CI_RECOVERY == 'true' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       github.event.workflow_run.event == 'merge_group' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == github.event.repository.default_branch)) &&
+      (github.event.workflow_run.run_attempt > 1 ||
+       (github.event.workflow_run.run_attempt == 1 && vars.SWARMREADY_CI_RECORD_GREEN == 'true'))
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    # Serialize with push reports. GitHub cancels arrivals beyond 100 pending.
+    concurrency:
+      group: swarmready-ci-recovery-report
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          repository: ${{ github.repository }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Record validated flaky files (128 KiB per ZIP and JSON, five files per run)
+        env:
+          SWARMREADY_CI_OPERATION: record
+          SWARMREADY_CI_RECORD_GREEN: ${{ vars.SWARMREADY_CI_RECORD_GREEN }}
+          GH_TOKEN: ${{ github.token }}
         run: node .github/swarmready/ci-recovery/github.js

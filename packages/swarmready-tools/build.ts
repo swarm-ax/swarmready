@@ -21,6 +21,7 @@ if (process.argv.includes("--clean")) {
     recovery +
       "\nexport declare function classifyFailure(sample: FailureSample, extraSignatures?: readonly FailureSignature[]): FailureResult;\n" +
       "export declare function parseSignatures(input: unknown): FailureSignature[];\n" +
+      "export declare function parseFlakyRecoveryArtifact(input: unknown): FlakyRecoveryArtifactResult;\n" +
       "export declare const DEFAULT_CONTENTION_THRESHOLDS: ContentionThresholds;\n" +
       "export declare function classifyTimeouts(input: TimeoutClassificationInput): TimeoutClassificationResult;\n" +
       "export declare function createContentionSampler(options?: ContentionSamplerOptions): ContentionSampler;\n" +

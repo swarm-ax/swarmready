@@ -76,7 +76,9 @@ Take the workflow template and runtime files from the same pinned installation. 
 ```sh
 pkg=node_modules/@swarm-ax/swarmready-tools
 mkdir -p .github/swarmready/ci-recovery
-cp "$pkg/dist/ci-recovery/classifier.js" "$pkg/dist/ci-recovery/github.js" .github/swarmready/ci-recovery/
+for module in classifier flaky-artifact github-zip github; do
+  cp "$pkg/dist/ci-recovery/$module.js" .github/swarmready/ci-recovery/
+done
 printf '%s\n' '{"type":"module"}' > .github/swarmready/ci-recovery/package.json
 ```
 
@@ -93,14 +95,39 @@ If `.github/workflows/ci-recovery.yml` already exists, do not copy over it: that
 diff -u .github/workflows/ci-recovery.yml "$pkg/templates/ci-recovery.yml"
 ```
 
-The template is unchanged between `@swarm-ax/swarmready@0.8.0` and `@swarm-ax/swarmready-tools@0.9.1`, so moving from the former to the latter needs no workflow change.
+Use a package build that includes `github-zip.js` and the `record-flaky` job. The 0.9.1 installation above predates these features.
 
-1. In a new `ci-recovery.yml`, replace `workflows: [CI]` with the selected workflow names and set `SWARMREADY_CI_WORKFLOW_PATHS` to their exact, comma-separated paths, for example `.github/workflows/ci.yml,.github/workflows/windows.yml`. Leave the recovery workflow itself out of the list.
+1. In a new `ci-recovery.yml`, replace `workflows: [CI]` with the selected workflow names and set `SWARMREADY_CI_WORKFLOW_PATHS` to their exact, comma-separated paths, for example `.github/workflows/ci.yml,.github/workflows/windows.yml`. Match those paths in both job conditions, joining exact path comparisons with `||` inside parentheses. Leave the recovery workflow itself out of the list.
 2. Commit the workflow, runtime files, and any consumer signature file to the default branch. Under **Settings → Secrets and variables → Actions → Variables**, set the repository variable `SWARMREADY_CI_RECOVERY` to `true`. It defaults to disabled. Remove the variable or set it to `false` to disable recovery.
 3. The default retry classes are infrastructure, environment, and intermittent test. To limit them, set the job step's `SWARMREADY_CI_RETRY_CLASSES` environment variable in the workflow to a comma-separated subset, for example `infrastructure`.
 
-The workflow reads the runtime files from the default-branch commit that triggered it. It reads plain-text job logs from the GitHub API without downloading candidate artifacts or using caches. A missing log, failed download, or sample over 16 MiB suppresses recovery. Before requesting a retry, the adapter checks that the run is still a completed first failure and that its head SHA matches the branch head for a push, the merge queue branch head for `merge_group`, or the head of its associated open pull request. It checks for a newer run of the same workflow on the same head branch for all supported events, including `schedule` and `workflow_dispatch` and newer runs at the same commit. A moved head, a removed queue branch, a newer run, or unverifiable freshness skips the retry with one summary line. GitHub runs any accepted retry with the original workflow's permissions and commit.
+Both jobs check the workflow path and same-repository head before allocating a runner. They check out only the default-branch commit from the completion event, with credential persistence and package caches disabled. The adapter checks the run ID, attempt, repository and allowed path again.
 
-The adapter opens issues only for test evidence from a same-repository push to the default branch, after GitHub accepts the rerun. On a busy default branch this rarely opens issues because newer pushes usually supersede failed runs before GitHub accepts a rerun. Pull request logs from branches in the same repository can qualify their run for a retry. Runs whose head repository is a fork are skipped before any log is read, because their logs are attacker-controlled and the recovery job holds write permissions. Reports include a stable ID and run number and deduplicate against all open issues carrying the same ID marker. Each run considers up to 10 test IDs. Recovery jobs eligible to report share a concurrency group so two jobs cannot create the same issue at once. GitHub keeps one pending job in that group and may replace it with a newer completion. A higher-priority classification suppresses all test reports for the sample.
+### Retry decisions
 
-Lint the installed workflow with `actionlint .github/workflows/ci-recovery.yml`. Before enabling it, use the local command on samples from the workflows you selected to verify the classes and test IDs.
+The recovery job handles first failures on pushes, pull requests, schedules and manual dispatches. Only pull requests also qualify on `timed_out`. A timeout alone supplies no evidence. The adapter recognizes `Failed to resolve action download info` and `HTTP request timed out` in a failed step. Setup output requires a failed or timed-out `Set up job` timeline and timestamps within that step. Missing logs or a sample over 16 MiB suppress retries.
+
+Before requesting a retry, the adapter verifies the completed first attempt again, checks the current push branch or open PR head and rejects newer workflow runs on the same branch, even at the same commit. Unverifiable freshness skips the retry. GitHub uses the original permissions and commit. Never rerun a completed `merge_group` through this adapter. A failed or timed-out required check evicts the PR, so requeue it for a fresh group.
+
+### Flaky file reports
+
+With recovery enabled, a successful rerun on a pull request, merge group or default-branch push starts one recording job. It reads artifacts and checks the immediately preceding attempt for an `intermittent-test` classification. The file is the part of the stable ID before `::`. A passing rerun alone supplies no evidence. A default-branch push still reports intermittent failures immediately after GitHub accepts the retry.
+
+First-attempt successes skip the job before runner allocation. Set the repository variable `SWARMREADY_CI_RECORD_GREEN=true` to inspect them too. This costs one runner startup per eligible success even when there are no artifacts. The recording job has read access to Actions and contents and write access to issues.
+
+Upload one UTF-8 file named `swarmready-flaky-recovery.json` at the ZIP root. Name the artifact `swarmready-flaky-recovery` or append a hyphen and 1–64 ASCII letters, digits, periods, underscores or hyphens for a unique shard and attempt. Example file:
+
+```json
+{
+  "schema": 1,
+  "entries": [{ "file": "tests/cart.test.ts", "classification": "intermittent-test" }]
+}
+```
+
+Validate producers with `parseFlakyRecoveryArtifact` from the package's `ci-recovery` export. Supply 1–50 entries with a relative POSIX file path of up to 240 characters and a classification of `intermittent-test`, `contention-cpu`, `contention-memory` or `contention-mixed`. Optional fields are `triggers`, `tests`, `isolatedDurationMs` and `performanceMarginWarning`. The adapter reads data in memory and omits raw test text from reports.
+
+The recorder accepts up to 32 matching artifacts, each at most 128 KiB both as downloaded and uncompressed. Incomplete listings, invalid or unavailable artifacts, ambiguous attempt times or more than five distinct files across the run suppress all issue writes. Earlier artifacts count toward the limit. Only artifacts created during the current attempt supply new occurrences.
+
+Each file gets one `Flaky test: <file>` issue labeled `flaky-test`. A new run ID or attempt adds a comment and reopens a closed issue. Replaying the same occurrence leaves it unchanged. Push reports and successful-run reports share a [GitHub concurrency queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) with `queue: max`. GitHub retains up to 100 pending jobs and cancels excess arrivals. Check cancelled jobs before replaying missed reports.
+
+Lint the installed workflow with `actionlint .github/workflows/ci-recovery.yml`. Version 1.7.12 flags the documented `queue` key as unknown. Verify both concurrency blocks use `queue: max` and omit `cancel-in-progress`. Before enabling it, use the local command on samples from the workflows you selected to verify the classes and test IDs.

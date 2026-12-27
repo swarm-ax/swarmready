@@ -120,3 +120,22 @@ export interface TimeoutClassificationResult {
   readonly failures: readonly TimeoutFailureAnalysis[];
   readonly summary: string;
 }
+
+export type FlakyRecoveryClassification =
+  | Extract<TimeoutClassification, "contention-cpu" | "contention-memory" | "contention-mixed">
+  | "intermittent-test";
+export interface FlakyRecoveryEntry {
+  readonly file: string;
+  readonly classification: FlakyRecoveryClassification;
+  readonly triggers: readonly ContentionTrigger[];
+  readonly tests: readonly string[];
+  readonly isolatedDurationMs: number | null;
+  readonly performanceMarginWarning: boolean;
+}
+export interface FlakyRecoveryArtifact {
+  readonly schema: 1;
+  readonly entries: readonly FlakyRecoveryEntry[];
+}
+export type FlakyRecoveryArtifactResult =
+  | { readonly ok: true; readonly artifact: FlakyRecoveryArtifact; readonly reason: null }
+  | { readonly ok: false; readonly artifact: null; readonly reason: string };
