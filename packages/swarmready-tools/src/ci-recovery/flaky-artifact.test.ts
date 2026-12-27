@@ -59,3 +59,14 @@ await test("artifact schema normalizes only bounded, safe evidence", () => {
   ])
     assert.equal(parseFlakyRecoveryArtifact(input).ok, false);
 });
+
+for (const field of ["tests", "triggers"]) {
+  await test("rejects sparse " + field + " in direct parser calls", () => {
+    const values = Array<string>(2);
+    values[0] = "cpuFull";
+    const entry = { file: "a.ts", classification: "contention-cpu", [field]: values };
+    assert.equal(parseFlakyRecoveryArtifact({ schema: 1, entries: [entry] }).ok, false);
+    values[1] = "cpuSome";
+    assert.equal(parseFlakyRecoveryArtifact({ schema: 1, entries: [entry] }).ok, true);
+  });
+}

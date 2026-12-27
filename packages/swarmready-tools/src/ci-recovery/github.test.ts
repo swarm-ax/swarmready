@@ -373,3 +373,17 @@ await test("only failed setup timelines admit timestamped setup output without c
     [],
   );
 });
+
+await test("a successful push retry leaves the closed first-attempt report untouched", async () => {
+  const logs = [log("intermittent-test")];
+  const first = await simulate(logs);
+  const created = first.writes[1]?.data;
+  assert.ok(created && "body" in created && typeof created.body === "string");
+  assert.match(created.body, /flaky-occurrence:42:1:/u);
+  const replay = await simulate(logs, {
+    run: { run_attempt: 2, conclusion: "success" },
+    issues: [{ ...created, number: 8, state: "closed" }],
+  });
+  assert.deepEqual(replay.downloaded, [1]);
+  assert.deepEqual(replay.writes, []);
+});

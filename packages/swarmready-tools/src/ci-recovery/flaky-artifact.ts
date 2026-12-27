@@ -55,23 +55,29 @@ function entry(value: unknown): FlakyRecoveryEntry | null {
   const {
     file,
     classification,
-    triggers = [],
-    tests = [],
+    triggers: rawTriggers = [],
+    tests: rawTests = [],
     isolatedDurationMs = null,
     performanceMarginWarning = false,
   } = value;
+  if (
+    !Array.isArray(rawTriggers) ||
+    rawTriggers.length > 5 ||
+    !Array.isArray(rawTests) ||
+    rawTests.length > 20
+  )
+    return null;
+  // Materialize holes as undefined so every slot is validated.
+  const triggers: unknown[] = Array.from(rawTriggers);
+  const tests: unknown[] = Array.from(rawTests);
   if (
     !safeFile(file) ||
     (classification !== "intermittent-test" &&
       classification !== "contention-cpu" &&
       classification !== "contention-memory" &&
       classification !== "contention-mixed") ||
-    !Array.isArray(triggers) ||
-    triggers.length > 5 ||
     !triggers.every(trigger) ||
     new Set(triggers).size !== triggers.length ||
-    !Array.isArray(tests) ||
-    tests.length > 20 ||
     !tests.every(testName) ||
     (isolatedDurationMs !== null &&
       (typeof isolatedDurationMs !== "number" ||

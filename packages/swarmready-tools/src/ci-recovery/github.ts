@@ -197,14 +197,26 @@ async function* pages<T>(request: Request, path: string): AsyncGenerator<T> {
   }
 }
 
-async function reportFiles(request: Request, run: Run, files: Set<string>): Promise<void> {
+async function reportFiles(
+  request: Request,
+  run: Run,
+  previous: Set<string>,
+  current: Set<string>,
+): Promise<void> {
+  const files = new Set([...previous, ...current]);
   if (files.size === 0) return;
   const reports = [...files].sort().map((file) => {
     const hash = createHash("sha256").update(file).digest("hex");
+    const attempts: number[] = [];
+    if (previous.has(file)) attempts.push(run.run_attempt - 1);
+    if (current.has(file)) attempts.push(run.run_attempt);
     return {
       title: `Flaky test: ${file}`,
       marker: `<!-- swarmready-ci-test:${hash} -->`,
-      occurrence: `<!-- flaky-occurrence:${run.id}:${run.run_attempt}:${hash} -->`,
+      occurrences: attempts.map((sourceAttempt) => ({
+        marker: `<!-- flaky-occurrence:${run.id}:${sourceAttempt}:${hash} -->`,
+        sourceAttempt,
+      })),
       issue: null as Issue | null,
     };
   });
@@ -221,22 +233,31 @@ async function reportFiles(request: Request, run: Run, files: Set<string>): Prom
         report.issue = issue;
     }
   }
-  for (const { title, marker, occurrence, issue } of reports) {
-    const body = `${occurrence}\n\nReview intermittent test evidence in Actions run ${run.id}, attempt ${run.run_attempt}.`;
+  for (const { title, marker, occurrences, issue } of reports) {
+    let pending = occurrences;
+    if (issue !== null) {
+      pending = pending.filter((item) => !marked(issue.body, item.marker));
+      if (pending.length === 0) continue;
+      for await (const comment of pages<{ body: string | null }>(
+        request,
+        `/issues/${issue.number}/comments?`,
+      )) {
+        pending = pending.filter((item) => !marked(comment.body, item.marker));
+        if (pending.length === 0) break;
+      }
+      if (pending.length === 0) continue;
+    }
+    const body = pending
+      .map(
+        (item) =>
+          `${item.marker}\n\nReview intermittent test evidence in Actions run ${run.id}, attempt ${item.sourceAttempt}.`,
+      )
+      .join("\n\n");
     if (issue === null) {
       await request("/issues", { title, labels: ["flaky-test"], body: `${marker}\n${body}` });
       continue;
     }
-    if (marked(issue.body, occurrence)) continue;
     const path = `/issues/${issue.number}`;
-    let duplicate = false;
-    for await (const comment of pages<{ body: string | null }>(request, path + "/comments?")) {
-      if (marked(comment.body, occurrence)) {
-        duplicate = true;
-        break;
-      }
-    }
-    if (duplicate) continue;
     if (issue.state === "closed") await request(path, { state: "open" }, "PATCH");
     await request(path + "/comments", { body });
   }
@@ -249,18 +270,20 @@ async function record(
   summarize: (line: string) => void,
   testIds: readonly string[],
 ): Promise<void> {
-  const files = new Set<string>();
+  const previous = new Set<string>();
+  const current = new Set<string>();
+  const logFiles = run.conclusion === "success" ? previous : current;
   for (const id of testIds) {
     const file = id.split("::")[0];
     if (!safeFile(file)) {
       summarize(`Skipped flaky-test reporting for run ${run.id}. Check the test ID paths.`);
       return;
     }
-    files.add(file);
+    logFiles.add(file);
   }
-  const all = new Set(files);
+  const all = new Set(logFiles);
   try {
-    if (!(await artifactFiles(request, run, download, files, all))) {
+    if (!(await artifactFiles(request, run, download, current, all))) {
       summarize(
         `Skipped flaky-test reporting for run ${run.id}. Check artifact sizes, attempts and schema.`,
       );
@@ -276,7 +299,7 @@ async function record(
     );
     return;
   }
-  await reportFiles(request, run, files);
+  await reportFiles(request, run, previous, current);
 }
 
 function trusted(run: Run, options: RecoveryOptions): boolean {

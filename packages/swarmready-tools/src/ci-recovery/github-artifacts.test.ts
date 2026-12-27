@@ -285,3 +285,21 @@ await test("paginated PRs, issues and comments preserve one occurrence per file 
     2,
   );
 });
+
+await test("one file can carry independent log and artifact occurrences", async () => {
+  const archives = [zip(json(["prior.ts"]))];
+  const scenario = { run: { run_attempt: 2 }, prior: true };
+  const result = await simulate(archives, scenario);
+  assert.equal(result.writes.length, 1);
+  assert.match(JSON.stringify(result.writes), /flaky-occurrence:42:1:/u);
+  assert.match(JSON.stringify(result.writes), /flaky-occurrence:42:2:/u);
+  const original = await simulate(archives);
+  const issue = { ...original.writes[0]?.data, state: "closed", number: 4 };
+  const recurrence = await simulate(archives, { ...scenario, issues: [issue] });
+  assert.deepEqual(
+    recurrence.writes.map((write) => write.path),
+    ["/issues/4", "/issues/4/comments"],
+  );
+  assert.match(JSON.stringify(recurrence.writes), /flaky-occurrence:42:2:/u);
+  assert.doesNotMatch(JSON.stringify(recurrence.writes), /flaky-occurrence:42:1:/u);
+});
