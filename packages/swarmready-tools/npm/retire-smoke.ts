@@ -170,28 +170,35 @@ async function exercise(command: string[], scenario: Scenario, strict: boolean) 
     assert.equal(registrations.includes("worktree " + topic + "\n"), !removed);
     assert.ok(registrations.startsWith("worktree " + repo + "\n"));
     console.log(
+      command[0],
       scenario,
       row.reason,
       removed ? "removed and unregistered" : "registered",
       Math.round(performance.now() - start),
       "ms",
     );
+    return JSON.stringify({ report, registrations }).replaceAll(root, "<root>");
   } finally {
     if (fd !== undefined) closeSync(fd);
     rmSync(root, { recursive: true, force: true });
   }
 }
 
-const mode = process.argv[2];
+const [mode, layout] = process.argv.slice(2);
 assert.ok(mode === "strict" || mode === "unprivileged", "Pass strict or unprivileged.");
+assert.ok(layout === "linked" || layout === "installed", "Pass linked or installed.");
 const strict = mode === "strict";
 assert.equal(process.platform, "linux");
 assert.equal(process.getuid?.() === 0, strict);
+const artifacts = resolve(import.meta.dirname, "retirement");
+const binaries =
+  layout === "linked"
+    ? [join(artifacts, "swarmready")]
+    : [join(artifacts, "node_modules/.bin/swarmready"), join(artifacts, "musl")];
+const cli = resolve(import.meta.dirname, strict ? "../dist/cli.js" : "../src/cli.ts");
 for (const scenario of ["preview", "apply", "auto", "active", "revalidation"] as const) {
   if (!strict && scenario === "revalidation") continue;
-  await exercise(
-    [process.execPath, resolve(import.meta.dirname, strict ? "../dist/cli.js" : "../src/cli.ts")],
-    scenario,
-    strict,
-  );
+  const expected = await exercise([process.execPath, cli], scenario, strict);
+  for (const binary of binaries)
+    assert.equal(await exercise([binary], scenario, strict), expected, binary + " " + scenario);
 }

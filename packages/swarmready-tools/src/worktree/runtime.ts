@@ -1,4 +1,4 @@
-// One runtime predicate for the launcher, nodeProgram() and worktree retire.
+// Real Node.js predicate for the launcher and Node-only subprocesses.
 // Node.js 22.17.0 or later passes. The native build, Bun and Deno fail even
 // behind a `node` name, and a real Node.js named `nodejs` passes.
 export const minimumNode = "22.17.0";

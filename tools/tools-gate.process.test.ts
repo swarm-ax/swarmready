@@ -554,9 +554,12 @@ await test("strict retirement runs as root only on hosted arm64 and uses KVM on 
   assert.match(shared.stderr, /GitHub-hosted arm64 runner/u);
   assert.match(
     runRetirement("ARM64", "github-hosted").stdout,
-    /^sudo -n env -i .*retire-smoke\.ts strict/u,
+    /^sudo -n env -i .*retire-smoke\.ts strict installed$/mu,
   );
-  assert.equal(runRetirement("X64", "github-hosted").stdout, "bash tools/retire-vm/hosted.sh\n");
+  assert.equal(
+    runRetirement("X64", "github-hosted").stdout,
+    "bash tools/retire-vm/hosted.sh installed\n",
+  );
 });
 
 await test("one macOS job runs every runtime and fails when any runtime fails", () => {

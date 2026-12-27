@@ -88,7 +88,15 @@ jobs:
           exit "$failed"
       - name: Check unprivileged retirement
         if: matrix.node == '24.17.0'
-        run: node "$TOOLS/retire-smoke.ts" unprivileged
+        run: |
+          platform=$(node -p 'process.platform+"-"+process.arch')
+          mkdir "$TOOLS/retirement"
+          echo '{"private":true}' > "$TOOLS/retirement/package.json"
+          npm install --prefix "$TOOLS/retirement" --offline --ignore-scripts --no-audit --no-fund --omit=optional \
+            "$PWD"/assets/swarm-ax-swarmready-tools-[0-9]*.tgz \
+            "$PWD"/assets/swarm-ax-swarmready-tools-"$platform"-gnu-*.tgz
+          install -m 755 "assets/swarmready-tools-$platform-musl" "$TOOLS/retirement/musl"
+          node "$TOOLS/retire-smoke.ts" unprivileged installed
       - name: Check strict retirement in Linux
         if: matrix.node == '24.17.0'
         run: |
@@ -101,9 +109,9 @@ jobs:
               echo "Strict retirement requires a GitHub-hosted arm64 runner. Use ubuntu-24.04-arm." >&2
               exit 1
             fi
-            sudo -n env -i PATH=/usr/bin:/bin HOME=/root timeout 180 "$(command -v node)" "$TOOLS/retire-smoke.ts" strict
+            sudo -n env -i PATH=/usr/bin:/bin HOME=/root timeout 180 "$(command -v node)" "$TOOLS/retire-smoke.ts" strict installed
           else
-            bash "$TOOLS/retire-vm/hosted.sh"
+            bash "$TOOLS/retire-vm/hosted.sh" installed
           fi
       - name: Run both bins natively and without optional packages
         env:

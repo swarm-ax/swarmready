@@ -7,12 +7,14 @@ Run `swarmready schema` to discover tools or `swarmready help evidence --json`
 for machine-readable help. The alias `swarmready-evidence --help` opens the same help.
 
 The `swarmready` launcher runs the native binary from the optional platform
-package. Without it, the launcher runs `dist/cli.js` with Node or Bun and
-prints a notice. The native build runs `worktree` only on Linux. With the
-native package on macOS, the launcher runs every `worktree` command except
-`retire` and `--help` through `dist/cli.js` with the first `node` on `PATH`,
-never Bun, and prints no notice. Without `node` these commands exit 127.
-`retire` follows [Worktree retire](#worktree-retire).
+package. Without it, the launcher normally runs `dist/cli.js` with Node or Bun
+and prints a notice. Worktree commands have these runtime requirements.
+
+- `worktree inventory` runs natively on Linux and macOS.
+- [Worktree retire](#worktree-retire) runs natively on Linux.
+- `worktree setup`, `resource`, and `recover` require Node.js 22.17.0 or later.
+  On macOS, other worktree commands except help, inventory, and retire also
+  use Node.js when the native package is installed.
 
 ### Standalone binaries (without npm)
 
@@ -57,13 +59,10 @@ aliases by basename: symlink `swarmready-agent-guard`, `swarmready-ci-classify`,
 to the installed `swarmready` binary.
 
 No Node.js runtime is required for `schema`, `help`, `agent-guard`,
-`ci-classify`, `config-ratchet`, `evidence`, `hotspots`, or `worktree contract`
-(or for `worktree inventory` on Linux). The standalone binary has no
-`dist/cli.js` fallback, so installing Node.js alone does not enable
-Node-routed commands on it. `worktree retire`, `setup`, `resource`, and
-`recover` (and `worktree inventory` on macOS) currently require the npm package
-(`@swarm-ax/swarmready-tools`), whose launcher runs `dist/cli.js` with Node.js
-22.17 or later.
+`ci-classify`, `config-ratchet`, `evidence`, `hotspots`, `worktree contract`,
+`worktree inventory`, or Linux `worktree retire`. The standalone binary has no
+`dist/cli.js` fallback. For `worktree setup`, `resource`, and `recover`, install
+the npm package and Node.js 22.17.0 or later.
 
 ## Durable evidence
 
@@ -197,10 +196,8 @@ answer must have the admin path and identity the pointer names. Git skips a
 the inventory itself set `GIT_CEILING_DIRECTORIES` to its parent, so they
 never look above it. Any other failure, a refused or mismatched Git answer, a
 timeout, or invalid UTF-8 in any registered path keeps every registration, and
-`next` names the checkout to inspect. A runtime that fails the shared runtime
-check keeps every registration: it needs Node.js 22.17.0 or later and rejects
-the native build, Bun and Deno, even behind a `node` name. A real Node.js named
-`nodejs` passes.
+`next` names the checkout to inspect. The native binary runs its own identity worker. The JavaScript
+worker requires Node.js 22.17.0 or later.
 Inventory and the child use the same absolute Git executable. Git selection
 and Git subprocess environments skip relative and empty `PATH` entries (such
 as `./node_modules/.bin`), resolving the first executable `git` in an
@@ -236,14 +233,13 @@ change a verdict or the exit code.
 
 ## Worktree retire
 
-`swarmready worktree retire` runs only on Linux under Node.js 22.17.0 or
-later. The launcher runs it with the first `node` on `PATH` when that binary
-passes the same runtime check, and never with Bun. Help and every other command
-keep the native build, except the other `worktree` commands on macOS. On macOS, retire keeps with `platform-unsupported` and
-exit 1, and `next` runs `worktree inventory` instead. Under any other runtime
-it keeps with `runtime-unsupported` and exit 1. Its `next` runs the package's
-`dist/cli.js` with the Node.js binary in `SWARMREADY_NODE`. On Linux under
-Node.js, an unfiltered run previews eligible checkouts without mutating them
+On Linux, `swarmready worktree retire` uses the native binary even when
+Node.js is installed. If the binary is missing, the launcher requires a
+verified `node` on `PATH` (Node.js 22.17.0 or later) and exits 127 if none
+is available. Configured release hooks still need their own interpreters.
+On macOS, retire keeps the checkout with `platform-unsupported` and exit 1.
+
+An unfiltered run previews eligible checkouts without mutating them
 and prints the exact `--apply --path ...` command; `--path`, `--apply --path`,
 `--branch`, and `--mode auto` retire eligible checkouts after admission, live
 revalidation, sealing, and unforced Git removal.
@@ -285,6 +281,15 @@ compiled `bin` and `exports` target and on each `native-*probe.ts`, and rejects
 blockers and Node divergences. A new entry point joins the gate through
 `package.json`. To run the linked smoke tests, put Clang on PATH and run
 `pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts` from the workspace root.
+On Linux, pass `--stage-retirement` to that smoke command in a fresh checkout.
+CI compares the linked executable with Node in separate repositories. The
+package matrix repeats the comparison with the installed GNU launcher and
+the standalone musl binary. Each fixture exposes Git and shell utilities
+on PATH without Node. The unprivileged check requires a keep for incomplete
+process visibility and for an active checkout. The strict check runs in a
+disposable x64 KVM guest or on the hosted arm64 runner. It requires an
+eligible preview, removal and deregistration for apply and auto, and keeps
+for an active checkout and a tracked edit during revalidation.
 
 ### Evidence stress tests
 

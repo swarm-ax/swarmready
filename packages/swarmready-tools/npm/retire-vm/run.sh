@@ -27,6 +27,11 @@ while read -r hash url; do
   esac
 done < "$here/amd64.lock"
 
+case ${1-} in
+  linked|installed) echo "$1" > "$root/layout" ;;
+  *) fail "Pass linked or installed to select the retirement binaries." ;;
+esac
+cp -a "$here/../retirement" "$root/packages/swarmready-tools/npm/"
 cp tools/git.ts "$root/tools/"
 cp package.json "$root/"
 cp -r packages/swarmready-tools/{package.json,dist} "$root/packages/swarmready-tools/"
@@ -48,7 +53,8 @@ mount -t devtmpfs devtmpfs /dev
 exec </dev/null >/dev/console 2>&1
 ln -s /proc/self/fd /dev/fd
 chmod 1777 /tmp /var/tmp
-if node packages/swarmready-tools/npm/retire-smoke.ts strict </dev/null; then
+read -r layout </layout
+if node packages/swarmready-tools/npm/retire-smoke.ts strict "$layout" </dev/null; then
   echo RETIRE-STRICT-PASS
 fi
 poweroff -f

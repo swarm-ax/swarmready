@@ -41,9 +41,6 @@ export interface RetireEnvironment {
   readonly cwd: string;
   // The running CLI script, for runtimes that run dist/cli.js.
   readonly script: string | undefined;
-  // Set by the launcher when it routes retire to the native build.
-  readonly packageRoot: string | undefined;
-  readonly launcherNode: string | undefined;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -54,8 +51,6 @@ export function retireEnvironment(): RetireEnvironment {
     execPath: process.execPath,
     cwd: process.cwd(),
     script: process.argv[1],
-    packageRoot: process.env.SWARMREADY_PACKAGE_ROOT,
-    launcherNode: process.env.SWARMREADY_LAUNCHER_NODE,
     env: process.env,
   };
 }
@@ -79,24 +74,14 @@ function inventoryNext(repo: string): string {
   return "swarmready worktree inventory --repo-dir " + shellQuote(repo) + " --json";
 }
 
-// The Node.js script this command should run under. The native build learns
-// the package root from the launcher; other runtimes run the script itself.
-function cliScript(env: RetireEnvironment): string | undefined {
-  if (env.runtime.argv0 === "scriptc")
-    return usable(env.packageRoot) ? env.packageRoot + "/dist/cli.js" : undefined;
-  return usable(env.script) ? env.script : undefined;
-}
-
 // Node runs retire through the script with the binary in SWARMREADY_NODE.
 // The command never names the runtime that failed, so it cannot loop.
 export const nodeVariable = '"${SWARMREADY_NODE:?Node.js ' + minimumNode + ' or later}"';
 
 function runtimeRow(env: RetireEnvironment, args: readonly string[], json: boolean): RetireRow {
   const printable = (text: string) => text.replace(/\p{Cc}/gu, "?");
-  let found = describeRuntime(env.runtime) + " at " + printable(env.execPath);
-  if (env.runtime.argv0 === "scriptc" && env.launcherNode !== undefined)
-    found += "; node on PATH: " + (env.launcherNode === "" ? "none" : printable(env.launcherNode));
-  const script = cliScript(env);
+  const found = describeRuntime(env.runtime) + " at " + printable(env.execPath);
+  const script = usable(env.script) ? env.script : undefined;
   const repo = repoOf(args, env.cwd);
   const message =
     "worktree retire needs Node.js " + minimumNode + " or later; found " + found + ".";
@@ -116,8 +101,6 @@ function runtimeRow(env: RetireEnvironment, args: readonly string[], json: boole
   };
 }
 
-// Step 1.1 platform/runtime gate. Only Linux under Node.js >=22.17.0 loads
-// the Node-only retirement orchestrator (retire-run.ts).
 export async function retire(
   args: readonly string[],
   json: boolean,
@@ -139,7 +122,7 @@ export async function retire(
       warnings: [],
     };
   }
-  if (!supportedRuntime(env.runtime)) {
+  if (env.runtime.argv0 !== "scriptc" && !supportedRuntime(env.runtime)) {
     return {
       rows: [runtimeRow(env, args, json)],
       warnings: [],

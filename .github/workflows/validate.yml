@@ -239,12 +239,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/validation-setup
       - run: node packages/swarmready-tools/registry.ts
-      - name: Check unprivileged retirement
-        run: node packages/swarmready-tools/npm/retire-smoke.ts unprivileged
-      - name: Check strict retirement in Linux
-        run: |
-          pnpm --filter @swarm-ax/swarmready-tools build
-          bash packages/swarmready-tools/npm/retire-vm/hosted.sh
       - name: Restore the native smoke compiler cache
         id: smoke-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -267,7 +261,13 @@ jobs:
             export PATH="$bin:$PATH"
           fi
           SWARMREADY_NATIVE_SMOKE_CACHE="$HOME/.cache/scriptc/swarmready-native-smoke" \
-            pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts
+            pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts --stage-retirement
+      - name: Check unprivileged retirement
+        run: node packages/swarmready-tools/npm/retire-smoke.ts unprivileged linked
+      - name: Check strict retirement in Linux
+        run: |
+          pnpm --filter @swarm-ax/swarmready-tools build
+          bash packages/swarmready-tools/npm/retire-vm/hosted.sh linked
       - name: Save the native smoke compiler cache
         if: >-
           (github.event_name == 'merge_group' ||
