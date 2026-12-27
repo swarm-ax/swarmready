@@ -93,7 +93,8 @@ function flagChanges(before: Flags, after: Flags): Change[] {
   const flags: Flags = new Map<string, Flag>();
   for (const [key, entry] of before) flags.set(key, entry);
   for (const [key, entry] of after) flags.set(key, entry);
-  for (const [key, { name, value }] of flags) {
+  for (const [key, flag] of flags) {
+    const { name, value } = flag;
     const previous = before.get(key)?.count ?? 0;
     const current = after.get(key)?.count ?? 0;
     if (current > previous) changes.push(["lint-flag-added", name, value]);
