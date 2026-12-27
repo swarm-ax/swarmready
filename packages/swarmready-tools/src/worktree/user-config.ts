@@ -69,6 +69,7 @@ export type UserRetireConfigResult =
       readonly path: string;
       readonly retire: "advise" | "auto";
       readonly autoRetireEnabled: boolean | undefined;
+      readonly darwinProcessVisibility?: "same-uid-visible";
       readonly optOutLabels: readonly string[];
       readonly containerMountAllowlist?: readonly ContainerMountRule[];
       readonly containers: "default" | "none";
@@ -420,6 +421,17 @@ export function readUserRetireConfig(
     autoRetireEnabled = obj.autoRetireEnabled;
   }
 
+  const darwinProcessVisibility = obj.darwinProcessVisibility;
+  if (darwinProcessVisibility !== undefined && darwinProcessVisibility !== "same-uid-visible") {
+    return Promise.resolve({
+      status: "unknown",
+      path,
+      reason: "unknown-retirement-preference",
+      next,
+      detail: 'Set darwinProcessVisibility to "same-uid-visible" or omit it.',
+    });
+  }
+
   const optOutLabels: string[] = [];
   if (obj.optOutLabels !== undefined) {
     if (!Array.isArray(obj.optOutLabels)) {
@@ -472,6 +484,7 @@ export function readUserRetireConfig(
     path,
     retire: retireVal,
     autoRetireEnabled,
+    ...(darwinProcessVisibility === undefined ? {} : { darwinProcessVisibility }),
     optOutLabels,
     ...(rules === undefined ? {} : { containerMountAllowlist: rules }),
     containers,

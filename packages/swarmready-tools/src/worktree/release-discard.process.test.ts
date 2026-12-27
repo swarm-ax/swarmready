@@ -239,6 +239,42 @@ void test("Step 3/4: user preference reader handles absent, off, autoRetireEnabl
   assert.equal(viaSymMissing.reason, "unknown-retirement-preference");
 });
 
+void test("Darwin process visibility is read only from a trusted owner preference", async (t) => {
+  const { repo, configDir } = makeFixture(t);
+  const configPath = join(configDir, "darwin.json");
+  const options = { configPath, excludedRoots: [repo] };
+  const absent = await readUserRetireConfig(options);
+  assert.equal(absent.status, "ok");
+  assert.equal(absent.darwinProcessVisibility, undefined);
+
+  const optIn = JSON.stringify({
+    retire: "auto",
+    autoRetireEnabled: true,
+    darwinProcessVisibility: "same-uid-visible",
+  });
+  writeFileSync(configPath, optIn, { mode: 0o600 });
+  const trusted = await readUserRetireConfig(options);
+  assert.equal(trusted.status, "ok");
+  assert.equal(trusted.darwinProcessVisibility, "same-uid-visible");
+
+  const repoConfig = join(repo, "darwin.json");
+  writeFileSync(repoConfig, optIn, { mode: 0o600 });
+  assert.equal(
+    (await readUserRetireConfig({ ...options, configPath: repoConfig })).status,
+    "unknown",
+  );
+  chmodSync(configPath, 0o622);
+  assert.equal((await readUserRetireConfig(options)).status, "unknown");
+  chmodSync(configPath, 0o600);
+  for (const darwinProcessVisibility of ["strict", null, true]) {
+    writeFileSync(configPath, JSON.stringify({ retire: "auto", darwinProcessVisibility }));
+    const invalid = await readUserRetireConfig(options);
+    assert.equal(invalid.status, "unknown");
+    assert.equal(invalid.reason, "unknown-retirement-preference");
+    assert.match(invalid.detail, /darwinProcessVisibility/u);
+  }
+});
+
 void test("Step 4: F9/F12 rechecks, WL-unsafe-record-entry, WL-release-plan, WL-release-progress resume, rank-2 pool lock, and SIGTERM-ignoring hook", async (t) => {
   const { root, repo, common, lockDir, journalDir, configDir, git } = makeFixture(t);
   const wt = join(root, "wt-rel");

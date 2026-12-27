@@ -239,6 +239,15 @@ verified `node` on `PATH` (Node.js 22.17.0 or later) and exits 127 if none
 is available. Configured release hooks still need their own interpreters.
 On macOS, retire keeps the checkout with `platform-unsupported` and exit 1.
 
+Linux uses `--process-visibility strict` by default and rejects
+`same-uid-visible`. The latter is reserved for future macOS arm64 retirement
+using visible processes of the invoking UID. When that support is available,
+automatic retirement will require both the explicit
+`--process-visibility same-uid-visible` flag and
+`"darwinProcessVisibility": "same-uid-visible"` in the trusted owner
+preference file described below, in addition to the existing automatic
+retirement settings. Use `swarmready worktree inventory` on macOS for now.
+
 An unfiltered run previews eligible checkouts without mutating them
 and prints the exact `--apply --path ...` command; `--path`, `--apply --path`,
 `--branch`, and `--mode auto` retire eligible checkouts after admission, live

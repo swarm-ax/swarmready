@@ -71,7 +71,7 @@ export const boundedAuditPins: ReadonlyMap<string, string> = new Map([
   // shared preloads, or inputs in the research target checkout.
   [
     "packages/swarmready-tools/src/worktree/retire.process.test.ts",
-    "22c53e470602aa1699b1b9864754538738362f196f2889ee1cb8caf19de369da",
+    "43294b36a003b1fc0d5f8cae533616ddae0d704eb293f4d5ccc6ddc46b7a8c50",
   ],
   [
     "packages/swarmready/src/test/rule-harness.ts",

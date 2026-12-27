@@ -36,8 +36,10 @@ if (r?.ok === true) {
 }
 # No Git on PATH. Both Linux routes must reach discovery.
 check_retire() {
+  expected=$1
+  shift
   status=0
-  PATH=$PWD/runtime node_modules/.bin/swarmready worktree retire --repo-dir repo --json \
+  PATH=$PWD/runtime node_modules/.bin/swarmready worktree retire --repo-dir repo "$@" --json \
     >retire.json 2>messages || status=$?
   if [ "$mode" = fallback ] && [ "$runtime" = bun ]; then
     want_err='worktree retire needs Node.js'
@@ -46,18 +48,18 @@ check_retire() {
     cat retire.json messages >&2
     exit 1
   fi
-  case $target:$mode in
-    darwin-*:*) expected=platform-unsupported ;;
-    *) expected=discovery-failed ;;
-  esac
+  want_status=1
+  if [ "$expected" = WORKTREE_USAGE ]; then want_status=2; fi
   got=$(EXPECTED=$expected node -e 'let r; try { r = require("./retire.json") } catch {}
 const code = r?.error?.code, row = Array.isArray(r?.data) ? r.data[0] : undefined;
 const reason = row?.reason;
-const ok = r?.ok === false && code === "WORKTREE_ACTION_REQUIRED" && Array.isArray(r?.data) && r.data.length === 1 && row?.verdict === "keep" && reason === process.env.EXPECTED;
+const expected = process.env.EXPECTED;
+const ok = r?.ok === false && (expected === "WORKTREE_USAGE"
+  ? code === expected && r.data === null
+  : code === "WORKTREE_ACTION_REQUIRED" && r?.data?.length === 1 && row?.verdict === "keep" && reason === expected);
 console.log(ok ? "ok" : JSON.stringify(r))')
-  if [ "$status" = 1 ] && [ "$got" = ok ] && [ ! -s messages ]; then return; fi
-  want="exit 1, code=WORKTREE_ACTION_REQUIRED reason=$expected"
-  echo "$mode worktree retire ($runtime): expected $want and stderr \"\"; got $got, exit $status. Output:" >&2
+  if [ "$status" = "$want_status" ] && [ "$got" = ok ] && [ ! -s messages ]; then return; fi
+  echo "$mode worktree retire ($runtime): expected $expected for args [$*], exit $want_status and stderr \"\"; got $got, exit $status. Output:" >&2
   cat retire.json messages >&2
   exit 1
 }
@@ -147,5 +149,19 @@ console.log(r?.ok === true && r?.data?.name === process.env.TOOL ? "ok" : "bad")
   else
     check_worktree inventory --default-branch main --ownership none
   fi
-  if [ "$manager" = npm ]; then check_retire; fi
+  if [ "$manager" = npm ]; then
+    case $target in
+      darwin-*)
+        check_retire platform-unsupported
+        (umask 077
+          printf '%s\n' '{"retire":"auto","autoRetireEnabled":true,"darwinProcessVisibility":"same-uid-visible"}' > owner.json)
+        check_retire platform-unsupported --mode auto --process-visibility same-uid-visible --user-config "$PWD/owner.json"
+        ;;
+      linux-*)
+        check_retire discovery-failed
+        check_retire discovery-failed --process-visibility strict
+        check_retire WORKTREE_USAGE --process-visibility same-uid-visible
+        ;;
+    esac
+  fi
 done

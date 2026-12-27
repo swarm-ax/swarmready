@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -97,10 +97,51 @@ void test("retire on Linux Node.js previews read-only by default and keeps with 
   const human = cli(childEnv, ["idle-process"], "retire", "--repo-dir", repo);
   assert.equal(human.status, 0, human.stderr);
   assert.match(human.stdout, /^keep /u);
+  const strict = cli(
+    childEnv,
+    ["idle-process"],
+    "retire",
+    "--repo-dir",
+    repo,
+    "--process-visibility",
+    "strict",
+    "--json",
+  );
+  assert.equal(strict.status, 0, strict.stderr);
+  assert.deepEqual(parse(strict.stdout), envelope);
+
+  const scoped = cli(
+    childEnv,
+    [],
+    "retire",
+    "--repo-dir",
+    repo,
+    "--process-visibility",
+    "same-uid-visible",
+    "--config",
+    join(root, "missing.json"),
+    "--json",
+  );
+  assert.equal(scoped.status, 2, scoped.stderr);
+  assert.equal(parse(scoped.stdout).error?.code, "WORKTREE_USAGE");
+  assert.match(parse(scoped.stdout).error?.nextAction ?? "", /--process-visibility strict/u);
+  const invalid = cli(childEnv, [], "retire", "--process-visibility", "--help", "--json");
+  assert.equal(invalid.status, 2, invalid.stderr);
+  assert.equal(parse(invalid.stdout).error?.code, "WORKTREE_USAGE");
 });
 
 void test("macOS retire keeps with platform-unsupported and inventory still works", (t) => {
-  const { repo, childEnv } = fixture(t);
+  const { root, repo, childEnv } = fixture(t);
+  const config = join(root, "owner.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      retire: "auto",
+      autoRetireEnabled: true,
+      darwinProcessVisibility: "same-uid-visible",
+    }),
+    { mode: 0o600 },
+  );
   for (const preloads of [["darwin-platform"], ["darwin-platform", "bun-runtime"]]) {
     const result = cli(childEnv, preloads, "retire", "--repo-dir", repo, "--path", "/x", "--json");
     assert.equal(result.status, 1, result.stderr);
@@ -108,6 +149,22 @@ void test("macOS retire keeps with platform-unsupported and inventory still work
     assert.equal(row?.reason, "platform-unsupported");
     // The next command is inventory, and it runs on macOS.
     assert.equal(row.next, "swarmready worktree inventory --repo-dir '" + repo + "' --json");
+    const optedIn = cli(
+      childEnv,
+      preloads,
+      "retire",
+      "--repo-dir",
+      repo,
+      "--mode",
+      "auto",
+      "--process-visibility",
+      "same-uid-visible",
+      "--user-config",
+      config,
+      "--json",
+    );
+    assert.equal(optedIn.status, result.status, optedIn.stderr);
+    assert.deepEqual(parse(optedIn.stdout), parse(result.stdout));
     const inventory = cli(
       childEnv,
       [...preloads, "idle-process"],

@@ -22,9 +22,11 @@ type Answers = {
   contract?: Answer;
   inventory?: Answer;
   retire?: Answer;
+  scopedRetire?: Answer;
   fallback?: Answer;
   fallbackInventory?: Answer;
   fallbackRetire?: Answer;
+  fallbackScopedRetire?: Answer;
 };
 
 const linux = "linux-x64-gnu";
@@ -59,10 +61,19 @@ function defaultRetire(simulated: string): Answer {
   return retireKeep("discovery-failed");
 }
 
+function defaultScopedRetire(simulated: string): Answer {
+  return simulated === darwin ? defaultRetire(simulated) : error("WORKTREE_USAGE", 2);
+}
+
 function nativeShim(answers: Answers, simulated: string) {
   const contract = answers.contract ?? ok;
   const inventory = answers.inventory ?? inventoryOk;
   const retire = answers.retire ?? defaultRetire(simulated);
+  const scoped = answers.scopedRetire ?? defaultScopedRetire(simulated);
+  const scopedInvocation =
+    simulated === darwin
+      ? '[ "$5 $6 $7 $8 $9" = "--mode auto --process-visibility same-uid-visible --user-config" ] && [ -f "${10}" ]'
+      : '[ "$5 $6" = "--process-visibility same-uid-visible" ]';
   const answer = ({ stdout, status = 0, stderr = "" }: Answer) =>
     `printf '%s\\n' '${stdout}'; if [ -n '${stderr}' ]; then echo '${stderr}' >&2; fi; exit ${status}`;
   return [
@@ -84,7 +95,9 @@ function nativeShim(answers: Answers, simulated: string) {
     `  "hotspots --help") echo '{"schema":1,"ok":true,"data":{"name":"hotspots"},"error":null}' ;;`,
     `  "worktree contract") ${answer(contract)} ;;`,
     `  "worktree inventory") ${answer(inventory)} ;;`,
-    `  "worktree retire") ${answer(retire)} ;;`,
+    '  "worktree retire")',
+    `    if ${scopedInvocation}; then ${answer(scoped)}; fi`,
+    `    ${answer(retire)} ;;`,
     "  *) exit 99 ;;",
     "esac",
     "",
@@ -110,12 +123,17 @@ function fallbackCli(answers: Answers, simulated: string) {
     retire: answers.fallbackRetire ?? defaultRetire(simulated),
   };
   return [
-    "const [tool, command] = process.argv.slice(2);",
+    'import { existsSync } from "node:fs";',
+    "const [tool, command, , , ...flags] = process.argv.slice(2);",
+    `const scoped = ${JSON.stringify(answers.fallbackScopedRetire ?? defaultScopedRetire(simulated))};`,
+    simulated === darwin
+      ? 'const optedIn = flags.slice(0, 5).join(" ") === "--mode auto --process-visibility same-uid-visible --user-config" && existsSync(flags[5]);'
+      : 'const optedIn = flags.slice(0, 2).join(" ") === "--process-visibility same-uid-visible";',
     `const answers = ${JSON.stringify(byCommand)};`,
     'if (tool === "evidence" && command === "schema") console.log(\'{"name":"evidence"}\');',
     'else if (["agent-guard", "ci-classify", "config-ratchet", "hotspots"].includes(tool) && command === "--help") console.log(JSON.stringify({ schema: 1, ok: true, data: { name: tool }, error: null }));',
     'else if (tool === "worktree" && Object.hasOwn(answers, command)) {',
-    "  const a = answers[command];",
+    "  const a = command === 'retire' && optedIn ? scoped : answers[command];",
     "  console.log(a.stdout);",
     "  if (a.stderr) console.error(a.stderr);",
     "  process.exitCode = a.status ?? 0;",
@@ -323,6 +341,28 @@ void test("the release smoke fails every wrong worktree answer", async (t) => {
     {
       name: "fallback retire wrong reason",
       answers: { fallbackRetire: retireKeep("runtime-unsupported") },
+      fails: ["fallback", "retire"],
+    },
+    {
+      name: "native Linux accepts scoped visibility",
+      answers: { scopedRetire: retireKeep("discovery-failed") },
+      fails: ["native", "retire"],
+    },
+    {
+      name: "fallback Linux accepts scoped visibility",
+      answers: { fallbackScopedRetire: retireKeep("discovery-failed") },
+      fails: ["fallback", "retire"],
+    },
+    {
+      name: "native Darwin opt-in bypasses the platform gate",
+      answers: { scopedRetire: ok },
+      target: darwin,
+      fails: ["native", "retire"],
+    },
+    {
+      name: "fallback Darwin opt-in bypasses the platform gate",
+      answers: { fallbackScopedRetire: ok },
+      target: darwin,
       fails: ["fallback", "retire"],
     },
     // On macOS, contract uses Node with the native package installed.
