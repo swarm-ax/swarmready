@@ -51,10 +51,10 @@ function scopedRules(config: Config): Map<string, Override> {
     const rules: Rules = new Map<string, Rule>();
     const plugins = new Set<string>();
     if (previous !== undefined) {
-      for (const [id, rule] of previous.rules) rules.set(id, rule);
+      for (const [id, rule] of Array.from(previous.rules)) rules.set(id, rule);
       for (const plugin of previous.plugins) plugins.add(plugin);
     }
-    for (const [id, rule] of entry.rules) rules.set(id, rule);
+    for (const [id, rule] of Array.from(entry.rules)) rules.set(id, rule);
     for (const plugin of entry.plugins) plugins.add(plugin);
     scopes.set(key, {
       files: entry.files,
@@ -69,7 +69,7 @@ function scopedRules(config: Config): Map<string, Override> {
 function disables(config: Config, protectedIds: Set<string>): Map<string, Change> {
   const result = new Map<string, Change>();
   for (const entry of config.overrides) {
-    for (const [rule, ruleConfig] of entry.rules) {
+    for (const [rule, ruleConfig] of Array.from(entry.rules)) {
       const { severity } = ruleConfig;
       if (severity !== "off" || !protectedIds.has(rule)) continue;
       const change: Change = ["override", rule, "off", entry.files, entry.excludeFiles];
@@ -122,7 +122,7 @@ function orderedAssignments(overrides: Override[], ids: Set<string>): Map<string
   for (const [index, entry] of overrides.entries()) {
     const scope = scopeOf(entry);
     const key = JSON.stringify(scope);
-    for (const [rule, ruleConfig] of entry.rules) {
+    for (const [rule, ruleConfig] of Array.from(entry.rules)) {
       const { severity, options } = ruleConfig;
       if (!ids.has(rule)) continue;
       const assignments = byRule.get(rule) ?? new Map<string, RankedAssignment>();
@@ -159,11 +159,11 @@ function canWeaken(previous: Assignment, next: Assignment): boolean {
 function* reorderedOverrides(base: Config, head: Config, ids: Set<string>): Generator<Change> {
   const before = orderedAssignments(base.overrides, ids);
   const after = orderedAssignments(head.overrides, ids);
-  for (const [rule, previous] of before) {
+  for (const [rule, previous] of Array.from(before)) {
     const current = after.get(rule);
     if (current === undefined) continue;
     const seen: RankedAssignment[] = [];
-    for (const [key, previousEntry] of previous) {
+    for (const [key, previousEntry] of Array.from(previous)) {
       const { assignment: previousWinner } = previousEntry;
       const entry = current.get(key);
       if (entry === undefined) continue;
@@ -193,8 +193,8 @@ export function regressions(
   const before = scopedRules(base);
   const after = scopedRules(head);
   const scopes = new Map<string, Override>();
-  for (const [key, entry] of before) scopes.set(key, entry);
-  for (const [key, entry] of after) scopes.set(key, entry);
+  for (const [key, entry] of Array.from(before)) scopes.set(key, entry);
+  for (const [key, entry] of Array.from(after)) scopes.set(key, entry);
   for (const entry of before.values()) {
     if (!entry.rules.has(policyRule)) continue;
     for (const rule of policy(entry.rules)) oldPolicy.add(rule);
@@ -243,11 +243,11 @@ export function regressions(
   }
 
   const oldDisables = disables(base, ids);
-  for (const [key, change] of disables(head, ids)) {
+  for (const [key, change] of Array.from(disables(head, ids))) {
     if (!oldDisables.has(key)) add(change);
   }
 
-  for (const [key, entry] of scopes) {
+  for (const [key, entry] of Array.from(scopes)) {
     const oldScope = before.get(key);
     const newScope = after.get(key);
     const old = oldScope?.rules ?? new Map<string, Rule>();

@@ -31,7 +31,7 @@ export function threshold(config: StoreConfig): number {
  * increments summed. Maintenance folds the fragments into status.json.
  */
 export function recordCounters(base: string, counters: ReadonlyMap<string, number>): void {
-  for (const [name, value] of counters)
+  for (const [name, value] of Array.from(counters))
     if (value > 0) {
       const eventId = uuidv7();
       writeRecord(

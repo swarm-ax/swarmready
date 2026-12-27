@@ -134,7 +134,7 @@ async function reportTests(
     }
     if (issues.length < pageSize) break;
   }
-  for (const [marker, id] of reports) {
+  for (const [marker, id] of Array.from(reports)) {
     await request("/issues", {
       title: `Flaky test: ${id}`,
       body: `${marker}\n\nThe test runner reported intermittent behavior for \`${id}\` in Actions run ${runId}. Check that run's test output for details.`,

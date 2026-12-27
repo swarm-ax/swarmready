@@ -228,7 +228,7 @@ export function loadConfig(
     const mergedRules: Rules = new Map<string, Rule>();
     const mergedPlugins = new Set<string>();
     for (const layer of layers) {
-      for (const [id, rule] of layer.rules) mergedRules.set(id, rule);
+      for (const [id, rule] of Array.from(layer.rules)) mergedRules.set(id, rule);
       for (const plugin of layer.plugins) mergedPlugins.add(plugin);
     }
     const merged: Config = {

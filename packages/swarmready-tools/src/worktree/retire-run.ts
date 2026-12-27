@@ -463,7 +463,7 @@ function safetyFlagArgs(
   parts.push(...evidenceProofRetry(options.evidenceProofCli));
   if (options.remoteReachability !== undefined)
     parts.push("--remote-reachability", options.remoteReachability);
-  for (const [name, url] of options.trustedRemotes ?? new Map<string, string>())
+  for (const [name, url] of Array.from(options.trustedRemotes ?? new Map<string, string>()))
     parts.push("--trusted-remote", shellQuote(name + "=" + url));
   if (options.forge !== undefined)
     parts.push(
@@ -1611,7 +1611,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     // Collect verified validation child targets so they are owned by their parent's group.
     const childOwnedTargets = new Set<string>();
     if (overrides.validationChildren !== undefined) {
-      for (const [parentTarget, declaredChildren] of overrides.validationChildren) {
+      for (const [parentTarget, declaredChildren] of Array.from(overrides.validationChildren)) {
         if (options.detached === true && !matchedIndices.some((i) => targets[i] === parentTarget))
           continue;
         for (const childTarget of declaredChildren) {

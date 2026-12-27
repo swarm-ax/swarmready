@@ -1796,7 +1796,7 @@ export function reconcileProjectResources(
     createGroup({ key: "checkout:" + id, checkoutId: id });
   }
 
-  for (const [id, matchedGroups] of groupsByCheckoutId.entries()) {
+  for (const [id, matchedGroups] of Array.from(groupsByCheckoutId)) {
     if (matchedGroups.length > 1) {
       for (const g of matchedGroups) {
         if (g.canonicalTarget !== undefined) {
