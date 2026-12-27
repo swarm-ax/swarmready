@@ -246,6 +246,8 @@ jobs:
           path: ~/.cache/scriptc/swarmready-native-smoke
           key: validation-native-smoke-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'package.json', '.nvmrc', 'tsconfig.json', 'packages/swarmready-tools/package.json', 'packages/swarmready-tools/native-smoke.ts', 'packages/swarmready-tools/native-smoke-cache.ts', '.github/workflows/validate.yml') }}
       - name: Run native smoke tests
+        env:
+          SWARMREADY_REQUIRE_RETIRE: "1"
         run: |
           if ! command -v clang >/dev/null; then
             python3 -m venv "$RUNNER_TEMP/native-tools"

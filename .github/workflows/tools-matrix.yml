@@ -88,6 +88,7 @@ jobs:
           exit "$failed"
       - name: Run both bins natively and without optional packages
         env:
+          SWARMREADY_REQUIRE_RETIRE: "1"
           RUNTIME: ${{ matrix.node == 'bun' && 'bun' || 'node' }}
         run: |
           # The build job used this checkout's path. Remove the sources so the
