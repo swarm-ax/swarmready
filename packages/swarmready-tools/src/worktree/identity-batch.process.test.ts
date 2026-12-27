@@ -1045,28 +1045,16 @@ void test("WL-unreadable-git-identity names the failed lookup for every registra
   assert.deepEqual(lost.targets, [undefined, undefined, undefined]);
 });
 
-void test("WL-unreadable-git-identity keeps every registration without a Node runtime", async (t) => {
-  const argv0 = process.argv[0];
+void test("WL-unreadable-git-identity keeps every registration under Bun", async (t) => {
   t.after(() => {
-    process.argv[0] = argv0 ?? process.execPath;
     delete (process.versions as { bun?: string }).bun;
   });
-  // The shared runtime predicate rejects the native build and Bun, whatever
-  // the executable is named. Select Git first: the selection itself runs
-  // under the real runtime, and only the identity lookup sees the simulation.
+  // Select Git under Node. Only the identity lookup sees the simulated Bun runtime.
   await withTestGit(async (git) => {
-    for (const simulate of [
-      () => (process.argv[0] = "scriptc"),
-      () => {
-        process.argv[0] = argv0 ?? process.execPath;
-        Object.defineProperty(process.versions, "bun", { value: "1.4.3", configurable: true });
-      },
-    ]) {
-      simulate();
-      const result = await lookupIdentities([hex("/r/.git"), hex("/w/a")], git ?? null);
-      assert.match(String(result.error), /No Node runtime/u);
-      assert.deepEqual(parseBatch(result, 1), { ok: false, open: undefined });
-    }
+    Object.defineProperty(process.versions, "bun", { value: "1.4.3", configurable: true });
+    const result = await lookupIdentities([hex("/r/.git"), hex("/w/a")], git ?? null);
+    assert.match(String(result.error), /No Node runtime/u);
+    assert.deepEqual(parseBatch(result, 1), { ok: false, open: undefined });
   });
 });
 

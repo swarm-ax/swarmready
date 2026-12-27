@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+import { inventorySmoke } from "../npm/inventory-smoke.ts";
 import { childProcess, spawn } from "../src/test/worktree-process.ts";
+import { peerGitFlag } from "../src/worktree/identity-worker.ts";
 
 const [directory = "", target = "", cliPath] = process.argv.slice(2);
 assert.ok(directory && target, "Pass the fixture directory and target.");
@@ -118,6 +129,44 @@ async function inherited(mode: string): Promise<void> {
   }
 }
 
+function peerSnapshot(cli: string | undefined): void {
+  const paths = ["file", "directory", "symlink", "empty", "missing"].map((name) =>
+    join(root, name),
+  );
+  const [file, directory, symlink, empty] = paths.map((path) => join(path, ".git"));
+  assert.ok(
+    file !== undefined && directory !== undefined && symlink !== undefined && empty !== undefined,
+  );
+  for (const path of paths.slice(0, -1)) mkdirSync(path);
+  mkdirSync(directory);
+  symlinkSync(file, symlink);
+  const data = Buffer.from([0x67, 0x69, 0x74, 0, 0xff, 10]);
+  writeFileSync(file, data);
+  writeFileSync(empty, "");
+
+  const hex = paths.map((path) => Buffer.from(path).toString("hex"));
+  const args = ["peer-snapshot", fixture, ...hex];
+  const reference = JSON.parse(command(process.execPath, [source, ...args])) as {
+    status: string;
+    contentHex?: string;
+  }[];
+  assert.deepEqual(
+    reference.map((entry) => entry.status),
+    ["file", "dir", "symlink", "file", "missing"],
+  );
+  assert.equal(reference[0]?.contentHex, data.toString("hex"));
+  assert.equal(reference[3]?.contentHex, "");
+  assert.deepEqual(JSON.parse(command(probe, args)), reference);
+  if (cli !== undefined)
+    assert.deepEqual(JSON.parse(command(cli, [peerGitFlag, ...hex])), reference);
+
+  writeFileSync(file, Buffer.alloc(1024 * 1024 + 1));
+  const invalidPath = Buffer.concat([Buffer.from(root + "/"), Buffer.from([0xff])]).toString("hex");
+  for (const path of [hex[0] ?? "", invalidPath]) {
+    assert.equal(command(probe, ["peer-snapshot", fixture, path]), "incomplete peer snapshot\n");
+  }
+}
+
 try {
   chmodSync(probe, 0o700);
   chmodSync(fixture, 0o700);
@@ -126,7 +175,10 @@ try {
     chmodSync(cli, 0o700);
     const reply = JSON.parse(command(cli, ["worktree", "contract", "--json"])) as { ok: boolean };
     assert.equal(reply.ok, true);
+    if (target.endsWith("-musl"))
+      await inventorySmoke(cli, fileURLToPath(new URL("../src/cli.ts", import.meta.url)));
   }
+  peerSnapshot(cliPath === undefined ? undefined : resolve(cliPath));
   for (const mode of ["round-trip", "bounds", "adapter", "rapid"]) {
     const expected = command(process.execPath, [source, mode, fixture]);
     assert.equal(command(probe, [mode, fixture]), expected);

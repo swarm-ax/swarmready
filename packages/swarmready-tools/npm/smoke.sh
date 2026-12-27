@@ -1,18 +1,23 @@
 #!/bin/sh
 # Run from the directory containing assets/. Use only the local tarballs.
+# Pass --inventory-parity with the optimized package artifacts.
 set -eu
 manager=$1
 target=$2
 runtime=$3
+inventory_parity=${4-}
 assets=$PWD/assets
+script_dir=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 prefix=$(mktemp -d)
 trap 'rm -rf "$prefix"' EXIT
 # Run a worktree command in ./repo through the installed launcher, without the
 # build checkout. It must exit 0 with an ok envelope, and stderr may hold only
-# the fallback notice. On macOS in native mode only these commands see Node.
+# the fallback notice. On macOS the contract still uses the Node route.
 check_worktree() {
   status=0
-  (cd repo && PATH=$worktree_node$path ../node_modules/.bin/swarmready worktree "$@" --json) \
+  worktree_path=$path
+  if [ "$1" = contract ]; then worktree_path=$worktree_node$path; fi
+  (cd repo && PATH=$worktree_path ../node_modules/.bin/swarmready worktree "$@" --json) \
     >result.json 2>messages || status=$?
   got=$(CMD=$1 node -e 'let r; try { r = require("./result.json") } catch {}
 if (r?.ok === true) {
@@ -85,7 +90,7 @@ for mode in native fallback; do
   fi
   # In fallback mode expose only the selected runtime to the launcher. Native
   # mode exposes none, so evidence and retire run the native build. On macOS
-  # check_worktree alone also gets Node, which runs worktree there (#614).
+  # check_worktree contract also gets Node.
   mkdir runtime
   worktree_node=
   if [ "$mode" = native ]; then
@@ -145,6 +150,11 @@ console.log(r?.ok === true && r?.data?.name === process.env.TOOL ? "ok" : "bad")
   path=$PWD/runtime:/usr/bin:/bin
   PATH=$path GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     git -C repo -c user.name=T -c user.email=test@localhost commit -qm init --allow-empty
-  check_worktree inventory --default-branch main --ownership none
+  if [ "$mode" = native ] && [ "$inventory_parity" = --inventory-parity ]; then
+    node "$script_dir/inventory-smoke.ts" "$PWD/node_modules/.bin/swarmready" \
+      "$PWD/node_modules/@swarm-ax/swarmready-tools/dist/cli.js"
+  else
+    check_worktree inventory --default-branch main --ownership none
+  fi
   if [ "$manager" = npm ]; then check_retire; fi
 done

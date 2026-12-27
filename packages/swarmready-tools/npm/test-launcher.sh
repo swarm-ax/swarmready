@@ -140,20 +140,27 @@ for runner in dash busybox bash; do
   test ! -s "$tmp/err"
   printf '%s\0' swarmready worktree inventory | cmp - "$tmp/out"
 
-  # On macOS worktree runs dist/cli.js with Node, without a notice (#614).
-  # Help and every other command run the native binary, and retire keeps its
-  # own route: probed Node, else the native build.
+  # On macOS inventory and help run the native binary. Contract and the bare
+  # worktree command keep the silent Node route.
   droot=$base/darwin/node_modules/@swarm-ax/swarmready-tools
   dnative=$droot-darwin-arm64/bin/swarmready
   package "$droot" "$darwin_launcher"
   fake "$dnative"
   dbin=$droot/bin/swarmready
-  for args in 'worktree inventory --json' '--json worktree inventory' 'worktree' \
-    'worktree contract --json' 'worktree inventory --repo-dir -h'; do
+  for args in 'worktree' 'worktree contract --json'; do
     read -r -a words <<< "$args"
     PATH=$tmp/node "${shell[@]}" "$dbin" "${words[@]}" > "$tmp/out" 2>"$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' node "$droot/dist/cli.js" "${words[@]}" | cmp - "$tmp/out"
+  done
+  for dir in node empty; do
+    for args in 'worktree inventory --json' '--json worktree inventory' \
+      'worktree inventory --repo-dir -h'; do
+      read -r -a words <<< "$args"
+      PATH=$tmp/$dir "${shell[@]}" "$dbin" "${words[@]}" > "$tmp/out" 2>"$tmp/err"
+      test ! -s "$tmp/err"
+      printf '%s\0' swarmready "${words[@]}" | cmp - "$tmp/out"
+    done
   done
   for args in 'evidence schema' 'worktree --help' 'worktree -h' '--json worktree -h' \
     'worktree inventory --help' 'help worktree' '--json evidence worktree'; do
@@ -206,10 +213,9 @@ for runner in dash busybox bash; do
     test ! -s "$tmp/err"
     printf '%s\0' swarmready --json worktree -h | cmp - "$tmp/out"
   done
-  # Without Node, the other worktree commands (including -h as a flag value)
-  # never run Bun or the native build.
+  # Without Node, contract and the bare worktree command report the Node requirement.
   for dir in bun empty; do
-    for args in 'worktree contract' 'worktree inventory --repo-dir -h'; do
+    for args in 'worktree contract' 'worktree'; do
       read -r -a words <<< "$args"
       rc=0
       PATH=$tmp/$dir "${shell[@]}" "$dbin" "${words[@]}" > "$tmp/out" 2>"$tmp/err" || rc=$?

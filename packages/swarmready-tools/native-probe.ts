@@ -118,8 +118,7 @@ function probeGuard(): void {
 const [mode = "", lock = "", ready = "", release = ""] = process.argv.slice(2);
 if (mode === "fractional-map") console.log(fractionalMapTotal(2));
 else if (mode === scanFlag) {
-  // Native inventory keeps at the Node-only identity gate. Exercise the
-  // supervised scan independently, with the CLI's re-entry protocol.
+  // Exercise the supervised scan independently, with the CLI's re-entry protocol.
   await writeProcessScan(process.argv.slice(3));
 } else if (mode === "observer") {
   const output = await superviseProcess(shellProgram(), ["-c", "exec /bin/cat"], 2000, undefined, {

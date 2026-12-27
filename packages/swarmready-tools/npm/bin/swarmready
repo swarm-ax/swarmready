@@ -34,8 +34,8 @@ fi
 # worktree retire, setup, resource, and recover run only under Node.js (see
 # src/worktree/runtime.ts). Mirror main.ts: drop every --json, serve help
 # natively, and route only when the first two arguments match and no argument
-# is exactly --help (or the second argument is -h). worktree marks any other
-# worktree command without help, for macOS below.
+# is exactly --help (or the second argument is -h). Inventory also runs
+# natively. worktree marks the remaining worktree commands for macOS below.
 node_cmd=
 worktree=
 n=0
@@ -51,6 +51,7 @@ for arg do
   n=$((n + 1))
   case $n:$arg in
     1:worktree) worktree=1 ;;
+    2:inventory) worktree= ;;
     2:-h)
       node_cmd=
       worktree=
@@ -174,10 +175,8 @@ for base in "$root/node_modules/@swarm-ax" "$root/.."; do
   for target in $targets; do
     exe=$base/swarmready-tools-$target/bin/swarmready
     if [ -x "$exe" ]; then
-      # The native build runs worktree only on Linux: its process supervisor
-      # needs /proc and /dev/shm (#614). On macOS every other worktree command
-      # runs dist/cli.js with Node only, silently. Node-routed commands keep
-      # their route above.
+      # On macOS keep the Node route for worktree commands without a native
+      # route above. Inventory uses the packaged native binary on both systems.
       case $target:$worktree:$node_cmd in
         darwin-*:1:)
           if command -v node >/dev/null 2>&1; then exec node "$root/dist/cli.js" "$@"; fi

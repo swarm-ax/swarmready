@@ -2,11 +2,13 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Buffer } from "node:buffer";
 
 import { shellProgram } from "./src/worktree/git-program.ts";
-import { adapter } from "./src/worktree/git.ts";
+import { adapter, peerGitSnapshot } from "./src/worktree/git.ts";
+import { peerGitFlag, writePeerGitSnapshot } from "./src/worktree/identity-worker.ts";
 import { superviseProcess } from "./src/worktree/supervise-process.ts";
 
 const [mode = "", fixture = "", marker = "", group = ""] = process.argv.slice(2);
-if (!fixture.startsWith("/")) throw new Error("Pass an absolute fixture path.");
+if (mode !== peerGitFlag && !fixture.startsWith("/"))
+  throw new Error("Pass an absolute fixture path.");
 
 function requireResult(condition: boolean, name: string): void {
   if (!condition) throw new Error("Native POSIX transport: " + name);
@@ -26,7 +28,17 @@ function observe(
   );
 }
 
-if (mode === "round-trip") {
+if (mode === peerGitFlag) {
+  writePeerGitSnapshot(process.argv.slice(3));
+} else if (mode === "peer-snapshot") {
+  const paths = process.argv.slice(4).map((hex) => Buffer.from(hex, "hex"));
+  try {
+    console.log(JSON.stringify(await peerGitSnapshot(paths)));
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "Incomplete peer .git snapshot") throw error;
+    console.log("incomplete peer snapshot");
+  }
+} else if (mode === "round-trip") {
   const binary = Buffer.from([0, 255, 65, 128, 0]);
   for (const input of [binary, Buffer.alloc(0)]) {
     const output = await observe(["copy"], { input, rejectStderr: true });
@@ -108,6 +120,6 @@ if (mode === "round-trip") {
   await Promise.all([run("left"), run("right")]);
   requireResult(store.getStore() === undefined, "release async context");
 } else {
-  throw new Error("Select round-trip, bounds, group, adapter or rapid.");
+  throw new Error("Select round-trip, bounds, group, adapter, rapid or peer-snapshot.");
 }
-console.log(mode + " ok");
+if (mode !== peerGitFlag && mode !== "peer-snapshot") console.log(mode + " ok");

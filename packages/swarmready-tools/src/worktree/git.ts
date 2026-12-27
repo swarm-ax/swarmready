@@ -25,6 +25,12 @@ import {
   type GitProgram,
   type ResolvedProgram,
 } from "./git-program.ts";
+import {
+  identityFlag,
+  peerGitFlag,
+  workerFileLimit,
+  writeIdentityBatch,
+} from "./identity-worker.ts";
 import { withoutWitnessContext, type HelperWitnessLaunch } from "./witness-context.ts";
 
 const settings = [
@@ -231,28 +237,61 @@ export function superviseNode(
 }
 
 export function superviseIdentity(
-  node: ResolvedProgram,
+  node: ResolvedProgram | undefined,
   git: GitProgram,
   source: string,
   data: string[],
   timeout = inspectionTimeout,
 ): Promise<Buffer> {
-  return superviseNode(
-    node,
-    source,
-    [Buffer.from(gitProgramPath(git)).toString("hex"), ...data],
-    timeout,
-  );
+  const args = [Buffer.from(gitProgramPath(git)).toString("hex"), ...data];
+  if (process.argv[0] === "scriptc") return superviseNativeWorker(identityFlag, args, timeout);
+  if (node === undefined) return Promise.reject(new Error("No Node runtime"));
+  return superviseNode(node, source, args, timeout);
 }
 
-// This prelude runs in the supervised worker. Its caller decodes and checks
-// the absolute program argument before binding the launcher to that file.
-export const workerProcess = String.raw`"use strict";
-function gitLauncher(program) {
-  const { spawnSync } = require("node:child_process");
-  return (args, options) => spawnSync(program, args, options);
+function superviseNativeWorker(
+  flag: typeof identityFlag | typeof peerGitFlag,
+  data: string[],
+  timeout: number,
+): Promise<Buffer> {
+  return run(runtimeProgram(), [flag, ...data], timeout, { LC_ALL: "C" }, "/", {
+    rejectStderr: true,
+  });
 }
-`;
+
+// The parent resolves Git and supervises this worker. Keep the nested Git
+// process in the worker's group and give it only the inspection environment.
+export function writeNativeIdentity(args: string[]): void {
+  writeIdentityBatch(args, {
+    stat: (path) => statSync(path, { bigint: true }),
+    realpath: (path) => realpathSync.native(path, { encoding: "buffer" }),
+    gitAdmin(program, cwd, timeout) {
+      const result = spawnSync(
+        program,
+        ["--no-optional-locks", "rev-parse", "--absolute-git-dir"],
+        {
+          cwd,
+          env: { LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+          timeout,
+          killSignal: "SIGKILL",
+          maxBuffer: 65536,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      const output = result.stdout;
+      if (
+        result.error !== undefined ||
+        result.status !== 0 ||
+        result.signal !== null ||
+        result.stderr.length !== 0 ||
+        output.length <= 1 ||
+        output[output.length - 1] !== 10
+      )
+        throw new Error("Could not resolve the Git admin directory");
+      return output.subarray(0, output.length - 1);
+    },
+  });
+}
 
 export function transportConfig(program: GitProgram, cwd: string, args: string[]): Promise<Buffer> {
   return readGit(program, cwd, args, "", true);
@@ -1505,41 +1544,54 @@ function isPeerGitEntry(value: unknown): value is PeerGitEntry {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
   if (item.status === "missing") return true;
-  if (item.status === "error") return typeof item.code === "string";
-  if (item.status === "dir" || item.status === "symlink" || item.status === "other")
-    return (
-      typeof item.dev === "string" && typeof item.ino === "string" && typeof item.mode === "number"
-    );
+  if (item.status === "error")
+    return typeof item.code === "string" && /^[A-Z][A-Z0-9_]*$/u.test(item.code);
+  const decimal = /^(?:0|[1-9][0-9]*)$/u;
+  if (
+    typeof item.dev !== "string" ||
+    !decimal.test(item.dev) ||
+    typeof item.ino !== "string" ||
+    !decimal.test(item.ino) ||
+    typeof item.mode !== "number" ||
+    !Number.isInteger(item.mode) ||
+    item.mode < 0 ||
+    item.mode > 0o177777
+  )
+    return false;
+  if (item.status === "dir" || item.status === "symlink" || item.status === "other") return true;
   return (
     item.status === "file" &&
-    typeof item.dev === "string" &&
-    typeof item.ino === "string" &&
     typeof item.size === "number" &&
-    typeof item.mode === "number" &&
+    Number.isInteger(item.size) &&
+    item.size >= 0 &&
+    item.size <= workerFileLimit &&
     typeof item.contentHex === "string" &&
-    item.contentHex.length % 2 === 0 &&
+    item.contentHex.length === 2 * item.size &&
     /^[0-9a-f]*$/u.test(item.contentHex)
   );
 }
 
 // O9 + F5: capture lstat + raw .git bytes of every peer registration in one
-// bounded, witnessed Node helper for Step 5 baseline and Step 6.3 swap check.
+// bounded, witnessed worker for Step 5 baseline and Step 6.3 swap check.
 export async function peerGitSnapshot(
   rawPaths: readonly Buffer[],
   timeoutMs = inspectionTimeout,
 ): Promise<PeerGitEntry[]> {
   if (rawPaths.length === 0) return [];
   const node = nodeProgram();
-  if (node === undefined) throw new Error("Peer .git snapshot requires Node.js");
+  const native = process.argv[0] === "scriptc";
   const hexPaths = rawPaths.map((p) => p.toString("hex"));
-  const raw = new TextDecoder("utf8", { fatal: true }).decode(
-    await superviseNode(node, peerGitSnapshotWorker, hexPaths, timeoutMs),
-  );
-  const parsed: unknown = JSON.parse(raw);
+  let output: Buffer;
+  if (native) output = await superviseNativeWorker(peerGitFlag, hexPaths, timeoutMs);
+  else if (node !== undefined)
+    output = await superviseNode(node, peerGitSnapshotWorker, hexPaths, timeoutMs);
+  else throw new Error("Peer .git snapshot requires Node.js");
+  const parsed: unknown = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(output));
   if (
     !Array.isArray(parsed) ||
     parsed.length !== rawPaths.length ||
-    !parsed.every((item) => isPeerGitEntry(item))
+    !parsed.every((item) => isPeerGitEntry(item)) ||
+    (native && parsed.some((item: PeerGitEntry) => item.status === "error"))
   )
     throw new Error("Incomplete peer .git snapshot");
   return parsed;

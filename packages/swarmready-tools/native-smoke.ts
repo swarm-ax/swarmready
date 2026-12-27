@@ -18,6 +18,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { runCommand, runCommandAsync } from "../../tools/git.ts";
 import { evidenceSmoke } from "./evidence-smoke.ts";
 import { nativeSmokeCacheRoot } from "./native-smoke-cache.ts";
+import { inventorySmoke } from "./npm/inventory-smoke.ts";
 
 const cwd = import.meta.dirname;
 const dir = mkdtempSync(join(tmpdir(), "native-"));
@@ -386,6 +387,7 @@ try {
     assert.equal(result.stdout, "");
     assert.match(result.stderr, /^USAGE [^\r\n]*swarmready worktree inventory[^\r\n]*\n$/u);
   }
+  await inventorySmoke(bin, join(cwd, "src", "cli.ts"));
   if (process.platform === "linux") {
     const repo = join(dir, "repo");
     const topic = join(dir, "topic");
@@ -413,19 +415,7 @@ try {
       assert.equal(result.status, 0, result.stderr);
       return result.stdout;
     }
-    const inventory = await withPipe(bin, [
-      "worktree",
-      "inventory",
-      "--default-branch",
-      "main",
-      "--ownership",
-      "none",
-      "--min-idle-hours",
-      "0",
-    ]);
-    assert.match(inventory, /keep topic unreadable-git-identity/u);
-    // The native identity gate stops before the process gate. Hold a live
-    // reference and check both the CLI worker and the supervised re-entry.
+    // Hold a live reference and check both the CLI worker and supervised re-entry.
     const fd = openSync(join(topic, ".git"), "r");
     try {
       assert.match(
