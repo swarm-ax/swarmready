@@ -120,7 +120,7 @@ function verifyValidationSubtrees(
       linkedByTarget.set(target, { admin: candidate.admin });
     }
   }
-  for (const [parentTarget, children] of declared.entries()) {
+  for (const [parentTarget, children] of Array.from(declared)) {
     const validChildren: string[] = [];
     for (const child of children) {
       if (

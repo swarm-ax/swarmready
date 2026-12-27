@@ -344,7 +344,7 @@ function scan(fs: Proc, inspector?: number) {
       }
     }
   }
-  for (const [ns, reader] of readers) {
+  for (const [ns, reader] of Array.from(readers)) {
     if (ns === self) continue;
     // A chrooted reader omits mounts outside its root and never gives full coverage.
     if (reader.root !== "/") complete = false;
@@ -473,7 +473,7 @@ function scan(fs: Proc, inspector?: number) {
       else changed = true;
     }
   }
-  for (const [file, raw] of snapshots) {
+  for (const [file, raw] of Array.from(snapshots)) {
     try {
       if (fs.read(file) !== raw) changed = true;
     } catch {

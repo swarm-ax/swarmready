@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { nativeEntries, scriptcProblems } from "./check-native.ts";
+import { checkMapIteration, mapLoops } from "./native/map-iteration.ts";
 
 function temporary(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "check-native-"));
@@ -83,4 +84,53 @@ void test("a scriptc helper without the execute bit fails with the rebuild comma
     compiler: join(scriptc, "bin", "scriptc.exe"),
     problems: [],
   });
+});
+
+void test("scriptc#5798 flags direct Map entries but permits copies and single iterators", async (t) => {
+  const dir = temporary(t);
+  const { compiler } = scriptcProblems(import.meta.dirname);
+  write(
+    join(dir, "total.ts"),
+    `export function total(factor: number): number {
+  let sum = 0;
+  for (const label of ["a", "b"]) {
+    const m = new Map<string, number>([[label, 1.29]]);
+    for (const [, w] of m) sum += w / factor;
+    for (const pair of m) { const [, w] = pair; sum += w / factor; }
+    for (const [, w] of m.entries()) sum += w / factor;
+    for (const w of m.values()) sum += w / factor;
+    for (const k of m.keys()) sum += (m.get(k) ?? 0) / factor;
+    m.forEach(w => { sum += w / factor; });
+    for (const [, w] of Array.from(m)) sum += w / factor;
+    for (const [, w] of [...m]) sum += w / factor;
+    for (const [, w] of Object.entries({ a: 1.29 })) sum += w / factor;
+    for (const w of new Set([1.29])) sum += w / factor;
+  }
+  return sum;
+}`,
+  );
+  write(join(dir, "main.ts"), 'import { total } from "./total.ts"; console.log(total(2));');
+  const problems = await checkMapIteration(compiler, dir, "main.ts", ["--node-islands", "off"]);
+  assert.deepEqual(
+    problems.map((line) => line.split(": ").at(0)),
+    ["total.ts:5:5", "total.ts:6:5", "total.ts:7:5"],
+  );
+  for (const line of problems) assert.match(line, /scriptc#5798.*Array\.from\(map\)/u);
+});
+
+void test("IR requires intact locations and distinguishes user methods from helpers", () => {
+  const loc = { file: "loop.ts", start: 10, end: 80 };
+  const key = { kind: "mapIntrinsic", method: "iterKey", loc };
+  const value = { ...key, method: "iterValue" };
+  const fn = { name: "%map.entries.abcdef123456", body: [value, key] };
+  function ir(body: unknown[], irVersion = 17) {
+    return JSON.stringify({ irVersion, functions: [{ ...fn, body }] });
+  }
+  assert.deepEqual(mapLoops(ir([value, key, key])), [loc]);
+  for (const change of [{ file: "other.ts" }, { start: 11 }, { end: 81 }])
+    assert.deepEqual(mapLoops(ir([key, { ...value, loc: { ...loc, ...change } }])), []);
+  assert.throws(() => mapLoops(ir([{ ...value, loc: undefined }])), /location/u);
+  assert.throws(() => mapLoops(ir([], 18)), /version/u);
+  assert.throws(() => mapLoops('{"irVersion":17,"functions":[]}'), /functions/u);
+  assert.throws(() => mapLoops('{"irVersion":17,"functions":[{}]}'), /body/u);
 });

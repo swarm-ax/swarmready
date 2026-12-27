@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 
 import { runCommandAsync } from "../../tools/git.ts";
+import { checkMapIteration } from "./native/map-iteration.ts";
 
 function targets(value: unknown): string[] {
   if (typeof value === "string") return [value];
@@ -10,8 +11,8 @@ function targets(value: unknown): string[] {
   return Object.values(value).flatMap(targets);
 }
 
-function coverageFlags(entry: string): string[] {
-  const flags = ["--node-islands", "off", "--fail-on", "divergences"];
+function nativeFlags(entry: string): string[] {
+  const flags = ["--node-islands", "off"];
   // CLI aliases import the same worktree router. scriptc reports unbound
   // manifest functions as divergences for standalone library entries.
   if (/^(?:src\/(?:cli\.ts$|aliases\/)|native-(?:posix-)?probe\.ts$)/u.test(entry))
@@ -88,11 +89,20 @@ if (import.meta.main) {
   problems.push(...targetProblems);
   if (problems.length === 0) {
     const results = await Promise.all(
-      entries.map((entry) =>
-        runCommandAsync(compiler, ["coverage", entry, ...coverageFlags(entry)], dir),
-      ),
+      entries.map(async (entry) => {
+        const flags = nativeFlags(entry);
+        const result = await runCommandAsync(
+          compiler,
+          ["coverage", entry, ...flags, "--fail-on", "divergences"],
+          dir,
+        );
+        const loops =
+          result.status === 0 ? await checkMapIteration(compiler, dir, entry, flags) : [];
+        return { result, loops };
+      }),
     );
-    for (const [index, result] of results.entries()) {
+    for (const [index, { result, loops }] of results.entries()) {
+      problems.push(...loops);
       if (result.status === 0) continue;
       const entry = entries[index] ?? "";
       const output = (result.stdout + result.stderr).trim().split("\n");
@@ -103,12 +113,13 @@ if (import.meta.main) {
             " fails native coverage. Reproduce: pnpm --filter @swarm-ax/swarmready-tools exec scriptc coverage " +
             entry +
             " " +
-            coverageFlags(entry).join(" "),
+            nativeFlags(entry).join(" ") +
+            " --fail-on divergences",
           ...(findings.length > 0 ? findings : output),
         ].join("\n"),
       );
     }
   }
-  for (const problem of problems) console.error(problem);
+  for (const problem of new Set(problems)) console.error(problem);
   if (problems.length > 0) process.exitCode = 1;
 }
