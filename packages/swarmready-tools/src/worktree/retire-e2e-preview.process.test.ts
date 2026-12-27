@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -216,6 +224,187 @@ for (const attaches of [false, true]) {
     },
   );
 }
+
+const localReachabilityFlags = ["--remote-reachability", "local-tracking"];
+
+function localDetachedFlags(fx: ReturnType<typeof makeFixture>): string[] {
+  const flags = fx.baseFlags([
+    "--detached",
+    ...localReachabilityFlags,
+    "--walk-budget-ms",
+    "10000",
+  ]);
+  return flags.toSpliced(flags.indexOf("--trusted-remote"), 2);
+}
+
+void test("detached inventory and literal retire next use local tracking while offline", (t) => {
+  const fx = makeFixture(t);
+  const clean = fx.addDetached("wt-clean");
+  const localHead = fx.addDetached("wt-local-head");
+  const localRef = fx.addDetached("wt-local-ref");
+  fx.git(
+    localHead.target,
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@localhost",
+    "commit",
+    "--allow-empty",
+    "-m",
+    "Unpublished tip",
+  );
+  fx.git(clean.target, "update-ref", "refs/worktree/published", fx.head);
+  fx.git(
+    localRef.target,
+    "update-ref",
+    "refs/worktree/local",
+    fx.git(localHead.target, "rev-parse", "HEAD"),
+  );
+  for (const { target, admin } of [clean, localHead, localRef]) ageTree(target, admin);
+  fx.git(fx.repo, "remote", "set-url", "origin", join(fx.root, "missing-origin.git"));
+
+  const trace = join(fx.root, "git-trace.log");
+  const forgeLog = join(fx.root, "forge.log");
+  const cli = [
+    process.execPath,
+    "--import",
+    new URL("../test/idle-process.ts", import.meta.url).href,
+    cliPath,
+  ];
+  writeFileSync(
+    join(fx.root, "swarmready"),
+    "#!/bin/sh\nexec " + cli.map(shellQuote).join(" ") + ' "$@"\n',
+    { mode: 0o755 },
+  );
+  writeFileSync(join(fx.root, "gh"), "#!/bin/sh\ntouch " + shellQuote(forgeLog) + "\nexit 1\n", {
+    mode: 0o755,
+  });
+  const env = {
+    ...fx.env.env,
+    PATH: fx.root + ":" + process.env.PATH,
+    AGENT_EVIDENCE_ROOT_WITHIN: fx.root,
+  };
+  const git = execFileSync("/bin/sh", ["-c", "command -v git"], {
+    env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+    encoding: "utf8",
+  }).trim();
+  writeFileSync(
+    join(fx.root, "git"),
+    "#!/bin/sh\nprintf '%s\\n' \"$@\" >> " +
+      shellQuote(trace) +
+      "\nexec " +
+      shellQuote(git) +
+      ' "$@"\n',
+    { mode: 0o755 },
+  );
+  function runRows(command: string, args: string[]) {
+    const result = childProcess.spawnSync(command, args, { cwd: fx.repo, env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return (JSON.parse(result.stdout) as { data: RetireRow[] }).data;
+  }
+  const flags = [...localDetachedFlags(fx), "--github-repo", "example/project", "--json"];
+  const inventoryRows = runRows("swarmready", ["worktree", "inventory", ...flags]);
+  const preview = runRows("swarmready", ["worktree", "retire", ...flags]);
+  const defaultFlags = flags.toSpliced(flags.indexOf("--remote-reachability"), 2);
+  for (const command of ["inventory", "retire"]) {
+    const strict = runRows("swarmready", ["worktree", command, ...defaultFlags]);
+    assert.equal(strict.find(({ path }) => path === clean.target)?.reason, "unpublished-commit");
+  }
+
+  assert.equal(
+    inventoryRows.find(({ path }) => path === clean.target)?.next,
+    "swarmready worktree contract --json",
+  );
+  for (const checkout of [localHead, localRef]) {
+    for (const rows of [inventoryRows, preview]) {
+      assert.equal(rows.find(({ path }) => path === checkout.target)?.reason, "unpublished-commit");
+    }
+  }
+  const eligible = preview.find(({ path }) => path === clean.target);
+  assert.equal(eligible?.verdict, "retire");
+  assert.match(eligible.next, /--remote-reachability local-tracking/u);
+  assert.equal(existsSync(clean.target), true);
+  const applied = runRows("/bin/sh", ["-c", eligible.next]);
+  assert.deepEqual(
+    applied.map(({ path, verdict }) => [path, verdict]),
+    [[clean.target, "retired"]],
+  );
+  assert.equal(existsSync(clean.target), false);
+  for (const checkout of [localHead, localRef]) assert.equal(existsSync(checkout.target), true);
+  const gitArgs = readFileSync(trace, "utf8").split("\n");
+  assert.ok(gitArgs.includes("--contains=" + fx.head));
+  assert.equal(gitArgs.includes("ls-remote"), false);
+  assert.equal(existsSync(forgeLog), false);
+});
+
+void test("detached auto retirement requires a trusted caller-managed user config", async (t) => {
+  const fx = makeFixture(t);
+  const { target, admin } = fx.addDetached("wt-auto");
+  fx.git(target, "update-ref", "refs/worktree/published", fx.head);
+  ageTree(target, admin);
+  fx.git(fx.repo, "remote", "set-url", "origin", join(fx.root, "missing-origin.git"));
+  const config = join(fx.root, "retire.json");
+  const repoConfig = join(fx.repo, "retire.json");
+  const symlinkConfig = join(fx.root, "symlink.json");
+  const writableConfig = join(fx.root, "writable.json");
+  for (const path of [config, repoConfig, writableConfig]) {
+    writeFileSync(path, JSON.stringify({ retire: "auto", autoRetireEnabled: true }), {
+      mode: 0o600,
+    });
+  }
+  symlinkSync(config, symlinkConfig);
+  chmodSync(writableConfig, 0o662);
+  assert.equal(existsSync(join(fx.configDir, "worktree.json")), false);
+
+  const flags = [...localDetachedFlags(fx), "--mode", "auto"];
+  const { forge, calls } = makeMergedForge("example/project", {});
+  const remoteCalls: string[][] = [];
+  const overrides = fx.baseOverrides({
+    ...detachedTestBudgets,
+    forge,
+    remoteLookup: (_cwd, args) => {
+      remoteCalls.push(args);
+      throw new Error("Unexpected remote lookup");
+    },
+  });
+  for (const invalid of [repoConfig, symlinkConfig, writableConfig]) {
+    const result = await retire([...flags, "--user-config", invalid], true, fx.env, overrides);
+    const row = first(result.rows);
+    assert.equal(row.verdict, "keep", invalid);
+    assert.equal(row.reason, "unknown-retirement-preference", invalid);
+    assert.equal(existsSync(target), true);
+  }
+
+  const result = await retire([...flags, "--user-config", config], true, fx.env, overrides);
+  const row = first(result.rows);
+  assert.equal(row.path, target);
+  assert.equal(row.verdict, "retired", row.reason);
+  assert.equal(existsSync(target), false);
+  assert.deepEqual(remoteCalls, []);
+  assert.deepEqual(calls, []);
+});
+
+void test("inventory and retire reject invalid or conflicting remote reachability flags", (t) => {
+  const fx = makeFixture(t);
+  const env = { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root };
+  const trusted = ["--trusted-remote", "origin=" + fx.remote];
+  for (const command of ["inventory", "retire"]) {
+    for (const args of [
+      ["--remote-reachability", "unknown"],
+      [...localReachabilityFlags, ...localReachabilityFlags],
+      [...trusted, ...localReachabilityFlags],
+      [...localReachabilityFlags, ...trusted],
+    ]) {
+      const result = childProcess.spawnSync(
+        process.execPath,
+        [cliPath, "worktree", command, ...args],
+        { cwd: fx.repo, env, encoding: "utf8" },
+      );
+      assert.equal(result.status, 2, result.stdout + result.stderr);
+      assert.match(result.stderr, /^WORKTREE_USAGE /u);
+    }
+  }
+});
 
 void test("retire --detached rejects conflicting flags and values with exit 2", (t) => {
   const fx = makeFixture(t);

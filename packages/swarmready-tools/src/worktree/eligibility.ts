@@ -250,6 +250,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     effective.now = options.now;
     effective.forge = options.forge;
     effective.remoteLookup = options.remoteLookup;
+    effective.remoteReachability = options.remoteReachability;
     effective.trustedRemotes = options.trustedRemotes;
     effective.lookupTimeoutMs = options.lookupTimeoutMs;
     effective.identityLookup = options.identityLookup;

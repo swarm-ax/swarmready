@@ -361,6 +361,13 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
     } else if (flag === "--github-repo") {
       if (!/^[\w-]+\/[\w.-]+$/u.test(value) || repository !== undefined) usage();
       repository = value;
+    } else if (flag === "--remote-reachability") {
+      if (
+        options.remoteReachability !== undefined ||
+        (value !== "trusted-remote" && value !== "local-tracking")
+      )
+        usage();
+      options.remoteReachability = value;
     } else if (flag === "--trusted-remote") {
       const split = value.indexOf("=");
       const name = value.slice(0, split);
@@ -406,6 +413,8 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
     }
   }
 
+  if (options.remoteReachability === "local-tracking" && options.trustedRemotes !== undefined)
+    usage();
   // Selector grammar validation (F35b: invalid flag combinations exit 2).
   // Preserve --discard-evidence combinations with conflicting selectors so Step 1.2
   // emits discard-rejected -> E per WL-evidence-discard.
@@ -451,6 +460,8 @@ function safetyFlagArgs(
     parts.push("--walk-budget-ms", String(options.walkBudgetMs));
   parts.push(...ignoredRetry(options.ignored));
   parts.push(...evidenceProofRetry(options.evidenceProofCli));
+  if (options.remoteReachability !== undefined)
+    parts.push("--remote-reachability", options.remoteReachability);
   for (const [name, url] of options.trustedRemotes ?? new Map<string, string>())
     parts.push("--trusted-remote", shellQuote(name + "=" + url));
   if (options.forge !== undefined)
@@ -1007,6 +1018,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     now: options.now,
     forge: options.forge,
     remoteLookup: options.remoteLookup,
+    remoteReachability: options.remoteReachability,
     trustedRemotes: options.trustedRemotes,
     lookupTimeoutMs: options.lookupTimeoutMs,
     identityLookup: options.identityLookup,
@@ -1058,6 +1070,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     now: options.now,
     forge: options.forge,
     remoteLookup: options.remoteLookup,
+    remoteReachability: options.remoteReachability,
     trustedRemotes: options.trustedRemotes,
     lookupTimeoutMs: options.lookupTimeoutMs,
     identityLookup: options.identityLookup,

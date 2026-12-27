@@ -342,7 +342,7 @@ async function liveContext(
     requireProof(current.toString().trim() === proof.headOid && clock() < deadline);
   }
   requireProof(!(await publication.check(ctx, pass)) && clock() < deadline);
-  // Reuse the trusted refspec, transport and ancestry checks. Treat each sealed
+  // Reuse the configured remote reachability check. Treat each sealed
   // per-worktree OID as a detached tip, with only the common Git directory live.
   const tips = new Set(proof.checksAttested.worktreeRefOids);
   if (proof.branch === null) tips.add(proof.headOid);

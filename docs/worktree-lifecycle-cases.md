@@ -577,6 +577,8 @@ The internal set policy requires one complete, pinned run from this checkout. Re
 
 **Keep.** Point a fork or other untrusted remote-tracking ref at the exact detached commit. Assert the commit is unavailable from trusted refs. **Differs.** Agent-orchestration uses all local remote-tracking refs ([WL-detached-trusted-remote](#wl-detached-trusted-remote)).
 
+Strict mode remains the default, while `--remote-reachability local-tracking` lets a commit reachable only from a local `refs/remotes/*` ref, such as a fork's, pass the reachability check offline.
+
 <a name="wl-ignored-external-symlink"></a>
 
 ### WL-ignored-external-symlink Ignored symlink pointing outside the checkout
