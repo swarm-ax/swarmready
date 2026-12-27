@@ -29,33 +29,41 @@ void test("retire uses the platform snapshot before and after resource release",
   const fx = makeFixture(t);
   const { target } = fx.addDetached("wt-platform");
   const idle = idleProcessMount();
+  const linux = platformSeams("linux");
+  assert.ok(linux.admission.supported);
   const events: string[] = [];
+  const processes = () => [];
+  const monotonic = () => performance.now();
   let released = false;
   const result = await retire(fx.baseFlags(["--path", target]), true, fx.env, {
     lockDir: fx.lockDir,
     journalDir: fx.journalDir,
     advisoryDir: fx.advisoryDir,
-    processes: () => [],
+    processes,
+    monotonic,
     seams: {
-      ...platformSeams("linux"),
+      ...linux,
       stallWitness: {
         supported: true,
         create(options) {
           events.push("witness");
+          assert.equal(options.witnessDir, join(fx.lockDir, "witness"));
           return createLinuxStallWitness(options);
         },
       },
       admission: {
-        supported: true,
+        ...linux.admission,
         create(options) {
           events.push("admission");
-          assert.equal(options?.lockDir, fx.lockDir);
+          assert.equal(options.lockDir, fx.lockDir);
           return createLinuxAdmissionProvider(options);
         },
       },
       processMount: {
         supported: true,
-        create() {
+        create(options) {
+          assert.equal(options.processSource, processes);
+          assert.equal(options.monotonic, monotonic);
           events.push("create");
           return {
             ...idle,

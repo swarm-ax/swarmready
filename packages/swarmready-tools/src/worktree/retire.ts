@@ -1,9 +1,9 @@
 import { isAbsolute, resolve } from "node:path";
 
 import { shellQuote, type Warning } from "../shared/output.ts";
-import { missingSeam, platformSeams } from "./platform.ts";
 import {
   runRetire,
+  selectRetireSeams,
   type CandidateReleaseConfig,
   type DiscardConfirmation,
   type ExecuteRetireOptions,
@@ -107,26 +107,13 @@ export async function retire(
   env: RetireEnvironment = retireEnvironment(),
   overrides?: RetireRuntimeOverrides,
 ): Promise<RetireResult> {
-  const seams = platformSeams(env.platform);
-  const repo = repoOf(args, env.cwd);
-  if (missingSeam(seams) === "platform-unsupported") {
-    return {
-      rows: [
-        {
-          verdict: "keep",
-          reason: "platform-unsupported",
-          message: "worktree retire runs only on Linux; this is " + env.platform + ".",
-          next: inventoryNext(repo),
-        },
-      ],
-      warnings: [],
-    };
-  }
+  const seams = selectRetireSeams(env.platform, repoOf(args, env.cwd), overrides?.seams);
+  if (!seams.supported) return seams.result;
   if (env.runtime.argv0 !== "scriptc" && !supportedRuntime(env.runtime)) {
     return {
       rows: [runtimeRow(env, args, json)],
       warnings: [],
     };
   }
-  return runRetire(args, json, env, { seams, ...overrides });
+  return runRetire(args, json, env, overrides);
 }
