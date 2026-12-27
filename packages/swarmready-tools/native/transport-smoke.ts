@@ -45,14 +45,16 @@ function command(
   args: string[],
   expected = 0,
   commandEnv: NodeJS.ProcessEnv = env,
+  cwd?: string,
 ): string {
   const result = childProcess.spawnSync(exe, args, {
+    cwd,
     env: { ...commandEnv, AGENT_EVIDENCE_ROOT_WITHIN: root },
     encoding: "utf8",
     timeout: 10000,
   });
   assert.ifError(result.error);
-  assert.equal(result.signal, null);
+  assert.equal(result.signal, null, String(result.signal) + "\n" + result.stderr);
   assert.equal(result.status, expected, exe + " " + args.join(" ") + "\n" + result.stderr);
   assert.equal(result.stderr, "");
   return result.stdout;
@@ -405,6 +407,15 @@ try {
       { PATH: "/usr/bin:/bin", TMPDIR: root },
     );
     assert.equal(command(scanner, [control]), "");
+    const mounts = join(root, "darwin-mount");
+    const mountSource = fileURLToPath(new URL("./darwin-mount-fixture.c", import.meta.url));
+    command(
+      "/usr/bin/cc",
+      ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", mountSource, "-o", mounts],
+      0,
+      { PATH: "/usr/bin:/bin", TMPDIR: root },
+    );
+    assert.equal(command(mounts, [], 0, env, control), "");
   }
   peerSnapshot(cliPath === undefined ? undefined : resolve(cliPath));
   command(probe, ["child-primitives", fixture]);
