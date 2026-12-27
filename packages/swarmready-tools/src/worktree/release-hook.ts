@@ -1,18 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
-import {
-  closeSync,
-  constants,
-  fchmodSync,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  rmSync,
-  writeSync,
-} from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
+import { basename, isAbsolute, resolve } from "node:path";
 
 import {
   inspectionPath,
@@ -22,7 +10,6 @@ import {
   type ResolvedProgram,
 } from "./git-program.ts";
 import { outside } from "./git.ts";
-import { closeOnExec, currentUid, isTmpPath } from "./lock-dir.ts";
 import { parseMounts, resolveMountForPath } from "./mounts.ts";
 import {
   computeCheckoutId,
@@ -36,7 +23,7 @@ import {
   type ResourceOwnerRecord,
 } from "./resource-registry.ts";
 import { sanitizeDiagnostic, type ReleaseHookConfig, type SetupCommands } from "./setup-config.ts";
-import { requireTmpfs, superviseProcess } from "./supervise-process.ts";
+import { configuredEnvironment, superviseProcess } from "./supervise-process.ts";
 
 export interface ReleaseStep {
   readonly id: string;
@@ -84,15 +71,6 @@ export const releaseHookSchemaVersion = 1 as const;
 export const releaseHookMaxOutputBytes = 65536;
 export const releaseHookMaxDetailLength = 512;
 
-const linuxCloseOnExec = process.platform === "linux" ? closeOnExec : 0;
-const dirOpenFlags =
-  constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | linuxCloseOnExec;
-const requestFileWriteFlags =
-  constants.O_WRONLY |
-  constants.O_CREAT |
-  constants.O_EXCL |
-  constants.O_NOFOLLOW |
-  linuxCloseOnExec;
 const maxDisplayedRemainingSteps = 10;
 
 const utf8Fatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -264,10 +242,10 @@ const releaseHookCommandLauncher = [
   "  }",
   "}",
   "const args = process.argv.slice(1);",
-  "if (args.length < 4) process.exit(2);",
+  "if (args.length < 3) process.exit(2);",
   "const cwd = args[0];",
   "const count = Number(args[1]);",
-  "if (!Number.isSafeInteger(count) || count < 0 || args.length < 4 + count) process.exit(2);",
+  "if (!Number.isSafeInteger(count) || count < 0 || args.length < 3 + count) process.exit(2);",
   "const env = Object.create(null);",
   "for (let i = 0; i < count; i++) {",
   "  const kv = args[2 + i];",
@@ -278,37 +256,10 @@ const releaseHookCommandLauncher = [
   '  if (k === "SWARMREADY_WITNESS_LOCK") continue;',
   "  env[k] = kv.slice(eq + 1);",
   "}",
-  "const stdinFile = args[2 + count];",
-  "let reqBuf = null;",
-  'if (stdinFile !== "-") {',
-  "  let fd;",
-  "  try {",
-  '    const oFlags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (process.platform === "linux" ? 0o2000000 : 0);',
-  "    fd = fs.openSync(stdinFile, oFlags);",
-  "    const st = fs.fstatSync(fd);",
-  "    if (!st.isFile() || (st.mode & 0o777) !== 0o600) process.exit(2);",
-  '    if (typeof process.geteuid === "function" && st.uid !== process.geteuid()) process.exit(2);',
-  "    reqBuf = fs.readFileSync(fd);",
-  "  } catch {",
-  "    process.exit(2);",
-  "  } finally {",
-  "    if (fd !== undefined) {",
-  "      try { fs.closeSync(fd); } catch {}",
-  "    }",
-  "    try { fs.unlinkSync(stdinFile); } catch {}",
-  "  }",
-  "}",
   "process.chdir(cwd);",
-  "const cmd = args[3 + count];",
-  "const cmdArgs = args.slice(4 + count);",
-  'const child = cp.spawn(cmd, cmdArgs, { stdio: [reqBuf === null ? "inherit" : "pipe", "pipe", "ignore"], env });',
-  "let stdinFailed = false;",
-  "if (reqBuf !== null && child.stdin) {",
-  '  child.stdin.on("error", () => {',
-  "    stdinFailed = true;",
-  "  });",
-  "  child.stdin.end(reqBuf);",
-  "}",
+  "const cmd = args[2 + count];",
+  "const cmdArgs = args.slice(3 + count);",
+  'const child = cp.spawn(cmd, cmdArgs, { stdio: ["inherit", "pipe", "ignore"], env });',
   "const maxCapture = 65537;",
   "let captured = 0;",
   "let overflow = false;",
@@ -319,7 +270,6 @@ const releaseHookCommandLauncher = [
   "let killedByOverflow = false;",
   "let overflowTimer = null;",
   "const exitStatusFor = (code, signal) => {",
-  "  if (stdinFailed) return 1;",
   "  if (signal !== null) return 128 + (os.constants.signals[signal] || 1);",
   "  return code ?? 1;",
   "};",
@@ -342,7 +292,7 @@ const releaseHookCommandLauncher = [
   "const maybeExitOverflow = () => {",
   "  if (!overflow || !sentinelFlushed || !childExited) return;",
   "  if (overflowTimer !== null) clearTimeout(overflowTimer);",
-  "  if (!killedByOverflow && (stdinFailed || childCode !== 0 || childSignal !== null)) {",
+  "  if (!killedByOverflow && (childCode !== 0 || childSignal !== null)) {",
   "    finishOverflowExit(exitStatusFor(childCode, childSignal));",
   "    return;",
   "  }",
@@ -459,8 +409,6 @@ export interface ReleaseHookCommandContext {
   readonly env: Readonly<Record<string, string>>;
   readonly monotonic: () => number;
   readonly readMountinfo?: () => string;
-  readonly nativeRuntime?: boolean;
-  readonly requestTempBaseDir?: string;
   readonly resolveLauncher?: () => Promise<ResolvedProgram | undefined>;
   readonly beforeSpawn?: () => boolean | Promise<boolean>;
   readonly supervise?: typeof superviseProcess;
@@ -1074,112 +1022,9 @@ export function parseAndValidateReleaseHookOutput(
   };
 }
 
-function createPrivateRequestFile(
-  requestJson: string,
-  baseDir?: string,
-  readMountinfo?: () => string,
-):
-  | { readonly ok: true; readonly dir: string; readonly filePath: string }
-  | { readonly ok: false; readonly detail: string } {
-  let parent: string | undefined;
-  if (baseDir !== undefined) {
-    if (!isValidAbsolutePath(baseDir)) {
-      return { ok: false, detail: "release hook request temp base directory is invalid" };
-    }
-    parent = normalizeAbsolutePath(baseDir);
-  } else {
-    const stateHome = process.env.XDG_STATE_HOME;
-    const home = process.env.HOME;
-    if (stateHome !== undefined && isValidAbsolutePath(stateHome) && !isTmpPath(stateHome)) {
-      parent = join(normalizeAbsolutePath(stateHome), "swarmready");
-    } else if (home !== undefined && isValidAbsolutePath(home) && !isTmpPath(home)) {
-      parent = join(normalizeAbsolutePath(home), ".local", "state", "swarmready");
-    } else if (process.platform === "linux") {
-      try {
-        const raw = (readMountinfo ?? (() => readFileSync("/proc/self/mountinfo", "latin1")))();
-        requireTmpfs(raw);
-        parent = "/dev/shm";
-      } catch {
-        // Fall through to fail-closed return.
-      }
-    }
-  }
-  if (parent === undefined) {
-    return {
-      ok: false,
-      detail: "cannot determine private directory for release hook request file",
-    };
-  }
-
-  let dir: string | undefined;
-  let dirFd: number | undefined;
-  let fileFd: number | undefined;
-  try {
-    mkdirSync(parent, { recursive: true, mode: 0o700 });
-    dir = mkdtempSync(join(parent, "release-hook-"));
-    dirFd = openSync(dir, dirOpenFlags);
-    const openedDir = fstatSync(dirFd, { bigint: true });
-    const listedDir = lstatSync(dir, { bigint: true });
-    const euid = currentUid();
-    if (
-      !openedDir.isDirectory() ||
-      !listedDir.isDirectory() ||
-      openedDir.dev !== listedDir.dev ||
-      openedDir.ino !== listedDir.ino ||
-      (openedDir.mode & 0o777n) !== 0o700n ||
-      (euid !== undefined && openedDir.uid !== BigInt(euid))
-    ) {
-      throw new Error("private request directory verification failed");
-    }
-    closeSync(dirFd);
-    dirFd = undefined;
-
-    const filePath = join(dir, "request-" + randomUUID() + ".json");
-    fileFd = openSync(filePath, requestFileWriteFlags, 0o600);
-    fchmodSync(fileFd, 0o600);
-    const openedFile = fstatSync(fileFd, { bigint: true });
-    if (
-      !openedFile.isFile() ||
-      openedFile.nlink !== 1n ||
-      (openedFile.mode & 0o777n) !== 0o600n ||
-      (euid !== undefined && openedFile.uid !== BigInt(euid))
-    ) {
-      throw new Error("private request file verification failed");
-    }
-    const payload = Buffer.from(requestJson, "utf8");
-    let offset = 0;
-    while (offset < payload.length) {
-      const written = writeSync(fileFd, payload, offset, payload.length - offset);
-      if (written <= 0) throw new Error("short write on private request file");
-      offset += written;
-    }
-    closeSync(fileFd);
-    fileFd = undefined;
-    return { ok: true, dir, filePath };
-  } catch {
-    if (fileFd !== undefined) {
-      try {
-        closeSync(fileFd);
-      } catch {
-        // Ignore close errors during cleanup.
-      }
-    }
-    if (dirFd !== undefined) {
-      try {
-        closeSync(dirFd);
-      } catch {
-        // Ignore close errors during cleanup.
-      }
-    }
-    if (dir !== undefined) {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    return { ok: false, detail: "failed to create private release hook request file" };
-  }
-}
-
 export async function defaultRunReleaseHookCommand(
   ctx: ReleaseHookCommandContext,
+  useNativeLauncher = true,
 ): Promise<
   | { readonly ok: true; readonly stdout: string | Buffer }
   | { readonly ok: false; readonly detail?: string; readonly timedOut?: boolean }
@@ -1192,7 +1037,7 @@ export async function defaultRunReleaseHookCommand(
     return { ok: false, detail: "release hook timeout must be positive" };
   }
   if (deadline - start <= 0) {
-    return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
+    return { ok: false, detail: "release hook timed out before launch", timedOut: true };
   }
   if (!isValidAbsolutePath(ctx.cwd)) {
     return { ok: false, detail: "release hook cwd must be a valid absolute path" };
@@ -1233,7 +1078,7 @@ export async function defaultRunReleaseHookCommand(
     }
     const realTimeout = remainingBeforeLaunch();
     if (realTimeout === undefined) {
-      return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
+      return { ok: false, detail: "release hook timed out before launch", timedOut: true };
     }
     try {
       realCwdForRelative = normalizeAbsolutePath(await outside("real", ctx.cwd, "", realTimeout));
@@ -1242,7 +1087,7 @@ export async function defaultRunReleaseHookCommand(
     }
     const relTimeout = remainingBeforeLaunch();
     if (relTimeout === undefined) {
-      return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
+      return { ok: false, detail: "release hook timed out before launch", timedOut: true };
     }
     let realRel: string;
     try {
@@ -1282,7 +1127,7 @@ export async function defaultRunReleaseHookCommand(
   }
   const progTimeout = remainingBeforeLaunch();
   if (progTimeout === undefined) {
-    return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
+    return { ok: false, detail: "release hook timed out before launch", timedOut: true };
   }
   let realResolvedProg: string;
   try {
@@ -1302,111 +1147,69 @@ export async function defaultRunReleaseHookCommand(
     };
   }
 
-  const isNative = ctx.nativeRuntime ?? process.argv[0] === "scriptc";
-  let launcherProg: ResolvedProgram | undefined;
-  if (ctx.resolveLauncher !== undefined) {
+  const nativeTransport = process.argv[0] === "scriptc";
+  const native = nativeTransport && useNativeLauncher;
+  if (native && process.platform !== "linux")
+    return { ok: false, detail: "Configured native release hooks require Linux." };
+  const env = configuredEnvironment(ctx.env);
+  if (env === undefined) return { ok: false, detail: "release hook environment contains NUL byte" };
+
+  let launcherProg: ResolvedProgram | undefined = resolvedProg;
+  let argv = ctx.command.slice(1);
+  if (!native) {
     try {
-      launcherProg = await ctx.resolveLauncher();
+      launcherProg =
+        ctx.resolveLauncher === undefined
+          ? (nodeProgram() ?? (await resolveProgram("node", inspectionPath)))
+          : await ctx.resolveLauncher();
     } catch {
       return { ok: false, detail: "release hook launcher runtime resolution failed" };
     }
-  } else {
-    launcherProg = nodeProgram();
     if (launcherProg === undefined) {
-      try {
-        launcherProg = await resolveProgram("node", inspectionPath);
-      } catch {
-        return { ok: false, detail: "release hook launcher runtime resolution failed" };
-      }
+      return {
+        ok: false,
+        detail:
+          "release hook requires a supported Node.js runtime (unsupported runtime with no node launcher available)",
+      };
     }
-  }
-  if (launcherProg === undefined) {
-    return {
-      ok: false,
-      detail:
-        "release hook requires a supported Node.js runtime (unsupported runtime with no node launcher available)",
-    };
+    const envPairs = Object.entries(env).map(([key, value]) => key + "=" + value);
+    argv = [
+      "-e",
+      releaseHookCommandLauncher,
+      "--",
+      ctx.cwd,
+      String(envPairs.length),
+      ...envPairs,
+      resolvedProgPath,
+      ...argv,
+    ];
   }
 
-  const remaining = deadline - ctx.monotonic();
-  if (remaining <= 0) {
-    return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
-  }
-
-  const envPairs: string[] = [];
-  for (const [key, value] of Object.entries(ctx.env)) {
-    if (key === "SWARMREADY_WITNESS_LOCK") continue;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) continue;
-    if (value.includes("\0")) {
-      return { ok: false, detail: "release hook environment contains NUL byte" };
+  if (deadline - ctx.monotonic() <= 0)
+    return { ok: false, detail: "release hook timed out before launch", timedOut: true };
+  if (ctx.beforeSpawn !== undefined) {
+    let allowed = false;
+    try {
+      allowed = (await ctx.beforeSpawn()) === true;
+    } catch {
+      return { ok: false, detail: "release hook pre-spawn check failed" };
     }
-    envPairs.push(key + "=" + value);
+    if (!allowed) return { ok: false, detail: "release hook launch aborted before spawn" };
   }
-
-  let tempRequestDir: string | undefined;
-  let stdinSpec = "-";
-  if (isNative) {
-    const tempReq = createPrivateRequestFile(
-      ctx.requestJson,
-      ctx.requestTempBaseDir,
-      ctx.readMountinfo,
-    );
-    if (!tempReq.ok) {
-      return { ok: false, detail: tempReq.detail };
-    }
-    tempRequestDir = tempReq.dir;
-    stdinSpec = tempReq.filePath;
+  const remainingForSpawn = deadline - ctx.monotonic();
+  if (remainingForSpawn <= 0) {
+    return { ok: false, detail: "release hook timed out before launch", timedOut: true };
   }
-
-  const argv = [
-    "-e",
-    releaseHookCommandLauncher,
-    "--",
-    ctx.cwd,
-    String(envPairs.length),
-    ...envPairs,
-    stdinSpec,
-    resolvedProgPath,
-    ...ctx.command.slice(1),
-  ];
-
+  const superviseTimeoutMs = Math.min(2147483647, Math.ceil(remainingForSpawn) + 1);
   const runSupervise = ctx.supervise ?? superviseProcess;
-  let output: Buffer | undefined;
-  try {
-    if (ctx.beforeSpawn !== undefined) {
-      let allowed = false;
-      try {
-        allowed = (await ctx.beforeSpawn()) === true;
-      } catch {
-        return { ok: false, detail: "release hook pre-spawn check failed" };
-      }
-      if (!allowed) {
-        return { ok: false, detail: "release hook launch aborted before spawn" };
-      }
-    }
-    const remainingForSpawn = deadline - ctx.monotonic();
-    if (remainingForSpawn <= 0) {
-      return { ok: false, timedOut: true, detail: "release hook timed out before launch" };
-    }
-    const superviseTimeoutMs = Math.min(2147483647, Math.ceil(remainingForSpawn) + 1);
-    if (isNative) {
-      output = await runSupervise(launcherProg, argv, superviseTimeoutMs, true, {
-        keepLockEnv: true,
-      });
-    } else {
-      const inputBuffer = Buffer.from(ctx.requestJson, "utf8");
-      output = await runSupervise(launcherProg, argv, superviseTimeoutMs, false, {
-        input: inputBuffer,
-        keepLockEnv: true,
-      });
-    }
-  } finally {
-    if (tempRequestDir !== undefined) {
-      rmSync(tempRequestDir, { recursive: true, force: true });
-    }
-  }
+  const output = await runSupervise(launcherProg, argv, superviseTimeoutMs, nativeTransport, {
+    input: Buffer.from(ctx.requestJson, "utf8"),
+    ...(native
+      ? { configured: { cwd: ctx.cwd, env, overflowLimit: releaseHookMaxOutputBytes } }
+      : { keepLockEnv: true }),
+  });
   if (ctx.monotonic() >= deadline) {
-    return { ok: false, timedOut: true, detail: "release hook exceeded its timeout" };
+    return { ok: false, detail: "release hook exceeded its timeout", timedOut: true };
   }
   if (output === undefined) {
     return { ok: false, detail: "release hook failed or exceeded its timeout" };

@@ -271,13 +271,40 @@ void test("F31 groupHasLiveMembers ignores Z/X members, detects live non-Z membe
     groupHasLiveMembers(pgid, {
       platform: "linux",
       kill: () => true,
-      readdir: () => ["42424", "self", "99999"],
+      readdir: () => ["2", "42424", "self", "99999"],
       readFile: (path) => {
+        if (path === "/proc/2/stat") return "2 (kthreadd) S 0 0 0 0 -1 0";
         if (path === "/proc/42424/stat") return "42424 (git (worktree)) Z 1 42424 42424 0 -1 0";
         return "99999 (other) S 1 99999 99999 0 -1 0";
       },
     }),
     false,
+  );
+
+  const groupDeps = {
+    platform: "linux" as const,
+    kill: () => true,
+    readdir: () => ["42424", "42425"],
+    readFile: (path: string) => {
+      if (path === "/proc/42424/stat") return "42424 (git) Z 1 42424 42424 0 -1 0";
+      throw new Error("unreadable process");
+    },
+  };
+  assert.equal(
+    groupHasLiveMembers(pgid, {
+      ...groupDeps,
+      processGroup: (pid) => (pid === pgid ? pgid : 123),
+    }),
+    false,
+    "a kernel-confirmed nonmember does not need a readable stat file",
+  );
+  assert.equal(
+    groupHasLiveMembers(pgid, {
+      ...groupDeps,
+      processGroup: (pid) => (pid === pgid ? pgid : -2),
+    }),
+    true,
+    "uncertain membership still fails closed",
   );
 
   // Live non-Z member (D-state or S-state) in same pgid -> IS live!

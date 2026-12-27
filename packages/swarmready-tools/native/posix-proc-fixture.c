@@ -12,7 +12,15 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 static int broken_read = -1;
 static bool read_first_chunk;
@@ -20,6 +28,8 @@ static bool fail_alloc;
 static pid_t unkillable;
 static bool record_group_signal;
 static int group_signal_error = -1;
+static pid_t interrupted_wait;
+static unsigned signal_attempts;
 
 static ssize_t test_read(int fd, void *data, size_t len) {
   if (fd == broken_read && read_first_chunk) { errno = EIO; return -1; }
@@ -29,6 +39,7 @@ static ssize_t test_read(int fd, void *data, size_t len) {
 }
 
 static int test_kill(pid_t pid, int signal) {
+  if (signal) ++signal_attempts;
   if (unkillable && (pid == unkillable || pid == -unkillable) && signal == SIGKILL) {
     errno = EPERM;
     return -1;
@@ -37,6 +48,14 @@ static int test_kill(pid_t pid, int signal) {
   if (record_group_signal && pid < 0 && signal == SIGKILL)
     group_signal_error = result == -1 ? errno : 0;
   return result;
+}
+
+static pid_t test_waitpid(pid_t pid, int *status, int options) {
+  if (pid == interrupted_wait) {
+    errno = EINTR;
+    return -1;
+  }
+  return waitpid(pid, status, options);
 }
 
 static void *test_malloc(size_t n) {
@@ -58,10 +77,12 @@ static int test_chdir(const char *path) {
 
 #define read test_read
 #define kill test_kill
+#define waitpid test_waitpid
 #define malloc test_malloc
 #include "posix-proc.c"
 #undef read
 #undef kill
+#undef waitpid
 #undef malloc
 #undef chdir
 
@@ -99,6 +120,14 @@ static int lock_for(const char *prefix, const char *name) {
   return fd;
 }
 
+static bool lock_held(const char *prefix, const char *name) {
+  int fd = lock_for(prefix, name);
+  int result = flock(fd, LOCK_EX | LOCK_NB);
+  require(result == 0 || errno == EWOULDBLOCK, "fixture contend");
+  require(close(fd) == 0, "close fixture lock contender");
+  return result == -1;
+}
+
 static void await_release(const char *prefix) {
   char path[PATH_MAX];
   path_for(path, prefix, "release");
@@ -117,6 +146,8 @@ static void ready(const char *prefix, pid_t child) {
   require(close(fd) == 0 && rename(tmp, path) == 0, "fixture readiness publish");
 }
 
+static void emit(size_t count);
+
 static void group_child(const char *prefix, const char *mode) {
   require(getpid() == getpgrp() && getpid() == getsid(0), "isolated session and group");
   int hold = lock_for(prefix, "leader");
@@ -129,6 +160,10 @@ static void group_child(const char *prefix, const char *mode) {
   if (!leaf) {
     close(notify[0]);
     close(hold);
+    if (!strcmp(mode, "mutator")) {
+      close(STDOUT_FILENO);
+      close(STDERR_FILENO);
+    }
     if (!strcmp(mode, "escaped"))
       require(setsid() == getpid(), "escaped grandchild session");
     else
@@ -146,8 +181,12 @@ static void group_child(const char *prefix, const char *mode) {
   require(read(notify[0], &byte, 1) == 1 && byte == 'r', "fixture grandchild readiness");
   close(notify[0]);
   ready(prefix, leaf);
+  if (!strcmp(mode, "overflow")) {
+    emit(70000);
+    exit(0);
+  }
   if (!strcmp(mode, "zero") || !strcmp(mode, "one") || !strcmp(mode, "escaped") ||
-      !strcmp(mode, "adapter")) {
+      !strcmp(mode, "adapter") || !strcmp(mode, "mutator")) {
     if (!strcmp(mode, "escaped") || !strcmp(mode, "adapter"))
       write_all(STDOUT_FILENO, (const uint8_t *)"{}", 2);
     exit(!strcmp(mode, "one"));
@@ -156,13 +195,17 @@ static void group_child(const char *prefix, const char *mode) {
   require(waitpid(leaf, NULL, 0) == leaf, "fixture wait");
 }
 
-static void check_file(int fd, const char *prefix, const char *name) {
-  char path[PATH_MAX];
-  path_for(path, prefix, name);
+static void check_file_path(int fd, const char *path) {
   struct stat inherited, reference;
   require(fstat(fd, &inherited) == 0 && stat(path, &reference) == 0 &&
           inherited.st_dev == reference.st_dev && inherited.st_ino == reference.st_ino,
           "fixture inherited inode");
+}
+
+static void check_file(int fd, const char *prefix, const char *name) {
+  char path[PATH_MAX];
+  path_for(path, prefix, name);
+  check_file_path(fd, path);
 }
 
 static void lock_child(const char *prefix) {
@@ -185,8 +228,8 @@ static void frame_string(uint8_t *frame, size_t *offset, const char *value) {
   *offset += 4 + len;
 }
 
-static int launch(const char *exe, const char *mode, const char *arg,
-                  int control, const int *fds, uint32_t timeout, bool mutator) {
+static int launch_fixture(const char *exe, const char *mode, const char *arg, const char *extra,
+                          int control, const int *fds, uint32_t timeout, bool mutator) {
   uint8_t frame[3 * PATH_MAX] = {0};
   put_u32(frame, mutator ? SR_MUTATOR : SR_OBSERVER);
   put_u32(frame + 4, control < 0 ? 0 : SR_STDIN_FD);
@@ -195,7 +238,7 @@ static int launch(const char *exe, const char *mode, const char *arg,
   put_u32(frame + 16, MAX_STDERR);
   put_u32(frame + 20, timeout);
   put_u32(frame + 24, fds ? 2 : 0);
-  put_u32(frame + 28, arg ? 3 : 2);
+  put_u32(frame + 28, 2 + (arg != NULL) + (extra != NULL));
   if (fds) {
     put_u32(frame + 36, (uint32_t)fds[0]);
     put_u32(frame + 40, (uint32_t)fds[1]);
@@ -206,7 +249,13 @@ static int launch(const char *exe, const char *mode, const char *arg,
   frame_string(frame, &size, exe);
   frame_string(frame, &size, mode);
   if (arg) frame_string(frame, &size, arg);
+  if (extra) frame_string(frame, &size, extra);
   return sr_proc_start(frame, size, NULL, 0);
+}
+
+static int launch(const char *exe, const char *mode, const char *arg,
+                  int control, const int *fds, uint32_t timeout, bool mutator) {
+  return launch_fixture(exe, mode, arg, NULL, control, fds, timeout, mutator);
 }
 
 static void drive(int id, uint8_t meta[SR_META_SIZE]) {
@@ -237,6 +286,62 @@ static void noisy_child(void) {
     write_all(STDERR_FILENO, noise, n);
   }
 }
+
+static void admission_child(const char *prefix, const char *first, const char *second) {
+  check_file_path(3, first);
+  check_file_path(4, second);
+  for (int fd = 5; fd < 64; ++fd)
+    require(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "only admission FDs survive exec");
+  ready(prefix, 0);
+  await_release(prefix);
+}
+
+static void hook_with_witness(const char *prefix, const char *witness) {
+  check_file_path(3, witness);
+  for (int fd = 4; fd <= 142; ++fd)
+    require(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "only witness FD survives exec");
+  const char *secret = getenv("SWARMREADY_TEST_PRIVATE");
+  require(secret && !strcmp(secret, "fixture-environment-token") &&
+          !getenv("SWARMREADY_WITNESS_LOCK"), "configured hook environment");
+  uint8_t buf[4096];
+  size_t received = 0;
+  ssize_t n;
+  while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0) {
+    for (ssize_t i = 0; i < n; ++i) require(buf[i] == 'x', "exact hook stdin byte");
+    received += (size_t)n;
+  }
+  require(n == 0 && received == 512 * 1024, "complete hook stdin then EOF");
+  struct sigaction action;
+  require(sigaction(SIGPIPE, NULL, &action) == 0 && action.sa_handler == SIG_DFL,
+          "hook gets the default SIGPIPE disposition");
+  write_all(STDERR_FILENO, (const uint8_t *)"fixture stderr token", 20);
+  ready(prefix, 0);
+  await_release(prefix);
+  write_all(STDOUT_FILENO, (const uint8_t *)"{}", 2);
+}
+
+#if defined(__linux__)
+// Keep a real same-group child alive during the supervisor's grace period.
+// Fault only the supervisor's group SIGKILL; liveness probes, reaping, and
+// all signals sent by the separate test harness still use the kernel.
+static void refuse_group_kill(char *const argv[]) {
+  struct sock_filter filter[] = {
+    BPF_STMT(BPF_LD | BPF_ABS | BPF_W, offsetof(struct seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kill, 0, 5),
+    BPF_STMT(BPF_LD | BPF_ABS | BPF_W, offsetof(struct seccomp_data, args[1])),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIGKILL, 0, 3),
+    BPF_STMT(BPF_LD | BPF_ABS | BPF_W, offsetof(struct seccomp_data, args[0])),
+    BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x80000000U, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog program = { .len = sizeof(filter) / sizeof(*filter), .filter = filter };
+  require(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0, "fixture no-new-privileges");
+  require(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) == 0, "fixture seccomp");
+  execv(argv[0], argv);
+  require(false, "exec supervisor with group kill refusal");
+}
+#endif
 
 static void test_faults(const char *exe, const char *prefix) {
   uint8_t meta[SR_META_SIZE];
@@ -276,7 +381,8 @@ static void test_faults(const char *exe, const char *prefix) {
   require(id > 0, "start timeout fixture");
   unkillable = sr_proc_pid(id);
   drive(id, meta);
-  require(get_u32(meta) == SR_FAILED && get_u32(meta + 4) == SR_TIMEOUT,
+  require(get_u32(meta) == SR_FAILED &&
+          get_u32(meta + 4) == (SR_TIMEOUT | SR_SIGNAL_FAILED),
           "report a timeout even when the mutator cannot yet exit");
   char path[PATH_MAX];
   path_for(path, prefix, "ready");
@@ -326,6 +432,78 @@ static void test_zombie_group(const char *exe) {
   require(group_signal_error >= 0, "signal the group before reaping the leader");
   printf("lone leader group signal errno %d\n", group_signal_error);
   sr_proc_close(id);
+}
+
+static void test_reap_only(const char *exe, const char *prefix) {
+  uint8_t meta[SR_META_SIZE];
+  require(sr_proc_reap_only(0) == -EINVAL, "reject an invalid reap-only handle");
+  int id = launch(exe, "ok", NULL, -1, NULL, 2000, false);
+  drive(id, meta);
+  require(get_u32(meta) == SR_DONE && sr_proc_reap_only(id) == -EINVAL,
+          "reject reap-only on a completed observer");
+  sr_proc_close(id);
+
+  id = launch(exe, "ok", NULL, -1, NULL, 2000, true);
+  require(id > 0 && sr_proc_reap_only(id) == -EINVAL, "reject reap-only on a running mutator");
+  require(sr_proc_cancel(id) == 0 && sr_proc_step(id, meta, sizeof(meta)) == 0 &&
+          get_u32(meta) == SR_FAILED && sr_proc_reap_only(id) == -EINVAL,
+          "reject reap-only on a failed mutator");
+  sr_proc_close(id);
+
+  id = launch(exe, "ok", NULL, -1, NULL, 2000, true);
+  drive(id, meta);
+  require(get_u32(meta) == SR_DONE, "finish the cancellable mutator");
+  interrupted_wait = sr_proc_pid(id);
+  require(sr_proc_reap_only(id) == 0, "start reap-only before explicit cancellation");
+  unsigned before = signal_attempts;
+  require(sr_proc_cancel(id) == 0 && sr_proc_reap_only(id) == -EINVAL,
+          "reject reap-only after explicit cancellation");
+  sr_proc_kill_all();
+  require(signal_attempts == before + 2, "explicit cancellation can still signal the pinned group");
+  interrupted_wait = 0;
+  sr_proc_reap();
+
+  id = launch(exe, "ok", NULL, -1, NULL, 2000, true);
+  drive(id, meta);
+  pid_t pid = sr_proc_pid(id);
+  before = signal_attempts;
+  interrupted_wait = pid;
+  require(get_u32(meta) == SR_DONE && sr_proc_reap_only(id) == 0 && sr_proc_pid(id) == pid,
+          "leave the leader pinned on EINTR");
+  interrupted_wait = 0;
+  require(sr_proc_step(id, meta, sizeof(meta)) == 0 && get_u32(meta + 4) == SR_REAPED &&
+          get_u32(meta + 8) == 0 && get_u32(meta + 12) == 0 && sr_proc_reap_only(id) == 0,
+          "retry reap-only and preserve the exact exit status");
+  require(kill(-pid, 0) == -1 && errno == ESRCH, "the lone leader's group is absent");
+  sr_proc_close(id);
+  sr_proc_kill_all();
+  require(signal_attempts == before, "collect and close without signaling the reaped leader");
+
+  id = launch_fixture(exe, "group", prefix, "mutator", -1, NULL, 2000, true);
+  drive(id, meta);
+  pid = sr_proc_pid(id);
+  before = signal_attempts;
+  interrupted_wait = pid;
+  struct proc *p = lookup(id);
+  require(get_u32(meta) == SR_DONE && lock_held(prefix, "leaf") && sr_proc_reap_only(id) == 0,
+          "begin reaping a leader with a live peer");
+  sr_proc_close(id);
+  sr_proc_kill_all();
+  require(p->closing && p->pid == pid && sr_proc_reap_only(id) == -EINVAL && signal_attempts == before,
+          "close a pending reap without canceling the group");
+  interrupted_wait = 0;
+  sr_proc_reap();
+  require(p->id == 0 && kill(-pid, 0) == 0 && lock_held(prefix, "leaf") && signal_attempts == before,
+          "deferred reap leaves the peer alive and holding its lock");
+  char path[PATH_MAX];
+  path_for(path, prefix, "release");
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  require(fd >= 0 && close(fd) == 0, "release the live peer fixture");
+  const uint64_t deadline = now_ms() + 1000;
+  while (lock_held(prefix, "leaf")) {
+    require(now_ms() < deadline, "peer released its lock");
+    pause_ms();
+  }
 }
 
 static void lock_parent(const char *exe, const char *prefix, bool swap) {
@@ -385,6 +563,16 @@ int main(int argc, char **argv) {
   else if (!strcmp(mode, "noisy")) {
     noisy_child();
     return 7;
+  } else if (!strcmp(mode, "mutator-timeout")) {
+    noisy_child();
+    group_child(arg, "deadline");
+  } else if (!strcmp(mode, "mutator-signal")) {
+    raise(SIGTERM);
+  } else if (!strcmp(mode, "overflow-exit")) {
+    emit(70000);
+    return 2;
+  } else if (!strcmp(mode, "overflow-ongoing")) {
+    for (;;) emit(8192);
   } else if (!strcmp(mode, "group")) {
     require(argc == 4, "fixture group arguments");
     group_child(arg, argv[3]);
@@ -392,17 +580,28 @@ int main(int argc, char **argv) {
     ready(arg, 0);
     await_release(arg);
   } else if (!strcmp(mode, "locked")) lock_child(arg);
+  else if (!strcmp(mode, "admission-child")) {
+    require(argc == 5, "fixture admission arguments");
+    admission_child(arg, argv[3], argv[4]);
+  } else if (!strcmp(mode, "hook-witness")) {
+    require(argc == 4, "fixture witness arguments");
+    hook_with_witness(arg, argv[3]);
+  }
+#if defined(__linux__)
+  else if (!strcmp(mode, "refuse-group-kill")) {
+    require(argc >= 3, "fixture supervisor arguments");
+    refuse_group_kill(argv + 2);
+  }
+#endif
   else if (!strcmp(mode, "lock-parent")) lock_parent(argv[0], arg, argc == 4);
   else if (!strcmp(mode, "busy")) {
     require(argc == 4, "fixture lock state arguments");
-    int fd = lock_for(arg, argv[3]);
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
-    require(errno == EWOULDBLOCK, "fixture contend");
-    return 2;
+    return lock_held(arg, argv[3]) ? 2 : 0;
   } else if (!strcmp(mode, "faults")) test_faults(argv[0], arg);
   else if (!strcmp(mode, "emfile")) test_emfile(argv[0]);
   else if (!strcmp(mode, "tail")) test_tail(argv[0]);
   else if (!strcmp(mode, "zombie-group")) test_zombie_group(argv[0]);
+  else if (!strcmp(mode, "reap-only")) test_reap_only(argv[0], arg);
   else require(false, "unknown fixture mode");
   return 0;
 }

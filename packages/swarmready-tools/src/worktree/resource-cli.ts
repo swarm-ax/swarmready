@@ -16,6 +16,7 @@ import type { GitInspection } from "./git.ts";
 import { closeOnExec, defaultLockDir, isTmpPath, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { hasUserinfo } from "./remote-url.ts";
 import {
+  defaultRunProfileCommand,
   ensureProfile,
   inspectProfile,
   type EnsureProfileAction,
@@ -853,7 +854,9 @@ export async function runWorktreeResource(
       ...(options.preferredSlotFn !== undefined
         ? { preferredSlotFn: options.preferredSlotFn }
         : {}),
-      ...(options.runCommand !== undefined ? { runCommand: options.runCommand } : {}),
+      // Raw platform binaries keep the same Node launcher requirement as the
+      // public resource command in the package wrapper.
+      runCommand: options.runCommand ?? ((ctx) => defaultRunProfileCommand(ctx, false)),
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.monotonic !== undefined ? { monotonic: options.monotonic } : {}),
     });

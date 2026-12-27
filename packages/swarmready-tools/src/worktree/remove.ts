@@ -335,7 +335,7 @@ function snapshotStep7Payload(
   if (proto !== null && proto !== Object.prototype)
     return { ok: false, error: "Step 7 env must not have a custom prototype." };
   if (proto === Object.prototype) {
-    for (const key of Object.keys(Object.prototype)) {
+    for (const key in envRecord) {
       if (!Object.hasOwn(envRecord, key))
         return { ok: false, error: "Step 7 env must not inherit prototype property: " + key };
     }
@@ -475,7 +475,7 @@ function branchKeyFor(branch: 1 | 2 | 3 | 4 | "superseded"): RecoveryBranchKey {
 
 // Step 7 executor (design v5 §7.1–7.3, B13, B14, F19, F29 7.3, F31):
 // Launches unforced `git -C <common> --git-dir=<common> ... worktree remove -- <target>`
-// under Node superviseMutator, enforces F19 surviving-mutator batch halt without LOCK_UN,
+// under superviseMutator, enforces F19 surviving-mutator batch halt without LOCK_UN,
 // runs post-Git mountinfo diff #6 (B14) after worktree list and immediately before in-process
 // lstat (F29 7.3), classifies failures via B13, and commits durable `completed` BEFORE
 // releasing candidate admission locks in reverse order.

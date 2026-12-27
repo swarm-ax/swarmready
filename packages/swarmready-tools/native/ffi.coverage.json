@@ -28,8 +28,21 @@
       "returns": "i32"
     },
     { "name": "__srProcCancel", "symbol": "sr_proc_cancel", "params": ["i32"], "returns": "i32" },
+    {
+      "name": "__srProcReapOnly",
+      "symbol": "sr_proc_reap_only",
+      "params": ["i32"],
+      "returns": "i32"
+    },
     { "name": "__srProcClose", "symbol": "sr_proc_close", "params": ["i32"], "returns": "void" },
     { "name": "__srProcReap", "symbol": "sr_proc_reap", "params": [], "returns": "i32" },
-    { "name": "__srProcKillAll", "symbol": "sr_proc_kill_all", "params": [], "returns": "void" }
+    { "name": "__srProcKillAll", "symbol": "sr_proc_kill_all", "params": [], "returns": "void" },
+    { "name": "__srFdCloexec", "symbol": "sr_fd_cloexec", "params": ["i32"], "returns": "i32" },
+    {
+      "name": "__srProcessGroup",
+      "symbol": "sr_process_group",
+      "params": ["i32"],
+      "returns": "i32"
+    }
   ]
 }

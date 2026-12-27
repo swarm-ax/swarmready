@@ -54,7 +54,7 @@ import {
   validateSafeRelativePath,
   type ProjectWorktreeConfig,
 } from "./setup-config.ts";
-import { superviseProcess } from "./supervise-process.ts";
+import { configuredEnvironment, superviseProcess } from "./supervise-process.ts";
 
 export const profileCacheVersion = 1 as const;
 export const profileCacheMaxBytes = 65536;
@@ -978,6 +978,7 @@ export function profileEnvVars(
 
 export async function defaultRunProfileCommand(
   ctx: ProfileCommandContext,
+  useNativeLauncher = true,
 ): Promise<{ readonly ok: boolean; readonly detail?: string }> {
   const start = ctx.monotonic();
   const deadline = start + ctx.timeoutMs;
@@ -1018,14 +1019,35 @@ export async function defaultRunProfileCommand(
     return { ok: false, detail: "profile command executable not found" };
   }
 
-  let launcherProg;
-  try {
-    launcherProg = nodeProgram() ?? (await resolveProgram("node", inspectionPath));
-  } catch {
-    return { ok: false, detail: "profile command launcher runtime resolution failed" };
-  }
-  if (launcherProg === undefined) {
-    return { ok: false, detail: "profile command launcher runtime not found" };
+  const nativeTransport = process.argv[0] === "scriptc";
+  const native = nativeTransport && useNativeLauncher;
+  if (native && process.platform !== "linux")
+    return { ok: false, detail: "Configured native profile commands require Linux." };
+  const env = configuredEnvironment(ctx.env);
+  if (env === undefined)
+    return { ok: false, detail: "profile command environment contains NUL byte" };
+  let launcherProg = resolvedProg;
+  let argv = ctx.command.slice(1);
+  if (!native) {
+    try {
+      const launcher = nodeProgram() ?? (await resolveProgram("node", inspectionPath));
+      if (launcher === undefined)
+        return { ok: false, detail: "profile command launcher runtime not found" };
+      launcherProg = launcher;
+    } catch {
+      return { ok: false, detail: "profile command launcher runtime resolution failed" };
+    }
+    const envPairs = Object.entries(env).map(([key, value]) => key + "=" + value);
+    argv = [
+      "-e",
+      profileCommandLauncher,
+      "--",
+      ctx.cwd,
+      String(envPairs.length),
+      ...envPairs,
+      programPath(resolvedProg),
+      ...argv,
+    ];
   }
 
   const remaining = deadline - ctx.monotonic();
@@ -1033,32 +1055,15 @@ export async function defaultRunProfileCommand(
     return { ok: false, detail: "profile command timed out before launch" };
   }
 
-  const envPairs: string[] = [];
-  for (const [key, value] of Object.entries(ctx.env)) {
-    if (key === "SWARMREADY_WITNESS_LOCK") continue;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) continue;
-    if (value.includes("\0")) {
-      return { ok: false, detail: "profile command environment contains NUL byte" };
-    }
-    envPairs.push(key + "=" + value);
-  }
-
-  const argv = [
-    "-e",
-    profileCommandLauncher,
-    "--",
-    ctx.cwd,
-    String(envPairs.length),
-    ...envPairs,
-    programPath(resolvedProg),
-    ...ctx.command.slice(1),
-  ];
-
   // superviseProcess kills the process group on timeout and returns undefined on
   // nonzero exit or timeout, ensuring stdout/stderr secrets never leak on failure.
-  const output = await superviseProcess(launcherProg, argv, remaining, undefined, {
-    keepLockEnv: true,
-  });
+  const output = await superviseProcess(
+    launcherProg,
+    argv,
+    remaining,
+    nativeTransport,
+    native ? { configured: { cwd: ctx.cwd, env } } : { keepLockEnv: true },
+  );
   if (output === undefined || ctx.monotonic() >= deadline) {
     return { ok: false, detail: "profile command failed or exceeded its timeout" };
   }

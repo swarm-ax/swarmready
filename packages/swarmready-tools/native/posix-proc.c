@@ -15,11 +15,13 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <sys/file.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
@@ -31,6 +33,7 @@
 enum {
   MAX_BYTES = 16 * 1024 * 1024,
   MAX_STDERR = 64 * 1024,
+  OVERFLOW_GRACE_MS = 100,
   MAX_FRAME = 1024 * 1024,
   MAX_STRINGS = 4096,
   MAX_FDS = 16,
@@ -44,21 +47,21 @@ enum channel { EXEC, ERR, OUT, IN, CHANNELS };
 struct spec {
   uint32_t mode, flags, stdout_limit, stderr_limit, timeout, keep, argc, envc;
   int stdin_fd, keep_fds[MAX_FDS];
-  char *cwd, *path, **argv, **envp;
+  char *cwd, *path, *witness, **argv, **envp;
   uint8_t *frame;
   char **strings;
 };
 
 struct proc {
   int32_t id;
-  pid_t pid;
+  pid_t pid, pgid;
   int fd[CHANNELS];
-  uint64_t deadline;
+  uint64_t deadline, overflow_deadline;
   uint32_t mode, flags;
   uint8_t *input, *out, *err;
   size_t sent, input_len, out_len, out_cap, out_limit, err_len, err_next, err_limit;
-  int state, result_flags, exit_code, signal, error;
-  bool closing;
+  int state, result_flags, exit_code, signal, error, signal_error;
+  bool stopping, reaping, closing;
 };
 
 // Only the caller's event loop accesses this table. Closed handles awaiting
@@ -90,6 +93,18 @@ static char *take_string(uint8_t **p, const uint8_t *end) {
   return value;
 }
 
+static bool configured_env_name(const char *entry, const char *equal) {
+  static const char witness_var[] = "SWARMREADY_WITNESS_LOCK";
+  if (entry == equal ||
+      (equal - entry == sizeof(witness_var) - 1 && !memcmp(entry, witness_var, sizeof(witness_var) - 1)))
+    return false;
+  for (const char *c = entry; c < equal; ++c)
+    if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '_' ||
+          (c != entry && *c >= '0' && *c <= '9')))
+      return false;
+  return true;
+}
+
 static int parse_spec(struct spec *s, const uint8_t *frame, size_t size, size_t input_len) {
   if (size < 36 || size > MAX_FRAME) return EINVAL;
   s->mode = get_u32(frame);
@@ -101,7 +116,15 @@ static int parse_spec(struct spec *s, const uint8_t *frame, size_t size, size_t 
   s->keep = get_u32(frame + 24);
   s->argc = get_u32(frame + 28);
   s->envc = get_u32(frame + 32);
-  if (s->mode > SR_MUTATOR || (s->flags & ~(SR_STRICT | SR_INPUT | SR_STDIN_FD)) ||
+  const uint32_t configured = SR_UMASK_077 | SR_STDERR_NULL | SR_OVERFLOW_GRACE | SR_WITNESS_FILE;
+#if defined(__APPLE__)
+  // The deferred shell must not receive the configured command's environment.
+  if (s->flags & configured) return ENOTSUP;
+#endif
+  if (s->mode > SR_MUTATOR || (s->flags & ~(SR_STRICT | SR_INPUT | SR_STDIN_FD | configured)) ||
+      (s->mode == SR_MUTATOR && (s->flags & configured)) ||
+      ((s->flags & SR_STDERR_NULL) && ((s->flags & SR_STRICT) || s->stderr_limit)) ||
+      ((s->flags & SR_OVERFLOW_GRACE) && (!s->stdout_limit || s->stdout_limit == MAX_BYTES)) ||
       s->stdout_limit > MAX_BYTES || s->stderr_limit > MAX_STDERR ||
       !s->timeout || s->timeout > INT_MAX || s->keep > MAX_FDS ||
       !s->argc || s->argc > MAX_STRINGS || s->envc > MAX_STRINGS ||
@@ -127,13 +150,21 @@ static int parse_spec(struct spec *s, const uint8_t *frame, size_t size, size_t 
   s->cwd = take_string(&p, end);
   s->path = take_string(&p, end);
   if (!s->cwd || s->cwd[0] != '/' || !s->path || s->path[0] != '/') return EINVAL;
+  if (s->flags & SR_WITNESS_FILE) {
+    s->witness = take_string(&p, end);
+    if (!s->witness || s->witness[0] != '/') return EINVAL;
+  }
   s->argv = s->strings + 6;
   s->envp = s->argv + s->argc + 1;
   for (uint32_t i = 0; i < s->argc; ++i)
     if (!(s->argv[i] = take_string(&p, end))) return EINVAL;
   if (strcmp(s->path, s->argv[0])) return EINVAL;
-  for (uint32_t i = 0; i < s->envc; ++i)
-    if (!(s->envp[i] = take_string(&p, end)) || !strchr(s->envp[i], '=')) return EINVAL;
+  for (uint32_t i = 0; i < s->envc; ++i) {
+    if (!(s->envp[i] = take_string(&p, end))) return EINVAL;
+    const char *equal = strchr(s->envp[i], '=');
+    if (!equal || ((s->flags & configured) && !configured_env_name(s->envp[i], equal)))
+      return EINVAL;
+  }
   return p == end ? 0 : EINVAL;
 }
 
@@ -225,6 +256,24 @@ static int close_extra(int floor, int error_fd) {
   return close_fd(&dir);
 }
 
+static int local_witness(const char *path) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd == -1) return -errno;
+  struct stat opened, listed;
+  int error = 0;
+  if (fstat(fd, &opened) == -1) error = errno;
+  else if (!S_ISREG(opened.st_mode) || opened.st_uid != geteuid() || (opened.st_mode & 0077))
+    error = EACCES;
+  else if (flock(fd, LOCK_EX | LOCK_NB) == -1 || lstat(path, &listed) == -1)
+    error = errno;
+  else if (listed.st_dev != opened.st_dev || listed.st_ino != opened.st_ino ||
+           listed.st_uid != opened.st_uid || listed.st_mode != opened.st_mode)
+    error = EAGAIN;
+  if (!error) return fd;
+  close_fd(&fd);
+  return -error;
+}
+
 static int spawn_child(struct proc *p, const struct spec *s, int fds[], int error_fd) {
   sigset_t all, old;
   sigfillset(&all);
@@ -233,12 +282,15 @@ static int spawn_child(struct proc *p, const struct spec *s, int fds[], int erro
   pid_t pid = fork();
   if (pid == 0) {
     if (setsid() == -1) child_fail(error_fd, errno);
-    int stdin_fd = fds[0];
-    if (stdin_fd < 0 && (stdin_fd = open("/dev/null", O_RDONLY)) == -1) child_fail(error_fd, errno);
-    if (dup2(stdin_fd, STDIN_FILENO) == -1) child_fail(error_fd, errno);
-    for (int i = 1; i < 3 + (int)s->keep; ++i)
-      if (dup2(fds[i], i) == -1) child_fail(error_fd, errno);
-    int err = close_extra(3 + (int)s->keep, error_fd);
+    if (s->flags & SR_UMASK_077) umask(0077);
+    int floor = 3 + (int)s->keep + (s->witness != NULL);
+    for (int i = 0; i < floor; ++i) {
+      int src = fds[i];
+      if (src < 0) src = open("/dev/null", O_CLOEXEC | (i == STDIN_FILENO ? O_RDONLY : O_WRONLY));
+      if (src == -1 || (src == i ? fcntl(i, F_SETFD, 0) : dup2(src, i)) == -1)
+        child_fail(error_fd, errno);
+    }
+    int err = close_extra(floor, error_fd);
     if (err) child_fail(error_fd, err);
     struct sigaction action = { .sa_handler = SIG_DFL };
     sigemptyset(&action.sa_mask);
@@ -309,10 +361,25 @@ static int signal_pid(pid_t target) {
   return kill(target, SIGKILL) == -1 && errno != ESRCH ? errno : 0;
 }
 
+int32_t sr_fd_cloexec(int32_t fd) {
+  int flags = fcntl(fd, F_GETFD);
+  return flags == -1 ? -errno : (flags & FD_CLOEXEC) != 0;
+}
+
+int32_t sr_process_group(int32_t pid) {
+  // -1 certifies that the process vanished. Other errors carry no evidence.
+  pid_t group = getpgid(pid);
+  return group >= 0 ? group : errno == ESRCH ? -1 : -2;
+}
+
 static int reap(struct proc *p) {
-  pid_t result = waitpid(p->pid, NULL, WNOHANG);
+  int status;
+  pid_t result = waitpid(p->pid, &status, WNOHANG);
   if (result > 0) {
     p->pid = 0;
+    p->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    p->signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+    p->result_flags |= SR_REAPED;
     return 0;
   }
   if (!result || errno == EINTR) return EAGAIN;
@@ -327,16 +394,23 @@ static bool group_present(pid_t pgid) {
   return kill(-pgid, 0) == 0 || errno != ESRCH;
 }
 
+static void stop(struct proc *p) {
+  if (p->stopping) return;
+  p->stopping = true;
+  for (int i = 0; i < CHANNELS; ++i) close_fd(&p->fd[i]);
+  if (!p->pid) return;
+  pid_t pid = p->pid;
+  int error = signal_pid(pid);
+  p->signal_error = signal_pid(-pid);
+  if (!p->signal_error) p->signal_error = error;
+  reap(p);
+}
+
 static void fail(struct proc *p, int error) {
   p->state = SR_FAILED;
   p->error = error;
   if (error == ETIMEDOUT) p->result_flags |= SR_TIMEOUT;
-  for (int i = 0; i < CHANNELS; ++i) close_fd(&p->fd[i]);
-  if (!p->pid) return;
-  pid_t pid = p->pid;
-  signal_pid(pid);
-  signal_pid(-pid);
-  reap(p);
+  stop(p);
 }
 
 int32_t sr_proc_reap(void) {
@@ -353,26 +427,41 @@ int32_t sr_proc_reap(void) {
 
 static int start_child(struct proc *p, const struct spec *s) {
   int pipes[CHANNELS][2] = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}};
-  int fds[3 + MAX_FDS];
-  for (size_t i = 0; i < 3 + MAX_FDS; ++i) fds[i] = -1;
-  int floor = 3 + (int)s->keep;
+  int fds[3 + MAX_FDS + 1];
+  for (size_t i = 0; i < sizeof(fds) / sizeof(*fds); ++i) fds[i] = -1;
+  int floor = 3 + (int)s->keep + (s->witness != NULL);
   int error = 0;
   // Validate every borrowed descriptor before allocating any new numbers.
   if (s->stdin_fd >= 0 && fcntl(s->stdin_fd, F_GETFD) == -1) return errno;
-  for (uint32_t i = 0; i < s->keep; ++i)
-    if (fcntl(s->keep_fds[i], F_GETFD) == -1) return errno;
-  for (int i = 0; i < floor; ++i) {
+  for (uint32_t i = 0; i < s->keep; ++i) {
+    int flags = sr_fd_cloexec(s->keep_fds[i]);
+    if (flags != 1) return flags < 0 ? -flags : EINVAL;
+  }
+  for (int i = 0; i < 3 + (int)s->keep; ++i) {
     int src = i == 0 ? s->stdin_fd : i >= 3 ? s->keep_fds[i - 3] : -1;
     if (src >= 0 && (fds[i] = fcntl(src, F_DUPFD_CLOEXEC, floor)) == -1) {
       error = errno;
       goto cleanup;
     }
   }
+#if defined(__linux__)
+  if (s->witness != NULL) {
+    int fd = local_witness(s->witness);
+    if (fd < 0) {
+      error = -fd;
+      goto cleanup;
+    }
+    fds[floor - 1] = fd;
+    error = relocate(&fds[floor - 1], floor);
+    if (error) goto cleanup;
+  }
+#endif
   for (int i = 0; i < CHANNELS; ++i) {
 #if defined(__APPLE__)
     if (i == EXEC) continue;
 #endif
     if (i == IN && !(s->flags & SR_INPUT)) continue;
+    if (i == ERR && (s->flags & SR_STDERR_NULL)) continue;
     int parent = i == IN ? 1 : 0;
     error = make_pipe(pipes[i], parent);
     if (!error) error = relocate(&pipes[i][1 - parent], floor);
@@ -425,16 +514,21 @@ int32_t sr_proc_start(const uint8_t *frame, size_t size, const uint8_t *input, s
     p->flags = s.flags;
     p->deadline = start + s.timeout;
     p->input_len = input_len;
-    p->out_limit = s.stdout_limit;
+    p->out_limit = s.stdout_limit + ((s.flags & SR_OVERFLOW_GRACE) != 0);
     p->err_limit = s.stderr_limit;
     uint64_t now = now_ms();
     if (!now || now >= p->deadline) error = now ? ETIMEDOUT : EIO;
     else error = start_child(p, &s);
+    p->pgid = p->pid;
     if (!error && !input_len) error = close_fd(&p->fd[IN]);
   }
   free(s.frame);
   free(s.strings);
   if (error) {
+    if (p->mode == SR_MUTATOR && p->pid) {
+      fail(p, error);
+      return p->id;
+    }
     sr_proc_close(p->id);
     return -error;
   }
@@ -443,7 +537,7 @@ int32_t sr_proc_start(const uint8_t *frame, size_t size, const uint8_t *input, s
 
 int32_t sr_proc_pid(int32_t id) {
   const struct proc *p = lookup(id);
-  return p ? p->pid : 0;
+  return p ? p->pgid : 0;
 }
 
 static int capture(struct proc *p, enum channel channel, const uint8_t *data, size_t len) {
@@ -471,6 +565,15 @@ static int capture(struct proc *p, enum channel channel, const uint8_t *data, si
     return error;
   }
   if (p->mode == SR_MUTATOR) return 0;
+  if ((p->flags & SR_OVERFLOW_GRACE) && len >= p->out_limit - p->out_len) {
+    len = p->out_limit - p->out_len;
+    if (!p->overflow_deadline) {
+      uint64_t now = now_ms();
+      if (!now) return EIO;
+      p->overflow_deadline = now + OVERFLOW_GRACE_MS;
+    }
+    if (!len) return 0;
+  }
   if (len > p->out_limit - p->out_len) return EOVERFLOW;
   if (p->out_len + len > p->out_cap) {
     size_t cap = p->out_cap ? 2 * p->out_cap : IO_CHUNK;
@@ -498,7 +601,8 @@ static int drain(struct proc *p, enum channel channel, bool exited, bool *progre
       if (errno == EINTR) return 0;
       // With the leader already waitable an empty pipe with no EOF still
       // has a writer. Refuse immediately while the original PGID is pinned.
-      if (errno == EAGAIN || errno == EWOULDBLOCK) return exited ? EBUSY : 0;
+      if (errno == EAGAIN || errno == EWOULDBLOCK)
+        return exited && !(channel == OUT && p->overflow_deadline) ? EBUSY : 0;
       return errno;
     }
     int error = capture(p, channel, data, (size_t)count);
@@ -560,6 +664,10 @@ static int step(struct proc *p, bool *progress) {
     return errno;
   }
   bool exited = info.si_pid != 0;
+  if (exited) {
+    p->exit_code = info.si_code == CLD_EXITED ? info.si_status : -1;
+    p->signal = info.si_code == CLD_EXITED ? 0 : info.si_status;
+  }
   struct pollfd fds[CHANNELS];
   for (int i = 0; i < CHANNELS; ++i)
     fds[i] = (struct pollfd){ .fd = p->fd[i], .events = i == IN ? POLLOUT : POLLIN };
@@ -572,11 +680,25 @@ static int step(struct proc *p, bool *progress) {
                          drain(p, (enum channel)i, exited, progress);
     if (error) return error;
   }
+  if (p->overflow_deadline && (exited || now >= p->overflow_deadline)) {
+    if (p->fd[IN] >= 0) return EPIPE;
+    if (exited && (p->exit_code != 0 || p->signal)) return EPROTO;
+    p->result_flags |= SR_OVERFLOW_RESULT;
+    p->state = SR_DONE;
+    stop(p);
+    return 0;
+  }
   if (!exited) return 0;
   for (int i = 0; i < CHANNELS; ++i) if (p->fd[i] >= 0) return 0;
 
-  p->exit_code = info.si_code == CLD_EXITED ? info.si_status : -1;
-  p->signal = info.si_code == CLD_EXITED ? 0 : info.si_status;
+  // Keep the mutator leader waitable while the caller checks the group and
+  // chooses cancellation or reaping.
+  if (p->mode == SR_MUTATOR) {
+    now = now_ms();
+    if (!now || now >= p->deadline) return now ? ETIMEDOUT : EIO;
+    p->state = SR_DONE;
+    return 0;
+  }
   pid_t pid = p->pid;
   int signal_error = signal_pid(-pid);
 #if defined(__APPLE__)
@@ -603,8 +725,13 @@ int32_t sr_proc_step(int32_t id, uint8_t *meta, size_t len) {
   if (p->state == SR_RUNNING) {
     int error = step(p, &progress);
     if (error) fail(p, error);
-  }
-  const int32_t fields[] = {p->state, p->result_flags, p->exit_code, p->signal, p->error,
+  } else if ((p->stopping || p->reaping) && p->pid) reap(p);
+  int signal_error = p->signal_error;
+#if defined(__APPLE__)
+  if (signal_error == EPERM && !p->pid && !group_present(p->pgid)) signal_error = 0;
+#endif
+  const int flags = p->result_flags | (signal_error ? SR_SIGNAL_FAILED : 0);
+  const int32_t fields[] = {p->state, flags, p->exit_code, p->signal, p->error,
                            (int32_t)p->out_len, (int32_t)p->err_len, progress};
   for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); ++i)
     put_u32(meta + 4 * i, (uint32_t)fields[i]);
@@ -637,13 +764,24 @@ int32_t sr_proc_cancel(int32_t id) {
   struct proc *p = lookup(id);
   if (!p) return -EINVAL;
   if (p->state == SR_RUNNING) fail(p, ECANCELED);
+  else if (p->mode == SR_MUTATOR) stop(p);
+  return 0;
+}
+
+int32_t sr_proc_reap_only(int32_t id) {
+  struct proc *p = lookup(id);
+  if (!p || p->mode != SR_MUTATOR || p->state != SR_DONE || p->stopping) return -EINVAL;
+  p->reaping = true;
+  for (int i = 0; i < CHANNELS; ++i) close_fd(&p->fd[i]);
+  if (p->pid) reap(p);
   return 0;
 }
 
 void sr_proc_close(int32_t id) {
   struct proc *p = lookup(id);
   if (!p) return;
-  sr_proc_cancel(id);
+  // A pending reap-only handle stays non-destructive during deferred reap.
+  if (!p->reaping) sr_proc_cancel(id);
   free(p->input);
   free(p->out);
   free(p->err);
@@ -653,6 +791,9 @@ void sr_proc_close(int32_t id) {
 }
 
 void sr_proc_kill_all(void) {
-  for (size_t i = 0; i < MAX_PROCS; ++i) sr_proc_close(procs[i].id);
+  for (size_t i = 0; i < MAX_PROCS; ++i) {
+    if (procs[i].reaping) sr_proc_cancel(procs[i].id);
+    sr_proc_close(procs[i].id);
+  }
   sr_proc_reap();
 }

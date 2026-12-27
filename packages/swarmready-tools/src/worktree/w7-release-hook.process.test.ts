@@ -404,7 +404,7 @@ void test("WL-incomplete-resource-release: partial failure persists completed re
 });
 
 void test("rev683-r1 F1 (concurrency): losing admission during hasLiveOwnership or hook execution fails closed with admission-lost, zero hook execution, and no receipt overwrite", async (t) => {
-  const { options, root, provider, keys, hookMarker } = releaseFixture(t);
+  const { options, provider, keys, hookMarker } = releaseFixture(t);
   const { plan, expectedPlanSha256: planSha256 } = options;
   const acquireHold = async () => {
     const h = await provider.acquire(keys, "exclusive", performance.now() + 5000);
@@ -607,12 +607,10 @@ void test("rev683-r1 F1 (concurrency): losing admission during hasLiveOwnership 
   }
 
   // 1f. Losing admission during async executable/launcher resolution (controlled via resolveLauncher)
-  // must abort before superviseProcess is invoked, clean up any native temp request dir,
+  // must abort before superviseProcess is invoked,
   // avoid writing a new receipt or replacing a prior receipt, and return admission-lost with mutated=false.
   const hold6 = await acquireHold();
   try {
-    const tempBase = join(root, "f1-native-tmp");
-    mkdirSync(tempBase, { recursive: true, mode: 0o700 });
     let superviseCalled = false;
     const lostDuringResolveFresh = await executeResourceReleaseWithHook({
       ...options,
@@ -621,8 +619,6 @@ void test("rev683-r1 F1 (concurrency): losing admission during hasLiveOwnership 
       runCommand: (ctx) =>
         defaultRunReleaseHookCommand({
           ...ctx,
-          nativeRuntime: true,
-          requestTempBaseDir: tempBase,
           resolveLauncher: async () => {
             await provider.release(hold6);
             return nodeProgram();
@@ -649,7 +645,6 @@ void test("rev683-r1 F1 (concurrency): losing admission during hasLiveOwnership 
       false,
       "fresh receipt file must not be created when admission is lost before spawn",
     );
-    assert.deepEqual(readdirSync(tempBase), [], "native temp request dir must be cleaned up");
   } finally {
     await provider.release(hold6);
   }

@@ -163,6 +163,7 @@ jobs:
       - name: Run the cross-linked Darwin arm64 transport
         run: |
           test "$(uname -m)" = arm64
+          node "$TOOLS/../registry.ts"
           node "$TOOLS/../native/transport-smoke.ts" transport darwin-arm64 assets/swarmready-tools-darwin-arm64
       - name: Remove the build sources
         id: macos-prepare
