@@ -405,6 +405,22 @@ try {
       { PATH: "/usr/bin:/bin", TMPDIR: root },
     );
     assert.equal(command(scanner, [control]), "");
+    const mounts = join(root, "darwin-mount");
+    const mountSource = fileURLToPath(new URL("./darwin-mount-fixture.c", import.meta.url));
+    command(
+      "/usr/bin/cc",
+      ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", mountSource, "-o", mounts],
+      0,
+      { PATH: "/usr/bin:/bin", TMPDIR: root },
+    );
+    const result = childProcess.spawnSync(mounts, [], {
+      cwd: control,
+      env,
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    assert.equal(result.status, 0, "Verify APFS mount evidence in the disposable directory");
+    assert.equal(result.stderr.length + result.stdout.length, 0);
   }
   peerSnapshot(cliPath === undefined ? undefined : resolve(cliPath));
   command(probe, ["child-primitives", fixture]);
