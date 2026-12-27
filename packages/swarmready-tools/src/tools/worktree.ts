@@ -25,8 +25,7 @@ import { closeInherited } from "../worktree/supervise-process.ts";
 
 export const schema = {
   name: "worktree",
-  description:
-    "Worktree inventory, retire, setup. Use --path DIR with inventory or retire; --config FILE for setup/retire.",
+  description: "Use --path DIR with inventory or retire.",
   commands: ["inventory", "contract", "retire", "setup", "resource", "recover"],
   flags: [
     "--help",
