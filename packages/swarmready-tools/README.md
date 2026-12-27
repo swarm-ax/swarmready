@@ -14,6 +14,57 @@ native package on macOS, the launcher runs every `worktree` command except
 never Bun, and prints no notice. Without `node` these commands exit 127.
 `retire` follows [Worktree retire](#worktree-retire).
 
+### Standalone binaries (without npm)
+
+Every `tools-v*` GitHub Release attaches the five standalone native
+executables alongside `SHA256SUMS` and SLSA provenance attestations:
+
+- `swarmready-tools-linux-x64-gnu`
+- `swarmready-tools-linux-x64-musl`
+- `swarmready-tools-linux-arm64-gnu`
+- `swarmready-tools-linux-arm64-musl`
+- `swarmready-tools-darwin-arm64`
+
+To install a pinned release without npm, `pnpm`, or `node_modules`, download
+the matching binary and `SHA256SUMS`, verify both the checksum and the GitHub
+build attestation, and only then install the executable. The `&&` chain stops
+before installing if download or either verification fails (on macOS without
+`sha256sum`, it falls back to `shasum -a 256 -c -`):
+
+```sh
+VERSION=0.9.1
+ASSET=swarmready-tools-linux-x64-gnu
+DEST="$HOME/.local/bin"
+gh release download "tools-v$VERSION" --repo swarm-ax/swarmready \
+  --pattern SHA256SUMS --pattern "$ASSET" &&
+  checksum=$(grep "  $ASSET\$" SHA256SUMS) &&
+  { if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s\n' "$checksum" | sha256sum --check -
+  else
+    printf '%s\n' "$checksum" | shasum -a 256 -c -
+  fi; } &&
+  gh attestation verify "$ASSET" --repo swarm-ax/swarmready \
+    --signer-workflow swarm-ax/swarmready/.github/workflows/tools-release.yml \
+    --source-ref "refs/tags/tools-v$VERSION" &&
+  mkdir -p "$DEST" &&
+  install -m 0755 "$ASSET" "$DEST/swarmready"
+```
+
+Add `"$HOME/.local/bin"` to `PATH` if it is not already present (for example,
+`export PATH="$HOME/.local/bin:$PATH"`). The standalone binary dispatches tool
+aliases by basename: symlink `swarmready-agent-guard`, `swarmready-ci-classify`,
+`swarmready-config-ratchet`, `swarmready-evidence`, or `swarmready-hotspots`
+to the installed `swarmready` binary.
+
+No Node.js runtime is required for `schema`, `help`, `agent-guard`,
+`ci-classify`, `config-ratchet`, `evidence`, `hotspots`, or `worktree contract`
+(or for `worktree inventory` on Linux). The standalone binary has no
+`dist/cli.js` fallback, so installing Node.js alone does not enable
+Node-routed commands on it. `worktree retire`, `setup`, `resource`, and
+`recover` (and `worktree inventory` on macOS) currently require the npm package
+(`@swarm-ax/swarmready-tools`), whose launcher runs `dist/cli.js` with Node.js
+22.17 or later.
+
 ## Durable evidence
 
 Import `createEvidenceStore` from `@swarm-ax/swarmready-tools/evidence` and call it
