@@ -1,6 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 
 import { runCommandAsync } from "../../../tools/git.ts";
 
@@ -16,6 +16,8 @@ function generatedHelper(fn: IrFunction): boolean {
   // A quoted method can match the name, but its receiver is an object.
   const first = fn.params?.[0];
   if (first?.type?.kind !== "map") return false;
+  if (first.name === "coll" && fn.params?.length === 1)
+    return /^%coll\.iter\.[a-f0-9]{12}$/u.test(fn.name);
   return first.name === "m"
     ? /^%map\.(?:entries|keys|values|forEach)\.[a-f0-9]{12}$/u.test(fn.name)
     : first.name === "source" && /^%collection\.ingest\.[a-f0-9]{12}$/u.test(fn.name);
@@ -56,7 +58,12 @@ export function mapLoops(json: string): Location[] {
     if (!Array.isArray(fn.body)) throw new Error("missing IR function body");
     if (!generatedHelper(fn)) visit(fn.body);
   }
-  return [...keys].filter(([id]) => values.has(id)).map(([, loc]) => loc);
+  return [...keys]
+    .filter(([id]) => values.has(id))
+    .map(([, loc]) => loc)
+    .sort((a, b) =>
+      a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start || a.end - b.end,
+    );
 }
 
 export async function checkMapIteration(
@@ -64,20 +71,38 @@ export async function checkMapIteration(
   dir: string,
   entry: string,
   flags: string[],
+  sources = new Map<string, string>(),
+  timeout = 600_000,
 ): Promise<string[]> {
-  const scratch = mkdtempSync(join(tmpdir(), "sr-ir-"));
+  const command =
+    "pnpm --filter @swarm-ax/swarmready-tools exec scriptc build " +
+    [entry, ...flags, "--emit", "ir"].join(" ");
+  let scratch: string | undefined;
+  let action = "Check TMPDIR permissions and free space, then run pnpm check:native.";
   try {
+    scratch = mkdtempSync(join(tmpdir(), "sr-ir-"));
     const output = join(scratch, "entry.json");
     const args = ["build", entry, ...flags, "--emit", "ir", "-o", output];
-    const result = await runCommandAsync(compiler, args, dir, 600_000);
+    action = "Inspect compiler diagnostics with " + command;
+    const result = await runCommandAsync(compiler, args, dir, timeout);
+    if (result.timedOut) {
+      action = "Check compiler load and retry pnpm check:native.";
+      throw new Error("IR emission exceeded " + timeout + " ms");
+    }
     if (result.status !== 0)
-      throw new Error(
-        result.timedOut ? "compiler timed out" : result.stderr.trim() || "build failed",
-      );
-    return mapLoops(readFileSync(output, "utf8")).map(({ file, start }) => {
-      const prefix = readFileSync(file, "utf8").slice(0, start);
+      throw new Error(result.stderr.trim() || result.stdout.trim() || "exit " + result.status);
+    action = "Verify the pinned compiler IR with " + command;
+    const loops = mapLoops(readFileSync(output, "utf8"));
+    action = "Check source paths in the IR from " + command;
+    return loops.map(({ file, start, end }) => {
+      const path = resolve(dir, file);
+      const source = sources.get(path) ?? readFileSync(path, "utf8");
+      sources.set(path, source);
+      if (start < 0 || end <= start || end > source.length)
+        throw new Error("invalid span for " + file);
+      const prefix = source.slice(0, start);
       const position = [
-        relative(dir, file),
+        relative(dir, path),
         prefix.split("\n").length,
         start - prefix.lastIndexOf("\n"),
       ];
@@ -88,11 +113,9 @@ export async function checkMapIteration(
     });
   } catch (error) {
     return [
-      entry +
-        ": cannot check Map iteration. Run pnpm rebuild scriptc and pnpm check:native. " +
-        String(error).split("\n")[0],
+      entry + ": cannot check Map iteration. " + String(error).split(/\r?\n/u)[0] + ". " + action,
     ];
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true });
   }
 }

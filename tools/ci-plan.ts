@@ -32,7 +32,7 @@ export const boundedAuditPins: ReadonlyMap<string, string> = new Map([
   // The native check, schema and YAML loaders resolve pinned external packages.
   [
     "packages/swarmready-tools/check-native.ts",
-    "17accefbab67741de55cf291794091e423a954b1011616051dabc5e64049bb30",
+    "27b431cecf79667a61e5b0f346e959fee34e2085c6074bdd0eebf708f1e58164",
   ],
   [
     "tools/lint-checks/docs-links.ts",

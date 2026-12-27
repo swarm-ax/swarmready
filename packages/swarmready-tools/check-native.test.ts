@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { nativeEntries, scriptcProblems } from "./check-native.ts";
+import { irEntries, nativeEntries, scriptcProblems } from "./check-native.ts";
 import { checkMapIteration, mapLoops } from "./native/map-iteration.ts";
 
 function temporary(t: TestContext) {
@@ -123,6 +123,18 @@ void test("IR requires intact locations and distinguishes user methods from help
   const key = { kind: "mapIntrinsic", method: "iterKey", loc };
   const value = { ...key, method: "iterValue" };
   const fn = { name: "%map.entries.abcdef123456", body: [value, key] };
+  const coll = { ...fn, name: "%coll.iter.abcdef123456" };
+  for (const [name, kind] of [
+    ["this", "object"],
+    ["other", "map"],
+    ["coll", "map"],
+  ]) {
+    const helper = { ...coll, params: [{ name, type: { kind } }] };
+    assert.deepEqual(
+      mapLoops(JSON.stringify({ irVersion: 17, functions: [helper] })),
+      name === "coll" ? [] : [loc],
+    );
+  }
   function ir(body: unknown[], irVersion = 17) {
     return JSON.stringify({ irVersion, functions: [{ ...fn, body }] });
   }
@@ -133,4 +145,89 @@ void test("IR requires intact locations and distinguishes user methods from help
   assert.throws(() => mapLoops(ir([], 18)), /version/u);
   assert.throws(() => mapLoops('{"irVersion":17,"functions":[]}'), /functions/u);
   assert.throws(() => mapLoops('{"irVersion":17,"functions":[{}]}'), /body/u);
+});
+
+void test("only unchanged aliases share the audited CLI's IR", (t) => {
+  const dir = temporary(t);
+  const cli = "src/cli.ts";
+  const alias = "src/aliases/evidence.ts";
+  const entries = [cli, alias];
+  const source = (file: string) => readFileSync(join(import.meta.dirname, file), "utf8");
+  write(join(dir, cli), source(cli));
+  write(join(dir, alias), source(alias));
+  assert.deepEqual([...irEntries(dir, entries)], [cli]);
+  assert.deepEqual([...irEntries(dir, [alias])], [alias]);
+  write(join(dir, alias), source(alias) + "for (const pair of new Map()) console.log(pair);");
+  assert.deepEqual([...irEntries(dir, entries)], entries);
+  write(join(dir, alias), source(alias));
+  write(join(dir, cli), "console.log(1);");
+  assert.deepEqual([...irEntries(dir, entries)], entries);
+});
+
+void test("scriptc omits uncalled exports and generates safe Iterable copy helpers", async (t) => {
+  const dir = temporary(t);
+  const { compiler } = scriptcProblems(import.meta.dirname);
+  const check = () => checkMapIteration(compiler, dir, "entry.ts", ["--node-islands", "off"]);
+  const source = `export function total(m: Map<string, number>) {
+    for (const [, w] of m) console.log(w / 2);
+  }`;
+  write(join(dir, "entry.ts"), source);
+  assert.deepEqual(await check(), []);
+  write(join(dir, "entry.ts"), source + '\ntotal(new Map<string, number>([["x", 1.29]]));');
+  assert.match((await check()).join(""), /^entry.ts:2:5: .*scriptc#5798/u);
+  write(
+    join(dir, "entry.ts"),
+    `function total(it: Iterable<[string, number]>, factor: number) {
+    let a = 0, b = 0;
+    for (const [, w] of Array.from(it)) a += w / factor;
+    for (const [, w] of [...it]) b += w / factor;
+    console.log(a, b);
+  }
+  total(new Map<string, number>([["a", 1.29], ["b", 1.29]]), 2);`,
+  );
+  assert.deepEqual(await check(), []);
+});
+
+void test("IR failures report stdout and a bounded compiler timeout", async (t) => {
+  const dir = temporary(t);
+  const compiler = join(dir, "compiler");
+  write(compiler, "#!/bin/sh\necho SC1234\nexit 1\n", 0o755);
+  const check = () => checkMapIteration(compiler, dir, "entry.ts", [], new Map(), 500);
+  assert.match((await check()).join(""), /SC1234.*scriptc build entry.ts --emit ir/u);
+  write(compiler, "#!/bin/sh\nsleep 20 & wait\n", 0o755);
+  assert.match((await check()).join(""), /exceeded 500 ms.*retry pnpm check:native/u);
+});
+
+void test("IR locations resolve against the entry directory in source order", async (t) => {
+  const dir = temporary(t);
+  const compiler = join(dir, "compiler");
+  const body = [4, 0].flatMap((start) =>
+    ["iterValue", "iterKey"].map((method) => ({
+      kind: "mapIntrinsic",
+      method,
+      loc: { file: "a b.ts", start, end: start + 1 },
+    })),
+  );
+  const ir = JSON.stringify({ irVersion: 17, functions: [{ name: "total", body }] });
+  write(
+    compiler,
+    `#!/bin/sh
+for output do :; done
+echo '${ir}' > "$output"
+`,
+    0o755,
+  );
+  write(join(dir, "a b.ts"), "a\n😀b");
+  const sources = new Map<string, string>();
+  const result = await checkMapIteration(compiler, dir, "entry.ts", [], sources);
+  assert.deepEqual(
+    result.map((line) => line.split(": ")[0]),
+    ["a b.ts:1:1", "a b.ts:2:3"],
+  );
+  assert.equal(sources.size, 1);
+  write(compiler, "#!/bin/sh\nexit 0\n", 0o755);
+  assert.match(
+    (await checkMapIteration(compiler, dir, "entry.ts", [])).join(""),
+    /Verify the pinned compiler IR.*scriptc build entry.ts/u,
+  );
 });

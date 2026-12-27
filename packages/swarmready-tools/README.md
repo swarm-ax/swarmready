@@ -278,8 +278,13 @@ invoked name, so only native links may rely on it.
 
 `pnpm check:native` runs `scriptc coverage` with Node islands off on every
 compiled `bin` and `exports` target and on each `native-*probe.ts`, and rejects
-blockers and Node divergences. It also checks each entry’s compiler IR for direct
-Map entry loops (scriptc#5798). Use `map.values()` for values, `map.keys()` with
+blockers and Node divergences. It checks direct Map entry loops (scriptc#5798)
+in the functions that scriptc emits. Unchanged aliases share the CLI's IR
+check. Changing a wrapper or the audited CLI restores separate checks.
+The compiler drops uncalled exports. To guard a library function, call it
+from a native probe and verify that the unsafe loop fails the check.
+
+Use `map.values()` for values, `map.keys()` with
 `map.get()` for live entries, or `Array.from(map)` for a snapshot. Moving
 destructuring into the loop body still triggers the bug. A new entry point joins the gate through
 `package.json`. To run the linked smoke tests, put Clang on PATH and run
