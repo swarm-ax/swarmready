@@ -6,7 +6,8 @@ import { test } from "node:test";
 
 import { contract, reasonExit } from "./contract.ts";
 import { missingSeam, noopStallWitness, platformSeams } from "./platform.ts";
-import { parseRetireArgs } from "./retire-run.ts";
+import { checkExplicitOrphanJournal } from "./recovery.ts";
+import { buildBulkApplyCommand, buildSinglePathRetry, parseRetireArgs } from "./retire-run.ts";
 import { nodeVariable, retire, type RetireEnvironment } from "./retire.ts";
 
 const linuxNode: RetireEnvironment = {
@@ -134,6 +135,38 @@ void test("retire process visibility defaults to strict and accepts one explicit
     ["--process-visibility", "strict", "--process-visibility", "same-uid-visible"],
   ])
     assert.throws(() => parseRetireArgs(args, "/work", "darwin"), { code: "WORKTREE_USAGE" });
+});
+
+void test("retire retries and bulk apply preserve only explicit scoped consent", () => {
+  for (const args of [[], ["--process-visibility", "same-uid-visible"]]) {
+    const parsed = parseRetireArgs(args, "/repo", "darwin");
+    for (const command of [
+      buildSinglePathRetry(parsed, parsed.options, "/tree", undefined, parsed.commitTimeoutMs),
+      buildBulkApplyCommand(parsed, parsed.options, ["/tree"], undefined, parsed.commitTimeoutMs),
+    ]) {
+      assert.deepEqual(
+        command.match(/--process-visibility \S+/gu) ?? [],
+        args.length ? [args.join(" ")] : [],
+      );
+    }
+  }
+  assert.throws(() => parseRetireArgs(["--process-visibility", "auto"], "/repo", "darwin"), {
+    nextAction: /--process-visibility same-uid-visible/u,
+  });
+});
+
+void test("an orphan inspection timeout retries with the caller's scoped command", async () => {
+  const parsed = parseRetireArgs(["--process-visibility", "same-uid-visible"], "/repo", "darwin");
+  const result = await checkExplicitOrphanJournal({
+    repo: "/repo",
+    commonBytes: Buffer.from("/repo/.git"),
+    rawTargetBytes: Buffer.from("/tree"),
+    canonicalizeTarget: () => Promise.reject(new Error("timeout")),
+    singlePathRetry: (path) =>
+      buildSinglePathRetry(parsed, parsed.options, path, undefined, parsed.commitTimeoutMs),
+  });
+  assert.equal(result.outcome, "inspection-timeout");
+  assert.match(result.next, /--path \/tree --process-visibility same-uid-visible/u);
 });
 
 void test("the repository is found after boolean flags and never after --", async () => {

@@ -305,7 +305,9 @@ export function parseRetireArgs(
         throw new ToolError(
           "WORKTREE_USAGE",
           "Invalid or repeated --process-visibility option.",
-          "Pass --process-visibility strict once or omit it.",
+          platform === "darwin"
+            ? "Pass --process-visibility same-uid-visible or --process-visibility strict once."
+            : "Pass --process-visibility strict once or omit it.",
         );
       if (value === "same-uid-visible" && platform !== "darwin")
         throw new ToolError(
@@ -510,6 +512,12 @@ function safetyFlagArgs(
   return parts;
 }
 
+function visibilityArgs(parsed: ParsedRetireArgs): string[] {
+  return parsed.processVisibility === "same-uid-visible"
+    ? ["--process-visibility", parsed.processVisibility]
+    : [];
+}
+
 function projectArgs(parsed: ParsedRetireArgs): string[] {
   return parsed.project === undefined
     ? []
@@ -522,7 +530,7 @@ function projectArgs(parsed: ParsedRetireArgs): string[] {
 
 // Command shorthand R: explicit single-path retry with zero placeholders,
 // no --mode auto, no --branch, no --discard-evidence, no --apply.
-function buildSinglePathRetry(
+export function buildSinglePathRetry(
   parsed: ParsedRetireArgs,
   options: Options,
   targetPath: string,
@@ -534,6 +542,7 @@ function buildSinglePathRetry(
     shellQuote(options.repo),
     "--path",
     shellQuote(targetPath),
+    ...visibilityArgs(parsed),
     ...projectArgs(parsed),
     ...safetyFlagArgs(options, userConfigPath, commitTimeoutMs),
     "--json",
@@ -542,7 +551,7 @@ function buildSinglePathRetry(
 }
 
 // WL-bulk-preview: exact scoped --apply command for previewed eligible targets.
-function buildBulkApplyCommand(
+export function buildBulkApplyCommand(
   parsed: ParsedRetireArgs,
   options: Options,
   eligibleTargets: readonly string[],
@@ -554,6 +563,7 @@ function buildBulkApplyCommand(
     shellQuote(options.repo),
     "--apply",
     ...eligibleTargets.flatMap((p) => ["--path", shellQuote(p)]),
+    ...visibilityArgs(parsed),
     ...projectArgs(parsed),
     ...safetyFlagArgs(options, userConfigPath, commitTimeoutMs),
     "--json",
@@ -1227,6 +1237,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   };
   const explicitOrphan = (reqPath: string) =>
     checkExplicitOrphanJournal({
+      ...(parsed.processVisibility === "same-uid-visible" ? { singlePathRetry } : {}),
       repo: options.repo,
       commonBytes,
       rawTargetBytes: utf8PathBytes(reqPath),
@@ -1290,8 +1301,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
                   ? "swarmready help worktree"
                   : safeNext(
                       "swarmready worktree retire --repo-dir " +
-                        shellQuote(options.repo) +
-                        " --json",
+                        [shellQuote(options.repo), ...visibilityArgs(parsed), "--json"].join(" "),
                     ),
             },
           ]
@@ -1817,6 +1827,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         }
 
         const rec = await reconcileJournalUnderAdmission({
+          ...(parsed.processVisibility === "same-uid-visible" ? { singlePathRetry } : {}),
           repo: options.repo,
           commonBytes,
           canonicalTargetBytes: utf8PathBytes(item.target),

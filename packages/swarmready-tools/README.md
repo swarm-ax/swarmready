@@ -248,6 +248,14 @@ automatic retirement will require both the explicit
 preference file described below, in addition to the existing automatic
 retirement settings. Use `swarmready worktree inventory` on macOS for now.
 
+The planned macOS checks cover visible same-UID working directories and
+readable vnode descriptors. They exclude other users, denied identities and
+descriptor paths, mapping-only references, thread working directories and
+Mach fileports. SIP and TCC can limit visibility. An unknown mount origin
+anywhere in the table or an inaccessible ancestor can keep a checkout even
+when the mount appears unrelated. A missing administrative directory also
+keeps the checkout until that removal path can be verified.
+
 An unfiltered run previews eligible checkouts without mutating them
 and prints the exact `--apply --path ...` command; `--path`, `--apply --path`,
 `--branch`, and `--mode auto` retire eligible checkouts after admission, live

@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -200,6 +201,54 @@ static int relocate(int *fd, int floor) {
   close_fd(fd);
   *fd = copy;
   return 0;
+}
+
+static bool config_path(int fd, char path[PATH_MAX]) {
+#if defined(__APPLE__)
+  if (fcntl(fd, F_GETPATH, path) == -1 || !memchr(path, 0, PATH_MAX)) return false;
+#else
+  char name[64];
+  snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
+  ssize_t size = readlink(name, path, PATH_MAX);
+  if (size <= 0 || size >= PATH_MAX) return false;
+  path[size] = 0;
+#endif
+  return path[0] == '/';
+}
+
+static bool same_node(const struct stat *a, const struct stat *b) {
+  return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+// Compare ancestor identities, since APFS aliases can have different spellings.
+// Neither the canonical descriptor path nor an excluded name leaves the helper.
+int32_t sr_config_outside(int32_t fd, const uint8_t *name, size_t n,
+                          const uint8_t *root, size_t r) {
+  if (fd < 3 || sr_fd_cloexec(fd) != 1 || !name || n < 2 || name[0] != '/' ||
+      memchr(name, 0, n) != name + n - 1 || !root || !r ||
+      (r > 1 && root[0] != '/') || memchr(root, 0, r) != root + r - 1) return 0;
+  struct stat opened, listed, excluded;
+  char path[PATH_MAX], check[PATH_MAX];
+  if (fstat(fd, &opened) || !S_ISREG(opened.st_mode) || opened.st_uid != geteuid() ||
+      opened.st_nlink != 1 || (opened.st_mode & 0022) || !config_path(fd, path) ||
+      lstat(path, &listed) || !same_node(&opened, &listed)) return 0;
+  if (r > 1) {
+    if (stat((const char *)root, &excluded) || !S_ISDIR(excluded.st_mode)) return 0;
+    strcpy(check, path);
+    for (;;) {
+      char *slash = strrchr(check, '/');
+      if (!slash) return 0;
+      slash[slash == check ? 1 : 0] = 0;
+      if (lstat(check, &listed) || !S_ISDIR(listed.st_mode) ||
+          same_node(&listed, &excluded)) return 0;
+      if (slash == check) break;
+    }
+    if (stat((const char *)root, &listed) || !same_node(&listed, &excluded)) return 0;
+  }
+  return config_path(fd, check) && !strcmp(path, check) &&
+         !lstat((const char *)name, &listed) && same_node(&listed, &opened) &&
+         listed.st_uid == opened.st_uid && listed.st_mode == opened.st_mode &&
+         listed.st_nlink == 1;
 }
 
 static int lock_description(int fd, int mode, const char *path) {

@@ -12,6 +12,17 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { closeOnExec, currentUid } from "./lock-dir.ts";
 
+declare function __srConfigOutside(fd: number, name: Buffer, root: Buffer): number;
+
+function verifiedDarwinConfig(fd: number, path: string, roots: readonly string[]): boolean {
+  if (process.argv[0] !== "scriptc") return false;
+  const name = Buffer.from(path + "\0");
+  if (roots.length === 0) return __srConfigOutside(fd, name, Buffer.from("\0")) === 1;
+  return roots.every(
+    (root) => isAbsolute(root) && __srConfigOutside(fd, name, Buffer.from(root + "\0")) === 1,
+  );
+}
+
 const configMaxBytes = 65536;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -350,6 +361,18 @@ export function readUserRetireConfig(
           detail: "user config exceeds 64 KiB",
         });
       }
+    }
+    if (
+      process.platform === "darwin" &&
+      !verifiedDarwinConfig(fd, path, options.excludedRoots ?? [])
+    ) {
+      return Promise.resolve({
+        status: "unknown",
+        path,
+        reason: "unknown-retirement-preference",
+        next,
+        detail: "cannot verify opened user config outside repository and checkouts",
+      });
     }
     raw = buf.subarray(0, len);
   } catch (error) {
