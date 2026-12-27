@@ -20,7 +20,11 @@ if (process.argv.includes("--clean")) {
     "dist/ci-recovery/index.d.ts",
     recovery +
       "\nexport declare function classifyFailure(sample: FailureSample, extraSignatures?: readonly FailureSignature[]): FailureResult;\n" +
-      "export declare function parseSignatures(input: unknown): FailureSignature[];\n",
+      "export declare function parseSignatures(input: unknown): FailureSignature[];\n" +
+      "export declare const DEFAULT_CONTENTION_THRESHOLDS: ContentionThresholds;\n" +
+      "export declare function classifyTimeouts(input: TimeoutClassificationInput): TimeoutClassificationResult;\n" +
+      "export declare function createContentionSampler(options?: ContentionSamplerOptions): ContentionSampler;\n" +
+      "export declare function sampleContentionWindow(samples: readonly ContentionSample[], startedAt: number, finishedAt: number): ContentionWindow;\n",
   );
   await mkdir(".pack/templates", { recursive: true });
   await writeFile(
