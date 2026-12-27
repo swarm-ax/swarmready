@@ -58,12 +58,12 @@ route() {
 }
 # Routing cases mirror main.ts: --json anywhere is dropped, help wins.
 retire_cases=(
-  'node worktree retire'
-  'node --json worktree --json retire --json'
-  'node worktree retire --branch retire'
-  'node worktree retire -- x'
-  'node worktree retire --repo-dir /tmp/a:--help'
-  'node worktree retire --path x:--help --json'
+  'native worktree retire'
+  'native --json worktree --json retire --json'
+  'native worktree retire --branch retire'
+  'native worktree retire -- x'
+  'native worktree retire --repo-dir /tmp/a:--help'
+  'native worktree retire --path x:--help --json'
   'native worktree inventory --branch retire'
   'native worktree'
   'native worktree --json'
@@ -72,7 +72,7 @@ retire_cases=(
   'native worktree -h'
   'native worktree -h retire'
   'native --json worktree --json -h'
-  'node worktree retire -h'
+  'native worktree retire -h'
   'native worktree --help retire'
   'native worktree retire --help'
   'native worktree retire --json x --help'
@@ -170,7 +170,7 @@ for runner in dash busybox bash; do
     printf '%s\0' swarmready "${words[@]}" | cmp - "$tmp/out"
   done
   PATH=$tmp/node "${shell[@]}" "$dbin" worktree retire --json > "$tmp/out" 2>"$tmp/err"
-  printf '%s\0' node "$droot/dist/cli.js" worktree retire --json | cmp - "$tmp/out"
+  printf '%s\0' swarmready worktree retire --json | cmp - "$tmp/out"
   for runtime in bun old; do
     FAKE_RUNTIME=$runtime PATH=$tmp/node "${shell[@]}" "$dbin" worktree retire > "$tmp/out"
     printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
@@ -263,55 +263,20 @@ for runner in dash busybox bash; do
       false
     }
   done
-  # Node passes the probe: exec it silently with the original arguments.
   route worktree retire --json 'a b' > /dev/null
-  printf '%s\0' node "$root/dist/cli.js" worktree retire --json 'a b' | cmp - "$tmp/out"
-  test "$(cat "$PID_FILE")" != ""
-  # A real Node.js named nodejs behind a node link passes.
-  PATH=$tmp/nodejs "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err"
-  test ! -s "$tmp/err"
-  printf '%s\0' node "$root/dist/cli.js" worktree retire | cmp - "$tmp/out"
+  printf '%s\0' swarmready worktree retire --json 'a b' | cmp - "$tmp/out"
   # Aliases never route, because main.ts prepends the tool name.
   for alias in agent-guard ci-classify config-ratchet evidence hotspots; do
     PATH=$tmp/node "${shell[@]}" "$bin-$alias" worktree retire > "$tmp/out" 2>"$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' swarmready "$alias" worktree retire | cmp - "$tmp/out"
   done
-  # Bun named node and Node.js 20 reach the native build with the package root.
-  for runtime in bun old; do
-    FAKE_RUNTIME=$runtime PATH=$tmp/node "${shell[@]}" "$bin" worktree retire > "$tmp/out"
-    printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
-    found='Bun 1.4.3'
-    if [[ $runtime == old ]]; then found='Node.js 20.11.0'; fi
-    test "$(cat "$ENV_FILE")" = "$root|$found at $tmp/node/node"
-  done
-  # A node that exits 0 without printing the sentinel fails closed: /bin/true,
-  # an echo of its arguments, or the wrong text with exit 0. So does one that
-  # prints the sentinel but exits 1.
   mkdir -p "$tmp/shim"
-  for shim in true echo wrong failing; do
-    case $shim in
-      true) printf '#!/bin/sh\nexit 0\n' > "$tmp/shim/node" ;;
-      echo) printf '#!/bin/sh\necho "$@"\n' > "$tmp/shim/node" ;;
-      wrong) printf '#!/bin/sh\nprintf swarmready-node-375\n' > "$tmp/shim/node" ;;
-      failing) printf '#!/bin/sh\nprintf swarmready-node-374\nexit 1\n' > "$tmp/shim/node" ;;
-    esac
-    chmod +x "$tmp/shim/node"
-    PATH=$tmp/shim "${shell[@]}" "$bin" worktree retire > "$tmp/out"
-    printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
-    test "$(cat "$ENV_FILE")" = "$root|an unrecognized runtime at $tmp/shim/node"
+  for dir in empty node nodejs bun; do
+    PATH=$tmp/$dir "${shell[@]}" "$bin" worktree retire --apply --path x > "$tmp/out"
+    printf '%s\0' swarmready worktree retire --apply --path x | cmp - "$tmp/out"
+    test "$(cat "$ENV_FILE")" = "unset|unset"
   done
-  FAKE_RUNTIME=wrong PATH=$tmp/node "${shell[@]}" "$bin" worktree retire > "$tmp/out"
-  printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
-  # A relative PATH entry that starts with a dash still reaches node.
-  mkdir -p "$tmp/-dashdir"
-  cp "$tmp/node/node" "$tmp/-dashdir/node"
-  (cd "$tmp" && PATH=-dashdir "${shell[@]}" "$bin" worktree retire --json > "$tmp/out" 2> "$tmp/err")
-  test ! -s "$tmp/err"
-  printf '%s\0' node "$root/dist/cli.js" worktree retire --json | cmp - "$tmp/out"
-  # No node on PATH: the native build hears that none was found.
-  PATH=$tmp/empty "${shell[@]}" "$bin" worktree retire > "$tmp/out"
-  test "$(cat "$ENV_FILE")" = "$root|"
   # setup, resource, and recover run via verified Node.js on Linux and exit 127
   # (never Bun or scriptc) when Node.js is missing, too old, or unrecognized.
   for cmd in setup resource recover; do
@@ -353,28 +318,24 @@ for runner in dash busybox bash; do
     env "BASH_FUNC_node%%=$func" PATH=$tmp/empty "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
-    test "$(cat "$ENV_FILE")" = "$root|"
     env "BASH_FUNC_node%%=$func" PATH=$tmp/empty "${shell[0]}" -c \
       'exec -a sh "$1" "$2" worktree retire' _ "${shell[0]}" "$bin" > "$tmp/out" 2> "$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
-    test "$(cat "$ENV_FILE")" = "$root|"
-    # A /bin/true shim on PATH is probed and rejected, never exec'd.
+    # Native retirement ignores a /bin/true shim.
     printf '#!/bin/sh\nexit 0\n' > "$tmp/shim/node"
     chmod +x "$tmp/shim/node"
     env "BASH_FUNC_node%%=$func" PATH=$tmp/shim "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
-    test "$(cat "$ENV_FILE")" = "$root|an unrecognized runtime at $tmp/shim/node"
-    # Bun on PATH is probed and rejected, falling back to the native build.
+    # Native retirement ignores Bun on PATH.
     env "BASH_FUNC_node%%=$func" FAKE_RUNTIME=bun PATH=$tmp/node "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
-    test "$(cat "$ENV_FILE")" = "$root|Bun 1.4.3 at $tmp/node/node"
-    # A valid Node on PATH still runs dist/cli.js when the function is exported.
+    # Native retirement wins even with a valid Node and an exported function.
     env "BASH_FUNC_node%%=$func" PATH=$tmp/node "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err"
     test ! -s "$tmp/err"
-    printf '%s\0' node "$root/dist/cli.js" worktree retire | cmp - "$tmp/out"
+    printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
     for cmd in setup resource recover; do
       rc=0
       env "BASH_FUNC_node%%=$func" PATH=$tmp/empty "${shell[@]}" "$bin" worktree "$cmd" > "$tmp/out" 2> "$tmp/err" || rc=$?
@@ -406,7 +367,6 @@ for runner in dash busybox bash; do
     (cd "$tmp/cwdnode" && PATH=: "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err")
     test ! -s "$tmp/err"
     printf '%s\0' swarmready worktree retire | cmp - "$tmp/out"
-    test "$(cat "$ENV_FILE")" = "$root|a node with no path"
     rc=0
     (cd "$tmp/cwdnode" && PATH=: "${shell[@]}" "$bin" worktree setup > "$tmp/out" 2> "$tmp/err") || rc=$?
     test "$rc" = 127
@@ -422,6 +382,37 @@ for runner in dash busybox bash; do
   { PATH=$tmp/empty "${shell[@]}" "$bin" x || rc=$?; } 2> "$tmp/err"
   test "$rc" = 143
   rm "$native"
+  # Node passes the probe: exec it silently with the original arguments.
+  route worktree retire --json 'a b' > /dev/null
+  printf '%s\0' node "$root/dist/cli.js" worktree retire --json 'a b' | cmp - "$tmp/out"
+  test "$(cat "$PID_FILE")" != ""
+  # A real Node.js named nodejs behind a node link passes.
+  PATH=$tmp/nodejs "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err"
+  test ! -s "$tmp/err"
+  printf '%s\0' node "$root/dist/cli.js" worktree retire | cmp - "$tmp/out"
+  # A node that exits 0 without printing the sentinel fails closed: /bin/true,
+  # an echo of its arguments, or the wrong text with exit 0. So does one that
+  # prints the sentinel but exits 1.
+  for shim in true echo wrong failing; do
+    case $shim in
+      true) printf '#!/bin/sh\nexit 0\n' > "$tmp/shim/node" ;;
+      echo) printf '#!/bin/sh\necho "$@"\n' > "$tmp/shim/node" ;;
+      wrong) printf '#!/bin/sh\nprintf swarmready-node-375\n' > "$tmp/shim/node" ;;
+      failing) printf '#!/bin/sh\nprintf swarmready-node-374\nexit 1\n' > "$tmp/shim/node" ;;
+    esac
+    chmod +x "$tmp/shim/node"
+    rc=0
+    PATH=$tmp/shim "${shell[@]}" "$bin" worktree retire > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" = 127
+    test ! -s "$tmp/out"
+    grep -q "worktree retire needs Node.js 22.17.0 or later on PATH; found an unrecognized runtime" "$tmp/err"
+  done
+  # A relative PATH entry that starts with a dash still reaches node.
+  mkdir -p "$tmp/-dashdir"
+  cp "$tmp/node/node" "$tmp/-dashdir/node"
+  (cd "$tmp" && PATH=-dashdir "${shell[@]}" "$bin" worktree retire --json > "$tmp/out" 2> "$tmp/err")
+  test ! -s "$tmp/err"
+  printf '%s\0' node "$root/dist/cli.js" worktree retire --json | cmp - "$tmp/out"
   for rt in node bun; do
     PATH=$tmp/$rt "${shell[@]}" "$bin-evidence" put -- 'x y' > "$tmp/out" 2>"$tmp/err"
     printf '%s\0' "$rt" "$root/dist/cli.js" evidence put -- 'x y' | cmp - "$tmp/out"

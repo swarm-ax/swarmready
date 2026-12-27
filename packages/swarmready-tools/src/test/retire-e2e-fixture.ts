@@ -30,8 +30,6 @@ export const baseEnv: NodeJS.ProcessEnv = {
   GIT_CONFIG_NOSYSTEM: "1",
 };
 delete baseEnv.SWARMREADY_NODE;
-delete baseEnv.SWARMREADY_PACKAGE_ROOT;
-delete baseEnv.SWARMREADY_LAUNCHER_NODE;
 
 const baseMountinfo = [
   "20 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
@@ -122,8 +120,6 @@ export function makeFixture(t: TestContext): RepoFixture {
     execPath: process.execPath,
     cwd: repo,
     script: cliPath,
-    packageRoot: undefined,
-    launcherNode: undefined,
     env: {
       ...baseEnv,
       XDG_STATE_HOME: join(root, "state"),

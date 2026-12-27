@@ -19,6 +19,7 @@ import { runCommand, runCommandAsync } from "../../tools/git.ts";
 import { evidenceSmoke } from "./evidence-smoke.ts";
 import { nativeSmokeCacheRoot } from "./native-smoke-cache.ts";
 import { inventorySmoke } from "./npm/inventory-smoke.ts";
+import { retireSmoke } from "./npm/retire-smoke.ts";
 
 const cwd = import.meta.dirname;
 const dir = mkdtempSync(join(tmpdir(), "native-"));
@@ -428,25 +429,15 @@ try {
       closeSync(fd);
     }
   }
-  // The native build never runs retire. It keeps with exit 1 and names the
-  // package root the launcher passed, or reports platform-unsupported on macOS.
-  process.env.SWARMREADY_PACKAGE_ROOT = join(dir, "pkg");
-  process.env.SWARMREADY_LAUNCHER_NODE = "";
-  try {
+  if (process.platform === "linux") await retireSmoke(bin, join(cwd, "src", "cli.ts"));
+  else {
     const retire = run(bin, ["worktree", "retire", "--repo-dir", dir, "--json"], 1);
     const parsed = JSON.parse(retire.stdout) as {
       error?: { code?: string };
-      data: { reason: string; next: string }[];
+      data: { reason: string }[];
     };
     assert.equal(parsed.error?.code, "WORKTREE_ACTION_REQUIRED");
-    const [row] = parsed.data;
-    if (process.platform === "linux") {
-      assert.equal(row?.reason, "runtime-unsupported");
-      assert.ok(row.next.includes(join(dir, "pkg", "dist", "cli.js")), row.next);
-    } else assert.equal(row?.reason, "platform-unsupported");
-  } finally {
-    delete process.env.SWARMREADY_PACKAGE_ROOT;
-    delete process.env.SWARMREADY_LAUNCHER_NODE;
+    assert.equal(parsed.data[0]?.reason, "platform-unsupported");
   }
   for (const [args, status] of [
     [["schema"], 0],

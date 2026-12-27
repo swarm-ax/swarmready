@@ -2880,7 +2880,7 @@ function resolveQuarantineDir(
   }
 }
 
-// Node-only entry point invoked dynamically by retire.ts after Step 1.1 passes.
+// Linux entry point invoked by retire.ts after Step 1.1 passes.
 export async function runRetire(
   args: readonly string[],
   json: boolean,

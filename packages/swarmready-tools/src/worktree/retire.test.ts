@@ -14,8 +14,6 @@ const linuxNode: RetireEnvironment = {
   execPath: "/usr/bin/node",
   cwd: "/work",
   script: "/pkg/dist/cli.js",
-  packageRoot: undefined,
-  launcherNode: undefined,
 };
 const native = {
   ...linuxNode,
@@ -53,42 +51,8 @@ void test("inventory's no-op stall witness never blocks", async () => {
   await noopStallWitness.gcStaleActive("repo");
 });
 
-void test("the native build names the package root the launcher passed", async () => {
-  const row = (
-    await retire(["--repo-dir", "/repo a", "--path", "/trees/a b"], true, {
-      ...native,
-      packageRoot: "/opt/pkg",
-      launcherNode: "Bun 1.4.3 at /usr/bin/node",
-    })
-  ).rows[0];
-  assert.ok(row !== undefined);
-  assert.equal(row.reason, "runtime-unsupported");
-  assert.equal(
-    row.next,
-    nodeVariable +
-      " /opt/pkg/dist/cli.js worktree retire --repo-dir '/repo a' --path '/trees/a b' --json",
-  );
-  assert.ok(!row.next.includes("/path/to"));
-  assert.ok(!row.next.includes("/usr/bin/node"));
-  assert.match(
-    row.message ?? "",
-    /found the native build at \/pkg-native\/bin\/swarmready; node on PATH: Bun 1\.4\.3 at \/usr\/bin\/node\./u,
-  );
-});
-
-void test("the native build without a known package root points to inventory", async () => {
-  for (const packageRoot of [undefined, "relative/pkg", "/pkg\nx"]) {
-    const row = (await retire(["--repo-dir", "/repo a"], false, { ...native, packageRoot }))
-      .rows[0];
-    assert.ok(row !== undefined);
-    assert.equal(row.reason, "runtime-unsupported");
-    assert.equal(row.next, inventoryNext);
-  }
-  const none = (await retire([], false, { ...native, packageRoot: "/opt/pkg", launcherNode: "" }))
-    .rows[0];
-  assert.ok(none !== undefined);
-  assert.match(none.message ?? "", /node on PATH: none\./u);
-  assert.equal(none.next, nodeVariable + " /opt/pkg/dist/cli.js worktree retire");
+void test("Linux native retirement reaches argument validation without Node", async () => {
+  await assert.rejects(() => retire(["--apply"], true, native), { code: "WORKTREE_USAGE" });
 });
 
 void test("Bun, Deno and old Node.js keep with a non-looping next", async () => {

@@ -34,10 +34,7 @@ if (r?.ok === true) {
   cat result.json messages >&2
   exit 1
 }
-# npm bins are links, so PATH holds only the selected runtime. Retire keeps
-# and exits 1: platform-unsupported on macOS, runtime-unsupported for the
-# native build and discovery-failed for Node.js without git on PATH. Without
-# Node.js or the native build it exits 127 and never runs Bun.
+# No Git on PATH. Both Linux routes must reach discovery.
 check_retire() {
   status=0
   PATH=$PWD/runtime node_modules/.bin/swarmready worktree retire --repo-dir repo --json \
@@ -51,21 +48,15 @@ check_retire() {
   fi
   case $target:$mode in
     darwin-*:*) expected=platform-unsupported ;;
-    *:native) expected=runtime-unsupported ;;
     *) expected=discovery-failed ;;
   esac
   got=$(EXPECTED=$expected node -e 'let r; try { r = require("./retire.json") } catch {}
 const code = r?.error?.code, row = Array.isArray(r?.data) ? r.data[0] : undefined;
-const reason = row?.reason, next = typeof row?.next === "string" ? row.next : "";
-const script = "/node_modules/@swarm-ax/swarmready-tools/dist/cli.js";
-const needScript = process.env.EXPECTED === "runtime-unsupported";
-const ok = r?.ok === false && code === "WORKTREE_ACTION_REQUIRED" && Array.isArray(r?.data) && r.data.length === 1 && row?.verdict === "keep" && reason === process.env.EXPECTED && (!needScript || next.includes(script));
-console.log(ok ? "ok" : `ok=${r?.ok} code=${code ?? "none"} rows=${Array.isArray(r?.data) ? r.data.length : "none"} verdict=${row?.verdict ?? "none"} reason=${reason ?? "none"}${needScript ? ` next=${next || "none"}` : ""}`)')
+const reason = row?.reason;
+const ok = r?.ok === false && code === "WORKTREE_ACTION_REQUIRED" && Array.isArray(r?.data) && r.data.length === 1 && row?.verdict === "keep" && reason === process.env.EXPECTED;
+console.log(ok ? "ok" : JSON.stringify(r))')
   if [ "$status" = 1 ] && [ "$got" = ok ] && [ ! -s messages ]; then return; fi
   want="exit 1, code=WORKTREE_ACTION_REQUIRED reason=$expected"
-  if [ "$expected" = runtime-unsupported ]; then
-    want="$want next containing /node_modules/@swarm-ax/swarmready-tools/dist/cli.js"
-  fi
   echo "$mode worktree retire ($runtime): expected $want and stderr \"\"; got $got, exit $status. Output:" >&2
   cat retire.json messages >&2
   exit 1
@@ -152,6 +143,8 @@ console.log(r?.ok === true && r?.data?.name === process.env.TOOL ? "ok" : "bad")
     git -C repo -c user.name=T -c user.email=test@localhost commit -qm init --allow-empty
   if [ "$mode" = native ] && [ "$inventory_parity" = --inventory-parity ]; then
     node "$script_dir/inventory-smoke.ts" "$PWD/node_modules/.bin/swarmready" \
+      "$PWD/node_modules/@swarm-ax/swarmready-tools/dist/cli.js"
+    node "$script_dir/retire-smoke.ts" "$PWD/node_modules/.bin/swarmready" \
       "$PWD/node_modules/@swarm-ax/swarmready-tools/dist/cli.js"
   else
     check_worktree inventory --default-branch main --ownership none

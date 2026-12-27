@@ -31,11 +31,8 @@ if [ -z "$root" ]; then
   exit 127
 fi
 
-# worktree retire, setup, resource, and recover run only under Node.js (see
-# src/worktree/runtime.ts). Mirror main.ts: drop every --json, serve help
-# natively, and route only when the first two arguments match and no argument
-# is exactly --help (or the second argument is -h). Inventory also runs
-# natively. worktree marks the remaining worktree commands for macOS below.
+# Mirror main.ts. Ignore --json and let help win. Inventory and retire use
+# native packages first. Retire requires verified Node.js on fallback.
 node_cmd=
 worktree=
 n=0
@@ -114,6 +111,45 @@ need_node() {
   esac
   exit 127
 }
+targets=darwin-arm64
+if [ -r /proc/self/maps ]; then
+  targets=''
+  while IFS= read -r line; do
+    case $line in
+      */ld-musl-x86_64.so.1*) targets=linux-x64-musl ;;
+      */ld-musl-aarch64.so.1*) targets=linux-arm64-musl ;;
+      */ld-linux-x86-64.so.2*) targets=linux-x64-gnu ;;
+      */ld-linux-aarch64.so.1*) targets=linux-arm64-gnu ;;
+      *) continue ;;
+    esac
+    break
+  done < /proc/self/maps
+  # A static shell maps no loader: probe the loaders on disk instead.
+  if [ -z "$targets" ]; then
+    for pair in /lib/ld-musl-x86_64.so.1=linux-x64-musl /lib/ld-musl-aarch64.so.1=linux-arm64-musl \
+      /lib64/ld-linux-x86-64.so.2=linux-x64-gnu /lib/ld-linux-aarch64.so.1=linux-arm64-gnu; do
+      if [ -e "${pair%%=*}" ]; then targets="$targets ${pair#*=}"; fi
+    done
+  fi
+fi
+for base in "$root/node_modules/@swarm-ax" "$root/.."; do
+  for target in $targets; do
+    exe=$base/swarmready-tools-$target/bin/swarmready
+    if [ -x "$exe" ]; then
+      case $node_cmd in setup|resource|recover) continue ;; esac
+      # On macOS keep the Node route for worktree commands without a native
+      # route above. Inventory uses the packaged native binary on both systems.
+      case $target:$worktree:$node_cmd in
+        darwin-*:1:)
+          if command -v node >/dev/null 2>&1; then exec node "$root/dist/cli.js" "$@"; fi
+          echo 'swarmready: worktree on macOS runs on Node; install Node' >&2
+          exit 127
+          ;;
+      esac
+      exec "$exe" "$@"
+    fi
+  done
+done
 if [ -n "$node_cmd" ]; then
   # The same predicate as supportedRuntime(): Node.js 22.17.0 or later, not
   # the native build, Bun or Deno. Only real JavaScript prints the sentinel;
@@ -141,54 +177,6 @@ if [ -n "$node_cmd" ]; then
         ;;
     esac
   fi
-  if [ "$node_cmd" != retire ]; then
-    need_node
-  fi
-  # Never fall back to Bun. For retire, the native build reports
-  # runtime-unsupported (or platform-unsupported on macOS) with this package
-  # root in its next command.
-  export SWARMREADY_PACKAGE_ROOT="$root" SWARMREADY_LAUNCHER_NODE="$found"
-fi
-
-targets=darwin-arm64
-if [ -r /proc/self/maps ]; then
-  targets=''
-  while IFS= read -r line; do
-    case $line in
-      */ld-musl-x86_64.so.1*) targets=linux-x64-musl ;;
-      */ld-musl-aarch64.so.1*) targets=linux-arm64-musl ;;
-      */ld-linux-x86-64.so.2*) targets=linux-x64-gnu ;;
-      */ld-linux-aarch64.so.1*) targets=linux-arm64-gnu ;;
-      *) continue ;;
-    esac
-    break
-  done < /proc/self/maps
-  # A static shell maps no loader: probe the loaders on disk instead.
-  if [ -z "$targets" ]; then
-    for pair in /lib/ld-musl-x86_64.so.1=linux-x64-musl /lib/ld-musl-aarch64.so.1=linux-arm64-musl \
-      /lib64/ld-linux-x86-64.so.2=linux-x64-gnu /lib/ld-linux-aarch64.so.1=linux-arm64-gnu; do
-      if [ -e "${pair%%=*}" ]; then targets="$targets ${pair#*=}"; fi
-    done
-  fi
-fi
-for base in "$root/node_modules/@swarm-ax" "$root/.."; do
-  for target in $targets; do
-    exe=$base/swarmready-tools-$target/bin/swarmready
-    if [ -x "$exe" ]; then
-      # On macOS keep the Node route for worktree commands without a native
-      # route above. Inventory uses the packaged native binary on both systems.
-      case $target:$worktree:$node_cmd in
-        darwin-*:1:)
-          if command -v node >/dev/null 2>&1; then exec node "$root/dist/cli.js" "$@"; fi
-          echo 'swarmready: worktree on macOS runs on Node; install Node' >&2
-          exit 127
-          ;;
-      esac
-      exec "$exe" "$@"
-    fi
-  done
-done
-if [ -n "$node_cmd" ]; then
   need_node
 fi
 for runtime in node bun; do

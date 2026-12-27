@@ -54,16 +54,15 @@ function write(path: string, text: string, mode = 0o644) {
   chmodSync(path, mode);
 }
 
-function defaultRetire(simulated: string, mode: "native" | "fallback"): Answer {
+function defaultRetire(simulated: string): Answer {
   if (simulated.startsWith("darwin-")) return retireKeep("platform-unsupported");
-  if (mode === "native") return retireKeep("runtime-unsupported", retireScript);
   return retireKeep("discovery-failed");
 }
 
 function nativeShim(answers: Answers, simulated: string) {
   const contract = answers.contract ?? ok;
   const inventory = answers.inventory ?? inventoryOk;
-  const retire = answers.retire ?? defaultRetire(simulated, "native");
+  const retire = answers.retire ?? defaultRetire(simulated);
   const answer = ({ stdout, status = 0, stderr = "" }: Answer) =>
     `printf '%s\\n' '${stdout}'; if [ -n '${stderr}' ]; then echo '${stderr}' >&2; fi; exit ${status}`;
   return [
@@ -108,7 +107,7 @@ function fallbackCli(answers: Answers, simulated: string) {
   const byCommand: Record<string, Answer> = {
     contract: answers.fallback ?? ok,
     inventory: answers.fallbackInventory ?? inventoryOk,
-    retire: answers.fallbackRetire ?? defaultRetire(simulated, "fallback"),
+    retire: answers.fallbackRetire ?? defaultRetire(simulated),
   };
   return [
     "const [tool, command] = process.argv.slice(2);",
@@ -312,13 +311,13 @@ void test("the release smoke fails every wrong worktree answer", async (t) => {
       fails: ["native", "retire"],
     },
     {
-      name: "native retire missing package script in next",
+      name: "native retire still requires Node",
       answers: { retire: retireKeep("runtime-unsupported", "swarmready worktree inventory") },
       fails: ["native", "retire"],
     },
     {
       name: "native retire with stderr",
-      answers: { retire: { ...retireKeep("runtime-unsupported", retireScript), stderr: "noise" } },
+      answers: { retire: { ...retireKeep("discovery-failed"), stderr: "noise" } },
       fails: ["native", "retire"],
     },
     {
