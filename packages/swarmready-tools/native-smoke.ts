@@ -19,7 +19,6 @@ import { runCommand, runCommandAsync } from "../../tools/git.ts";
 import { evidenceSmoke } from "./evidence-smoke.ts";
 import { nativeSmokeCacheRoot } from "./native-smoke-cache.ts";
 import { inventorySmoke } from "./npm/inventory-smoke.ts";
-import { retireSmoke } from "./npm/retire-smoke.ts";
 
 const cwd = import.meta.dirname;
 const dir = mkdtempSync(join(tmpdir(), "native-"));
@@ -429,8 +428,14 @@ try {
       closeSync(fd);
     }
   }
-  if (process.platform === "linux") await retireSmoke(bin, join(cwd, "src", "cli.ts"));
-  else {
+  if (process.platform === "linux") {
+    // Keep the exact linked binary for both retirement checks after cleanup.
+    if (process.argv.includes("--stage-retirement")) {
+      const artifacts = join(cwd, "npm", "retirement");
+      mkdirSync(artifacts);
+      cpSync(bin, join(artifacts, "swarmready"));
+    }
+  } else {
     const retire = run(bin, ["worktree", "retire", "--repo-dir", dir, "--json"], 1);
     const parsed = JSON.parse(retire.stdout) as {
       error?: { code?: string };

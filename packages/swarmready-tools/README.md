@@ -281,10 +281,15 @@ compiled `bin` and `exports` target and on each `native-*probe.ts`, and rejects
 blockers and Node divergences. A new entry point joins the gate through
 `package.json`. To run the linked smoke tests, put Clang on PATH and run
 `pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts` from the workspace root.
-On Linux the smoke requires actual removal in the apply and auto fixtures and
-keeps the checkout when a tracked file changes during revalidation. The
-disposable fixtures opt out of host container discovery and still check
-local processes and mounts.
+On Linux, pass `--stage-retirement` to that smoke command in a fresh checkout.
+CI compares the linked executable with Node in separate repositories. The
+package matrix repeats the comparison with the installed GNU launcher and
+the standalone musl binary. Each fixture exposes Git and shell utilities
+on PATH without Node. The unprivileged check requires a keep for incomplete
+process visibility and for an active checkout. The strict check runs in a
+disposable x64 KVM guest or on the hosted arm64 runner. It requires an
+eligible preview, removal and deregistration for apply and auto, and keeps
+for an active checkout and a tracked edit during revalidation.
 
 ### Evidence stress tests
 

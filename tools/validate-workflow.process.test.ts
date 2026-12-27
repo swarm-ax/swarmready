@@ -15,7 +15,7 @@ import {
   fastGatesPullRequestSteps,
   knownJobs,
   nativeBuildStep,
-  nativeSmokeStep,
+  nativeSmokeSteps,
   packLintStep,
   packToolsStep,
   planRequiredSteps,
@@ -391,7 +391,8 @@ void test("validation-key job and step constants match validate.yml exactly", ()
     );
   }
   assert.ok(stepNames(workflow.jobs.test).includes(testShardStep));
-  assert.ok(stepNames(workflow.jobs["native-smoke"]).includes(nativeSmokeStep));
+  for (const step of nativeSmokeSteps)
+    assert.ok(stepNames(workflow.jobs["native-smoke"]).includes(step));
   assert.ok(stepNames(workflow.jobs.pack).includes(packLintStep));
   assert.ok(stepNames(workflow.jobs.pack).includes(packToolsStep));
   const nativeBuild = workflow.jobs["fast-gates"]?.steps?.find(

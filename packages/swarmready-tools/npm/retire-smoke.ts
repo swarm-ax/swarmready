@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   openSync,
   realpathSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -19,7 +20,7 @@ type Row = { verdict: string; reason: string; path: string; mutated?: boolean };
 
 // Recreate the repository for each invocation. Fix the commit identity and
 // timestamps so only the private fixture root differs between reports.
-async function exercise(command: string[], scenario: Scenario) {
+async function exercise(command: string[], scenario: Scenario, strict: boolean) {
   const root = mkdtempSync(join(realpathSync("/var/tmp"), "retire-smoke-"));
   const repo = join(root, "repo");
   const topic = join(root, "topic");
@@ -121,6 +122,7 @@ async function exercise(command: string[], scenario: Scenario) {
         : scenario === "auto"
           ? ["--detached", "--mode", "auto"]
           : ["--apply", "--path", topic];
+    const start = performance.now();
     const result = await runCommandAsync(
       "/usr/bin/env",
       [
@@ -154,10 +156,12 @@ async function exercise(command: string[], scenario: Scenario) {
     const row = report.data[0];
     assert.ok(row && row.path === topic, result.stdout);
     if (scenario === "active") assert.equal(row.reason, "checkout-process", result.stdout);
+    else if (!strict) assert.equal(row.reason, "unknown-checkout-process", result.stdout);
     else if (scenario === "revalidation") {
+      assert.equal(readFileSync(tracked, "utf8"), "changed\n");
       assert.equal(row.reason, "tracked-edits", result.stdout);
     } else assert.equal(row.reason, scenario === "preview" ? "eligible" : "retired", result.stdout);
-    const removed = scenario === "apply" || scenario === "auto";
+    const removed = strict && (scenario === "apply" || scenario === "auto");
     assert.equal(row.verdict, removed ? "retired" : row.reason === "eligible" ? "retire" : "keep");
     if (scenario !== "preview") assert.equal(row.mutated, removed);
     assert.equal(existsSync(topic), !removed);
@@ -165,6 +169,14 @@ async function exercise(command: string[], scenario: Scenario) {
     const registrations = git("worktree", "list", "--porcelain");
     assert.equal(registrations.includes("worktree " + topic + "\n"), !removed);
     assert.ok(registrations.startsWith("worktree " + repo + "\n"));
+    console.log(
+      command[0],
+      scenario,
+      row.reason,
+      removed ? "removed and unregistered" : "registered",
+      Math.round(performance.now() - start),
+      "ms",
+    );
     return JSON.stringify({ report, registrations }).replaceAll(root, "<root>");
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -172,19 +184,21 @@ async function exercise(command: string[], scenario: Scenario) {
   }
 }
 
-export async function retireSmoke(native: string, nodeCli: string): Promise<void> {
-  if (process.platform !== "linux") return;
-  for (const scenario of ["preview", "apply", "auto", "active", "revalidation"] as const) {
-    const expected = await exercise([process.execPath, nodeCli], scenario);
-    assert.equal(await exercise([native], scenario), expected, scenario);
-  }
-}
-
-if (import.meta.main) {
-  const [native, nodeCli] = process.argv.slice(2);
-  assert.ok(
-    native !== undefined && nodeCli !== undefined,
-    "Pass the native launcher and Node CLI path.",
-  );
-  await retireSmoke(resolve(native), resolve(nodeCli));
+const [mode, layout] = process.argv.slice(2);
+assert.ok(mode === "strict" || mode === "unprivileged", "Pass strict or unprivileged.");
+assert.ok(layout === "linked" || layout === "installed", "Pass linked or installed.");
+const strict = mode === "strict";
+assert.equal(process.platform, "linux");
+assert.equal(process.getuid?.() === 0, strict);
+const artifacts = resolve(import.meta.dirname, "retirement");
+const binaries =
+  layout === "linked"
+    ? [join(artifacts, "swarmready")]
+    : [join(artifacts, "node_modules/.bin/swarmready"), join(artifacts, "musl")];
+const cli = resolve(import.meta.dirname, strict ? "../dist/cli.js" : "../src/cli.ts");
+for (const scenario of ["preview", "apply", "auto", "active", "revalidation"] as const) {
+  if (!strict && scenario === "revalidation") continue;
+  const expected = await exercise([process.execPath, cli], scenario, strict);
+  for (const binary of binaries)
+    assert.equal(await exercise([binary], scenario, strict), expected, binary + " " + scenario);
 }

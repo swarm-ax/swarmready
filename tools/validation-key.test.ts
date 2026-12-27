@@ -20,7 +20,7 @@ import {
   findReusableRun,
   maxReuseAgeMs,
   nativeBuildStep,
-  nativeSmokeStep,
+  nativeSmokeSteps,
   packLintStep,
   packToolsStep,
   planRequiredSteps,
@@ -182,7 +182,7 @@ function makeJobs(
       status: "completed",
       conclusion: nativeSmoke,
       run_attempt: 1,
-      steps: nativeSmoke === "success" ? makeSteps([nativeSmokeStep]) : [],
+      steps: nativeSmoke === "success" ? makeSteps(nativeSmokeSteps) : [],
     },
     {
       id: id++,
@@ -453,6 +453,26 @@ const jobRejectionCases: readonly [string, WorkflowJob[], RegExp][] = [
     "a skipped native-smoke when tools=true",
     makeJobs("pull_request", { nativeSmoke: "skipped" }),
     /native-smoke is completed\/skipped/u,
+  ],
+  [
+    "a missing strict retirement result",
+    editJob(makeJobs("pull_request"), "native-smoke", (job) => ({
+      ...job,
+      steps: job.steps?.filter((step) => step.name !== "Check strict retirement in Linux") ?? [],
+    })),
+    /Check strict retirement in Linux did not run once and pass/u,
+  ],
+  [
+    "a skipped strict retirement result",
+    editJob(makeJobs("pull_request"), "native-smoke", (job) => ({
+      ...job,
+      steps: (job.steps ?? []).map((step) =>
+        step.name === "Check strict retirement in Linux"
+          ? { ...step, conclusion: "skipped" }
+          : step,
+      ),
+    })),
+    /Check strict retirement in Linux did not run once and pass/u,
   ],
   [
     "a skipped pack-lint when docsOnly=false",

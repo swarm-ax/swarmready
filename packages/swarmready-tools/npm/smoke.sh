@@ -144,8 +144,6 @@ console.log(r?.ok === true && r?.data?.name === process.env.TOOL ? "ok" : "bad")
   if [ "$mode" = native ] && [ "$inventory_parity" = --inventory-parity ]; then
     node "$script_dir/inventory-smoke.ts" "$PWD/node_modules/.bin/swarmready" \
       "$PWD/node_modules/@swarm-ax/swarmready-tools/dist/cli.js"
-    node "$script_dir/retire-smoke.ts" "$PWD/node_modules/.bin/swarmready" \
-      "$PWD/node_modules/@swarm-ax/swarmready-tools/dist/cli.js"
   else
     check_worktree inventory --default-branch main --ownership none
   fi
