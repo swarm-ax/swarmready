@@ -281,11 +281,10 @@ compiled `bin` and `exports` target and on each `native-*probe.ts`, and rejects
 blockers and Node divergences. A new entry point joins the gate through
 `package.json`. To run the linked smoke tests, put Clang on PATH and run
 `pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts` from the workspace root.
-On a Linux host with a complete process and mount view, set
-`SWARMREADY_REQUIRE_RETIRE=1` to require actual removal in the apply and
-auto fixtures and a new bind mount veto during revalidation. Otherwise the
-smoke also accepts matching `unknown-checkout-process` results when both
-runtimes preserve the checkout and Git registration.
+On Linux the smoke requires actual removal in the apply and auto fixtures and
+keeps the checkout when a tracked file changes during revalidation. The
+disposable fixtures opt out of host container discovery and still check
+local processes and mounts.
 
 ### Evidence stress tests
 

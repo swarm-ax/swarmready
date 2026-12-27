@@ -10,7 +10,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:http";
 import { isAbsolute, join, resolve } from "node:path";
 
 import { runCommand, runCommandAsync } from "../../../tools/git.ts";
@@ -26,19 +25,12 @@ async function exercise(command: string[], scenario: Scenario) {
   const topic = join(root, "topic");
   const bin = join(root, "bin");
   const config = join(root, "preferences");
-  let scans = 0;
-  const socket = join(root, "runtime.sock");
-  const server = createServer((req, res) => {
-    if (req.url === "/containers/json") {
-      scans++;
-      res.end(scans === 1 ? "[]" : '[{"Id":"new"}]');
-    } else if (req.url === "/containers/new/json") {
-      res.end(JSON.stringify({ Mounts: [{ Type: "bind", Source: topic }] }));
-    } else res.writeHead(404).end();
-  });
+  const baseline = join(root, "baseline-status");
+  const tracked = join(topic, "tracked.txt");
   let fd: number | undefined;
   try {
     mkdirSync(bin);
+    let gitPath = "";
     for (const name of ["git", "dirname", "sed"]) {
       const path = runCommand(
         "/bin/sh",
@@ -46,7 +38,8 @@ async function exercise(command: string[], scenario: Scenario) {
         root,
       ).stdout.trim();
       assert.ok(isAbsolute(path), name);
-      symlinkSync(path, join(bin, name));
+      if (name === "git") gitPath = path;
+      else symlinkSync(path, join(bin, name));
     }
     const env = [
       "-i",
@@ -65,7 +58,7 @@ async function exercise(command: string[], scenario: Scenario) {
           ...env,
           "GIT_AUTHOR_DATE=2020-01-01T00:00:00Z",
           "GIT_COMMITTER_DATE=2020-01-01T00:00:00Z",
-          "git",
+          gitPath,
           "-C",
           repo,
           ...args,
@@ -77,6 +70,8 @@ async function exercise(command: string[], scenario: Scenario) {
     }
     mkdirSync(repo);
     git("init", "-q", "-b", "main");
+    writeFileSync(join(repo, "tracked.txt"), "clean\n");
+    git("add", "tracked.txt");
     git(
       "-c",
       "user.name=T",
@@ -90,16 +85,36 @@ async function exercise(command: string[], scenario: Scenario) {
     git("update-ref", "refs/remotes/origin/main", "HEAD");
     git("worktree", "add", "-q", "--detach", topic);
     const admin = git("-C", topic, "rev-parse", "--absolute-git-dir");
-    writeFileSync(config, JSON.stringify({ retire: "auto", autoRetireEnabled: true }), {
-      mode: 0o600,
-    });
+    writeFileSync(
+      config,
+      JSON.stringify({ retire: "auto", autoRetireEnabled: true, containers: "none" }),
+      { mode: 0o600 },
+    );
     if (scenario === "active") fd = openSync(join(topic, ".git"), "r");
     if (scenario === "revalidation") {
-      await new Promise<void>((ready, reject) =>
-        server.once("error", reject).listen(socket, ready),
+      // The first status sees a clean checkout. Change it just before the
+      // next status so the retire command must notice the edit on recheck.
+      const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
+      writeFileSync(
+        join(bin, "git"),
+        [
+          "#!/bin/sh",
+          "for arg do",
+          '  if [ "$arg" = status ]; then',
+          `    if [ -f ${quote(baseline)} ]; then`,
+          `      printf '%s\\n' changed > ${quote(tracked)} || exit 1`,
+          "    else",
+          `      : > ${quote(baseline)} || exit 1`,
+          "    fi",
+          "    break",
+          "  fi",
+          "done",
+          `exec ${quote(gitPath)} "$@"`,
+          "",
+        ].join("\n"),
+        { mode: 0o700 },
       );
-      env.push("DOCKER_HOST=unix://" + socket);
-    }
+    } else symlinkSync(gitPath, join(bin, "git"));
     const flags =
       scenario === "preview"
         ? ["--detached"]
@@ -138,14 +153,11 @@ async function exercise(command: string[], scenario: Scenario) {
     assert.equal(report.data.length, 1);
     const row = report.data[0];
     assert.ok(row && row.path === topic, result.stdout);
-    const incomplete = row.reason === "unknown-checkout-process";
     if (scenario === "active") assert.equal(row.reason, "checkout-process", result.stdout);
-    else if (incomplete) assert.notEqual(process.env.SWARMREADY_REQUIRE_RETIRE, "1", result.stdout);
     else if (scenario === "revalidation") {
-      assert.ok(scans >= 2, result.stdout);
-      assert.equal(row.reason, "container-mount", result.stdout);
+      assert.equal(row.reason, "tracked-edits", result.stdout);
     } else assert.equal(row.reason, scenario === "preview" ? "eligible" : "retired", result.stdout);
-    const removed = !incomplete && (scenario === "apply" || scenario === "auto");
+    const removed = scenario === "apply" || scenario === "auto";
     assert.equal(row.verdict, removed ? "retired" : row.reason === "eligible" ? "retire" : "keep");
     if (scenario !== "preview") assert.equal(row.mutated, removed);
     assert.equal(existsSync(topic), !removed);
@@ -156,7 +168,6 @@ async function exercise(command: string[], scenario: Scenario) {
     return JSON.stringify({ report, registrations }).replaceAll(root, "<root>");
   } finally {
     if (fd !== undefined) closeSync(fd);
-    if (server.listening) await new Promise<void>((done) => server.close(() => done()));
     rmSync(root, { recursive: true, force: true });
   }
 }
