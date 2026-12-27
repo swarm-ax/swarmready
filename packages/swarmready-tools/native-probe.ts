@@ -33,6 +33,17 @@ import { shellProgram } from "./src/worktree/git-program.ts";
 import { processObservation, scanFlag, writeProcessScan } from "./src/worktree/observation.ts";
 import { superviseProcess } from "./src/worktree/supervise-process.ts";
 
+function fractionalMapTotal(factor: number): number {
+  let total = 0;
+  for (const label of ["a", "b"]) {
+    const weights = new Map<string, number>([[label, 1.29]]);
+    // Use Map.values() to preserve the fraction in this division.
+    // https://github.com/vercel-labs/scriptc/issues/5798
+    for (const weight of weights.values()) total += weight / factor;
+  }
+  return total;
+}
+
 // Check the sensitivity guard with the same tables as the Node tests.
 function probeGuard(): void {
   const guard = composePolicies(
@@ -105,10 +116,12 @@ function probeGuard(): void {
 // Modes: <root> exercises the runtime; contend <lock> expects LOCK_BUSY;
 // hold <lock> <ready> <release> keeps the lock until <release> exists.
 const [mode = "", lock = "", ready = "", release = ""] = process.argv.slice(2);
-// Native inventory keeps at the Node-only identity gate. Exercise the
-// supervised scan independently, with the CLI's re-entry protocol.
-if (mode === scanFlag) await writeProcessScan(process.argv.slice(3));
-else if (mode === "observer") {
+if (mode === "fractional-map") console.log(fractionalMapTotal(2));
+else if (mode === scanFlag) {
+  // Native inventory keeps at the Node-only identity gate. Exercise the
+  // supervised scan independently, with the CLI's re-entry protocol.
+  await writeProcessScan(process.argv.slice(3));
+} else if (mode === "observer") {
   const output = await superviseProcess(shellProgram(), ["-c", "exec /bin/cat"], 2000, undefined, {
     input: Buffer.from([0, 255]),
     rejectStderr: true,

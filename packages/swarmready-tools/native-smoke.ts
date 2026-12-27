@@ -133,6 +133,16 @@ try {
   const bin = join(dir, "swarmready");
   const probe = join(dir, "probe");
   const configProbe = join(dir, "config-probe");
+  const emptyPath = join(dir, "empty-path");
+  mkdirSync(emptyPath);
+  const fixtureEnv = ["PATH=" + emptyPath];
+  const fractionalCase = "fractional-map";
+  const fractionalFromNode = runCommand(
+    "env",
+    [...fixtureEnv, process.execPath, join(cwd, "native-probe.ts"), fractionalCase],
+    dir,
+  );
+  assert.deepEqual(fractionalFromNode, { status: 0, stdout: "1.29\n", stderr: "" });
   // Installed binaries run without their build checkout. Build from a copy and
   // delete it, so no check below can read the sources.
   const source = join(dir, "source");
@@ -166,11 +176,11 @@ try {
           "scriptc",
           "build",
           entry,
+          "--optimization",
+          "release",
           "--node-islands",
           "off",
           ...(usesFfi === true ? ["--ffi", join(ffi, "ffi.json")] : []),
-          "--optimization",
-          "release",
           "-o",
           output,
         ],
@@ -186,6 +196,11 @@ try {
   for (const result of results) {
     if (result.status === "rejected") throw result.reason;
   }
+  assert.deepEqual(
+    runCommand("env", [...fixtureEnv, probe, fractionalCase], dir),
+    fractionalFromNode,
+    "The release build must preserve fractional Map arithmetic. Reproduce: pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts",
+  );
   run(probe, [join(dir, "store")]);
   run(probe, ["observer"]);
   // The coverage gate misses some runtime copies, so compare the configuration
