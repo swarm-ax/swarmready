@@ -148,16 +148,6 @@ async function exercise(command: string[], scenario: Scenario, strict: boolean) 
       root,
       30000,
     );
-    if (strict) {
-      const scans = join(root, "scans");
-      console.log(
-        scenario,
-        "scanner [ms, exit]",
-        existsSync(scans) ? readFileSync(scans, "utf8") : "no result",
-        "CLI ms",
-        Math.round(performance.now() - start),
-      );
-    }
     assert.equal(result.status, 0, scenario + " " + result.stdout + result.stderr);
     assert.equal(result.stderr, "");
     const report = JSON.parse(result.stdout) as { ok: boolean; data: Row[] };
@@ -197,20 +187,11 @@ assert.ok(mode === "strict" || mode === "unprivileged", "Pass strict or unprivil
 const strict = mode === "strict";
 assert.equal(process.platform, "linux");
 assert.equal(process.getuid?.() === 0, strict);
-const command = strict
-  ? [
-      process.execPath,
-      "--import",
-      resolve(import.meta.dirname, "retire-vm/observe.ts"),
-      resolve(import.meta.dirname, "../dist/cli.js"),
-    ]
-  : [process.execPath, resolve(import.meta.dirname, "../src/cli.ts")];
 for (const scenario of ["preview", "apply", "auto", "active", "revalidation"] as const) {
   if (!strict && scenario === "revalidation") continue;
-  try {
-    await exercise(command, scenario, strict);
-  } catch (error) {
-    console.error(scenario, error instanceof Error ? error.message : error);
-    process.exitCode = 1;
-  }
+  await exercise(
+    [process.execPath, resolve(import.meta.dirname, strict ? "../dist/cli.js" : "../src/cli.ts")],
+    scenario,
+    strict,
+  );
 }

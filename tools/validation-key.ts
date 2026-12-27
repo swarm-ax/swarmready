@@ -35,7 +35,6 @@ export const trustedProducerFiles: readonly string[] = [
   "packages/swarmready-tools/npm/retire-vm/amd64.lock",
   "packages/swarmready-tools/npm/retire-vm/arm64.lock",
   "packages/swarmready-tools/npm/retire-vm/run.sh",
-  "packages/swarmready-tools/npm/retire-vm/observe.ts",
   "packages/swarmready-tools/npm/retire-vm/hosted.sh",
   "tools/validation-key.ts",
   "tools/ci-plan.ts",

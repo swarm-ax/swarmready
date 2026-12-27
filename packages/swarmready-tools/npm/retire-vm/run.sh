@@ -12,7 +12,7 @@ case "$arch" in
   *) echo "Use an amd64 or arm64 Linux runner." >&2; exit 1 ;;
 esac
 root=$work/root
-mkdir -p "$root"/{usr/bin,dev,proc,sys,tmp,var/tmp,etc,root,tools,packages/swarmready-tools/npm/retire-vm}
+mkdir -p "$root"/{usr/bin,dev,proc,sys,tmp,var/tmp,etc,root,tools,packages/swarmready-tools/npm}
 while read -r hash url; do
   file=$work/${url##*/}
   curl --retry 3 --fail --silent --show-error --location "$url" -o "$file"
@@ -28,7 +28,6 @@ cp tools/git.ts "$root/tools/"
 cp package.json "$root/"
 cp -r packages/swarmready-tools/{package.json,dist} "$root/packages/swarmready-tools/"
 cp "$here/../retire-smoke.ts" "$root/packages/swarmready-tools/npm/"
-cp "$here/observe.ts" "$root/packages/swarmready-tools/npm/retire-vm/"
 cd "$work"
 ln -s usr/bin root/bin
 ln -s usr/lib root/lib

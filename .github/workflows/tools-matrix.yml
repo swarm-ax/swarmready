@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 10
     strategy:
       # Main runs report every leg. Only push, schedule and dispatch run on main.
-      fail-fast: ${{ github.ref != 'refs/heads/main' && github.event.pull_request.draft != true }}
+      fail-fast: ${{ github.ref != 'refs/heads/main' }}
       matrix:
         os: ["ubuntu-24.04", "ubuntu-24.04-arm"]
         node: ["24.17.0", "26.15.0", bun]
@@ -91,14 +91,16 @@ jobs:
         run: node "$TOOLS/retire-smoke.ts" unprivileged
       - name: Check strict retirement in Linux
         if: matrix.node == '24.17.0'
-        id: retire-guest
         run: |
           tar -xzf assets/swarm-ax-swarmready-tools-[0-9]*.tgz -C "$TOOLS/.." --strip-components=1 package/dist
-          bash "$TOOLS/retire-vm/hosted.sh"
-      - name: Measure strict retirement on the hosted arm64 runner
-        if: failure() && steps.retire-guest.outcome == 'failure' && matrix.os == 'ubuntu-24.04-arm' && github.event.pull_request.number == 783 && github.event.pull_request.draft == true
-        run: |
-          sudo -n env -i PATH=/usr/bin:/bin HOME=/root timeout 180 "$(command -v node)" "$TOOLS/retire-smoke.ts" strict
+          # Software emulation on hosted arm64 missed the inspection deadlines.
+          # Only the disposable arm64 runner runs the fixture as root. Keep runner
+          # credentials out of its environment and leave host permissions alone.
+          if [[ $RUNNER_ARCH == ARM64 ]]; then
+            sudo -n env -i PATH=/usr/bin:/bin HOME=/root timeout 180 "$(command -v node)" "$TOOLS/retire-smoke.ts" strict
+          else
+            bash "$TOOLS/retire-vm/hosted.sh"
+          fi
       - name: Run both bins natively and without optional packages
         env:
           RUNTIME: ${{ matrix.node == 'bun' && 'bun' || 'node' }}

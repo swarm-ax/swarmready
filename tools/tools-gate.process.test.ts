@@ -573,6 +573,12 @@ await test("one macOS job runs every runtime and fails when any runtime fails", 
     smoke.steps.find((step) => step.name === "Run the optimized GNU and musl transports")?.if,
     "matrix.node == '24.17.0'",
   );
+  const retirement = smoke.steps.find((step) => step.name === "Check strict retirement in Linux");
+  assert.equal(retirement?.if, "matrix.node == '24.17.0'");
+  assert.match(
+    retirement.run ?? "",
+    /if \[\[ \$RUNNER_ARCH == ARM64 \]\]; then\s+sudo -n env -i .*retire-smoke\.ts" strict\s+else\s+bash .*retire-vm\/hosted\.sh"/u,
+  );
   assert.equal(macOS.steps.filter((step) => step.run?.includes("rm -rf") === true).length, 1);
   const [node24, node26, bun] = smokes;
   assert.ok(node24 !== undefined && node26 !== undefined && bun !== undefined);
@@ -797,7 +803,7 @@ await test("main keeps all matrix legs and runs the reporter for every matrix re
   assert.deepEqual(mainMatrix.needs, ["reuse", "build"]);
   assert.equal(
     matrixWorkflow.jobs.smoke?.strategy?.["fail-fast"],
-    "${{ github.ref != 'refs/heads/main' && github.event.pull_request.draft != true }}",
+    "${{ github.ref != 'refs/heads/main' }}",
   );
   const reporter = mainWorkflow.jobs["report-macos"];
   assert.ok(reporter !== undefined);
