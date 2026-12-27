@@ -32,6 +32,12 @@ function verifyCiRecovery(project: string, bin: string): void {
   const types = readFileSync(join(root, "dist", "ci-recovery", "index.d.ts"), "utf8");
   assert.match(types, /export declare function classifyFailure\(/u);
   assert.match(types, /export declare function parseSignatures\(/u);
+  assert.match(types, /export declare function classifyTimeouts\(/u);
+  assert.match(types, /export declare function createContentionSampler\(/u);
+  assert.match(types, /export declare function sampleContentionWindow\(/u);
+  assert.match(types, /export declare const DEFAULT_CONTENTION_THRESHOLDS:/u);
+  assert.match(types, /export interface TimeoutClassificationResult \{/u);
+  assert.doesNotMatch(types, /^import /mu);
   assert.match(types, /export interface FailureResult \{/u);
   const copied = join(project, "adopter");
   mkdirSync(copied);
@@ -67,7 +73,7 @@ function verifyCiRecovery(project: string, bin: string): void {
     [
       "--input-type=module",
       "--eval",
-      'import { classifyFailure } from "@swarm-ax/swarmready-tools/ci-recovery"; ' +
+      'import { classifyFailure, classifyTimeouts, createContentionSampler, sampleContentionWindow, DEFAULT_CONTENTION_THRESHOLDS } from "@swarm-ax/swarmready-tools/ci-recovery"; ' +
         "console.log(JSON.stringify(classifyFailure({ complete: true, logs: [process.argv[1]] })));",
       readFileSync(log, "utf8"),
     ],
