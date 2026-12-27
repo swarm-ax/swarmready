@@ -215,7 +215,18 @@ async function mutatorSurvivor(): Promise<void> {
   }
 }
 
-async function step7(): Promise<void> {
+function limitedProcEnvironment() {
+  const lines = readFileSync("/proc/self/mountinfo", "utf8").split("\n");
+  const index = lines.findIndex((line) => line.split(" ")[4] === "/proc");
+  const proc = lines[index];
+  assert.ok(proc !== undefined && proc.includes(" - proc "), "Find the live proc mount");
+  lines[index] = proc + ",hidepid=invisible";
+  const mountinfo = join(root, "mountinfo");
+  writeFileSync(mountinfo, lines.join("\n"));
+  return { LD_PRELOAD: fixture + ".mountinfo.so", SWARMREADY_TEST_MOUNTINFO: mountinfo };
+}
+
+async function step7(limitedProc?: ReturnType<typeof limitedProcEnvironment>): Promise<void> {
   const git = await testGitPath();
   assert.ok(git !== undefined && git !== "", "Git is needed for Step 7");
   const path = join(root, "git-only");
@@ -225,8 +236,12 @@ async function step7(): Promise<void> {
   const template = { commit: { message: "initial", files: { tracked: "hello\n" } } };
   const base = mkdtempSync(join(persistentFixtureRoot(), "swarmready-step7-"));
   try {
-    for (const action of ["remove", "dirty", "dispatch"]) {
-      const dir = join(base, action);
+    const cases = ["remove", "dirty", "dispatch"];
+    if (limitedProc !== undefined) cases.push("limited-proc");
+    for (const name of cases) {
+      const dir = join(base, name);
+      const action = name === "limited-proc" ? "remove" : name;
+      const probeEnv = name === "limited-proc" ? { ...gitEnv, ...limitedProc } : gitEnv;
       const repo = join(dir, "repo");
       const topic = join(dir, "topic");
       mkdirSync(dir, { mode: 0o700 });
@@ -234,7 +249,7 @@ async function step7(): Promise<void> {
       const head = command(git, ["-C", repo, "rev-parse", "HEAD"], 0, gitEnv).trim();
       command(git, ["-C", repo, "worktree", "add", "-q", "--detach", topic, head], 0, gitEnv);
       if (action === "dirty") writeFileSync(join(topic, "tracked"), "edited\n");
-      assert.equal(command(probe, ["step7", dir, head, action], 0, gitEnv), "step7 ok\n");
+      assert.equal(command(probe, ["step7", dir, head, action], 0, probeEnv), "step7 ok\n");
       if (action === "dispatch")
         assert.equal(command(probe, ["step7", dir, head, "reconcile"], 0, gitEnv), "step7 ok\n");
       assert.equal(existsSync(topic), action !== "remove");
@@ -340,10 +355,16 @@ try {
   assert.ok(existsSync(mutatorTimeout + ".ready"));
   await releases(mutatorTimeout, ["leader", "leaf"]);
   if (target.startsWith("linux-")) {
+    const limitedProc = target.endsWith("-gnu") ? limitedProcEnvironment() : undefined;
+    if (limitedProc !== undefined)
+      assert.equal(
+        command(probe, ["mutator-clean", fixture], 0, { ...env, ...limitedProc }),
+        "mutator-clean ok\n",
+      );
     await mutatorAdmission(false);
     await mutatorAdmission(true);
     await mutatorSurvivor();
-    await step7();
+    await step7(limitedProc);
     await configured();
   } else if (target === "darwin-arm64") {
     assert.equal(command(probe, ["configured-platform", fixture]), "configured-platform ok\n");

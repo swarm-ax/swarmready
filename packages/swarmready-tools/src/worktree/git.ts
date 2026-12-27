@@ -1398,7 +1398,7 @@ async function nativeGroupSurvived(
     if (__srProcStep(handle, meta) !== 0) throw new Error("Cannot poll native process group.");
     const flags = meta.readUInt32LE(4);
     const reaped = (flags & nativeReaped) !== 0;
-    const alive = !reaped || (groupAlive?.(pid) ?? nativeGroupHasLiveMembers(pid, deadline));
+    const alive = !reaped || (groupAlive?.(pid) ?? scanNativeGroup(pid, deadline) !== "clear");
     if (!alive && (flags & nativeSignalFailed) === 0) return false;
     const remaining = deadline - performance.now();
     if (remaining <= 0) return true;
@@ -1773,32 +1773,33 @@ function procHidesPeers(readMountinfo: () => string): boolean {
   return false;
 }
 
-// F31: probe whether process group `pgid` has any genuinely live (non-Z/X)
-// members. On Linux, ignores un-reaped zombie leaders/descendants via
-// /proc/<pid>/stat ONLY when /proc/self/mountinfo confirms a single proc mount
-// with full peer visibility (no active hidepid). Fails closed (returns true) on
-// non-Linux platforms, EPERM, unreadable /proc entries, parse errors, active
-// hidepid / unreadable mountinfo, expired budgets, or invisible members still
-// reported alive by kill(-pgid, 0).
-export function groupHasLiveMembers(pgid: number, deps: GroupProbeDeps = {}): boolean {
-  if (!Number.isInteger(pgid) || pgid <= 1) return false;
-  const probeKill = deps.kill ?? ((target: number, sig: 0) => process.kill(target, sig));
-  const checkPgrp = (): "esrch" | "alive" | "error" => {
-    try {
-      probeKill(-pgid, 0);
-      return "alive";
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ESRCH" ? "esrch" : "error";
-    }
-  };
+function probeGroupPresence(
+  pgid: number,
+  kill: NonNullable<GroupProbeDeps["kill"]> = (target, signal) => process.kill(target, signal),
+): "absent" | "present" | "unknown" {
+  try {
+    kill(-pgid, 0);
+    return "present";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "absent" : "unknown";
+  }
+}
+
+type GroupScan = "clear" | "busy" | "unverified-mount";
+
+// F31: Ignore Z/X members only after verifying full proc visibility. Any
+// uncertainty counts as busy for callers of groupHasLiveMembers.
+function scanGroup(pgid: number, deps: GroupProbeDeps): GroupScan {
+  if (!Number.isInteger(pgid) || pgid <= 1) return "clear";
+  const checkPgrp = () => probeGroupPresence(pgid, deps.kill);
   const initial = checkPgrp();
-  if (initial === "esrch") return false;
-  if (initial === "error") return true;
+  if (initial === "absent") return "clear";
+  if (initial === "unknown") return "busy";
 
   const plat = deps.platform ?? process.platform;
-  if (plat !== "linux") return true;
+  if (plat !== "linux") return "busy";
   const deadline = deps.deadline ?? Infinity;
-  if (performance.now() >= deadline) return true;
+  if (performance.now() >= deadline) return "busy";
 
   const readDir = deps.readdir ?? ((p: string) => readdirSync(p));
   const readText = deps.readFile ?? ((p: string, enc: "latin1") => readFileSync(p, enc));
@@ -1808,12 +1809,12 @@ export function groupHasLiveMembers(pgid: number, deps: GroupProbeDeps = {}): bo
   try {
     entries = readDir("/proc");
   } catch {
-    return true;
+    return "busy";
   }
 
   let sawDeadMember = false;
   for (const entry of entries) {
-    if (performance.now() >= deadline) return true;
+    if (performance.now() >= deadline) return "busy";
     if (!/^\d+$/u.test(entry)) continue;
     // The pinned leader makes a group presence check succeed even without
     // peers. Use getpgid to exclude unrelated processes before reading stat.
@@ -1826,33 +1827,35 @@ export function groupHasLiveMembers(pgid: number, deps: GroupProbeDeps = {}): bo
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ESRCH") continue;
-      return true;
+      return "busy";
     }
     const parsed = parseProcStatStateAndPgrp(raw);
     if (parsed === undefined) {
       if (group !== undefined && deps.processGroup?.(pid) === -1) continue;
-      return true;
+      return "busy";
     }
     if (parsed.pgrp !== pgid) continue;
     if (parsed.state === "Z" || parsed.state === "X" || parsed.state === "x") {
       sawDeadMember = true;
       continue;
     }
-    return true;
+    return "busy";
   }
 
-  if (sawDeadMember) {
-    // Only trust a Z/X-only scan when /proc does not hide peer processes via hidepid;
-    // if hidepid is non-zero or unreadable, a live hidden peer can coexist with a visible Z leader.
-    if (performance.now() >= deadline || procHidesPeers(readMountinfo))
-      return checkPgrp() !== "esrch";
-    return false;
-  }
-  return checkPgrp() !== "esrch";
+  if (!sawDeadMember || performance.now() >= deadline)
+    return checkPgrp() === "absent" ? "clear" : "busy";
+  if (!procHidesPeers(readMountinfo)) return "clear";
+  const after = checkPgrp();
+  if (after === "absent") return "clear";
+  return after === "present" ? "unverified-mount" : "busy";
 }
 
-function nativeGroupHasLiveMembers(pgid: number, deadline: number): boolean {
-  return groupHasLiveMembers(pgid, { deadline, processGroup: (pid) => __srProcessGroup(pid) });
+export function groupHasLiveMembers(pgid: number, deps: GroupProbeDeps = {}): boolean {
+  return scanGroup(pgid, deps) !== "clear";
+}
+
+function scanNativeGroup(pgid: number, deadline: number): GroupScan {
+  return scanGroup(pgid, { deadline, processGroup: (pid) => __srProcessGroup(pid) });
 }
 
 function signalGroupSigkill(pgid: number): boolean {
@@ -1909,22 +1912,26 @@ async function superviseNativeMutator(
     }
     const finish = meta.readUInt32LE(0) === 1;
     timedOut = (meta.readUInt32LE(4) & nativeTimedOut) !== 0 || performance.now() >= deadline;
-    // The linked helper pins the waitable leader until cancellation. Linux
-    // can check for live peers while ignoring that zombie. Darwin can verify
-    // group absence once the leader has been reaped.
-    const livePeers =
-      finish &&
-      !timedOut &&
-      process.platform === "linux" &&
-      (options.groupAlive?.(pid) ?? nativeGroupHasLiveMembers(pid, deadline));
+    // Linux can look for live peers while the helper keeps the leader pinned.
+    let beforeCleanup: GroupScan = "clear";
+    if (finish && !timedOut && process.platform === "linux") {
+      const live = options.groupAlive?.(pid);
+      beforeCleanup = live === undefined ? scanNativeGroup(pid, deadline) : live ? "busy" : "clear";
+    }
     timedOut ||= performance.now() >= deadline;
     if (__srProcCancel(handle) !== 0) throw new Error("Cannot terminate native mutator.");
+    // If the pinned zombie could have masked hidden peers, require ESRCH
+    // from the neutral probe after reaping the leader.
+    const afterCleanup =
+      beforeCleanup === "unverified-mount"
+        ? (pgid: number) => probeGroupPresence(pgid) !== "absent"
+        : options.groupAlive;
     const groupSurvived = await nativeGroupSurvived(
       handle,
       pid,
       meta,
       performance.now() + graceMs,
-      options.groupAlive,
+      afterCleanup,
     );
     const tail = Buffer.alloc(meta.readUInt32LE(24));
     if (__srProcReadStderr(handle, tail, 0) !== tail.length)
@@ -1941,7 +1948,13 @@ async function superviseNativeMutator(
     }
     const error = meta.readInt32LE(16);
     return {
-      ok: finish && !timedOut && !livePeers && !groupSurvived && code === 0 && signum === 0,
+      ok:
+        finish &&
+        !timedOut &&
+        beforeCleanup !== "busy" &&
+        !groupSurvived &&
+        code === 0 &&
+        signum === 0,
       exitCode: code === -1 ? null : code,
       signal,
       timedOut,

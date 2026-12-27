@@ -86,6 +86,14 @@ function mutate(args: string[], timeoutMs = 2000, lockFds?: readonly number[]) {
   });
 }
 
+async function cleanMutatorExit(): Promise<void> {
+  const result = await mutate(["ok"]);
+  requireResult(
+    result.ok && result.exitCode === 0 && !result.groupSurvived,
+    "clean mutator exit: " + JSON.stringify(result),
+  );
+}
+
 async function step7(root: string, head: string, action: string): Promise<void> {
   const repo = join(root, "repo");
   const common = join(repo, ".git");
@@ -458,8 +466,7 @@ if (mode === ioFlag) {
     const invalid = await mutate(["ok"], 2000, [fd]);
     requireResult(!invalid.ok && !invalid.groupSurvived, "refuse invalid admission FDs");
   }
-  const ok = await mutate(["ok"]);
-  requireResult(ok.ok && ok.exitCode === 0 && !ok.groupSurvived, "clean mutator exit");
+  await cleanMutatorExit();
   const failed = await mutate(["noisy"]);
   const expected = Buffer.alloc(65536);
   for (let i = 0; i < expected.length; ++i) expected[i] = (81920 - expected.length + i) % 251;
@@ -487,6 +494,12 @@ if (mode === ioFlag) {
       timedOut.stderrTail === expected.toString(),
     "keep tail pressure bounded and reap a timed-out group",
   );
+} else if (mode === "mutator-clean") {
+  requireResult(
+    readFileSync("/proc/self/mountinfo", "latin1").includes(",hidepid=invisible"),
+    "read the limited proc mount fixture",
+  );
+  await cleanMutatorExit();
 } else if (mode === "mutator-survivor") {
   const started = performance.now();
   const result = await mutate(["group", marker, "mutator"]);

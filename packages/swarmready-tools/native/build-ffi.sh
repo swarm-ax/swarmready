@@ -25,4 +25,7 @@ writeFileSync(process.argv[3], JSON.stringify(manifest) + "\n");
 JS
 if [[ -n ${3:-} ]]; then
   "${cc[@]}" "${flags[@]}" -o "$3" "$native"/posix-proc-fixture.c
+  if [[ $target == *-linux-gnu* ]]; then
+    "${cc[@]}" "${flags[@]}" -shared -fPIC -o "$3.mountinfo.so" "$native"/mountinfo-fixture.c -ldl
+  fi
 fi
