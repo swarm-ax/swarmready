@@ -1,35 +1,21 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 
 import { requireProgram, resolveProgram, runtimeProgram } from "./git-program.ts";
 import { closeInherited, requireTmpfs, superviseProcess } from "./supervise-process.ts";
 
-for (const native of [false, true])
-  void test(
-    "superviseProcess isolates " +
-      (native ? "native file" : "pipe") +
-      ", arguments and environment",
-    { skip: native && process.platform !== "linux" },
-    async () => {
-      const source = `
-      const fs = require("node:fs");
-      const nullDevice = fs.statSync("/dev/null").rdev;
-      for (const fd of [0, 2]) if (fs.fstatSync(fd).rdev !== nullDevice) process.exit(1);
-      if (fs.fstatSync(1).isFile() !== ${String(native)}) process.exit(2);
-      if (process.env.HOME || process.env.NODE_OPTIONS || process.cwd() !== "/") process.exit(3);
-      process.stdout.write(process.argv[1]);
-    `;
-      const result = await superviseProcess(
-        runtimeProgram(),
-        ["-e", source, "--", "--literal"],
-        2000,
-        native ? true : undefined,
-      );
-      assert.equal(result?.toString(), "--literal");
-    },
-  );
+void test("superviseProcess isolates pipe, arguments and environment", async () => {
+  const source = `
+    const fs = require("node:fs");
+    const nullDevice = fs.statSync("/dev/null").rdev;
+    for (const fd of [0, 2]) if (fs.fstatSync(fd).rdev !== nullDevice) process.exit(1);
+    if (fs.fstatSync(1).isFile()) process.exit(2);
+    if (process.env.HOME || process.env.NODE_OPTIONS || process.cwd() !== "/") process.exit(3);
+    process.stdout.write(process.argv[1]);
+  `;
+  const result = await superviseProcess(runtimeProgram(), ["-e", source, "--", "--literal"]);
+  assert.equal(result?.toString(), "--literal");
+});
 void test(
   "process scan closes inherited descriptors above stderr at startup",
   { skip: process.platform !== "linux" },
@@ -95,48 +81,20 @@ void test("superviseProcess pins PATH for inspection tools", async () => {
   assert.equal(result?.toString().trim(), "/usr/bin:/bin");
 });
 
-for (const native of [false, true]) {
-  void test(
-    "superviseProcess bounds " + (native ? "native file" : "pipe") + " output",
-    { skip: native && process.platform !== "linux" },
-    async () => {
-      const run = (size: number) =>
-        superviseProcess(
-          runtimeProgram(),
-          ["-e", "process.stdout.write(Buffer.alloc(" + String(size) + "))"],
-          5000,
-          native,
-        );
-      const limit = 16 * 1024 * 1024;
-      assert.equal((await run(limit))?.length, limit);
-      assert.equal((await run(limit + 1))?.length, undefined);
-    },
-  );
-}
-void test(
-  "native file is anonymous on tmpfs before launch",
-  { skip: process.platform !== "linux" },
-  async () => {
-    const result = await superviseProcess(
+void test("superviseProcess bounds pipe output", async () => {
+  const run = (size: number) =>
+    superviseProcess(
       runtimeProgram(),
-      [
-        "-e",
-        `
-    const fs = require("node:fs");
-    const info = fs.fstatSync(1);
-    if (info.nlink !== 0 || !info.isFile() || fs.statfsSync("/proc/self/fd/1").type !== 0x01021994) process.exit(1);
-    console.log("ok");
-  `,
-      ],
-      2000,
-      true,
+      ["-e", "process.stdout.write(Buffer.alloc(" + String(size) + "))"],
+      5000,
     );
-    assert.equal(result?.toString(), "ok\n");
-  },
-);
+  const limit = 16 * 1024 * 1024;
+  assert.equal((await run(limit))?.length, limit);
+  assert.equal((await run(limit + 1))?.length, undefined);
+});
 
 const shm = "42 1 0:9 / /dev/shm rw - tmpfs shm rw\n";
-void test("native file requires one tmpfs mount at /dev/shm", () => {
+void test("release-hook fallback requires one tmpfs mount at /dev/shm", () => {
   requireTmpfs(shm);
   for (const table of [
     "",
@@ -146,20 +104,4 @@ void test("native file requires one tmpfs mount at /dev/shm", () => {
     shm.replace("tmpfs", "ext4"),
   ])
     assert.throws(() => requireTmpfs(table), /Missing tmpfs/u, table);
-});
-
-void test("native launch checks mountinfo before creating a result directory", async (t) => {
-  const read = t.mock.method(fs, "readFileSync", () => shm.replace("tmpfs", "ext4"));
-  const create = t.mock.method(fs, "mkdtempSync", () => {
-    throw new Error("unexpected result directory");
-  });
-  syncBuiltinESMExports();
-  try {
-    assert.equal(await superviseProcess(runtimeProgram(), [], 2000, true), undefined);
-    assert.equal(read.mock.calls[0]?.arguments[0], "/proc/self/mountinfo");
-    assert.equal(create.mock.callCount(), 0);
-  } finally {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  }
 });

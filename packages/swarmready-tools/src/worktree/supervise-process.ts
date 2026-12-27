@@ -1,62 +1,16 @@
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  readlinkSync,
-  readSync,
-  readdirSync,
-  rmSync,
-} from "node:fs";
-import { join } from "node:path";
+import { closeSync, readFileSync, readlinkSync, readdirSync } from "node:fs";
 
 import type { ResolvedProgram } from "./git-program.ts";
-import { launchObserver, protectTransports } from "./git.ts";
+import { launchObserver, protectTransports, superviseNativeObserver } from "./git.ts";
 import { activeWitness, type HelperWitnessLaunch } from "./witness-context.ts";
 
 const limit = 16 * 1024 * 1024;
 
-// The native runtime cannot release a pipe before EOF. Check the kernel's
-// mount table before touching the directory. Even statfs on an arbitrary
-// temporary directory can stall. Reject missing or stacked mounts.
+// The release-hook fallback verifies the mount before touching it.
 export function requireTmpfs(mountinfo: string): void {
   const mounts = mountinfo.split("\n").filter((line) => line.split(" ")[4] === "/dev/shm");
   if (mounts.length !== 1 || mounts[0]?.split(" - ")[1]?.startsWith("tmpfs ") !== true)
     throw new Error("Missing tmpfs");
-}
-function resultFile(): number {
-  requireTmpfs(readFileSync("/proc/self/mountinfo", "latin1"));
-  const dir = mkdtempSync("/dev/shm/swarmready-");
-  let fd: number | undefined;
-  try {
-    const flags =
-      constants.O_CREAT |
-      constants.O_EXCL |
-      constants.O_RDWR |
-      constants.O_NOFOLLOW |
-      (process.platform === "linux" ? closeOnExec : 0);
-    fd = openSync(join(dir, "result"), flags, 0o600);
-    rmSync(dir, { recursive: true, force: true });
-    return fd;
-  } catch (error) {
-    if (fd !== undefined) closeSync(fd);
-    rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
-}
-function contents(fd: number): Buffer | undefined {
-  const size = fstatSync(fd).size;
-  if (size > limit) return undefined;
-  const data = Buffer.alloc(size);
-  let offset = 0;
-  while (offset < size) {
-    const count = readSync(fd, data, offset, size - offset, offset);
-    if (count === 0) return undefined;
-    offset += count;
-  }
-  return data;
 }
 
 // Accept only a complete result and a successful exit within one deadline.
@@ -74,13 +28,10 @@ export async function superviseProcess(
   }: { input?: Buffer; rejectStderr?: boolean; keepLockEnv?: boolean; witnessed?: boolean } = {},
 ): Promise<Buffer | undefined> {
   const deadline = performance.now() + timeout;
-  // scriptc cannot release pipes on timeout or pass a file as stdin.
-  // A stderr file cannot distinguish silence from a full tmpfs.
   if (
     timeout > 2147483647 ||
     !(timeout > 0) ||
     !Number.isFinite(deadline) ||
-    (native && (rejectStderr || input !== undefined)) ||
     (input && input.length > limit) ||
     performance.now() >= deadline
   )
@@ -98,14 +49,26 @@ export async function superviseProcess(
       }
     }
   }
+  const launch = witnessLaunch === undefined ? undefined : { ...witnessLaunch, keepLockEnv };
+  if (native) {
+    const result = await superviseNativeObserver(executable, args, deadline, {
+      input,
+      rejectStderr,
+      ...(launch === undefined ? {} : { witness: launch }),
+    });
+    if (witness !== undefined && witnessLaunch !== undefined)
+      await witness
+        .finishHelper(witness.scope, witnessLaunch.file, result.timedOut, result.pid)
+        .catch(() => undefined);
+    return performance.now() < deadline ? result.output : undefined;
+  }
   return new Promise<Buffer | undefined>((resolve) => {
-    let file: number | undefined;
     let observer: ReturnType<typeof launchObserver> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
     let exited = false;
     let timedOut = false;
-    let ended = native;
+    let ended = false;
     let silent = !rejectStderr;
     let sent = input === undefined;
     let size = 0;
@@ -124,17 +87,11 @@ export async function superviseProcess(
       let result: Buffer | undefined;
       try {
         if (!exited) observer?.stop();
-        if (success && performance.now() < deadline)
-          result = file === undefined ? Buffer.concat(chunks) : contents(file);
+        if (success && performance.now() < deadline) result = Buffer.concat(chunks);
       } catch {
         result = undefined;
       }
       cleanup();
-      try {
-        if (file !== undefined) closeSync(file);
-      } catch {
-        result = undefined;
-      }
       const value = performance.now() < deadline ? result : undefined;
       if (witness !== undefined && witnessLaunch !== undefined) {
         void witness
@@ -150,15 +107,13 @@ export async function superviseProcess(
     }
     try {
       if (performance.now() >= deadline) return finish(false);
-      if (native) file = resultFile();
-      if (performance.now() >= deadline) return finish(false);
       observer = launchObserver(
         executable,
         args,
-        file ?? "pipe",
+        "pipe",
         input !== undefined,
         rejectStderr,
-        witnessLaunch === undefined ? undefined : { ...witnessLaunch, keepLockEnv },
+        launch,
       );
     } catch {
       finish(false);
@@ -186,37 +141,35 @@ export async function superviseProcess(
       }
       complete();
     });
-    if (!native) {
-      const stream = child.stdout;
-      if (!stream) return finish(false);
-      stream.on("data", (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > limit) finish(false);
-        else chunks.push(chunk);
-      });
-      stream.once("error", () => finish(false));
-      stream.once("end", () => {
-        ended = true;
+    const stream = child.stdout;
+    if (!stream) return finish(false);
+    stream.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) finish(false);
+      else chunks.push(chunk);
+    });
+    stream.once("error", () => finish(false));
+    stream.once("end", () => {
+      ended = true;
+      complete();
+    });
+    if (rejectStderr) {
+      if (!child.stderr) return finish(false);
+      child.stderr.once("error", () => finish(false));
+      child.stderr.once("data", () => finish(false));
+      child.stderr.once("end", () => {
+        silent = true;
         complete();
       });
-      if (rejectStderr) {
-        if (!child.stderr) return finish(false);
-        child.stderr.once("error", () => finish(false));
-        child.stderr.once("data", () => finish(false));
-        child.stderr.once("end", () => {
-          silent = true;
-          complete();
-        });
-      }
-      if (input) {
-        if (!child.stdin) return finish(false);
-        child.stdin.once("error", () => finish(false));
-        child.stdin.once("finish", () => {
-          sent = true;
-          complete();
-        });
-        child.stdin.end(input);
-      }
+    }
+    if (input) {
+      if (!child.stdin) return finish(false);
+      child.stdin.once("error", () => finish(false));
+      child.stdin.once("finish", () => {
+        sent = true;
+        complete();
+      });
+      child.stdin.end(input);
     }
   });
 }

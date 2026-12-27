@@ -46,7 +46,17 @@ build() (
   (umask 077; mkdir -p "$SCRIPTC_STATE_DIR" "$SCRIPTC_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR")
   chmod 700 "$SCRIPTC_STATE_DIR" "$SCRIPTC_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
   test -f "$SCRIPTC_RUNTIME_PACK/runtime-pack.json"
-  pnpm exec scriptc build src/cli.ts --node-islands off --strip --no-keep-llvm -o "$output/$name"
+  local dir="$scratch/$1" fixture=
+  if [[ ${TOOLS_TRANSPORT_FIXTURES:-false} == true ]]; then
+    mkdir -p "$output/transport"
+    fixture="$output/transport/fixture-$1"
+  fi
+  bash native/build-ffi.sh "$dir" "$SCRIPTC_TARGET" "$fixture"
+  local flags=(--ffi "$dir/ffi.json" --node-islands off --optimization release --strip --no-keep-llvm)
+  pnpm exec scriptc build src/cli.ts "${flags[@]}" -o "$output/$name"
+  if [[ -n $fixture ]]; then
+    pnpm exec scriptc build native-posix-probe.ts "${flags[@]}" -o "$output/transport/probe-$1"
+  fi
   file "$output/$name" | grep -E "$3"
 )
 wait_for_builds() {

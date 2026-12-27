@@ -26,9 +26,11 @@ const producerFiles = [
   "tools/package-assets.ts",
   "tsconfig.json",
   "packages/swarmready-tools/npm/",
+  "packages/swarmready-tools/native/",
   "packages/swarmready-tools/package.json",
   "packages/swarmready-tools/build.ts",
   "packages/swarmready-tools/check-native.ts",
+  "packages/swarmready-tools/native-posix-probe.ts",
   "packages/swarmready-tools/native-smoke.ts",
   "packages/swarmready-tools/native-smoke-cache.ts",
   "packages/swarmready-tools/registry.ts",
@@ -44,11 +46,14 @@ const mainRef = "refs/heads/main";
 export const linuxImages = ["ubuntu-24.04", "ubuntu-24.04-arm"];
 export const runtimes = ["24.17.0", "26.15.0", "bun"];
 export const uploadStep = "Upload tools validation marker";
+const nativeSteps = ["Build native targets", "Upload transport fixtures"];
+const macOSJob = "matrix / macos-15";
+const macOSTransport = ["Run the cross-linked Darwin arm64 transport"];
 export const requiredJobs = new Map<string, readonly string[]>([
   ["changes", ["Select tools validation against the event base"]],
-  ["build / native (linux-x64)", ["Build native targets"]],
-  ["build / native (linux-arm64)", ["Build native targets"]],
-  ["build / native (darwin-arm64)", ["Build native targets"]],
+  ["build / native (linux-x64)", nativeSteps],
+  ["build / native (linux-arm64)", nativeSteps],
+  ["build / native (darwin-arm64)", nativeSteps],
   [
     "build / package",
     [
@@ -62,7 +67,10 @@ export const requiredJobs = new Map<string, readonly string[]>([
       (runtime) =>
         [
           `matrix / ${os} / ${runtime}`,
-          ["Run both bins natively and without optional packages"],
+          [
+            ...(runtime === runtimes[0] ? ["Run the optimized GNU and musl transports"] : []),
+            "Run both bins natively and without optional packages",
+          ],
         ] as const,
     ),
   ),
@@ -71,7 +79,7 @@ export const requiredJobs = new Map<string, readonly string[]>([
     ["Require build and matrix for tools changes", "Prepare tools validation marker", uploadStep],
   ],
 ]);
-const skippedJobs = new Set(["reuse", "matrix / macos-15", "release", "npm"]);
+const skippedJobs = new Set(["reuse", "release", "npm"]);
 
 interface PullRequestRun extends WorkflowRun {
   pull_requests?: {
@@ -206,7 +214,13 @@ function verifiedJobs(run: PullRequestRun, jobs: WorkflowJob[], artifact: Artifa
     found.add(job.name);
     const steps = requiredJobs.get(job.name);
     if (steps === undefined) {
-      if (!skippedJobs.has(job.name) || job.conclusion !== "skipped") return false;
+      if (job.name === macOSJob) {
+        if (
+          job.conclusion !== "skipped" &&
+          (job.run_attempt !== attempt || !passed(job, macOSTransport))
+        )
+          return false;
+      } else if (!skippedJobs.has(job.name) || job.conclusion !== "skipped") return false;
     } else if (job.run_attempt !== attempt || !passed(job, steps)) {
       return false;
     }

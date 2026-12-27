@@ -102,6 +102,7 @@ jobs:
         with: *tools-compiler-cache
       - name: Build native targets
         env:
+          TOOLS_TRANSPORT_FIXTURES: "true"
           TOOLS_BUILD_TARGET: ${{ matrix.target }}
           TOOLS_COMPILER_CACHE: ${{ runner.temp }}/tools-cache/compiler
           PIP_CACHE_DIR: ${{ runner.temp }}/tools-cache/pip
@@ -124,6 +125,13 @@ jobs:
           name: tools-native-${{ matrix.target }}
           path: swarmready-tools-${{ matrix.target }}*
           retention-days: ${{ startsWith(github.ref, 'refs/tags/tools-v') && 7 || 1 }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        name: Upload transport fixtures
+        with:
+          name: tools-transport-${{ matrix.target }}
+          path: transport/
+          retention-days: 1
           if-no-files-found: error
 
   package:

@@ -51,6 +51,17 @@ const checkoutSettings = [
 ];
 export const inspectionTimeout = 2000;
 const limit = 16 * 1024 * 1024;
+const stderrLimit = 64 * 1024;
+
+declare function __srProcStart(spec: Buffer, input: Buffer): number;
+declare function __srProcPid(handle: number): number;
+declare function __srProcStep(handle: number, meta: Buffer): number;
+declare function __srProcReadStdout(handle: number, dst: Buffer, offset: number): number;
+declare function __srProcReadStderr(handle: number, dst: Buffer, offset: number): number;
+declare function __srProcCancel(handle: number): number;
+declare function __srProcClose(handle: number): void;
+declare function __srProcReap(): number;
+declare function __srProcKillAll(): void;
 
 // Ignore repositories inherited from hooks. Only identity checks and credential
 // reads need the caller's Git configuration.
@@ -297,6 +308,7 @@ function killGroup(pid: number, verify = false) {
 }
 
 function killGroups() {
+  if (process.argv[0] === "scriptc") __srProcKillAll();
   for (const pid of groups) {
     try {
       killGroup(pid);
@@ -371,7 +383,7 @@ async function run(
       ];
   const launch: Launch = { env };
   // Only status needs a diagnostic to distinguish a failed clean filter.
-  if (args.includes("status") && !native && options !== undefined) launch.diagnostic = "";
+  if (args.includes("status") && options !== undefined) launch.diagnostic = "";
   launches.set(argv, launch);
   const { superviseProcess } = await import("./supervise-process.ts");
   const output = await superviseProcess(
@@ -1225,43 +1237,164 @@ export function flockFd(
   });
 }
 
+type ObserverWitness = HelperWitnessLaunch & { readonly keepLockEnv?: boolean };
+
+function observerLaunch(executable: ResolvedProgram, args: string[], witness?: ObserverWitness) {
+  const path = programPath(executable);
+  const baseEnv = launches.get(args)?.env ?? { LC_ALL: "C", PATH: inspectionPath };
+  const env =
+    witness?.keepLockEnv === true ? { ...baseEnv, SWARMREADY_WITNESS_LOCK: witness.file } : baseEnv;
+  return witness === undefined
+    ? { path, args, env }
+    : { path: programPath(witness.program), args: [...witness.args, path, ...args], env };
+}
+
+function observerFrame(
+  path: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  flags: number,
+  tail: number,
+): Buffer {
+  const entries: string[] = [];
+  for (const [name, value] of Object.entries(env))
+    if (value !== undefined) entries.push(name + "=" + value);
+  const strings = ["/", path, path, ...args, ...entries];
+  const fields: { value: string; bytes: number }[] = [];
+  let size = 36;
+  for (const value of strings) {
+    if (value.includes("\0")) throw new Error("Observer argument contains NUL");
+    const bytes = Buffer.byteLength(value);
+    size += 5 + bytes;
+    if (size > 1024 * 1024) throw new Error("Observer arguments exceed 1 MiB");
+    fields.push({ value, bytes });
+  }
+  const frame = Buffer.alloc(size);
+  // See native/posix-proc.h for the frame and result layout.
+  frame.writeUInt32LE(flags, 4);
+  frame.writeInt32LE(-1, 8);
+  frame.writeUInt32LE(limit, 12);
+  frame.writeUInt32LE(tail, 16);
+  frame.writeUInt32LE(1 + args.length, 28);
+  frame.writeUInt32LE(entries.length, 32);
+  let offset = 36;
+  for (const field of fields) {
+    const { value, bytes } = field;
+    frame.writeUInt32LE(1 + bytes, offset);
+    frame.write(value, offset + 4, bytes);
+    offset += 5 + bytes;
+  }
+  return frame;
+}
+
+let reapTimer: ReturnType<typeof setTimeout> | undefined;
+
+function reapObservers(): void {
+  if (__srProcReap() === 0 || reapTimer !== undefined) return;
+  reapTimer = setTimeout(() => {
+    reapTimer = undefined;
+    reapObservers();
+  }, 25);
+  reapTimer.unref();
+}
+
+export async function superviseNativeObserver(
+  executable: ResolvedProgram,
+  args: string[],
+  deadline: number,
+  options: { input?: Buffer | undefined; rejectStderr: boolean; witness?: ObserverWitness },
+): Promise<{ output?: Buffer; pid?: number; timedOut: boolean }> {
+  let handle = 0;
+  let pid: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const cleanup = protectTransports();
+  try {
+    const launch = launches.get(args);
+    const plan = observerLaunch(executable, args, options.witness);
+    const flags = (options.rejectStderr ? 1 : 0) | (options.input === undefined ? 0 : 2);
+    const frame = observerFrame(
+      plan.path,
+      plan.args,
+      plan.env,
+      flags,
+      launch?.diagnostic === undefined ? 0 : stderrLimit,
+    );
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining < 1) return { timedOut: true };
+    frame.writeUInt32LE(remaining, 20);
+    const meta = Buffer.alloc(32);
+    handle = __srProcStart(frame, options.input ?? Buffer.alloc(0));
+    if (handle < 1) return { timedOut: performance.now() >= deadline };
+    pid = __srProcPid(handle);
+    let idle = 0;
+    while (performance.now() < deadline) {
+      if (__srProcStep(handle, meta) !== 0) break;
+      const state = meta.readUInt32LE(0);
+      if (state !== 0) {
+        timedOut = (meta.readUInt32LE(4) & 1) !== 0;
+        if (launch?.diagnostic !== undefined) {
+          const tail = Buffer.alloc(meta.readUInt32LE(24));
+          if (__srProcReadStderr(handle, tail, 0) === tail.length)
+            launch.diagnostic = tail.toString();
+        }
+        if (state === 1 && meta.readInt32LE(8) === 0 && meta.readUInt32LE(12) === 0) {
+          const output = Buffer.alloc(meta.readUInt32LE(20));
+          if (
+            __srProcReadStdout(handle, output, 0) === output.length &&
+            performance.now() < deadline
+          )
+            return { output, pid, timedOut: false };
+        }
+        break;
+      }
+      const progress = meta.readUInt32LE(28) !== 0;
+      idle = progress ? 0 : idle < 2 ? idle + 1 : idle === 2 ? 5 : 10;
+      await new Promise<void>((resume) => {
+        timer = setTimeout(resume, Math.min(idle, Math.max(0, deadline - performance.now())));
+      });
+    }
+  } catch {
+    // The observer cannot certify a partial result.
+  } finally {
+    clearTimeout(timer);
+    if (handle > 0) {
+      if (performance.now() >= deadline) __srProcCancel(handle);
+      __srProcClose(handle);
+    }
+    if (process.argv[0] === "scriptc") reapObservers();
+    cleanup();
+  }
+  return {
+    ...(pid === undefined ? {} : { pid }),
+    timedOut: timedOut || performance.now() >= deadline,
+  };
+}
+
 export function launchObserver(
   executable: ResolvedProgram,
   args: string[],
-  output: number | "pipe",
+  output: "pipe",
   input = false,
   rejectStderr = false,
-  witness?: HelperWitnessLaunch & { readonly keepLockEnv?: boolean },
+  witness?: ObserverWitness,
 ): { child: ChildProcess; stop: () => boolean } {
-  const path = programPath(executable);
   const launch = launches.get(args);
-  const baseEnv = launch?.env ?? { LC_ALL: "C", PATH: inspectionPath };
-  const env =
-    witness?.keepLockEnv === true ? { ...baseEnv, SWARMREADY_WITNESS_LOCK: witness.file } : baseEnv;
-  const spawnPath = witness === undefined ? path : programPath(witness.flock);
-  const spawnArgs = witness === undefined ? args : ["-n", "-F", "--", witness.file, path, ...args];
-  // scriptc requires literal stdin and stderr slots.
+  const { path: spawnPath, args: spawnArgs, env } = observerLaunch(executable, args, witness);
   let child: ChildProcess;
-  if (output !== "pipe")
-    child = spawn(spawnPath, spawnArgs, {
-      cwd: "/",
-      env,
-      detached: true,
-      stdio: ["ignore", output, "ignore"],
-    });
-  else if (input) {
+  if (input) {
     child = rejectStderr
       ? spawn(spawnPath, spawnArgs, {
           cwd: "/",
           env,
           detached: true,
-          stdio: ["pipe", "pipe", "pipe"],
+          stdio: ["pipe", output, "pipe"],
         })
       : spawn(spawnPath, spawnArgs, {
           cwd: "/",
           env,
           detached: true,
-          stdio: ["pipe", "pipe", "ignore"],
+          stdio: ["pipe", output, "ignore"],
         });
   } else
     child =
@@ -1270,13 +1403,13 @@ export function launchObserver(
             cwd: "/",
             env,
             detached: true,
-            stdio: ["ignore", "pipe", "pipe"],
+            stdio: ["ignore", output, "pipe"],
           })
         : spawn(spawnPath, spawnArgs, {
             cwd: "/",
             env,
             detached: true,
-            stdio: ["ignore", "pipe", "ignore"],
+            stdio: ["ignore", output, "ignore"],
           });
   if (launch?.diagnostic !== undefined) {
     child.stderr?.on("error", () => {
@@ -1288,7 +1421,7 @@ export function launchObserver(
   }
   const pid = child.pid;
   if (pid !== undefined && pid > 1) groups.add(pid);
-  return { child, stop: () => pid !== undefined && killGroup(pid, output !== "pipe") };
+  return { child, stop: () => pid !== undefined && killGroup(pid) };
 }
 
 export type PeerGitEntry =

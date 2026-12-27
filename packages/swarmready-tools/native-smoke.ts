@@ -153,15 +153,17 @@ try {
   symlinkSync(join(cwd, "node_modules"), join(pkg, "node_modules"));
   symlinkSync(join(cwd, "..", "..", "node_modules"), join(source, "node_modules"));
 
+  const ffi = join(dir, "ffi");
+  run("bash", ["native/build-ffi.sh", ffi]);
   const builds = [
-    { entry: "native-probe.ts", output: probe, at: cwd },
+    { entry: "native-probe.ts", output: probe, at: cwd, ffi: true },
     { entry: "native-config-probe.ts", output: configProbe, at: cwd },
-    { entry: "src/cli.ts", output: bin, at: pkg },
+    { entry: "src/cli.ts", output: bin, at: pkg, ffi: true },
   ];
   const cacheRoot = nativeSmokeCacheRoot(process.env.SWARMREADY_NATIVE_SMOKE_CACHE);
   // Wait for every compiler before the temporary directory is removed, even on failure.
   const results = await Promise.allSettled(
-    builds.map(async ({ entry, output, at }) => {
+    builds.map(async ({ entry, output, at, ffi: usesFfi }) => {
       const cache = output + "-build";
       const compilerCache =
         cacheRoot === undefined ? join(cache, "scriptc-cache") : join(cacheRoot, basename(output));
@@ -178,6 +180,7 @@ try {
           "release",
           "--node-islands",
           "off",
+          ...(usesFfi === true ? ["--ffi", join(ffi, "ffi.json")] : []),
           "-o",
           output,
         ],
@@ -199,6 +202,7 @@ try {
     "The release build must preserve fractional Map arithmetic. Reproduce: pnpm --filter @swarm-ax/swarmready-tools exec node native-smoke.ts",
   );
   run(probe, [join(dir, "store")]);
+  run(probe, ["observer"]);
   // The coverage gate misses some runtime copies, so compare the configuration
   // loader's observable results with Node.
   const data = join(dir, "config-data");
@@ -383,10 +387,6 @@ try {
     assert.match(result.stderr, /^USAGE [^\r\n]*swarmready worktree inventory[^\r\n]*\n$/u);
   }
   if (process.platform === "linux") {
-    run(process.execPath, ["native-probe.ts", "observer-fds"]);
-    run(probe, ["observer-fds"]);
-    run(process.execPath, ["native-probe.ts", "supervise-native-group", dir]);
-    run(probe, ["supervise-native-group", dir]);
     const repo = join(dir, "repo");
     const topic = join(dir, "topic");
     run("git", ["init", "-q", "-b", "main", repo]);

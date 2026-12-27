@@ -56,7 +56,8 @@ class NativeBuild(unittest.TestCase):
                 folder = Path(cwd)
                 bin_dir = folder / "bin"
                 bin_dir.mkdir()
-                (folder / "packages/swarmready-tools").mkdir(parents=True)
+                native = folder / "packages/swarmready-tools/native"
+                shutil.copytree(release.root.parent / "native", native)
                 expected = release.packages[1:]
                 for package in expected:
                     abi = release.executable(package).removeprefix("swarmready-tools-")
@@ -79,6 +80,13 @@ if sys.argv[1:3] != ["exec", "scriptc"]:
     sys.exit(0)
 output = Path(sys.argv[-1])
 root = output.parent
+ffi = Path(sys.argv[sys.argv.index("--ffi") + 1])
+manifest = json.loads(ffi.read_text())
+assert manifest["ffi_format"] == 6
+assert manifest["libraries"] == ["./libswarmready-posix.a"]
+assert (ffi.parent / manifest["libraries"][0]).read_text() == os.environ["SCRIPTC_TARGET"]
+assert sys.argv[sys.argv.index("--optimization") + 1] == "release"
+assert "--strip" in sys.argv
 keys = ("SCRIPTC_STATE_DIR", "SCRIPTC_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR",
         "SCRIPTC_CHECKER_SERVER", "SCRIPTC_CODEGEN_SERVER")
 assert all(Path(os.environ[key]).stat().st_mode & 0o777 == 0o700 for key in keys[:3])
@@ -98,6 +106,20 @@ active.unlink()
 if os.environ["FAIL_TARGET"] == output.name:
     sys.exit(42)
 output.touch()
+""",
+                    "zig": """#!/usr/bin/env python3
+import os, shutil, sys
+from pathlib import Path
+
+if sys.argv[1] == "cc":
+    target = sys.argv[sys.argv.index("-target") + 1]
+    assert target == os.environ["SCRIPTC_TARGET"]
+    assert Path(sys.argv[sys.argv.index("-c") + 1]).is_file()
+    Path(sys.argv[sys.argv.index("-o") + 1]).write_text(target)
+elif sys.argv[1:3] == ["ar", "rcs"]:
+    shutil.copyfile(sys.argv[4], sys.argv[3])
+else:
+    sys.exit("Unexpected Zig command")
 """,
                     "file": """#!/bin/bash
 case "$1" in
@@ -121,6 +143,7 @@ esac
                                              "TOOLS_LINUX_ONLY": str(linux_only).lower(),
                                              "TOOLS_MACOS_ONLY": str(macos_only).lower(),
                                              "TOOLS_BUILD_TARGET": target,
+                                             "TOOLS_TRANSPORT_FIXTURES": "false",
                                              "TOOLS_COMPILER_CACHE": str(folder / "persistent-cache"),
                                              "CONCURRENT": "1" if macos_only or target == "darwin-arm64" else "2",
                                              "FAIL_TARGET": failing, "GLIBC_VERSION": glibc},

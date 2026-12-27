@@ -845,7 +845,7 @@ void test("defaultRunReleaseHookCommand enforces umask 077, closes inherited non
     "});",
     "const r = flockBin === null ? await run() : await runWithWitnessContext({",
     '  scope: "test",',
-    "  prepareHelper: () => Promise.resolve({ action: 'launch', launch: { flock: flockProgram(flockBin), file: witnessFile } }),",
+    "  prepareHelper: () => Promise.resolve({ action: 'launch', launch: { program: flockProgram(flockBin), args: ['-n', '-F', '--', witnessFile], file: witnessFile } }),",
     "  finishHelper: () => Promise.resolve(),",
     "}, run);",
     "if (!r.ok) { console.error(JSON.stringify(r)); process.exit(2); }",
@@ -915,6 +915,11 @@ void test("B1: native scriptc temp-file request handoff delivers stdin without a
   };
   const requestJson = JSON.stringify(request) + "\n";
 
+  // Exercise the native request-file protocol on Node. The linked binaries
+  // cover the native transport independently.
+  const supervise: typeof superviseProcess = (program, args, timeout, _native, options) =>
+    superviseProcess(program, args, timeout, false, options);
+
   // 1. Success path under nativeRuntime: true
   const okScript = `
     const fs = require("node:fs");
@@ -941,6 +946,7 @@ void test("B1: native scriptc temp-file request handoff delivers stdin without a
     monotonic: () => performance.now(),
     nativeRuntime: true,
     requestTempBaseDir: tempBase,
+    supervise,
   });
   assert.equal(okRes.ok, true, okRes.ok ? "" : okRes.detail);
   const parsed = JSON.parse(
@@ -964,11 +970,13 @@ void test("B1: native scriptc temp-file request handoff delivers stdin without a
     monotonic: () => performance.now(),
     nativeRuntime: true,
     requestTempBaseDir: tempBase,
+    supervise,
   });
   assert.equal(failRes.ok, false);
   assert.deepEqual(readdirSync(tempBase), []);
 
   // 3. Timeout cleans up temp file and dir.
+  let elapsed = 0;
   const tmoRes = await defaultRunReleaseHookCommand({
     command: [process.execPath, "-e", "setTimeout(() => {}, 10000);"],
     cwd: fixture.targetDir,
@@ -976,9 +984,14 @@ void test("B1: native scriptc temp-file request handoff delivers stdin without a
     request,
     requestJson,
     env: { LC_ALL: "C", PATH: "/usr/bin:/bin", AGENT_EVIDENCE_ROOT_WITHIN: scratch },
-    monotonic: () => performance.now(),
+    monotonic: () => elapsed,
     nativeRuntime: true,
     requestTempBaseDir: tempBase,
+    supervise: () => {
+      assert.equal(readdirSync(tempBase).length, 1);
+      elapsed = 300;
+      return Promise.resolve(undefined);
+    },
   });
   assert.equal(tmoRes.ok, false);
   assert.equal(tmoRes.timedOut, true);
