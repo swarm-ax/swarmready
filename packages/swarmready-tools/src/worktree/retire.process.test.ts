@@ -125,6 +125,9 @@ void test("retire on Linux Node.js previews read-only by default and keeps with 
   assert.equal(scoped.status, 2, scoped.stderr);
   assert.equal(parse(scoped.stdout).error?.code, "WORKTREE_USAGE");
   assert.match(parse(scoped.stdout).error?.nextAction ?? "", /--process-visibility strict/u);
+  const invalid = cli(childEnv, [], "retire", "--process-visibility", "--help", "--json");
+  assert.equal(invalid.status, 2, invalid.stderr);
+  assert.equal(parse(invalid.stdout).error?.code, "WORKTREE_USAGE");
 });
 
 void test("macOS retire keeps with platform-unsupported and inventory still works", (t) => {
