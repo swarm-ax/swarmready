@@ -157,7 +157,7 @@ function loadNested(paths: string[], load: Load, tolerateInvalid: boolean): Nest
     }
   }
   const configs: Nested = new Map<string, NestedConfig>();
-  for (const [directory, file] of files) {
+  for (const [directory, file] of Array.from(files)) {
     if (file === undefined) continue;
     try {
       const config = load(file);
@@ -185,7 +185,7 @@ function* executableConfigs(
   const paths = new Set([...changed].filter((file) => executableName.test(file)));
   if (paths.size === 0) return;
   // A deleted path has no HEAD entry, so migrating to JSON needs no approval.
-  for (const [file, entry] of treeEntries(head, paths, false)) {
+  for (const [file, entry] of Array.from(treeEntries(head, paths, false))) {
     const { mode, oid } = entry;
     const change: Change = ["executable-config", file, mode, oid];
     yield [file, new Map([[canonicalJson(change), change]])];

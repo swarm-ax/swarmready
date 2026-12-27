@@ -41,7 +41,7 @@ export function policyRetry(options: Options): string {
   // Publication flags are validated on their own, so they replay without
   // placeholders. Dropping one would let the retry skip a publication check.
   const remotes: string[] = [];
-  for (const [name, url] of options.trustedRemotes ?? new Map<string, string>())
+  for (const [name, url] of Array.from(options.trustedRemotes ?? new Map<string, string>()))
     remotes.push("--trusted-remote " + shellQuote(name + "=" + url));
   return [
     "swarmready worktree inventory --repo-dir",

@@ -109,7 +109,7 @@ async function verifyTrustedRemotes(
     options: { repo, trustedRemotes, lookupTimeoutMs = 15000 },
   } = first;
   const retries = new Map<string, Set<string>>();
-  for (const [remote, url] of trustedRemotes ?? []) {
+  for (const [remote, url] of Array.from(trustedRemotes ?? new Map<string, string>())) {
     if (hasUserinfo(url) || !needed.size || !/^[\w][\w.-]*$/u.test(remote)) continue;
     try {
       const program = requireProgram(first.program);
@@ -145,7 +145,7 @@ async function verifyTrustedRemotes(
         ]),
       );
       const candidates: { sha: string; ref: string; tip: string }[] = [];
-      for (const [sha, rows] of tracking) {
+      for (const [sha, rows] of Array.from(tracking)) {
         for (const row of rows) {
           const [trackingRef, tip] = row.split("\t");
           if (trackingRef === undefined || tip === undefined) continue;
@@ -243,7 +243,7 @@ async function verifyMode(contexts: Context[]) {
   let retries: Map<string, Set<string>> | undefined;
   if (remoteReachability === "local-tracking") {
     const reachable = new Set<string>();
-    for (const [sha, rows] of tracking) {
+    for (const [sha, rows] of Array.from(tracking)) {
       if (rows.some((row) => /^refs\/remotes\/[^\t]+\t(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(row)))
         reachable.add(sha);
     }
@@ -255,7 +255,7 @@ async function verifyMode(contexts: Context[]) {
   } else {
     retries = await verifyTrustedRemotes(first, needed, tracking);
   }
-  for (const [context, shas] of needed) {
+  for (const [context, shas] of Array.from(needed)) {
     for (const sha of shas) {
       failures.set(context, {
         reason: "unpublished-commit",

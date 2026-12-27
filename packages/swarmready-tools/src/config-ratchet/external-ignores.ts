@@ -91,9 +91,9 @@ function scriptFlags(entry: TreeEntry | undefined, strict: boolean): Flags {
 function flagChanges(before: Flags, after: Flags): Change[] {
   const changes: Change[] = [];
   const flags: Flags = new Map<string, Flag>();
-  for (const [key, entry] of before) flags.set(key, entry);
-  for (const [key, entry] of after) flags.set(key, entry);
-  for (const [key, flag] of flags) {
+  for (const [key, entry] of Array.from(before)) flags.set(key, entry);
+  for (const [key, entry] of Array.from(after)) flags.set(key, entry);
+  for (const [key, flag] of Array.from(flags)) {
     const { name, value } = flag;
     const previous = before.get(key)?.count ?? 0;
     const current = after.get(key)?.count ?? 0;
@@ -134,7 +134,7 @@ export function* externalIgnores(
   const baseEntries = manifestChanged ? treeEntries(base, changed, false) : undefined;
   const before = scriptFlags(baseEntries?.get(manifest), false);
   const isIgnoreFile = ignoreMatcher([...before.values(), ...after.values()]);
-  for (const [file, entry] of headEntries) {
+  for (const [file, entry] of Array.from(headEntries)) {
     if (entry.mode === "120000" && isIgnoreFile(file)) {
       throw new Error(
         JSON.stringify(file) +

@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 
-import { runCommandAsync } from "../../tools/git.ts";
+import { killActiveCommandGroups, runCommandAsync } from "../../tools/git.ts";
+import { checkMapIteration } from "./native/map-iteration.ts";
 
 function targets(value: unknown): string[] {
   if (typeof value === "string") return [value];
@@ -10,8 +12,8 @@ function targets(value: unknown): string[] {
   return Object.values(value).flatMap(targets);
 }
 
-function coverageFlags(entry: string): string[] {
-  const flags = ["--node-islands", "off", "--fail-on", "divergences"];
+function nativeFlags(entry: string): string[] {
+  const flags = ["--node-islands", "off"];
   // CLI aliases import the same worktree router. scriptc reports unbound
   // manifest functions as divergences for standalone library entries.
   if (/^(?:src\/(?:cli\.ts$|aliases\/)|native-(?:posix-)?probe\.ts$)/u.test(entry))
@@ -81,18 +83,67 @@ export function scriptcProblems(dir: string): { compiler: string; problems: stri
   return { compiler, problems };
 }
 
+// Only these exact wrappers call the same main() already reached by the audited
+// CLI with arbitrary argv. A changed CLI or wrapper gets independent IR again.
+export function irEntries(dir: string, entries: string[]): Set<string> {
+  const selected = new Set(entries);
+  if (!selected.has("src/cli.ts")) return selected;
+  const cli = readFileSync(join(dir, "src/cli.ts"));
+  if (
+    createHash("sha256").update(cli).digest("hex") !==
+    "2c2d73b0d13d0979346998d5722e60dd30d5241e9cf98a3fd080d8f4784ff938"
+  )
+    return selected;
+  for (const entry of entries) {
+    const alias = /^src\/aliases\/([a-z-]+)\.ts$/u.exec(entry)?.[1];
+    if (alias === undefined) continue;
+    const wrapper = `#!/usr/bin/env node
+// Package managers may install bins as shims that hide the invoked name, so
+// each alias gets its own entry instead of relying on argv[1].
+import { main } from "../main.ts";
+
+await main(["${alias}", ...process.argv.slice(2)]);
+`;
+    if (readFileSync(join(dir, entry), "utf8") === wrapper) selected.delete(entry);
+  }
+  return selected;
+}
+
 if (import.meta.main) {
   const dir = import.meta.dirname;
   const { compiler, problems } = scriptcProblems(dir);
   const { entries, problems: targetProblems } = nativeEntries(dir);
   problems.push(...targetProblems);
   if (problems.length === 0) {
+    const selected = irEntries(dir, entries);
+    const sources = new Map<string, string>();
+    let cancelled = false;
+    function stop(code: number) {
+      cancelled = true;
+      process.exitCode = code;
+      killActiveCommandGroups();
+    }
+    process.on("SIGINT", () => stop(130));
+    process.on("SIGTERM", () => stop(143));
     const results = await Promise.all(
-      entries.map((entry) =>
-        runCommandAsync(compiler, ["coverage", entry, ...coverageFlags(entry)], dir),
-      ),
+      entries.map(async (entry) => {
+        const flags = nativeFlags(entry);
+        const result = await runCommandAsync(
+          compiler,
+          ["coverage", entry, ...flags, "--fail-on", "divergences"],
+          dir,
+          600_000,
+        );
+        const loops =
+          !cancelled && result.status === 0 && selected.has(entry)
+            ? await checkMapIteration(compiler, dir, entry, flags, sources)
+            : [];
+        return { result, loops };
+      }),
     );
-    for (const [index, result] of results.entries()) {
+    for (const [index, { result, loops }] of results.entries()) {
+      if (process.exitCode === 130 || process.exitCode === 143) break;
+      problems.push(...loops);
       if (result.status === 0) continue;
       const entry = entries[index] ?? "";
       const output = (result.stdout + result.stderr).trim().split("\n");
@@ -103,12 +154,13 @@ if (import.meta.main) {
             " fails native coverage. Reproduce: pnpm --filter @swarm-ax/swarmready-tools exec scriptc coverage " +
             entry +
             " " +
-            coverageFlags(entry).join(" "),
+            nativeFlags(entry).join(" ") +
+            " --fail-on divergences",
           ...(findings.length > 0 ? findings : output),
         ].join("\n"),
       );
     }
   }
-  for (const problem of problems) console.error(problem);
+  for (const problem of new Set(problems)) console.error(problem);
   if (problems.length > 0) process.exitCode = 1;
 }

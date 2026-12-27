@@ -520,7 +520,7 @@ async function prove(
       } else members.push({ path, bytes: item.size, sha256: item.sha256 ?? "" });
     }
     const stable = () => {
-      for (const [path, stat] of parents) {
+      for (const [path, stat] of Array.from(parents)) {
         if (
           stop() ||
           checkoutRead(() => unchanged(stat, lstatSync(path, { bigint: true }))) !== true
