@@ -61,7 +61,7 @@ struct proc {
   uint8_t *input, *out, *err;
   size_t sent, input_len, out_len, out_cap, out_limit, err_len, err_next, err_limit;
   int state, result_flags, exit_code, signal, error, signal_error;
-  bool stopping, closing;
+  bool stopping, reaping, closing;
 };
 
 // Only the caller's event loop accesses this table. Closed handles awaiting
@@ -691,8 +691,8 @@ static int step(struct proc *p, bool *progress) {
   if (!exited) return 0;
   for (int i = 0; i < CHANNELS; ++i) if (p->fd[i] >= 0) return 0;
 
-  // Keep the mutator leader waitable while the caller checks the group. It
-  // will explicitly stop and then poll for reap within its bounded grace.
+  // Keep the mutator leader waitable while the caller checks the group and
+  // chooses cancellation or reaping.
   if (p->mode == SR_MUTATOR) {
     now = now_ms();
     if (!now || now >= p->deadline) return now ? ETIMEDOUT : EIO;
@@ -725,7 +725,7 @@ int32_t sr_proc_step(int32_t id, uint8_t *meta, size_t len) {
   if (p->state == SR_RUNNING) {
     int error = step(p, &progress);
     if (error) fail(p, error);
-  } else if (p->stopping && p->pid) reap(p);
+  } else if ((p->stopping || p->reaping) && p->pid) reap(p);
   int signal_error = p->signal_error;
 #if defined(__APPLE__)
   if (signal_error == EPERM && !p->pid && !group_present(p->pgid)) signal_error = 0;
@@ -768,10 +768,20 @@ int32_t sr_proc_cancel(int32_t id) {
   return 0;
 }
 
+int32_t sr_proc_reap_only(int32_t id) {
+  struct proc *p = lookup(id);
+  if (!p || p->mode != SR_MUTATOR || p->state != SR_DONE || p->stopping) return -EINVAL;
+  p->reaping = true;
+  for (int i = 0; i < CHANNELS; ++i) close_fd(&p->fd[i]);
+  if (p->pid) reap(p);
+  return 0;
+}
+
 void sr_proc_close(int32_t id) {
   struct proc *p = lookup(id);
   if (!p) return;
-  sr_proc_cancel(id);
+  // A pending reap-only handle stays non-destructive during deferred reap.
+  if (!p->reaping) sr_proc_cancel(id);
   free(p->input);
   free(p->out);
   free(p->err);
@@ -781,6 +791,9 @@ void sr_proc_close(int32_t id) {
 }
 
 void sr_proc_kill_all(void) {
-  for (size_t i = 0; i < MAX_PROCS; ++i) sr_proc_close(procs[i].id);
+  for (size_t i = 0; i < MAX_PROCS; ++i) {
+    if (procs[i].reaping) sr_proc_cancel(procs[i].id);
+    sr_proc_close(procs[i].id);
+  }
   sr_proc_reap();
 }

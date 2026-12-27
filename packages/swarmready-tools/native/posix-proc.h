@@ -16,7 +16,7 @@ enum {
   SR_UMASK_077 = 8, SR_STDERR_NULL = 16, SR_OVERFLOW_GRACE = 32, SR_WITNESS_FILE = 64,
 };
 enum { SR_RUNNING, SR_DONE, SR_FAILED };
-// A mutator must verify group liveness after cancellation before releasing locks.
+// A mutator must verify group liveness before releasing locks.
 enum { SR_TIMEOUT = 1, SR_REAPED = 2, SR_SIGNAL_FAILED = 4, SR_OVERFLOW_RESULT = 8 };
 
 // step metadata: state, flags, exit code (-1 if unavailable), signal, errno,
@@ -28,6 +28,7 @@ int32_t sr_proc_step(int32_t, uint8_t *, size_t);
 int32_t sr_proc_read_stdout(int32_t, uint8_t *, size_t, uint32_t);
 int32_t sr_proc_read_stderr(int32_t, uint8_t *, size_t, uint32_t);
 int32_t sr_proc_cancel(int32_t);
+int32_t sr_proc_reap_only(int32_t);
 void sr_proc_close(int32_t);
 int32_t sr_proc_reap(void);
 void sr_proc_kill_all(void);

@@ -40,7 +40,12 @@ const env = {
   AGENT_EVIDENCE_ROOT_WITHIN: root,
 };
 
-function command(exe: string, args: string[], expected = 0, commandEnv = env): string {
+function command(
+  exe: string,
+  args: string[],
+  expected = 0,
+  commandEnv: NodeJS.ProcessEnv = env,
+): string {
   const result = childProcess.spawnSync(exe, args, {
     env: { ...commandEnv, AGENT_EVIDENCE_ROOT_WITHIN: root },
     encoding: "utf8",
@@ -53,7 +58,19 @@ function command(exe: string, args: string[], expected = 0, commandEnv = env): s
   return result.stdout;
 }
 
-function start(exe: string, args: string[], ambientFd?: number, slots = [30]) {
+function start(
+  exe: string,
+  args: string[],
+  {
+    ambientFd,
+    slots = [30],
+    commandEnv = env,
+  }: {
+    ambientFd?: number;
+    slots?: number[];
+    commandEnv?: NodeJS.ProcessEnv;
+  } = {},
+) {
   const stdio: ("ignore" | "pipe" | number)[] = ["ignore", "pipe", "pipe"];
   if (ambientFd !== undefined) {
     for (const slot of slots) {
@@ -61,7 +78,10 @@ function start(exe: string, args: string[], ambientFd?: number, slots = [30]) {
       stdio[slot] = ambientFd;
     }
   }
-  const child = spawn(exe, args, { env, stdio });
+  const child = spawn(exe, args, {
+    env: { ...commandEnv, AGENT_EVIDENCE_ROOT_WITHIN: root },
+    stdio,
+  });
   assert.ok(child.stderr !== null && child.stdout !== null);
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (text: string) => (stderr += text));
@@ -150,43 +170,49 @@ async function inherited(mode: string): Promise<void> {
   }
 }
 
+function admissionContention(lockDir: string): (number | null)[] {
+  const locks = readdirSync(lockDir).sort();
+  assert.equal(locks.length, 2);
+  assert.match(locks[0] ?? "", /^0-/u);
+  assert.match(locks[1] ?? "", /^1-/u);
+  return locks.map((name) => {
+    const result = childProcess.spawnSync(
+      "/usr/bin/flock",
+      ["-n", "--", join(lockDir, name), "/bin/true"],
+      { env, timeout: 1000 },
+    );
+    assert.ifError(result.error);
+    return result.status;
+  });
+}
+
+async function admissionReleases(lockDir: string): Promise<void> {
+  const until = performance.now() + 2000;
+  while (admissionContention(lockDir).some((status) => status !== 0)) {
+    assert.ok(performance.now() < until, "Admission was not released when the holder exited");
+    await delay(5);
+  }
+}
+
 async function mutatorAdmission(parentDies: boolean): Promise<void> {
   const dir = mkdtempSync(join(persistentFixtureRoot(), "swarmready-admission-"));
   const fd = openSync("/dev/null", "r");
   const prefix = join(dir, "admitted");
-  const { child, done } = start(probe, ["mutator-admission", fixture, dir], fd);
+  const { child, done } = start(probe, ["mutator-admission", fixture, dir], { ambientFd: fd });
   closeSync(fd);
   try {
     const [pid] = await readiness(prefix, done);
     assert.ok(Number(pid) > 1);
     const lockDir = join(dir, "locks");
-    const locks = readdirSync(lockDir).sort();
-    assert.equal(locks.length, 2);
-    assert.match(locks[0] ?? "", /^0-/u);
-    assert.match(locks[1] ?? "", /^1-/u);
-    const contention = () =>
-      locks.map((name) => {
-        const result = childProcess.spawnSync(
-          "/usr/bin/flock",
-          ["-n", "--", join(lockDir, name), "/bin/true"],
-          { env, timeout: 1000 },
-        );
-        assert.ifError(result.error);
-        return result.status;
-      });
-    assert.deepEqual(contention(), [1, 1]);
+    assert.deepEqual(admissionContention(lockDir), [1, 1]);
     if (parentDies) {
       assert.ok(child.kill("SIGKILL"));
       assert.deepEqual(await done, [null, "SIGKILL"]);
-      assert.deepEqual(contention(), [1, 1]);
+      assert.deepEqual(admissionContention(lockDir), [1, 1]);
     }
     writeFileSync(prefix + ".release", "");
     if (!parentDies) assert.deepEqual(await done, [0, null]);
-    const until = performance.now() + 2000;
-    while (contention().some((status) => status !== 0)) {
-      assert.ok(performance.now() < until, "Admission was not released when the holder exited");
-      await delay(5);
-    }
+    await admissionReleases(lockDir);
   } finally {
     release(child, prefix);
     rmSync(dir, { recursive: true, force: true });
@@ -224,6 +250,33 @@ function limitedProcEnvironment() {
   const mountinfo = join(root, "mountinfo");
   writeFileSync(mountinfo, lines.join("\n"));
   return { LD_PRELOAD: fixture + ".mountinfo.so", SWARMREADY_TEST_MOUNTINFO: mountinfo };
+}
+
+async function mutatorHidden(
+  limitedProc: ReturnType<typeof limitedProcEnvironment>,
+): Promise<void> {
+  const dir = mkdtempSync(join(persistentFixtureRoot(), "swarmready-hidden-"));
+  const prefix = join(dir, "hidden");
+  const lockDir = join(dir, "locks");
+  const commandEnv = { ...env, ...limitedProc, SWARMREADY_TEST_HIDE_LEAF_FILE: prefix + ".ready" };
+  const { child, done } = start(probe, ["mutator-hidden", fixture, dir], { commandEnv });
+  try {
+    const [leader, leaf] = await readiness(prefix, done);
+    assert.ok(Number(leader) > 1 && Number(leaf) > 1 && leader !== leaf);
+    assert.deepEqual(await done, [0, null]);
+    assert.equal(busy(prefix, "leader"), false, "the leader exited");
+    assert.equal(busy(prefix, "leaf"), true, "the hidden peer remains alive");
+    assert.deepEqual(admissionContention(lockDir), [1, 1]);
+    writeFileSync(prefix + ".release", "");
+    await admissionReleases(lockDir);
+  } finally {
+    release(child, prefix);
+    try {
+      if (existsSync(prefix + ".ready")) await releases(prefix, ["leaf"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 }
 
 async function step7(limitedProc?: ReturnType<typeof limitedProcEnvironment>): Promise<void> {
@@ -270,7 +323,10 @@ async function configured(): Promise<void> {
   const prefix = join(dir, "hook");
   writeFileSync(file, "", { mode: 0o600 });
   const fd = openSync("/dev/null", "r");
-  const { child, done } = start(probe, ["configured-witness", fixture, dir], fd, [4, 42, 142]);
+  const { child, done } = start(probe, ["configured-witness", fixture, dir], {
+    ambientFd: fd,
+    slots: [4, 42, 142],
+  });
   closeSync(fd);
   try {
     const [pid] = await readiness(prefix, done);
@@ -345,6 +401,7 @@ try {
     assert.equal(expected, mode + " ok\n");
   }
   for (const mode of ["emfile", "tail"]) command(fixture, [mode]);
+  command(fixture, ["reap-only", join(root, "reap-only")]);
   const deferredExec = command(fixture, ["faults", join(root, "faults")]).trim();
   const groupSignal = command(fixture, ["zombie-group"]).trim();
   assert.match(groupSignal, /^lone leader group signal errno \d+$/u);
@@ -356,11 +413,22 @@ try {
   await releases(mutatorTimeout, ["leader", "leaf"]);
   if (target.startsWith("linux-")) {
     const limitedProc = target.endsWith("-gnu") ? limitedProcEnvironment() : undefined;
-    if (limitedProc !== undefined)
+    if (limitedProc !== undefined) {
       assert.equal(
         command(probe, ["mutator-clean", fixture], 0, { ...env, ...limitedProc }),
         "mutator-clean ok\n",
       );
+      await mutatorHidden(limitedProc);
+      for (const presence of ["present", "unknown"])
+        assert.equal(
+          command(probe, ["mutator-clean", fixture, "reject-first-probe"], 0, {
+            ...env,
+            ...limitedProc,
+            SWARMREADY_TEST_FIRST_ABSENT_PROBE: presence,
+          }),
+          "mutator-clean ok\n",
+        );
+    }
     await mutatorAdmission(false);
     await mutatorAdmission(true);
     await mutatorSurvivor();

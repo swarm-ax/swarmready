@@ -78,6 +78,7 @@ declare function __srProcStep(handle: number, meta: Buffer): number;
 declare function __srProcReadStdout(handle: number, dst: Buffer, offset: number): number;
 declare function __srProcReadStderr(handle: number, dst: Buffer, offset: number): number;
 declare function __srProcCancel(handle: number): number;
+declare function __srProcReapOnly(handle: number): number;
 declare function __srProcClose(handle: number): void;
 declare function __srProcReap(): number;
 declare function __srProcKillAll(): void;
@@ -1777,6 +1778,7 @@ function probeGroupPresence(
   pgid: number,
   kill: NonNullable<GroupProbeDeps["kill"]> = (target, signal) => process.kill(target, signal),
 ): "absent" | "present" | "unknown" {
+  if (!Number.isInteger(pgid) || pgid <= 1) return "unknown";
   try {
     kill(-pgid, 0);
     return "present";
@@ -1871,6 +1873,29 @@ function mutatorFailure(stderrTail: string, groupSurvived = false): MutatorResul
   return { ok: false, exitCode: null, signal: null, timedOut: false, groupSurvived, stderrTail };
 }
 
+async function nativeReapOnlyOutcome(
+  handle: number,
+  pid: number,
+  meta: Buffer,
+  graceMs: number,
+): Promise<{ clean: boolean; groupSurvived: boolean }> {
+  if (__srProcReapOnly(handle) !== 0) throw new Error("Cannot reap native mutator.");
+  let firstProbeClean: boolean | undefined;
+  // The group check runs after waitpid. Later probes can clear survival only.
+  const groupSurvived = await nativeGroupSurvived(
+    handle,
+    pid,
+    meta,
+    performance.now() + graceMs,
+    (pgid) => {
+      const present = probeGroupPresence(pgid) !== "absent";
+      firstProbeClean ??= !present && (meta.readUInt32LE(4) & nativeSignalFailed) === 0;
+      return present;
+    },
+  );
+  return { clean: firstProbeClean === true, groupSurvived };
+}
+
 async function superviseNativeMutator(
   path: string,
   args: string[],
@@ -1919,20 +1944,28 @@ async function superviseNativeMutator(
       beforeCleanup = live === undefined ? scanNativeGroup(pid, deadline) : live ? "busy" : "clear";
     }
     timedOut ||= performance.now() >= deadline;
-    if (__srProcCancel(handle) !== 0) throw new Error("Cannot terminate native mutator.");
-    // If the pinned zombie could have masked hidden peers, require ESRCH
-    // from the neutral probe after reaping the leader.
-    const afterCleanup =
-      beforeCleanup === "unverified-mount"
-        ? (pgid: number) => probeGroupPresence(pgid) !== "absent"
-        : options.groupAlive;
-    const groupSurvived = await nativeGroupSurvived(
-      handle,
-      pid,
-      meta,
-      performance.now() + graceMs,
-      afterCleanup,
-    );
+    const cleanExit =
+      finish && !timedOut && meta.readInt32LE(8) === 0 && meta.readUInt32LE(12) === 0;
+    let groupClean = beforeCleanup !== "busy";
+    let groupSurvived: boolean;
+    if (cleanExit && beforeCleanup === "unverified-mount") {
+      const outcome = await nativeReapOnlyOutcome(handle, pid, meta, graceMs);
+      groupClean = outcome.clean;
+      groupSurvived = outcome.groupSurvived;
+    } else {
+      if (__srProcCancel(handle) !== 0) throw new Error("Cannot terminate native mutator.");
+      const afterCleanup =
+        beforeCleanup === "unverified-mount"
+          ? (pgid: number) => probeGroupPresence(pgid) !== "absent"
+          : options.groupAlive;
+      groupSurvived = await nativeGroupSurvived(
+        handle,
+        pid,
+        meta,
+        performance.now() + graceMs,
+        afterCleanup,
+      );
+    }
     const tail = Buffer.alloc(meta.readUInt32LE(24));
     if (__srProcReadStderr(handle, tail, 0) !== tail.length)
       throw new Error("Cannot read native mutator stderr.");
@@ -1948,13 +1981,7 @@ async function superviseNativeMutator(
     }
     const error = meta.readInt32LE(16);
     return {
-      ok:
-        finish &&
-        !timedOut &&
-        beforeCleanup !== "busy" &&
-        !groupSurvived &&
-        code === 0 &&
-        signum === 0,
+      ok: finish && !timedOut && groupClean && !groupSurvived && code === 0 && signum === 0,
       exitCode: code === -1 ? null : code,
       signal,
       timedOut,

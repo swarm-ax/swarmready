@@ -86,10 +86,10 @@ function mutate(args: string[], timeoutMs = 2000, lockFds?: readonly number[]) {
   });
 }
 
-async function cleanMutatorExit(): Promise<void> {
+async function cleanMutatorExit(expectedOk = true): Promise<void> {
   const result = await mutate(["ok"]);
   requireResult(
-    result.ok && result.exitCode === 0 && !result.groupSurvived,
+    result.ok === expectedOk && result.exitCode === 0 && !result.timedOut && !result.groupSurvived,
     "clean mutator exit: " + JSON.stringify(result),
   );
 }
@@ -499,7 +499,7 @@ if (mode === ioFlag) {
     readFileSync("/proc/self/mountinfo", "latin1").includes(",hidepid=invisible"),
     "read the limited proc mount fixture",
   );
-  await cleanMutatorExit();
+  await cleanMutatorExit(marker !== "reject-first-probe");
 } else if (mode === "mutator-survivor") {
   const started = performance.now();
   const result = await mutate(["group", marker, "mutator"]);
@@ -531,6 +531,30 @@ if (mode === ioFlag) {
     requireResult(result.ok, "admission fixture exits cleanly: " + JSON.stringify(result));
   } finally {
     closeSync(other);
+    await provider.release(hold);
+  }
+} else if (mode === "mutator-hidden") {
+  const provider = createLinuxAdmissionProvider({ lockDir: join(marker, "locks") });
+  const keys = [pathAdmissionKey("/", "/checkout"), adminAdmissionKey("/", "/admin")];
+  const hold = await provider.acquire(keys, "exclusive", performance.now() + 5000);
+  if (hold === undefined) throw new Error("Expected admission for the hidden peer fixture.");
+  try {
+    const started = performance.now();
+    const result = await mutate(
+      ["group", join(marker, "hidden"), "mutator"],
+      2000,
+      provider.mutatorFds(hold),
+    );
+    requireResult(
+      !result.ok &&
+        !result.timedOut &&
+        result.exitCode === 0 &&
+        result.signal === null &&
+        result.groupSurvived &&
+        performance.now() - started >= 180,
+      "reject a hidden survivor and wait through grace: " + JSON.stringify(result),
+    );
+  } finally {
     await provider.release(hold);
   }
 } else if (mode === "step7") {
