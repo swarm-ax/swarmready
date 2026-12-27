@@ -2693,34 +2693,29 @@ void test("#661 F-r2-1/F-r2-2/F-r2-3/O-r2-1/O-r2-3 hardening regressions", async
     esac`,
   );
 
-  // F-r2-1: LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT, GCONV_PATH, LD_DEBUG_OUTPUT, HOSTALIASES rejected pre-spawn.
-  for (const key of [
+  const loaderKeys = [
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "LD_AUDIT",
     "GCONV_PATH",
     "LD_DEBUG_OUTPUT",
     "HOSTALIASES",
-  ] as const) {
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_FRAMEWORK_PATH",
+  ] as const;
+  for (const key of loaderKeys) {
     await runRejected(key, (base) => ({
-      payload: { ...base, env: { ...base.env, [key]: "/tmp/evil-" + key.toLowerCase() } },
+      payload: { ...base, env: { ...base.env, [key]: "fixture-value" } },
     }));
   }
 
-  // F2: pinnedGitEnvironment() strips loader/glibc env vars from parent process.env.
+  // Pinning strips the same overrides the validator rejects.
   {
-    const loaderKeys = [
-      "LD_PRELOAD",
-      "LD_LIBRARY_PATH",
-      "LD_AUDIT",
-      "GCONV_PATH",
-      "LD_DEBUG_OUTPUT",
-      "HOSTALIASES",
-    ] as const;
     const saved = new Map<string, string | undefined>();
     for (const k of loaderKeys) {
       saved.set(k, process.env[k]);
-      process.env[k] = "/tmp/parent-" + k.toLowerCase();
+      process.env[k] = "fixture-value";
     }
     try {
       const pinned = pinnedGitEnvironment();

@@ -20,7 +20,6 @@ export const setupConfigMaxBytes = 65536;
 export const setupCommandMaxLength = 4096;
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const linuxCloseOnExec = process.platform === "linux" ? closeOnExec : 0;
 
 export type ExistingPolicy = "preserve" | "overwrite";
 export type MissingPolicy = "fail" | "skip";
@@ -983,7 +982,7 @@ export function loadSetupConfig(
   try {
     fd = openSync(
       configPath,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | linuxCloseOnExec,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec,
     );
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? "unknown";

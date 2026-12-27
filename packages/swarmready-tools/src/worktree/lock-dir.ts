@@ -13,8 +13,9 @@ import { isAbsolute, join } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
 
-// O_CLOEXEC on Linux; Node's fs.constants does not expose it.
-export const closeOnExec = 0o2000000;
+// Numeric open flags use the target's libc values. fs.constants omits O_CLOEXEC.
+export const closeOnExec =
+  process.platform === "linux" ? 0o2000000 : process.platform === "darwin" ? 0x1000000 : 0;
 
 // Local POSIX filesystems known to support kernel flock(2) and 0700 ownership.
 // Network and FUSE filesystems (NFS, CIFS, FUSE, SSHFS, 9p, etc.) are rejected.

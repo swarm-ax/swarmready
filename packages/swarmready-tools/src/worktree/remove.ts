@@ -15,6 +15,7 @@ import { containerNext } from "./containers.ts";
 import { gitProgramPath, type GitProgram } from "./git-program.ts";
 import {
   inspectGit,
+  isDarwinLoaderEnvKey,
   pinnedGitEnvDefaults,
   pinnedGitSettings,
   superviseMutator,
@@ -452,7 +453,7 @@ function validateStep7Payload(
   // outside pinnedGitEnvironment(), and verify all pinned defaults remain intact.
   for (const [key, value] of Object.entries(payload.env)) {
     if (value === undefined) continue;
-    if (blockedLoaderEnvKeys.has(key))
+    if (blockedLoaderEnvKeys.has(key) || isDarwinLoaderEnvKey(key))
       return "Step 7 env contains disallowed loader variable: " + key;
     if (key.startsWith("GIT_") && !(key in pinnedGitEnvDefaults))
       return "Step 7 env contains disallowed GIT_* variable: " + key;
