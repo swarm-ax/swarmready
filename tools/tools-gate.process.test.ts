@@ -575,10 +575,30 @@ await test("one macOS job runs every runtime and fails when any runtime fails", 
   );
   const retirement = smoke.steps.find((step) => step.name === "Check strict retirement in Linux");
   assert.equal(retirement?.if, "matrix.node == '24.17.0'");
+  const runRetirement = (arch: string, environment: string) =>
+    runCommand(
+      "env",
+      [
+        "-i",
+        "PATH=/nonexistent",
+        "TOOLS=tools",
+        "RUNNER_ARCH=" + arch,
+        "RUNNER_ENVIRONMENT=" + environment,
+        "/bin/bash",
+        "-ec",
+        'tar() { :; }; sudo() { echo "sudo $*"; }; bash() { echo "bash $*"; };\n' + retirement.run,
+      ],
+      process.cwd(),
+    );
+  const shared = runRetirement("ARM64", "self-hosted");
+  assert.equal(shared.status, 1);
+  assert.equal(shared.stdout, "");
+  assert.match(shared.stderr, /GitHub-hosted arm64 runner/u);
   assert.match(
-    retirement.run ?? "",
-    /if \[\[ \$RUNNER_ARCH == ARM64 \]\]; then\s+sudo -n env -i .*retire-smoke\.ts" strict\s+else\s+bash .*retire-vm\/hosted\.sh"/u,
+    runRetirement("ARM64", "github-hosted").stdout,
+    /^sudo -n env -i .*retire-smoke\.ts strict/u,
   );
+  assert.equal(runRetirement("X64", "github-hosted").stdout, "bash tools/retire-vm/hosted.sh\n");
   assert.equal(macOS.steps.filter((step) => step.run?.includes("rm -rf") === true).length, 1);
   const [node24, node26, bun] = smokes;
   assert.ok(node24 !== undefined && node26 !== undefined && bun !== undefined);

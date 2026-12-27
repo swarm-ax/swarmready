@@ -5,24 +5,27 @@ set -euo pipefail
 here=$(realpath "$(dirname "$0")")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-arch=$(dpkg --print-architecture)
-case "$arch" in
-  amd64) qemu=qemu-system-x86_64; machine=pc; console=ttyS0 ;;
-  arm64) qemu=qemu-system-aarch64; machine=virt; console=ttyAMA0 ;;
-  *) echo "Use an amd64 or arm64 Linux runner." >&2; exit 1 ;;
-esac
+fail() {
+  echo "Strict retirement: $1" >&2
+  exit 1
+}
+[[ $(uname -m) == x86_64 && -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] ||
+  fail "KVM unavailable. Use an x64 runner with read and write access to /dev/kvm."
 root=$work/root
 mkdir -p "$root"/{usr/bin,dev,proc,sys,tmp,var/tmp,etc,root,tools,packages/swarmready-tools/npm}
 while read -r hash url; do
-  file=$work/${url##*/}
-  curl --retry 3 --fail --silent --show-error --location "$url" -o "$file"
-  echo "$hash  $file" | sha256sum --check --status
-  case "${url##*/}" in
+  name=${url##*/}
+  file=$work/$name
+  curl --retry 3 --fail --silent --location "$url" -o "$file" ||
+    fail "Cannot download $name from $url. Check the archive URL and retry."
+  echo "$hash  $file" | sha256sum --check --status ||
+    fail "SHA-256 mismatch for $name. Verify $url against amd64.lock before retrying."
+  case "$name" in
     linux-image-*) dpkg-deb -x "$file" "$work/linux" ;;
     node-*) tar -xJf "$file" -C "$root/usr" --strip-components=1 --wildcards '*/bin/node' ;;
     *) dpkg-deb -x "$file" "$root" ;;
   esac
-done < "$here/$arch.lock"
+done < "$here/amd64.lock"
 
 cp tools/git.ts "$root/tools/"
 cp package.json "$root/"
@@ -68,13 +71,17 @@ INIT
 chmod +x boot/init
 (cd boot && find . | cpio --quiet -o -H newc) > initrd
 kernel=(linux/boot/vmlinuz-*)
-accel=tcg
-cpu=max
-if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; cpu=host; fi
-echo "Retirement guest $arch $accel"
-time timeout 360 "$qemu" -machine "$machine" -accel "$accel" -cpu "$cpu" -m 2048 -smp 2 \
+echo "Retirement guest amd64 kvm"
+time timeout 360 qemu-system-x86_64 -machine pc -accel kvm -cpu host -m 2048 -smp 2 \
   -no-reboot -display none -serial stdio -monitor none -nic none \
   -drive file=disk,if=none,id=root,format=raw -device virtio-blk-pci,drive=root \
-  -kernel "${kernel[0]}" -initrd initrd -append "console=$console quiet panic=-1" \
-  </dev/null | tr -d '\r' | tee result
-grep -qx RETIRE-STRICT-PASS result || { echo "Strict retirement failed. Inspect the guest console above." >&2; exit 1; }
+  -kernel "${kernel[0]}" -initrd initrd -append "console=ttyS0 quiet panic=-1" \
+  </dev/null | tr -d '\r' | tee result || {
+    status=$?
+    if [[ $status == 124 ]]; then
+      fail "QEMU timed out after 360 s. Inspect the guest console for the last completed scenario."
+    fi
+    fail "Guest pipeline exited with status $status. Check KVM access and the QEMU output above."
+  }
+grep -qx RETIRE-STRICT-PASS result ||
+  fail "Missing RETIRE-STRICT-PASS. Inspect the guest console for boot or scenario failures."
