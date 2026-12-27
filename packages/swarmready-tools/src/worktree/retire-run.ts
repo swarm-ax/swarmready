@@ -159,6 +159,7 @@ export interface ParsedRetireArgs {
   readonly preserveVolumes?: boolean;
   readonly branch: string | undefined;
   readonly mode: "advise" | "auto";
+  readonly processVisibility: "strict" | "same-uid-visible";
   readonly userConfigPath: string | undefined;
   readonly discardEvidence: readonly DiscardConfirmation[];
   readonly commitTimeoutMs: number;
@@ -249,7 +250,11 @@ function usage(): never {
 // combinations with WORKTREE_USAGE (exit 2), while keeping --discard-evidence
 // combinations with selectors or automatic mode structured so Step 1.2
 // returns discard-rejected -> E per WL-evidence-discard.
-export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRetireArgs {
+export function parseRetireArgs(
+  args: readonly string[],
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+): ParsedRetireArgs {
   const options: Options = emptyOptions(cwd, cwd);
   const evidenceProof: EvidenceProofCliSpec = {};
   const paths: string[] = [];
@@ -260,6 +265,7 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
   let branch: string | undefined;
   let mode: "advise" | "auto" = "advise";
   let modeSeen = false;
+  let processVisibility: ParsedRetireArgs["processVisibility"] | undefined;
   let repoSeen = false;
   let userConfigPath: string | undefined;
   let commitTimeoutMs = defaultCommitBudgetMs;
@@ -294,6 +300,23 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
       continue;
     }
     const value = args[i + 1];
+    if (flag === "--process-visibility") {
+      if (processVisibility !== undefined || (value !== "strict" && value !== "same-uid-visible"))
+        throw new ToolError(
+          "WORKTREE_USAGE",
+          "Invalid or repeated --process-visibility option.",
+          "Pass --process-visibility strict once or omit it.",
+        );
+      if (value === "same-uid-visible" && platform !== "darwin")
+        throw new ToolError(
+          "WORKTREE_USAGE",
+          "--process-visibility same-uid-visible is reserved for macOS.",
+          "Use --process-visibility strict.",
+        );
+      processVisibility = value;
+      i += 2;
+      continue;
+    }
     if (
       value === undefined ||
       (value === "" && flag !== "--ignored-disposable") ||
@@ -439,6 +462,7 @@ export function parseRetireArgs(args: readonly string[], cwd: string): ParsedRet
     apply,
     branch,
     mode,
+    processVisibility: processVisibility ?? "strict",
     userConfigPath,
     discardEvidence,
     commitTimeoutMs,
@@ -2950,6 +2974,6 @@ export async function runRetire(
   overrides?: RetireRuntimeOverrides,
 ): Promise<RetireResult> {
   checkIndex();
-  const parsed = parseRetireArgs(args, env.cwd);
+  const parsed = parseRetireArgs(args, env.cwd, env.platform);
   return executeRetire({ parsed, json, env, ...(overrides === undefined ? {} : { overrides }) });
 }

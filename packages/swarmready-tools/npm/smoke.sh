@@ -37,7 +37,7 @@ if (r?.ok === true) {
 # No Git on PATH. Both Linux routes must reach discovery.
 check_retire() {
   status=0
-  PATH=$PWD/runtime node_modules/.bin/swarmready worktree retire --repo-dir repo --json \
+  PATH=$PWD/runtime node_modules/.bin/swarmready worktree retire --repo-dir repo "$@" --json \
     >retire.json 2>messages || status=$?
   if [ "$mode" = fallback ] && [ "$runtime" = bun ]; then
     want_err='worktree retire needs Node.js'
@@ -147,5 +147,10 @@ console.log(r?.ok === true && r?.data?.name === process.env.TOOL ? "ok" : "bad")
   else
     check_worktree inventory --default-branch main --ownership none
   fi
-  if [ "$manager" = npm ]; then check_retire; fi
+  if [ "$manager" = npm ]; then
+    check_retire
+    case $target in
+      darwin-*) check_retire --process-visibility same-uid-visible ;;
+    esac
+  fi
 done

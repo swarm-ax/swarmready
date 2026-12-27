@@ -6,6 +6,7 @@ import { test } from "node:test";
 
 import { contract, reasonExit } from "./contract.ts";
 import { missingSeam, noopStallWitness, platformSeams } from "./platform.ts";
+import { parseRetireArgs } from "./retire-run.ts";
 import { nodeVariable, retire, type RetireEnvironment } from "./retire.ts";
 
 const linuxNode: RetireEnvironment = {
@@ -114,6 +115,25 @@ void test("retire flag errors exit 2 after the platform and runtime checks", asy
       { code: "WORKTREE_USAGE" },
       args.join(" "),
     );
+});
+
+void test("retire process visibility defaults to strict and accepts one explicit value", () => {
+  assert.equal(parseRetireArgs([], "/work", "linux").processVisibility, "strict");
+  assert.equal(
+    parseRetireArgs(["--process-visibility", "strict"], "/work", "linux").processVisibility,
+    "strict",
+  );
+  assert.equal(
+    parseRetireArgs(["--process-visibility", "same-uid-visible"], "/work", "darwin")
+      .processVisibility,
+    "same-uid-visible",
+  );
+  for (const args of [
+    ["--process-visibility"],
+    ["--process-visibility", "auto"],
+    ["--process-visibility", "strict", "--process-visibility", "same-uid-visible"],
+  ])
+    assert.throws(() => parseRetireArgs(args, "/work", "darwin"), { code: "WORKTREE_USAGE" });
 });
 
 void test("the repository is found after boolean flags and never after --", async () => {
