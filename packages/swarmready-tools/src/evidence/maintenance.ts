@@ -222,7 +222,8 @@ export async function maintain(
       subdir(base, "trash");
       r.recoveredJournalEntries = gc.recover();
     }
-    for (const [id, { path, before, value }] of resolution.updates) {
+    for (const [id, update] of resolution.updates) {
+      const { path, before, value } = update;
       if ((present(path) ? JSON.stringify(stamp(path)) : "") !== before) continue;
       if (applied)
         writeRecord(

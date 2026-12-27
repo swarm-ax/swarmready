@@ -69,7 +69,8 @@ function scopedRules(config: Config): Map<string, Override> {
 function disables(config: Config, protectedIds: Set<string>): Map<string, Change> {
   const result = new Map<string, Change>();
   for (const entry of config.overrides) {
-    for (const [rule, { severity }] of entry.rules) {
+    for (const [rule, ruleConfig] of entry.rules) {
+      const { severity } = ruleConfig;
       if (severity !== "off" || !protectedIds.has(rule)) continue;
       const change: Change = ["override", rule, "off", entry.files, entry.excludeFiles];
       result.set(JSON.stringify(change), change);
@@ -121,7 +122,8 @@ function orderedAssignments(overrides: Override[], ids: Set<string>): Map<string
   for (const [index, entry] of overrides.entries()) {
     const scope = scopeOf(entry);
     const key = JSON.stringify(scope);
-    for (const [rule, { severity, options }] of entry.rules) {
+    for (const [rule, ruleConfig] of entry.rules) {
+      const { severity, options } = ruleConfig;
       if (!ids.has(rule)) continue;
       const assignments = byRule.get(rule) ?? new Map<string, RankedAssignment>();
       // Only the last assignment in the same scope can win for this rule.
@@ -161,7 +163,8 @@ function* reorderedOverrides(base: Config, head: Config, ids: Set<string>): Gene
     const current = after.get(rule);
     if (current === undefined) continue;
     const seen: RankedAssignment[] = [];
-    for (const [key, { assignment: previousWinner }] of previous) {
+    for (const [key, previousEntry] of previous) {
+      const { assignment: previousWinner } = previousEntry;
       const entry = current.get(key);
       if (entry === undefined) continue;
       // Keep the seen assignments in HEAD order. Only the tail can have moved
