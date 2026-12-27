@@ -32,6 +32,9 @@ int32_t sr_proc_reap_only(int32_t);
 void sr_proc_close(int32_t);
 int32_t sr_proc_reap(void);
 void sr_proc_kill_all(void);
+// Return 1 only for a verified owner config outside the named directory.
+// An empty directory argument requests just the descriptor and name checks.
+int32_t sr_config_outside(int32_t, const uint8_t *, size_t, const uint8_t *, size_t);
 int32_t sr_fd_cloexec(int32_t);
 // Borrow a fresh CLOEXEC description. Return 0 for acquired, 1 for busy,
 // or negative errno. Close on any failure: verification can fail after flock.

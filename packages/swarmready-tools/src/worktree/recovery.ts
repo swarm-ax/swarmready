@@ -66,9 +66,18 @@ function listCommand(repo: string): string {
   return "git -C " + shellQuote(repo) + " worktree list --porcelain";
 }
 
-function singlePathRetryCommand(repo: string, canonicalTargetBytes: Buffer): string {
+interface RecoveryRetry {
+  readonly repo: string;
+  readonly singlePathRetry?: (path: string) => string;
+}
+
+function singlePathRetryCommand(
+  { repo, singlePathRetry }: RecoveryRetry,
+  canonicalTargetBytes: Buffer,
+): string {
   const target = displayPathBytes(canonicalTargetBytes);
   if (!target.valid) return listCommand(repo);
+  if (singlePathRetry !== undefined) return singlePathRetry(target.display);
   return (
     "swarmready worktree retire --repo-dir " +
     shellQuote(repo) +
@@ -304,8 +313,7 @@ function branchKeyForNumber(branch: 1 | 2 | 3 | 4 | "superseded"): RecoveryBranc
   return "superseded";
 }
 
-export interface ExplicitOrphanCheckOptions {
-  readonly repo: string;
+export interface ExplicitOrphanCheckOptions extends RecoveryRetry {
   readonly commonBytes: Buffer;
   readonly rawTargetBytes: Buffer;
   readonly journalDir?: string;
@@ -388,7 +396,7 @@ export async function checkExplicitOrphanJournal(
       outcome: "inspection-timeout",
       verdict: "keep",
       reason: "inspection-timeout",
-      next: singlePathRetryCommand(options.repo, options.rawTargetBytes),
+      next: singlePathRetryCommand(options, options.rawTargetBytes),
       exitCode: 0,
     };
   }
@@ -403,7 +411,7 @@ export async function checkExplicitOrphanJournal(
   }
 
   const canonicalTargetBytes = canonical.canonical;
-  const R = singlePathRetryCommand(options.repo, canonicalTargetBytes);
+  const R = singlePathRetryCommand(options, canonicalTargetBytes);
   const journalRoot = options.journalDir ?? defaultJournalDir();
   if (journalRoot === undefined) {
     return {
@@ -650,8 +658,7 @@ export async function checkExplicitOrphanJournal(
   };
 }
 
-export interface ReconcileUnderAdmissionOptions {
-  readonly repo: string;
+export interface ReconcileUnderAdmissionOptions extends RecoveryRetry {
   readonly commonBytes: Buffer;
   readonly canonicalTargetBytes: Buffer;
   readonly registered: boolean;
@@ -771,7 +778,7 @@ export async function reconcileJournalUnderAdmission(
   options: ReconcileUnderAdmissionOptions,
 ): Promise<ReconcileResult> {
   const L = listCommand(options.repo);
-  const R = singlePathRetryCommand(options.repo, options.canonicalTargetBytes);
+  const R = singlePathRetryCommand(options, options.canonicalTargetBytes);
   const witness = options.witness ?? noopStallWitness;
   const repoScope = repoWitnessScope(options.commonBytes);
   const lstat = options.lstatBatch ?? ((paths) => outsideLstatBatch(paths));

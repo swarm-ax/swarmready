@@ -1261,9 +1261,16 @@ export type FlockOutcome = "ok" | "busy" | "error";
 
 // Borrow a fresh descriptor. On error the caller must close it, since the
 // directory entry can change between flock and the final identity check.
-export function nativeLockFd(fd: number, path: string, mode: "shared" | "exclusive"): FlockOutcome {
+export function nativeLockFd(
+  fd: number,
+  path: string,
+  mode: "shared" | "exclusive",
+): FlockOutcome | "changed" {
   if (!Number.isInteger(fd) || fd < 3 || fd > 2147483647) return "error";
   const result = __srLockFd(fd, mode === "exclusive" ? 1 : 0, Buffer.from(path + "\0"));
+  // The linked ABI returns negative target errno. ENOENT and EAGAIN
+  // distinguish cleanup races from hard failures after flock.
+  if (result === -2 || result === (process.platform === "darwin" ? -35 : -11)) return "changed";
   return result === 0 ? "ok" : result === 1 ? "busy" : "error";
 }
 

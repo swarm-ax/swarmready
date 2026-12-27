@@ -418,7 +418,36 @@ try {
     assert.equal(command(mounts, [], 0, env, control), "");
   }
   peerSnapshot(cliPath === undefined ? undefined : resolve(cliPath));
-  command(probe, ["child-primitives", fixture]);
+  const setup = join(root, "setup.json");
+  const owner = join(root, "owner.json");
+  const excluded = join(root, "excluded");
+  mkdirSync(excluded);
+  writeFileSync(
+    setup,
+    JSON.stringify({
+      version: 1,
+      projectId: "transport",
+      exclude: [],
+      steps: [],
+      commands: {
+        setup: "setup",
+        allocateRetry: "retry",
+        inspectResource: "inspect",
+        applyProfileAfterStop: "apply",
+        releaseRetry: "release",
+      },
+    }),
+    { mode: 0o600 },
+  );
+  writeFileSync(
+    owner,
+    JSON.stringify({ retire: "auto", darwinProcessVisibility: "same-uid-visible" }),
+    { mode: 0o600 },
+  );
+  assert.equal(
+    command(probe, ["child-primitives", setup, owner, excluded]),
+    "child-primitives ok\n",
+  );
   for (const mode of ["round-trip", "bounds", "adapter", "rapid"]) {
     const expected = command(process.execPath, [source, mode, fixture]);
     assert.equal(command(probe, [mode, fixture]), expected);

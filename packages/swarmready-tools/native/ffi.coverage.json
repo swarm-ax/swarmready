@@ -43,6 +43,12 @@
       "params": ["i32", "i32", "bytes"],
       "returns": "i32"
     },
+    {
+      "name": "__srConfigOutside",
+      "symbol": "sr_config_outside",
+      "params": ["i32", "bytes", "bytes"],
+      "returns": "i32"
+    },
     { "name": "__srFdCloexec", "symbol": "sr_fd_cloexec", "params": ["i32"], "returns": "i32" },
     {
       "name": "__srProcessGroup",

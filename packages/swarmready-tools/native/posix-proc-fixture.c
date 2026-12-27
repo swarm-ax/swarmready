@@ -512,7 +512,31 @@ static int try_lock(int fd, int exclusive, const char *prefix, const char *name)
   return sr_lock_fd(fd, exclusive, (const uint8_t *)path, strlen(path) + 1);
 }
 
+static int verify_config(int fd, const char *name, const char *root) {
+  return sr_config_outside(fd, (const uint8_t *)name, strlen(name) + 1,
+                           (const uint8_t *)root, strlen(root) + 1);
+}
+
+static void test_config(const char *prefix) {
+  char name[PATH_MAX], outside[PATH_MAX], alias[PATH_MAX], moved[PATH_MAX];
+  path_for(name, prefix, "owner");
+  path_for(outside, prefix, "outside");
+  path_for(alias, prefix, "alias");
+  path_for(moved, prefix, "moved");
+  int fd = lock_for(prefix, "owner");
+  require(mkdir(outside, 0700) == 0 && symlink(".", alias) == 0, "config directories");
+  require(verify_config(fd, name, outside) == 1, "accept config outside excluded tree");
+  require(!verify_config(fd, name, alias), "reject ancestor through directory alias");
+  require(!verify_config(fd, name, moved), "reject unverifiable excluded root");
+  require(rename(name, moved) == 0, "move open config");
+  int replacement = lock_for(prefix, "owner");
+  require(!verify_config(fd, name, outside), "reject replacement at original name");
+  require(unlink(moved) == 0 && !verify_config(fd, moved, outside), "reject deleted config");
+  require(close(replacement) == 0 && close(fd) == 0, "config descriptors remain borrowed");
+}
+
 static void test_locks(const char *prefix) {
+  test_config(prefix);
   int a = lock_for(prefix, "active"), b = lock_for(prefix, "active");
   require(try_lock(a, 0, prefix, "active") == 0 && try_lock(b, 0, prefix, "active") == 0,
           "independent shared locks coexist");
@@ -521,7 +545,7 @@ static void test_locks(const char *prefix) {
   a = lock_for(prefix, "active");
   b = lock_for(prefix, "active");
   int copy = dup(a);
-  require(copy >= 0 && try_lock(copy, 1, prefix, "active") < 0, "reject inheritable descriptor");
+  require(copy >= 0 && try_lock(copy, 1, prefix, "active") == -EINVAL, "reject inheritable descriptor");
   require(!lock_held(prefix, "active"), "rejected request leaves file free");
   require(try_lock(a, 1, prefix, "active") == 0 && close(a) == 0,
           "acquire exclusive witness on original description");
@@ -531,11 +555,16 @@ static void test_locks(const char *prefix) {
           "shared witness probe succeeds after last close");
   require(close(b) == 0, "close witness probe");
   a = lock_for(prefix, "other");
-  require(try_lock(a, 1, prefix, "active") < 0 && sr_fd_cloexec(a) == 1,
+  require(try_lock(a, 1, prefix, "active") == -EAGAIN && sr_fd_cloexec(a) == 1 &&
+          lock_held(prefix, "other") && !lock_held(prefix, "active"),
           "reject mismatched inode and preserve caller ownership");
   require(close(a) == 0 && !lock_held(prefix, "other"), "caller releases rejected description");
   a = lock_for(prefix, "other");
-  require(fchmod(a, 0644) == 0 && try_lock(a, 1, prefix, "other") < 0 && close(a) == 0,
+  require(try_lock(a, 1, prefix, "missing") == -ENOENT && lock_held(prefix, "other") &&
+          close(a) == 0 && !lock_held(prefix, "other"), "missing path leaves cleanup to caller");
+  a = lock_for(prefix, "other");
+  require(fchmod(a, 0644) == 0 && try_lock(a, 1, prefix, "other") == -EACCES &&
+          !lock_held(prefix, "other") && close(a) == 0,
           "reject nonprivate lock file");
 }
 

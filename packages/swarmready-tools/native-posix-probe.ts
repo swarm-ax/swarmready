@@ -57,7 +57,9 @@ import {
 import { removeCandidate } from "./src/worktree/remove.ts";
 import { defaultRunProfileCommand } from "./src/worktree/resource-profile.ts";
 import { computeCheckoutId, type ResourceOwnerRecord } from "./src/worktree/resource-registry.ts";
+import { loadSetupConfig } from "./src/worktree/setup-config.ts";
 import { superviseProcess, type SuperviseOptions } from "./src/worktree/supervise-process.ts";
+import { readUserRetireConfig } from "./src/worktree/user-config.ts";
 import { runWithWitnessContext } from "./src/worktree/witness-context.ts";
 
 const [mode = "", fixture = "", marker = "", group = ""] = process.argv.slice(2);
@@ -570,8 +572,17 @@ if (mode === ioFlag) {
   const flags = constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | closeOnExec;
   const first = openSync(lock, flags, 0o600);
   const second = openSync(witness, flags, 0o600);
-  const probe = openSync(witness, constants.O_RDONLY | constants.O_NOFOLLOW | closeOnExec);
+  let probe = openSync(witness, constants.O_RDONLY | constants.O_NOFOLLOW | closeOnExec);
   try {
+    requireResult(nativeLockFd(probe, lock, "shared") === "changed", "detect replaced lock");
+    closeSync(probe);
+    probe = openSync(witness, constants.O_RDONLY | constants.O_NOFOLLOW | closeOnExec);
+    requireResult(
+      nativeLockFd(probe, marker + ".missing", "shared") === "changed",
+      "detect missing lock",
+    );
+    closeSync(probe);
+    probe = openSync(witness, constants.O_RDONLY | constants.O_NOFOLLOW | closeOnExec);
     requireResult(nativeLockFd(first, lock, "exclusive") === "ok", "lock admission FD");
     requireResult(nativeLockFd(second, witness, "exclusive") === "ok", "lock active witness FD");
     requireResult(nativeLockFd(probe, witness, "shared") === "busy", "detect busy witness");
@@ -584,7 +595,24 @@ if (mode === ioFlag) {
     closeSync(first);
   }
 } else if (mode === "child-primitives") {
-  const fd = openSync(fixture, constants.O_RDONLY | constants.O_NOFOLLOW | closeOnExec);
+  const setup = loadSetupConfig(fixture);
+  requireResult(setup.ok && setup.config.projectId === "transport", "read setup configuration");
+  const owner = await readUserRetireConfig({ configPath: marker, excludedRoots: [group] });
+  requireResult(
+    owner.status === "ok" && owner.darwinProcessVisibility === "same-uid-visible",
+    "verify owner config",
+  );
+  if (process.platform === "darwin") {
+    const inaccessible = await readUserRetireConfig({
+      configPath: marker,
+      excludedRoots: [group + ".missing"],
+    });
+    requireResult(inaccessible.status === "unknown", "reject unverifiable owner exclusion");
+  }
+  const fd = openSync(
+    fixture,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec,
+  );
   try {
     requireResult(nativeCloseOnExec(fd), "numeric open sets FD_CLOEXEC");
   } finally {
