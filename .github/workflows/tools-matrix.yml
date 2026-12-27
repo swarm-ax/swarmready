@@ -93,9 +93,9 @@ jobs:
           rm -rf packages/swarmready-tools/src
           target=$(node -p 'process.platform+"-"+process.arch+"-gnu"')
           failed=0
-          sh "$TOOLS/smoke.sh" npm "$target" "$RUNTIME" || failed=1
+          sh "$TOOLS/smoke.sh" npm "$target" "$RUNTIME" --inventory-parity || failed=1
           if [[ $RUNTIME == node ]]; then
-            sh "$TOOLS/smoke.sh" pnpm "$target" node || failed=1
+            sh "$TOOLS/smoke.sh" pnpm "$target" node --inventory-parity || failed=1
           fi
           if [[ $RUNTIME == bun ]]; then
             exe="assets/swarmready-tools-${target%-gnu}-musl"
@@ -174,9 +174,9 @@ jobs:
         run: &macos-smoke |
           target=$(node -p 'process.platform+"-"+process.arch')
           failed=0
-          sh "$TOOLS/smoke.sh" npm "$target" "$RUNTIME" || failed=1
+          sh "$TOOLS/smoke.sh" npm "$target" "$RUNTIME" --inventory-parity || failed=1
           if [[ $RUNTIME == node ]]; then
-            sh "$TOOLS/smoke.sh" pnpm "$target" node || failed=1
+            sh "$TOOLS/smoke.sh" pnpm "$target" node --inventory-parity || failed=1
           fi
           exit "$failed"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

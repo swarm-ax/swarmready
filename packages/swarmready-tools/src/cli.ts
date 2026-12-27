@@ -3,11 +3,14 @@ import { basename } from "node:path";
 
 import { evidenceProofFlag, writeEvidenceProof } from "./evidence/proof-worker.ts";
 import { main } from "./main.ts";
-import { ioFlag, writeOutside } from "./worktree/git.ts";
+import { ioFlag, writeNativeIdentity, writeOutside } from "./worktree/git.ts";
+import { identityFlag, peerGitFlag, writePeerGitSnapshot } from "./worktree/identity-worker.ts";
 import { scanFlag, writeProcessScan } from "./worktree/observation.ts";
 
 const args = process.argv.slice(2);
 if (args[0] === ioFlag) writeOutside(args.slice(1));
+else if (args[0] === identityFlag) writeNativeIdentity(args.slice(1));
+else if (args[0] === peerGitFlag) writePeerGitSnapshot(args.slice(1));
 else if (args[0] === scanFlag) {
   try {
     await writeProcessScan(args.slice(1));

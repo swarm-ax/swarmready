@@ -326,14 +326,19 @@ void test("the release smoke fails every wrong worktree answer", async (t) => {
       answers: { fallbackRetire: retireKeep("runtime-unsupported") },
       fails: ["fallback", "retire"],
     },
-    // #614: in native mode on macOS, Node answers worktree contract and
-    // inventory without a notice. Retire and the other commands run the
-    // native binary with no runtime on PATH.
+    // On macOS, contract uses Node with the native package installed.
+    // Inventory runs the native binary.
     { name: "darwin good", answers: {}, target: darwin },
     {
-      name: "darwin worktree without the native binary",
-      answers: { contract: error("COMMAND_FAILED"), inventory: discovery },
+      name: "darwin contract uses Node with the native package installed",
+      answers: { contract: error("COMMAND_FAILED") },
       target: darwin,
+    },
+    {
+      name: "darwin native inventory discovery failure",
+      answers: { inventory: discovery },
+      target: darwin,
+      fails: ["native", "inventory"],
     },
     ...(
       [
@@ -346,10 +351,10 @@ void test("the release smoke fails every wrong worktree answer", async (t) => {
         ["ok with stderr", { ...inventoryOk, stderr: "noise" }],
       ] as const
     ).map(([name, fallbackInventory]): Case => ({
-      name: "darwin Node inventory " + name,
+      name: "darwin fallback inventory " + name,
       answers: { fallbackInventory },
       target: darwin,
-      fails: ["native", "inventory"],
+      fails: ["fallback", "inventory"],
     })),
     {
       name: "darwin Node contract discovery failure",

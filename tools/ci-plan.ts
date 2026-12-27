@@ -57,7 +57,7 @@ export const boundedAuditPins: ReadonlyMap<string, string> = new Map([
   // The harnesses inject stub builtins or reload the explicit git-program path.
   [
     "packages/swarmready-tools/src/worktree/identity-batch.process.test.ts",
-    "85a4264748a2a4557f976ac02a8b38699cf7753d39336b314ca743f89d071a92",
+    "e812f146cbf71498947db9ff7b193f87f4544b793921b3ae43c178c3f03dba6a",
   ],
   [
     "packages/swarmready-tools/src/worktree/publication.process.test.ts",

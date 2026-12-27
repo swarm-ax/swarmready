@@ -145,7 +145,8 @@ export async function lookupIdentities(
   timeoutMs?: number,
 ): Promise<Transport> {
   const node = nodeProgram();
-  if (node !== undefined && git !== null) {
+  const native = process.argv[0] === "scriptc";
+  if ((node !== undefined || native) && git !== null) {
     const result = await superviseIdentity(node, git, worker, data, timeoutMs);
     return {
       status: 0,
@@ -159,7 +160,9 @@ export async function lookupIdentities(
   return {
     status: null,
     signal: null,
-    error: new Error(node === undefined ? "No Node runtime" : "Unconfirmed Git executable"),
+    error: new Error(
+      node === undefined && !native ? "No Node runtime" : "Unconfirmed Git executable",
+    ),
     stdout: empty,
     stderr: empty,
   };

@@ -1,4 +1,15 @@
-import { workerProcess } from "./git.ts";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  writeSync,
+  type BigIntStats,
+} from "node:fs";
+
+import type { PeerGitEntry } from "./git.ts";
 
 // Fixed CommonJS text that the supervised child runs with `node -e`. Only argv
 // carries data: the absolute Git executable, the common directory, then each
@@ -17,9 +28,12 @@ import { workerProcess } from "./git.ts";
 //   SR1 UNKNOWN i H             anything else; H is T or "-". Ends the batch.
 //   SR1 END n                   n answers were written
 // C is ENOENT or ENOTCONN. classify() is the only place that decides absence.
-export const worker =
-  workerProcess +
-  String.raw`const fs = require("node:fs");
+export const worker = String.raw`"use strict";
+function gitLauncher(program) {
+  const { spawnSync } = require("node:child_process");
+  return (args, options) => spawnSync(program, args, options);
+}
+const fs = require("node:fs");
 const big = { bigint: true };
 const limit = 1048576n;
 // Git answers within this budget, or the batch is unknown, before the
@@ -215,3 +229,235 @@ for (const value of paths) {
 }
 emit("END", count);
 `;
+
+export const identityFlag = "--worktree-identity-batch";
+export const peerGitFlag = "--worktree-peer-git-snapshot";
+export const workerFileLimit = 1024 * 1024;
+const big = { bigint: true } as const;
+
+function checkIdentity(ok: boolean): void {
+  if (!ok) throw new Error("Uncertain Git identity");
+}
+
+function pathText(raw: Buffer): string {
+  const value = raw.toString("utf8");
+  checkIdentity(raw.length > 0 && !raw.includes(0) && Buffer.from(value).equals(raw));
+  return value;
+}
+
+function absolutePath(raw: Buffer): string {
+  const text = pathText(raw);
+  checkIdentity(text.startsWith("/"));
+  return text;
+}
+
+function decodePath(hex: string): string {
+  checkIdentity(/^(?:[0-9a-f]{2})+$/u.test(hex));
+  return absolutePath(Buffer.from(hex, "hex"));
+}
+
+function pathHex(path: string): string {
+  return Buffer.from(path).toString("hex");
+}
+
+function errno(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null
+    ? (error as NodeJS.ErrnoException).code
+    : undefined;
+}
+
+function sameInode(a: BigIntStats, b: BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function unchanged(a: BigIntStats, b: BigIntStats): boolean {
+  return sameInode(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+// Open only a regular file and avoid blocking on a FIFO swapped in after stat.
+function readWorkerFile(path: string, before: BigIntStats, flags: number): Buffer {
+  checkIdentity(before.isFile() && before.size <= BigInt(workerFileLimit));
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | flags);
+  try {
+    const opened = fstatSync(fd, big);
+    checkIdentity(opened.isFile() && unchanged(before, opened));
+    const data = Buffer.alloc(Number(opened.size));
+    for (let offset = 0; offset < data.length;) {
+      const count = readSync(fd, data, offset, data.length - offset, null);
+      checkIdentity(count > 0);
+      offset += count;
+    }
+    checkIdentity(readSync(fd, Buffer.alloc(1), 0, 1, null) === 0);
+    checkIdentity(unchanged(opened, fstatSync(fd, big)));
+    return data;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function gitfilePath(data: Buffer): string {
+  let end = data.length;
+  while (end > 0 && (data[end - 1] === 10 || data[end - 1] === 13)) end--;
+  const nul = data.indexOf(0);
+  if (nul !== -1 && nul < end) end = nul;
+  const prefix = Buffer.from("gitdir: ");
+  checkIdentity(end > prefix.length && data.subarray(0, prefix.length).equals(prefix));
+  return pathText(data.subarray(prefix.length, end));
+}
+
+function absence(path: string): BigIntStats | "ENOENT" | "ENOTCONN" {
+  try {
+    return lstatSync(path, big);
+  } catch (error) {
+    const code = errno(error);
+    if (code === "ENOENT" || code === "ENOTCONN") return code;
+    throw error;
+  }
+}
+
+function unclaimed(start: string): void {
+  checkIdentity(absence(start + "/HEAD") === "ENOENT");
+  for (let dir = start; dir !== "/";) {
+    dir = dir.slice(0, dir.lastIndexOf("/")) || "/";
+    const base = dir === "/" ? "" : dir;
+    checkIdentity(absence(base + "/.git") === "ENOENT" && absence(base + "/HEAD") === "ENOENT");
+  }
+}
+
+interface IdentityQueries {
+  stat(path: string): BigIntStats;
+  realpath(path: string): Buffer;
+  gitAdmin(program: string, cwd: string, timeoutMs: number): Buffer;
+}
+
+// Keep the Node classifier's order of observations. Only the initial lstat of
+// the registered path or its .git can prove absence.
+function classifyNative(
+  hex: string,
+  common: string,
+  program: string,
+  deadline: number,
+  queries: IdentityQueries,
+): string[] {
+  let target: string | undefined;
+  try {
+    // scriptc file APIs require paths that round-trip through UTF-8.
+    const registered = decodePath(hex);
+    const root = absence(registered);
+    if (typeof root === "string") return ["ABSENT", "ROOT", root, "-"];
+    const checkout = root.isSymbolicLink() ? queries.stat(registered) : root;
+    checkIdentity(checkout.isDirectory());
+    const physical = absolutePath(queries.realpath(registered));
+    checkIdentity(sameInode(checkout, queries.stat(physical)));
+    target = physical;
+    const dot = registered + "/.git";
+    const pointer = absence(dot);
+    checkIdentity(sameInode(checkout, queries.stat(registered)));
+    if (typeof pointer === "string") {
+      unclaimed(physical);
+      unclaimed(registered);
+      return ["ABSENT", "DOT", pointer, pathHex(physical)];
+    }
+    const kind = pointer.isSymbolicLink() ? queries.stat(dot) : pointer;
+    let source = dot;
+    if (!kind.isDirectory()) {
+      const path = gitfilePath(readWorkerFile(dot, kind, 0));
+      source = path.startsWith("/") ? path : physical + "/" + path;
+    }
+    const resolved = queries.stat(source);
+    checkIdentity(resolved.isDirectory());
+    const admin = absolutePath(queries.realpath(source));
+    checkIdentity(sameInode(resolved, queries.stat(admin)));
+    const prefix = common + "/worktrees/";
+    const name = admin.slice(prefix.length);
+    checkIdentity(
+      admin === common || (admin.startsWith(prefix) && name !== "" && !name.includes("/")),
+    );
+    const head = admin + "/HEAD";
+    const headStat = lstatSync(head, big);
+    checkIdentity(headStat.size > 0n);
+    readWorkerFile(head, headStat, 0);
+    const left = Math.floor(deadline - performance.now());
+    checkIdentity(left > 0);
+    const reported = absolutePath(queries.gitAdmin(program, physical, left));
+    checkIdentity(absolutePath(queries.realpath(reported)) === admin);
+    checkIdentity(sameInode(resolved, queries.stat(reported)));
+    const current = queries.stat(dot);
+    checkIdentity(kind.isDirectory() ? sameInode(kind, current) : unchanged(kind, current));
+    checkIdentity(sameInode(resolved, queries.stat(source)));
+    checkIdentity(sameInode(checkout, queries.stat(registered)));
+    return ["FOUND", pathHex(physical), pathHex(admin), String(resolved.dev), String(resolved.ino)];
+  } catch {
+    return ["UNKNOWN", target === undefined ? "-" : pathHex(target)];
+  }
+}
+
+function writeRecord(text: string): void {
+  const data = Buffer.from(text);
+  for (let offset = 0; offset < data.length;) {
+    const count = writeSync(1, data, offset, data.length - offset);
+    checkIdentity(count > 0);
+    offset += count;
+  }
+}
+
+// Called only inside the re-entered worker. Its parent bounds the entire batch.
+export function writeIdentityBatch(
+  [git = "", root = "", ...paths]: string[],
+  queries: IdentityQueries,
+): void {
+  const deadline = performance.now() + 1500;
+  const program = decodePath(git);
+  const common = decodePath(root);
+  let count = 0;
+  for (const path of paths) {
+    writeRecord("SR1 BEGIN " + count + "\n");
+    const [kind, ...fields] = classifyNative(path, common, program, deadline, queries);
+    writeRecord(["SR1", kind, String(count), ...fields].join(" ") + "\n");
+    count++;
+    if (kind === "UNKNOWN") break;
+  }
+  writeRecord("SR1 END " + count + "\n");
+}
+
+function snapshotPeer(hex: string): PeerGitEntry {
+  let path: string;
+  try {
+    path = decodePath(hex);
+  } catch {
+    return { status: "error", code: "EINVAL" };
+  }
+  const git = path === "/" ? "/.git" : path + "/.git";
+  let stat: BigIntStats;
+  try {
+    stat = lstatSync(git, big);
+  } catch (error) {
+    const code = errno(error);
+    return code === "ENOENT" ? { status: "missing" } : { status: "error", code: code ?? "UNKNOWN" };
+  }
+  const dev = String(stat.dev);
+  const ino = String(stat.ino);
+  const mode = Number(stat.mode);
+  if (!stat.isFile()) {
+    const status = stat.isDirectory() ? "dir" : stat.isSymbolicLink() ? "symlink" : "other";
+    return { status, dev, ino, mode };
+  }
+  if (stat.size > BigInt(workerFileLimit)) return { status: "error", code: "EFBIG" };
+  try {
+    const data = readWorkerFile(git, stat, constants.O_NOFOLLOW);
+    return { status: "file", dev, ino, mode, size: data.length, contentHex: data.toString("hex") };
+  } catch (error) {
+    return { status: "error", code: errno(error) ?? "EAGAIN" };
+  }
+}
+
+export function writePeerGitSnapshot(paths: string[]): void {
+  writeRecord("[");
+  let separator = "";
+  for (const path of paths) {
+    // Keep one record in memory. The parent caps the complete response.
+    writeRecord(separator + JSON.stringify(snapshotPeer(path)));
+    separator = ",";
+  }
+  writeRecord("]");
+}
