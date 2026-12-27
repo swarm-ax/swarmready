@@ -256,6 +256,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     effective.releasedAt = options.releasedAt;
     effective.processes = options.processes;
     effective.detached = options.detached;
+    effective.allowDetachedWithoutPolicy = options.allowDetachedWithoutPolicy;
     effective.defaultBranch = options.defaultBranch;
     effective.refs = options.refs;
     effective.patterns = options.patterns;

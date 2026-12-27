@@ -3,9 +3,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSyn
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { shellQuote } from "../shared/output.ts";
 import {
   ageTree,
-  baseEnv,
   cliPath,
   first,
   makeFixture,
@@ -23,7 +23,7 @@ import {
 } from "./journal.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
 import { captureCheckoutPins } from "./recovery.ts";
-import { retire } from "./retire.ts";
+import { retire, type RetireRow } from "./retire.ts";
 
 const { execFileSync } = childProcess;
 
@@ -164,7 +164,62 @@ void test("retire --detached keeps a checkout that attaches to a branch before r
   assert.deepEqual(calls, []);
 });
 
-void test("retire --detached rejects conflicting flags and values with exit 2", () => {
+for (const attaches of [false, true]) {
+  void test(
+    attaches
+      ? "retire --detached next keeps a checkout that attaches without branch policy"
+      : "retire --detached next removes an eligible checkout without branch policy",
+    (t) => {
+      const fx = makeFixture(t);
+      const { target } = fx.addDetached("wt-preview");
+      const cli = [
+        process.execPath,
+        "--import",
+        new URL("../test/idle-process.ts", import.meta.url).href,
+        cliPath,
+      ];
+      writeFileSync(
+        join(fx.root, "swarmready"),
+        "#!/bin/sh\nexec " + cli.map(shellQuote).join(" ") + ' "$@"\n',
+        { mode: 0o755 },
+      );
+      const env = {
+        ...fx.env.env,
+        PATH: fx.root + ":" + process.env.PATH,
+        AGENT_EVIDENCE_ROOT_WITHIN: fx.root,
+      };
+      const flags = fx.baseFlags(["--detached", "--walk-budget-ms", "10000", "--json"]);
+      flags.splice(flags.indexOf("--default-branch"), 2);
+      const preview = childProcess.spawnSync("swarmready", ["worktree", "retire", ...flags], {
+        cwd: fx.repo,
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(preview.status, 0, preview.stdout + preview.stderr);
+      const row = first((JSON.parse(preview.stdout) as { data: RetireRow[] }).data);
+      assert.equal(row.path, target);
+      assert.equal(row.verdict, "retire", preview.stdout);
+      assert.equal(row.reason, "eligible");
+
+      if (attaches) fx.git(target, "switch", "-q", "-c", "switched");
+      const applied = childProcess.spawnSync("/bin/sh", ["-c", row.next], {
+        cwd: fx.repo,
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(applied.status, 0, applied.stdout + applied.stderr);
+      const result = first((JSON.parse(applied.stdout) as { data: RetireRow[] }).data);
+      assert.equal(result.path, target);
+      assert.equal(result.verdict, attaches ? "keep" : "retired", applied.stdout);
+      if (attaches) assert.equal(result.reason, "unverified-policy");
+      assert.equal(existsSync(target), attaches);
+    },
+  );
+}
+
+void test("retire --detached rejects conflicting flags and values with exit 2", (t) => {
+  const fx = makeFixture(t);
+  const env = { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root };
   for (const args of [
     ["--detached", "--branch", "feat"],
     ["--path", "/x", "--detached"],
@@ -175,7 +230,7 @@ void test("retire --detached rejects conflicting flags and values with exit 2", 
     const usage = childProcess.spawnSync(
       process.execPath,
       [cliPath, "worktree", "retire", ...args],
-      { env: baseEnv, encoding: "utf8" },
+      { env, encoding: "utf8" },
     );
     assert.equal(usage.status, 2, args.join(" "));
     assert.match(usage.stderr, /^WORKTREE_USAGE /u);
