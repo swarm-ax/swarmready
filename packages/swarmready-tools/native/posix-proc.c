@@ -334,9 +334,9 @@ static void fail(struct proc *p, int error) {
   for (int i = 0; i < CHANNELS; ++i) close_fd(&p->fd[i]);
   if (!p->pid) return;
   pid_t pid = p->pid;
-  int direct = signal_pid(pid);
-  int group = signal_pid(-pid);
-  if (reap(p) || direct || group || group_present(pid)) p->result_flags |= SR_GROUP_SURVIVED;
+  signal_pid(pid);
+  signal_pid(-pid);
+  reap(p);
 }
 
 int32_t sr_proc_reap(void) {
@@ -578,15 +578,18 @@ static int step(struct proc *p, bool *progress) {
   p->exit_code = info.si_code == CLD_EXITED ? info.si_status : -1;
   p->signal = info.si_code == CLD_EXITED ? 0 : info.si_status;
   pid_t pid = p->pid;
-  int error = signal_pid(-pid);
-  if (error) return error;
-  error = reap(p);
+  int signal_error = signal_pid(-pid);
+#if defined(__APPLE__)
+  // XNU's POSIX killpg returns EPERM when the group contains only a zombie.
+  // Require ESRCH on a presence check after reaping the pinned leader.
+  if (signal_error && signal_error != EPERM) return signal_error;
+#else
+  if (signal_error) return signal_error;
+#endif
+  int error = reap(p);
   if (error == EAGAIN) return 0;
   if (error) return error;
-  if (group_present(pid)) {
-    p->result_flags |= SR_GROUP_SURVIVED;
-    return EBUSY;
-  }
+  if (group_present(pid)) return signal_error ? signal_error : EBUSY;
   now = now_ms();
   if (!now || now >= p->deadline) return now ? ETIMEDOUT : EIO;
   p->state = SR_DONE;

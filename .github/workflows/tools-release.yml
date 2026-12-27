@@ -52,8 +52,13 @@ jobs:
           if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
             status=0
             git diff --quiet --no-ext-diff --no-renames "$BASE_SHA" HEAD -- \
+              .nvmrc package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json \
+              .github/workflows/tools-build.yml .github/workflows/tools-main.yml \
+              .github/workflows/tools-matrix.yml .github/workflows/tools-release.yml \
               packages/swarmready-tools/native/ packages/swarmready-tools/native-posix-probe.ts \
-              packages/swarmready-tools/npm/build.sh packages/swarmready-tools/src/worktree/git.ts \
+              packages/swarmready-tools/npm/ packages/swarmready-tools/package.json \
+              packages/swarmready-tools/check-native.ts packages/swarmready-tools/src/worktree/git.ts \
+              packages/swarmready-tools/src/worktree/stall-witness.ts \
               packages/swarmready-tools/src/worktree/supervise-process.ts \
               packages/swarmready-tools/src/worktree/witness-context.ts || status=$?
             case "$status" in
@@ -100,7 +105,6 @@ jobs:
     # Pull requests still cross-compile and rehearse the macOS package on Linux.
     with:
       linux-only: ${{ github.event_name == 'merge_group' }}
-      transport: ${{ needs.changes.outputs.transport == 'true' }}
 
   # Transport changes exercise the cross-linked binary on macOS before landing.
   matrix:
@@ -109,7 +113,6 @@ jobs:
     uses: ./.github/workflows/tools-matrix.yml
     with:
       linux-only: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.changes.outputs.transport != 'true') }}
-      transport: ${{ needs.changes.outputs.transport == 'true' }}
 
   tools-gate:
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')

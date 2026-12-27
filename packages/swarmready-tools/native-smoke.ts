@@ -187,6 +187,7 @@ try {
     if (result.status === "rejected") throw result.reason;
   }
   run(probe, [join(dir, "store")]);
+  run(probe, ["observer"]);
   // The coverage gate misses some runtime copies, so compare the configuration
   // loader's observable results with Node.
   const data = join(dir, "config-data");

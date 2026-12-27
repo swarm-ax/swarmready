@@ -29,7 +29,9 @@ import {
   paths,
   signatures,
 } from "./src/test/guard-fixtures.ts";
+import { shellProgram } from "./src/worktree/git-program.ts";
 import { processObservation, scanFlag, writeProcessScan } from "./src/worktree/observation.ts";
+import { superviseProcess } from "./src/worktree/supervise-process.ts";
 
 // Check the sensitivity guard with the same tables as the Node tests.
 function probeGuard(): void {
@@ -106,7 +108,13 @@ const [mode = "", lock = "", ready = "", release = ""] = process.argv.slice(2);
 // Native inventory keeps at the Node-only identity gate. Exercise the
 // supervised scan independently, with the CLI's re-entry protocol.
 if (mode === scanFlag) await writeProcessScan(process.argv.slice(3));
-else if (mode === "check-fds") {
+else if (mode === "observer") {
+  const output = await superviseProcess(shellProgram(), ["-c", "exec /bin/cat"], 2000, undefined, {
+    input: Buffer.from([0, 255]),
+    rejectStderr: true,
+  });
+  if (output?.toString("hex") !== "00ff") throw new Error("Round-trip binary observer input.");
+} else if (mode === "check-fds") {
   const inherited = "/proc/self/fd/3";
   if (!existsSync(inherited)) throw new Error("Pass a pipe on fd 3.");
   // The runtime may reuse the closed descriptor for a socket.

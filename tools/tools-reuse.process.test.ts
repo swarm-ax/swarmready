@@ -517,6 +517,28 @@ await test("reuse fails closed on incomplete or mismatched GitHub metadata", (t)
   }
 });
 
+await test("reuse accepts a successful Darwin transport matrix and requires both transport lanes", (t) => {
+  const { base, head, run } = fixture(t);
+  const key = markerKey(run("mark").output);
+  const data = records(key, base, head);
+  const linux = jobNamed(data.jobs, "matrix / ubuntu-24.04 / 24.17.0");
+  const linuxTransport = linux.steps.find(
+    (step) => step.name === "Run the optimized GNU and musl transports",
+  );
+  assert.ok(linuxTransport !== undefined);
+  const darwinTransport = {
+    ...linuxTransport,
+    name: "Run the cross-linked Darwin arm64 transport",
+  };
+  data.jobs.push({ ...linux, name: "matrix / macos-15", steps: [darwinTransport] });
+  assert.equal(run("probe", {}, data.responses).output, "linux=true\n");
+  darwinTransport.conclusion = "skipped";
+  assert.equal(run("probe", {}, data.responses).output, "linux=false\n");
+  darwinTransport.conclusion = "success";
+  linuxTransport.conclusion = "skipped";
+  assert.equal(run("probe", {}, data.responses).output, "linux=false\n");
+});
+
 await test("every required PR job and step matches the workflows", () => {
   const release = readWorkflow("tools-release");
   const { native, package: pack } = readWorkflow("tools-build").jobs;

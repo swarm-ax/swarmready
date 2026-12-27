@@ -12,7 +12,8 @@
 enum { SR_OBSERVER, SR_MUTATOR };
 enum { SR_STRICT = 1, SR_INPUT = 2, SR_STDIN_FD = 4 };
 enum { SR_RUNNING, SR_DONE, SR_FAILED };
-enum { SR_TIMEOUT = 1, SR_GROUP_SURVIVED = 2 };
+// A mutator must verify group liveness after cancellation before releasing locks.
+enum { SR_TIMEOUT = 1 };
 
 // step metadata: state, flags, exit code (-1 if unavailable), signal, errno,
 // stdout size, stderr size, and whether this step made progress.

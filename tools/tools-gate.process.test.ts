@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -135,7 +135,6 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
     inputs: {
       "linux-only": { type: "boolean", default: false },
       "macos-only": { type: "boolean", default: false },
-      transport: { type: "boolean", default: false },
     },
     outputs: { version: { value: "${{ jobs.package.outputs.version }}" } },
   });
@@ -157,8 +156,6 @@ await test("tools-gate reports on PRs and merge groups after build and matrix", 
     workflow.jobs.matrix?.with?.["linux-only"],
     "${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.changes.outputs.transport != 'true') }}",
   );
-  for (const job of [workflow.jobs.build, workflow.jobs.matrix])
-    assert.equal(job.with?.transport, "${{ needs.changes.outputs.transport == 'true' }}");
   assert.equal(gate.permissions, undefined);
 });
 
@@ -180,7 +177,13 @@ await test("native builds fan out by target and publish one tools artifact after
     "retention-days": "${{ startsWith(github.ref, 'refs/tags/tools-v') && 7 || 1 }}",
     "if-no-files-found": "error",
   });
-  assert.equal(native.steps.at(-1)?.if, "inputs.transport");
+  assert.equal(native.steps.at(-1)?.if, undefined);
+  assert.equal(native.steps.at(-1)?.name, "Upload transport fixtures");
+  assert.equal(
+    native.steps.find((step) => step.name === "Build native targets")?.env
+      ?.TOOLS_TRANSPORT_FIXTURES,
+    "true",
+  );
   assert.deepEqual(native.steps.at(-1)?.with, {
     name: "tools-transport-${{ matrix.target }}",
     path: "transport/",
@@ -481,16 +484,14 @@ await test("tools path detection compares the event base to HEAD, including rena
   commit("template only");
   detect(moreDocs, "tools=true\n");
   detect("missing-base", "");
-  const template = git("rev-parse", "HEAD");
+  let previous = git("rev-parse", "HEAD");
   mkdirSync(join(dir, "tools"), { recursive: true });
   writeFileSync(join(dir, "tools/tools-changed.sh"), readFileSync(script));
   mkdirSync(join(dir, "packages/swarmready-tools/native"), { recursive: true });
   writeFileSync(join(dir, "packages/swarmready-tools/native/posix-proc.c"), "/* fixture */\n");
   commit("transport");
-  for (const [ref, changed] of [
-    [template, true],
-    ["HEAD", false],
-  ] as const) {
+  const transportPaths = step.run;
+  function checkTransport(ref: string, changed: boolean) {
     const result = runCommand(
       "env",
       [
@@ -501,13 +502,26 @@ await test("tools path detection compares the event base to HEAD, including rena
         "bash",
         "-e",
         "-c",
-        step.run,
+        transportPaths,
       ],
       dir,
     );
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.equal(readFileSync(output, "utf8"), `tools=${changed}\ntransport=${changed}\n`);
     rmSync(output);
+  }
+  checkTransport(previous, true);
+  checkTransport("HEAD", false);
+  for (const file of [
+    "pnpm-lock.yaml",
+    "packages/swarmready-tools/npm/zig-requirements.txt",
+    ".github/workflows/tools-build.yml",
+  ]) {
+    previous = git("rev-parse", "HEAD");
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), "fixture\n");
+    commit("toolchain input");
+    checkTransport(previous, true);
   }
 });
 
@@ -554,7 +568,11 @@ await test("one macOS job runs every runtime and fails when any runtime fails", 
     (step) => step.name === "Run the cross-linked Darwin arm64 transport",
   );
   assert.ok(pnpmSetup < firstNodeSetup && firstNodeSetup < transport && transport < removal);
-  assert.equal(macOS.steps[transport]?.if, "inputs.transport");
+  assert.equal(macOS.steps[transport]?.if, undefined);
+  assert.equal(
+    smoke.steps.find((step) => step.name === "Run the optimized GNU and musl transports")?.if,
+    "matrix.node == '24.17.0'",
+  );
   assert.equal(macOS.steps.filter((step) => step.run?.includes("rm -rf") === true).length, 1);
   const [node24, node26, bun] = smokes;
   assert.ok(node24 !== undefined && node26 !== undefined && bun !== undefined);

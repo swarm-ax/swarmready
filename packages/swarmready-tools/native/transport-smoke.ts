@@ -133,9 +133,11 @@ try {
     assert.equal(expected, mode + " ok\n");
   }
   for (const mode of ["emfile", "tail", "faults"]) command(fixture, [mode, join(root, mode)]);
+  const groupSignal = command(fixture, ["zombie-group"]).trim();
+  assert.match(groupSignal, /^lone leader group signal errno \d+$/u);
   for (const mode of ["deadline", "zero", "one", "signal", "adapter", "escaped"]) await group(mode);
   for (const mode of ["same", "swap"]) await inherited(mode);
-  console.log(target + " POSIX transport ok");
+  console.log(target + " POSIX transport ok (" + groupSignal + ")");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

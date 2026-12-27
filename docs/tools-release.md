@@ -3,9 +3,10 @@
 Run **Tools release** with `mode=dry-run` on main before setup. It builds
 five executables, rehearses six packages and tests both commands with
 and without the native dependency. Pull requests touching the tools package
-or workflow run the build and Linux tests. POSIX transport changes also run
-the cross-linked fixtures on macOS arm64, including on draft pull requests.
-Main tests macOS after each merge and daily.
+or workflow run the build and Linux tests. Each matrix runs the transport
+fixtures once per built target. Transport and toolchain changes also run
+macOS arm64 on pull requests, including drafts. Main tests macOS after each
+merge and daily.
 Neither path can publish.
 
 A passing **Tools release** pull request from this repository can supply

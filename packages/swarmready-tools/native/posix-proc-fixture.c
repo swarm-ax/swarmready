@@ -18,6 +18,8 @@ static int broken_read = -1;
 static bool read_first_chunk;
 static bool fail_alloc;
 static pid_t unkillable;
+static bool record_group_signal;
+static int group_signal_error = -1;
 
 static ssize_t test_read(int fd, void *data, size_t len) {
   if (fd == broken_read && read_first_chunk) { errno = EIO; return -1; }
@@ -31,7 +33,10 @@ static int test_kill(pid_t pid, int signal) {
     errno = EPERM;
     return -1;
   }
-  return kill(pid, signal);
+  int result = kill(pid, signal);
+  if (record_group_signal && pid < 0 && signal == SIGKILL)
+    group_signal_error = result == -1 ? errno : 0;
+  return result;
 }
 
 static void *test_malloc(size_t n) {
@@ -264,8 +269,8 @@ static void test_faults(const char *exe, const char *prefix) {
   require(id > 0, "start timeout fixture");
   unkillable = sr_proc_pid(id);
   drive(id, meta);
-  require(get_u32(meta) == SR_FAILED && get_u32(meta + 4) == (SR_TIMEOUT | SR_GROUP_SURVIVED),
-          "report a group surviving the mutator deadline");
+  require(get_u32(meta) == SR_FAILED && get_u32(meta + 4) == SR_TIMEOUT,
+          "report a timeout even when the mutator cannot yet exit");
   char path[PATH_MAX];
   path_for(path, prefix, "ready");
   require(access(path, F_OK) == 0 && kill(unkillable, 0) == 0, "surviving child is real");
@@ -302,6 +307,17 @@ static void test_tail(const char *exe) {
           sr_proc_read_stderr(id, tail, sizeof(tail), 0) == sizeof(tail), "bounded mutator tail");
   for (size_t i = 0; i < sizeof(tail); ++i)
     require(tail[i] == (81920 - sizeof(tail) + i) % 251, "exact mutator tail");
+  sr_proc_close(id);
+}
+
+static void test_zombie_group(const char *exe) {
+  uint8_t meta[SR_META_SIZE];
+  int id = launch(exe, "ok", NULL, -1, NULL, 2000, false);
+  record_group_signal = true;
+  drive(id, meta);
+  require(get_u32(meta) == SR_DONE && get_u32(meta + 8) == 0, "accept a lone exited leader");
+  require(group_signal_error >= 0, "signal the group before reaping the leader");
+  printf("lone leader group signal errno %d\n", group_signal_error);
   sr_proc_close(id);
 }
 
@@ -379,6 +395,7 @@ int main(int argc, char **argv) {
   } else if (!strcmp(mode, "faults")) test_faults(argv[0], arg);
   else if (!strcmp(mode, "emfile")) test_emfile(argv[0]);
   else if (!strcmp(mode, "tail")) test_tail(argv[0]);
+  else if (!strcmp(mode, "zombie-group")) test_zombie_group(argv[0]);
   else require(false, "unknown fixture mode");
   return 0;
 }
