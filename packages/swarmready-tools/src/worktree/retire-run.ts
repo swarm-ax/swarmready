@@ -1816,11 +1816,34 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
 
   // Evaluate any primary/broken/unresolvable registrations via live Step 3
   // so WL-gate-agreement holds identically with inventory (zero mutation).
-  if (directKeepIndices.length > 0) {
-    const directEval = await evaluateEligibility(buildEvalOptions(passBudgetMs, true));
+  const firstDirectKeep = directKeepIndices[0];
+  if (firstDirectKeep !== undefined) {
+    const scope =
+      processMount.readAnchored === undefined ? undefined : entries[firstDirectKeep]?.raw;
+    const directEval = await evaluateEligibility({
+      ...buildEvalOptions(passBudgetMs, true),
+      selectedRegistration: scope,
+    });
     for (const idx of directKeepIndices) {
-      const c = directEval.candidates[idx];
-      if (c === undefined) continue;
+      const c =
+        scope === undefined
+          ? directEval.candidates[idx]
+          : directEval.candidates.find(({ entry }) => entry.raw === scope);
+      if (c === undefined) {
+        const entry = entries[idx];
+        if (scope !== undefined && entry !== undefined) {
+          finalRows.push({
+            id: entry.id,
+            path: targets[idx] ?? entry.path,
+            branch: entry.branch,
+            head: entry.head,
+            verdict: "keep",
+            reason: "checkout-changed",
+            next: safeNext(listCmd),
+          });
+        }
+        continue;
+      }
       const decision =
         c.decision.verdict === "keep"
           ? c.decision

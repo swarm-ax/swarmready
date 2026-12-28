@@ -13,9 +13,11 @@ admin=$(git -C topic rev-parse --absolute-git-dir)
 find topic "$admin" peer "$(git -C peer rev-parse --absolute-git-dir)" -exec touch -t 202001010000 {} +
 (umask 077; printf '%s\n' '{}' > disabled.json)
 run_retire() {
+  target=$1
+  shift
   status=0
   PATH=/usr/bin:/bin node_modules/.bin/swarmready worktree retire --repo-dir "$base/repo" \
-    --path "$base/topic" --default-branch main --ownership none --min-idle-hours 1 \
+    --path "$target" --default-branch main --ownership none --min-idle-hours 1 \
     --remote-reachability local-tracking --unknown-ignored-bytes 1024 \
     --classify-command 'echo classify' --export-command 'echo export' \
     --json "$@" >result.json 2>messages || status=$?
@@ -34,12 +36,12 @@ expect() {
       console.error(JSON.stringify(r)); process.exit(1);
     }'
 }
-run_retire --user-config "$base/owner.json"
+run_retire "$base/topic" --user-config "$base/owner.json"
 expect platform-unsupported
-run_retire --user-config "$base/disabled.json" --process-visibility same-uid-visible
+run_retire "$base/topic" --user-config "$base/disabled.json" --process-visibility same-uid-visible
 expect platform-unsupported
 scoped() {
-  run_retire --user-config "$base/owner.json" --process-visibility same-uid-visible "$@"
+  run_retire "$base/topic" --user-config "$base/owner.json" --process-visibility same-uid-visible "$@"
 }
 cat >project.json <<'JSON'
 {"version":1,"projectId":"demo","exclude":[],"steps":[],
@@ -59,6 +61,18 @@ node -e '
   })'
 scoped --discard-evidence foo=invalid
 expect platform-unsupported
+run_retire "$base/repo" --user-config "$base/owner.json" --process-visibility same-uid-visible
+STATUS=$status node -e '
+  const assert = require("node:assert/strict"), r = require("./result.json");
+  assert.equal(process.env.STATUS, "0");
+  assert.equal(r.ok, true);
+  assert.equal(r.data.length, 1);
+  const row = r.data[0];
+  assert.equal(row.path, process.cwd() + "/repo");
+  assert.equal(row.verdict, "keep");
+  assert.equal(row.reason, "primary-checkout");
+  assert.deepEqual(row.process_evidence, []);
+'
 # The parent shell keeps a descriptor open throughout the observer scan.
 exec 8<topic/.git
 scoped

@@ -57,6 +57,7 @@ export interface PeerGitBaseline {
 
 export interface EligibilityOptions extends Options {
   readonly selectedTarget?: string | undefined;
+  readonly selectedRegistration?: string | undefined;
   readonly passBudgetMs?: number | undefined;
   readonly processMount?: LinuxProcessMountProvider | undefined;
   readonly validationChildren?: ReadonlyMap<string, readonly string[]> | undefined;
@@ -346,6 +347,8 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     // Git baseline global. Only the admitted canonical target enters the gates.
     if (options.selectedTarget !== undefined)
       activeContexts = activeContexts.filter((c) => c.target === options.selectedTarget);
+    if (options.selectedRegistration !== undefined)
+      activeContexts = activeContexts.filter((c) => c.entry.raw === options.selectedRegistration);
     let decisions: Map<Context, EligibilityDecision>;
     if (monotonic() >= deadlineMs) {
       decisions = new Map<Context, EligibilityDecision>();
