@@ -651,8 +651,8 @@ int main(int argc, char **argv) {
   if (!strcmp(mode, "ok")) return 0;
 #if defined(__APPLE__) && defined(__aarch64__)
   if (!strcmp(mode, "inspect-pair")) {
-    uint8_t result[36];
-    require(argc == 4 && sr_darwin_inspect((const uint8_t *)arg, strlen(arg)+1,
+    uint8_t result[100];
+    require(argc == 4 && sr_darwin_inspect(0, (const uint8_t *)arg, strlen(arg)+1,
             (const uint8_t *)argv[3], strlen(argv[3])+1, result, sizeof result) == 1,
             "collect controlled Darwin observation");
     write_all(STDOUT_FILENO, result, sizeof result);

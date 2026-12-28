@@ -88,7 +88,7 @@ export async function removeSealedCandidate(options: Options): Promise<Result> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") missing = true;
   }
-  if (missing === false) return removeCandidate(options);
+  if (missing === false || process.platform === "darwin") return removeCandidate(options);
   const configured = options.recoveryCommand;
   const next = sanitizeDiagnostic(
     builtInRecoveryCommand({

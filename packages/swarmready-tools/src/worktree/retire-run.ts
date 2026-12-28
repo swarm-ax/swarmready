@@ -144,6 +144,9 @@ export interface RetireRow {
   readonly diagnostic?: string;
   readonly mutated?: boolean;
   readonly container_inspection?: "skipped-by-config";
+  readonly process_visibility?: "same-uid-visible";
+  readonly process_evidence?: readonly import("./darwin.ts").DarwinReport[];
+  readonly exclusions?: string;
 }
 
 export interface DiscardConfirmation {
@@ -685,6 +688,35 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const overrides = execOptions.overrides ?? {};
   const seams = selectRetireSeams(env.platform, parsed.options.repo, overrides.seams);
   if (!seams.supported) return seams.result;
+  const darwin = env.platform === "darwin";
+  const reports: import("./darwin.ts").DarwinReport[] = [];
+  const unsupported = (message: string): RetireResult => ({
+    rows: [
+      {
+        verdict: "keep",
+        reason: "platform-unsupported",
+        message,
+        next: listNext(parsed.options.repo),
+      },
+    ],
+    warnings: [],
+  });
+  if (
+    darwin &&
+    (parsed.processVisibility !== "same-uid-visible" ||
+      parsed.paths.length !== 1 ||
+      parsed.apply ||
+      parsed.discardEvidence.length ||
+      parsed.mode === "auto" ||
+      parsed.branch !== undefined)
+  )
+    return unsupported(
+      "Native macOS arm64 retirement requires one explicit --path and --process-visibility same-uid-visible. Automatic, bulk, discard and missing-admin operations are unavailable.",
+    );
+  if (darwin && parsed.project?.config.retire?.releaseHook !== undefined)
+    return unsupported(
+      "Native macOS retirement cannot run project release hooks. Keep the checkout and inspect its resources.",
+    );
   const now = overrides.now ?? Date.now;
   const monotonic = overrides.monotonic ?? (() => performance.now());
   const processEnv = env.env ?? process.env;
@@ -700,6 +732,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const resolvedJournalDir = overrides.journalDir ?? defaultJournalDir(processEnv);
   if (resolvedJournalDir !== undefined) options.journalDir = resolvedJournalDir;
   if (overrides.journalDirCheck !== undefined) options.journalDirCheck = overrides.journalDirCheck;
+  if (darwin) options.journalDirCheck = { darwinAdmission: true };
   const resolvedLockDir = overrides.lockDir ?? defaultLockDir(processEnv);
   if (resolvedLockDir !== undefined) options.lockDir = resolvedLockDir;
   if (overrides.recoveryCommand !== undefined) options.recoveryCommand = overrides.recoveryCommand;
@@ -795,6 +828,10 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     };
   }
 
+  if (darwin && initialPref.darwinProcessVisibility !== "same-uid-visible")
+    return unsupported(
+      'Set darwinProcessVisibility to "same-uid-visible" in the trusted owner configuration.',
+    );
   const effectiveAutoEnabled = overrides.autoRetireEnabled ?? initialPref.autoRetireEnabled;
   const effectiveOptOutLabels = overrides.optOutLabels ?? initialPref.optOutLabels;
   const containersConfig = initialPref.containers;
@@ -809,6 +846,9 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const provider: SnapshotProvider =
     overrides.processMount ??
     seams.processMount.create({
+      reportDarwin: ({ table: _table, anchors: _anchors, ...evidence }) => {
+        reports.push(evidence);
+      },
       ...(options.processes === undefined ? {} : { processSource: options.processes }),
       witness,
       monotonic,
@@ -819,11 +859,16 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     diffDetailed: (before, after, targets, mode) =>
       provider.diffDetailed(before, after, targets, mode),
     diffMountSnapshot: (before, after, paths) => provider.diffMountSnapshot(before, after, paths),
+    ...(provider.readAnchored
+      ? { readAnchored: provider.readAnchored, launchWitness: witness }
+      : {}),
     readMountSnapshot: () => provider.readMountSnapshot(),
     checkNestedMounts: (table, target, admin) => provider.checkNestedMounts(table, target, admin),
     scanBatch: (targets, deadline) => provider.scanBatch(targets, deadline),
     hasMountExceptions:
-      (initialPref.containerMountAllowlist?.length ?? 0) > 0 && containersConfig !== "none",
+      !darwin &&
+      (initialPref.containerMountAllowlist?.length ?? 0) > 0 &&
+      containersConfig !== "none",
     async scanBatchWithSnapshot(candidates, allowlist, scanOptions) {
       // Never expand permissions mid-run. Re-read the trusted file for each
       // supervised pass, including seal, discard and missing-admin verification.
@@ -841,6 +886,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
           live.status === "ok" &&
           JSON.stringify(live.containerMountAllowlist) === JSON.stringify(rules);
         effectiveScan = {
+          deadlineMs: scanOptions?.deadlineMs,
           containersConfig: scanOptions?.containersConfig ?? containersConfig,
           containerMountAllowlist: unchanged ? rules : [],
         };
@@ -898,6 +944,30 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     await witness.wrapHelper<void>(pathWitnessScope(processEnv.PATH ?? ""), async () => {
       result = await withGitSelection<RetireResult>(() => retireInsideSelection(selectionContext));
     });
+    if (darwin)
+      return {
+        rows: result.rows.map((row): RetireRow => ({
+          ...(row.id === undefined ? {} : { id: row.id }),
+          ...(row.path === undefined ? {} : { path: row.path }),
+          ...(row.branch === undefined ? {} : { branch: row.branch }),
+          ...(row.head === undefined ? {} : { head: row.head }),
+          ...(row.ownership === undefined ? {} : { ownership: row.ownership }),
+          verdict: row.verdict,
+          reason: row.reason,
+          ...(row.message === undefined ? {} : { message: row.message }),
+          next: row.next,
+          ...(row.diagnostic === undefined ? {} : { diagnostic: row.diagnostic }),
+          ...(row.mutated === undefined ? {} : { mutated: row.mutated }),
+          ...(row.container_inspection === undefined
+            ? {}
+            : { container_inspection: row.container_inspection }),
+          process_visibility: "same-uid-visible",
+          process_evidence: reports,
+          exclusions:
+            "SIP/TCC may hide identities and FD paths. Excludes other UIDs, denied identities and FD paths, mmap-only use, thread cwd and Mach fileports.",
+        })),
+        warnings: result.warnings,
+      };
     return result;
   } catch (error) {
     if (error instanceof StalledWitnessError) {
@@ -1746,11 +1816,34 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
 
   // Evaluate any primary/broken/unresolvable registrations via live Step 3
   // so WL-gate-agreement holds identically with inventory (zero mutation).
-  if (directKeepIndices.length > 0) {
-    const directEval = await evaluateEligibility(buildEvalOptions(passBudgetMs, true));
+  const firstDirectKeep = directKeepIndices[0];
+  if (firstDirectKeep !== undefined) {
+    const scope =
+      processMount.readAnchored === undefined ? undefined : entries[firstDirectKeep]?.raw;
+    const directEval = await evaluateEligibility({
+      ...buildEvalOptions(passBudgetMs, true),
+      selectedRegistration: scope,
+    });
     for (const idx of directKeepIndices) {
-      const c = directEval.candidates[idx];
-      if (c === undefined) continue;
+      const c =
+        scope === undefined
+          ? directEval.candidates[idx]
+          : directEval.candidates.find(({ entry }) => entry.raw === scope);
+      if (c === undefined) {
+        const entry = entries[idx];
+        if (scope !== undefined && entry !== undefined) {
+          finalRows.push({
+            id: entry.id,
+            path: targets[idx] ?? entry.path,
+            branch: entry.branch,
+            head: entry.head,
+            verdict: "keep",
+            reason: "checkout-changed",
+            next: safeNext(listCmd),
+          });
+        }
+        continue;
+      }
       const decision =
         c.decision.verdict === "keep"
           ? c.decision
@@ -1968,7 +2061,12 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       }
 
       // --- Step 3: Live eligibility via shared gateVerdicts ---
-      const step3 = await evaluateEligibility(buildEvalOptions(passBudgetMs, true));
+      const evalOptions = buildEvalOptions(passBudgetMs, true);
+      const step3 = await evaluateEligibility(
+        processMount.readAnchored
+          ? { ...evalOptions, selectedTarget: liveSurvivors[0]?.admittedGroup.group.item.target }
+          : evalOptions,
+      );
       const byTargetStep3 = new Map<string, CandidateEligibility>();
       for (const c of step3.candidates) {
         if (c.target !== undefined && (options.detached !== true || isDetachedLinked(c.entry)))
@@ -2101,6 +2199,19 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
             reason: step4Pref.reason,
             next: safeNext(step4Pref.next),
             mutated: entry.mutated,
+          });
+          continue;
+        }
+        if (
+          process.platform === "darwin" &&
+          step4Pref.darwinProcessVisibility !== "same-uid-visible"
+        ) {
+          await admission.release(hold);
+          finalRows.push({
+            path: item.target,
+            verdict: "keep",
+            reason: "unverified-policy",
+            next: prefCmd,
           });
           continue;
         }

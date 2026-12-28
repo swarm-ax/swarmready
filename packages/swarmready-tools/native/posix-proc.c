@@ -387,6 +387,15 @@ static int spawn_child(struct proc *p, const struct spec *s, int fds[], int erro
   for (int i = 0; !error && i < 3 + (int)s->keep + (s->witness != NULL); ++i)
     error = fds[i] < 0 ? posix_spawn_file_actions_addopen(&actions, i, "/dev/null", O_RDONLY, 0) :
                          posix_spawn_file_actions_adddup2(&actions, fds[i], i);
+  if (s->mode == SR_MUTATOR) {
+    if (!error) error = posix_spawn_file_actions_addchdir_np(&actions, s->cwd);
+    pid_t pid;
+    if (!error) error = posix_spawn(&pid, s->path, &actions, &attr, s->argv, s->envp);
+    if (!error) p->pid = pid;
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    return error;
+  }
   // Spawn only a local executable. The shell changes directory and execs the
   // resolved path after posix_spawn returns, even if either mount stalls.
   char **argv = s->strings;

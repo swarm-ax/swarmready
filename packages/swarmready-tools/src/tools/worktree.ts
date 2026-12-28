@@ -209,6 +209,13 @@ export async function run(
               ? []
               : ["container_inspection=" + row.container_inspection]),
             ...(row.message === undefined || row.message === "" ? [] : [row.message]),
+            ...(row.process_visibility === undefined
+              ? []
+              : [
+                  "process_visibility=" + row.process_visibility,
+                  "process_evidence=" + JSON.stringify(row.process_evidence),
+                  row.exclusions,
+                ]),
             ...(row.diagnostic === undefined ? [] : ["diagnostic=" + row.diagnostic]),
             row.next,
           ].join(" "),

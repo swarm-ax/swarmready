@@ -11,7 +11,7 @@ package. Without it, the launcher normally runs `dist/cli.js` with Node or Bun
 and prints a notice. Worktree commands have these runtime requirements.
 
 - `worktree inventory` runs natively on Linux and macOS.
-- [Worktree retire](#worktree-retire) runs natively on Linux.
+- [Worktree retire](#worktree-retire) runs natively on Linux and macOS arm64.
 - `worktree setup`, `resource`, and `recover` require Node.js 22.17.0 or later.
   On macOS, other worktree commands except help, inventory, and retire also
   use Node.js when the native package is installed.
@@ -60,7 +60,7 @@ to the installed `swarmready` binary.
 
 No Node.js runtime is required for `schema`, `help`, `agent-guard`,
 `ci-classify`, `config-ratchet`, `evidence`, `hotspots`, `worktree contract`,
-`worktree inventory`, or Linux `worktree retire`. The standalone binary has no
+`worktree inventory`, or `worktree retire`. The standalone binary has no
 `dist/cli.js` fallback. For `worktree setup`, `resource`, and `recover`, install
 the npm package and Node.js 22.17.0 or later.
 
@@ -237,18 +237,18 @@ On Linux, `swarmready worktree retire` uses the native binary even when
 Node.js is installed. If the binary is missing, the launcher requires a
 verified `node` on `PATH` (Node.js 22.17.0 or later) and exits 127 if none
 is available. Configured release hooks still need their own interpreters.
-On macOS, retire keeps the checkout with `platform-unsupported` and exit 1.
-
 Linux uses `--process-visibility strict` by default and rejects
-`same-uid-visible`. The latter is reserved for future macOS arm64 retirement
-using visible processes of the invoking UID. When that support is available,
-automatic retirement will require both the explicit
-`--process-visibility same-uid-visible` flag and
-`"darwinProcessVisibility": "same-uid-visible"` in the trusted owner
-preference file described below, in addition to the existing automatic
-retirement settings. Use `swarmready worktree inventory` on macOS for now.
+`same-uid-visible`.
 
-The planned macOS checks cover visible same-UID working directories and
+On macOS arm64, use the native package with one explicit `--path DIR`,
+`--process-visibility same-uid-visible`, and
+`"darwinProcessVisibility": "same-uid-visible"` in the trusted owner file.
+The checkout and Git admin directory must share the startup APFS Data volume.
+Other linked checkouts stay registered. Projects with release hooks, automatic and
+bulk operation, evidence discard, missing-admin cleanup, and the Node fallback
+keep the checkout. Use `swarmready worktree inventory` for a preview.
+
+Text and JSON rows report aggregate samples of visible same-UID working directories and
 readable vnode descriptors. They exclude other users, denied identities and
 descriptor paths, mapping-only references, thread working directories and
 Mach fileports. SIP and TCC can limit visibility. An unknown mount origin
@@ -256,7 +256,7 @@ anywhere in the table or an inaccessible ancestor can keep a checkout even
 when the mount appears unrelated. A missing administrative directory also
 keeps the checkout until that removal path can be verified.
 
-An unfiltered run previews eligible checkouts without mutating them
+On Linux, an unfiltered run previews eligible checkouts without mutating them
 and prints the exact `--apply --path ...` command; `--path`, `--apply --path`,
 `--branch`, and `--mode auto` retire eligible checkouts after admission, live
 revalidation, sealing, and unforced Git removal.

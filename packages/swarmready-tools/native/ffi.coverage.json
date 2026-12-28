@@ -12,7 +12,7 @@
     {
       "name": "__srDarwinInspect",
       "symbol": "sr_darwin_inspect",
-      "params": ["bytes", "bytes", "mutable-bytes"],
+      "params": ["i32", "bytes", "bytes", "mutable-bytes"],
       "returns": "i32"
     },
     {
