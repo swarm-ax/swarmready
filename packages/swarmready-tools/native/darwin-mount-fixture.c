@@ -16,7 +16,7 @@
 #include <sys/mount.h>
 #else
 enum { MNT_NOWAIT = 2, MNT_LOCAL = 0x1000, MNT_RDONLY = 1, MNT_UNION = 0x20,
-       MNT_EXPORTED = 0x100, F_GETPATH = 50 };
+       MNT_IGNORE_OWNERSHIP = 0x200000, MNT_EXPORTED = 0x100, F_GETPATH = 50 };
 struct statfs {
   struct { int val[2]; } f_fsid;
   unsigned f_flags;
@@ -156,9 +156,11 @@ int main(void) {
   }
   assert(sample(DEDICATED) == MOUNT_UNSUPPORTED);
   assert(compare_mounts(&before, &before) == MOUNT_UNKNOWN);
-  unsigned flags[] = {0, MNT_LOCAL | MNT_RDONLY, MNT_LOCAL | MNT_UNION, MNT_LOCAL | MNT_EXPORTED};
+  assert(trusted_data(&records[1]) && !trusted_data(&records[2]));
+  unsigned flags[] = {MNT_LOCAL | MNT_IGNORE_OWNERSHIP, 0, MNT_LOCAL | MNT_RDONLY, MNT_LOCAL | MNT_UNION, MNT_LOCAL | MNT_EXPORTED};
   for (unsigned i = 0; i < sizeof flags / sizeof *flags; i++) {
     records[1].f_flags = flags[i];
+    assert(!trusted_data(&records[1]));
     assert(sample(NONE) == MOUNT_UNSUPPORTED);
   }
   records[1].f_flags = MNT_LOCAL;

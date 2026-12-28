@@ -23,9 +23,7 @@ static bool lock_directory(int fd, const char *name, const char *excluded, char 
   struct statfs fs;
   if (sr_fd_cloexec(fd) != 1 || fstat(fd, &st) || !S_ISDIR(st.st_mode) ||
       st.st_uid != geteuid() || (st.st_mode & 0777) != 0700 ||
-      fstatfs(fd, &fs) || !valid_mount(&fs) || !known_origin(&fs) ||
-      strcmp(fs.f_fstypename, "apfs") || !(fs.f_flags & MNT_LOCAL) ||
-      (fs.f_flags & (MNT_RDONLY | MNT_EXPORTED | MNT_UNION)) ||
+      fstatfs(fd, &fs) || !trusted_data(&fs) ||
       !config_path(fd, path) || !absolute(path) || lstat(path, &listed) ||
       !same_node(&st, &listed) || stat("/tmp", &other) || contains_node(path, &other))
     return false;

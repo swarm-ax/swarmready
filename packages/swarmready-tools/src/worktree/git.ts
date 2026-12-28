@@ -1335,11 +1335,14 @@ export interface NativeConfiguredCommand {
 function observerLaunch(executable: ResolvedProgram, args: string[], witness?: ObserverWitness) {
   const path = programPath(executable);
   const baseEnv = launches.get(args)?.env ?? { LC_ALL: "C", PATH: inspectionPath };
+  if (witness?.program === "native") {
+    const env = { ...baseEnv };
+    delete env.SWARMREADY_WITNESS_LOCK;
+    return { path, args, env };
+  }
   const env =
-    witness?.keepLockEnv === true && witness.program !== "native"
-      ? { ...baseEnv, SWARMREADY_WITNESS_LOCK: witness.file }
-      : baseEnv;
-  return witness === undefined || witness.program === "native"
+    witness?.keepLockEnv === true ? { ...baseEnv, SWARMREADY_WITNESS_LOCK: witness.file } : baseEnv;
+  return witness === undefined
     ? { path, args, env }
     : { path: programPath(witness.program), args: [...witness.args, path, ...args], env };
 }

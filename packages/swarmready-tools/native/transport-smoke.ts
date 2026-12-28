@@ -225,7 +225,9 @@ async function mutatorAdmission(parentDies: boolean): Promise<void> {
 async function nativeWitness(): Promise<void> {
   const dir = mkdtempSync(join(persistentFixtureRoot(), "swarmready-witness-"));
   const prefix = join(dir, "observer");
-  const { child, done } = start(probe, ["native-witness", fixture, dir]);
+  const tempAlias =
+    process.platform === "darwin" ? mkdtempSync("/private/tmp/swarmready-witness-") : undefined;
+  const { child, done } = start(probe, ["native-witness", fixture, dir, tempAlias ?? ""]);
   try {
     await readiness(prefix, done);
     const witness = join(dir, "witness");
@@ -239,6 +241,7 @@ async function nativeWitness(): Promise<void> {
     assert.deepEqual(readdirSync(witness), []);
   } finally {
     release(child, prefix);
+    if (tempAlias !== undefined) rmSync(tempAlias, { recursive: true, force: true });
     rmSync(dir, { recursive: true, force: true });
   }
 }

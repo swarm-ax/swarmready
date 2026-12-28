@@ -18,7 +18,11 @@ import {
   createLinuxAdmissionProvider,
   pathAdmissionKey,
 } from "./src/worktree/admission.ts";
-import { darwinFlag, writeDarwinInspection } from "./src/worktree/darwin.ts";
+import {
+  darwinFlag,
+  decodeDarwinInspection,
+  writeDarwinInspection,
+} from "./src/worktree/darwin.ts";
 import {
   gitProgram,
   requireProgram,
@@ -47,7 +51,7 @@ import {
   utf8PathBytes,
   writeDispatchRecord,
 } from "./src/worktree/journal.ts";
-import { closeOnExec } from "./src/worktree/lock-dir.ts";
+import { closeOnExec, verifyLockDirectory } from "./src/worktree/lock-dir.ts";
 import { platformSeams, missingSeam } from "./src/worktree/platform.ts";
 import { createLinuxProcessMountProvider } from "./src/worktree/process-mount.ts";
 import { captureCheckoutPins, reconcileJournalUnderAdmission } from "./src/worktree/recovery.ts";
@@ -694,8 +698,34 @@ if (mode === darwinFlag) {
         (await seams.inspectDarwin(witness, "same-uid-visible", checkout, undefined)) === undefined,
       "refuse missing consent or admin",
     );
+    const allowed = (dir: string, excluded: string[]) =>
+      verifyLockDirectory(dir, { darwinAdmission: true, excluded }).ok;
+    requireResult(
+      allowed(witnessDir, [checkout, admin]) &&
+        !allowed(witnessDir, [marker]) &&
+        !allowed(marker, [witnessDir]) &&
+        !allowed(witnessDir, [witnessDir]) &&
+        !allowed(witnessDir, [admin + "-missing"]) &&
+        group.startsWith("/private/tmp/") &&
+        !allowed(group, []),
+      "accept disjoint lock anchors and reject overlap, unknown roots and the physical /tmp alias",
+    );
+
+    // The standalone fixture fixes only the PID list to this supervisor and
+    // its child. The linked worker below still observes the full machine.
+    const pair = async () => {
+      const bytes = await witness.wrapHelper("proc-global", () =>
+        observe(["inspect-pair", checkout, admin], { rejectStderr: true }),
+      );
+      return decodeDarwinInspection(bytes?.toString("hex") ?? "");
+    };
     const busy = openSync(checkout, constants.O_RDONLY | constants.O_DIRECTORY | closeOnExec);
     try {
+      const held = await pair();
+      requireResult(
+        held?.mount === "sample" && held.processStatus === "active" && held.vnode > 0,
+        "detect the supervisor's live checkout descriptor: " + JSON.stringify(held),
+      );
       const result = await seams.inspectDarwin(witness, "same-uid-visible", checkout, admin);
       requireResult(
         result !== undefined &&
@@ -707,6 +737,19 @@ if (mode === darwinFlag) {
     } finally {
       closeSync(busy);
     }
+    const free = await pair();
+    requireResult(
+      free?.mount === "sample" &&
+        free.processStatus === "sample" &&
+        free.sameUid === 2 &&
+        free.vnode > 0,
+      "clear both processes after closing the checkout descriptor: " + JSON.stringify(free),
+    );
+    const cleared = await seams.inspectDarwin(witness, "same-uid-visible", checkout, admin);
+    requireResult(
+      cleared?.mount === "sample" && cleared.processStatus !== "active",
+      "the observer must not match its own mount anchors: " + JSON.stringify(cleared),
+    );
     const missing = await seams.inspectDarwin(
       witness,
       "same-uid-visible",

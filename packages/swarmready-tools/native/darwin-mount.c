@@ -164,6 +164,14 @@ static bool known_origin(const struct statfs *m) {
   }
 }
 
+// Admission and checkout anchors share the startup Data volume contract.
+// Ignore-ownership volumes can synthesize a caller-owned uid on stat.
+static bool trusted_data(const struct statfs *fs) {
+  return valid_mount(fs) && known_origin(fs) && !strcmp(fs->f_mntonname, DATA_ROOT) &&
+         !strcmp(fs->f_fstypename, "apfs") && (fs->f_flags & MNT_LOCAL) &&
+         !(fs->f_flags & (MNT_RDONLY | MNT_EXPORTED | MNT_UNION | MNT_IGNORE_OWNERSHIP));
+}
+
 static enum mount_result sample_mounts(struct mount_sample *s, struct anchor target,
                                        struct anchor admin, uint64_t deadline) {
   if (!s) return MOUNT_UNKNOWN;
@@ -187,8 +195,7 @@ static enum mount_result sample_mounts(struct mount_sample *s, struct anchor tar
     if (!strcmp(m->f_mntonname, DATA_ROOT)) data = m;
   }
   if (!root || !data) return MOUNT_UNKNOWN;
-  if (strcmp(data->f_fstypename, "apfs") || !(data->f_flags & MNT_LOCAL) ||
-      (data->f_flags & (MNT_RDONLY | MNT_EXPORTED | MNT_UNION))) return MOUNT_UNSUPPORTED;
+  if (!trusted_data(data)) return MOUNT_UNSUPPORTED;
   enum mount_result result = verify_directory(target, &s->checkout, data);
   if (result != MOUNT_SAMPLE) return result;
   result = verify_directory(admin, &s->admin, data);
