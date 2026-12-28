@@ -61,18 +61,6 @@ node -e '
   })'
 scoped --discard-evidence foo=invalid
 expect platform-unsupported
-run_retire "$base/repo" --user-config "$base/owner.json" --process-visibility same-uid-visible
-STATUS=$status node -e '
-  const assert = require("node:assert/strict"), r = require("./result.json");
-  assert.equal(process.env.STATUS, "0");
-  assert.equal(r.ok, true);
-  assert.equal(r.data.length, 1);
-  const row = r.data[0];
-  assert.equal(row.path, process.cwd() + "/repo");
-  assert.equal(row.verdict, "keep");
-  assert.equal(row.reason, "primary-checkout");
-  assert.deepEqual(row.process_evidence, []);
-'
 # The parent shell keeps a descriptor open throughout the observer scan.
 exec 8<topic/.git
 scoped
@@ -89,3 +77,16 @@ test "$(grep -c '^worktree ' registered)" = 2
 grep -Fxq "worktree $base/peer" registered
 test -f peer/.git
 git -C repo rev-parse --verify refs/heads/main >/dev/null
+# A single linked peer exercises the observation that a primary Keep must skip.
+run_retire "$base/repo" --user-config "$base/owner.json" --process-visibility same-uid-visible
+STATUS=$status node -e '
+  const assert = require("node:assert/strict"), r = require("./result.json");
+  assert.equal(process.env.STATUS, "0");
+  assert.equal(r.ok, true);
+  assert.equal(r.data.length, 1);
+  const row = r.data[0];
+  assert.equal(row.path, process.cwd() + "/repo");
+  assert.equal(row.verdict, "keep");
+  assert.equal(row.reason, "primary-checkout");
+  assert.deepEqual(row.process_evidence, []);
+'
