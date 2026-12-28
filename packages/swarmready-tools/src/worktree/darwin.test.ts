@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { decodeDarwinInspection } from "./darwin.ts";
-import { platformSeams } from "./platform.ts";
+import { createDarwinProvider, decodeDarwinInspection } from "./darwin.ts";
+import { darwinTables, mountReadOnly, type Table } from "./mounts.ts";
+import { noopStallWitness, platformSeams } from "./platform.ts";
 
 void test("Darwin inspection preserves aggregate denials and distinguishes activity from uncertainty", () => {
-  const frame = Buffer.alloc(36);
+  const frame = Buffer.alloc(100);
   const reply = () => decodeDarwinInspection(frame.toString("hex"));
   for (const [index, value] of [1, 2, 3, 4, 5, 0, 7, 6, 8].entries())
     frame.writeUInt32LE(value, index * 4);
   assert.deepEqual(reply(), {
+    table: "0".repeat(64),
+    anchors: "0".repeat(64),
     visibility: "same-uid-visible",
     mount: "sample",
     processStatus: "excluded-paths",
@@ -36,4 +39,33 @@ void test("Darwin inspection preserves aggregate denials and distinguishes activ
   assert.equal(decodeDarwinInspection("x".repeat(72)), undefined);
   assert.equal(platformSeams("darwin").inspectDarwin, undefined);
   assert.equal(platformSeams("linux").inspectDarwin, undefined);
+});
+
+void test("Darwin seal compares both directory identities and the whole APFS table", () => {
+  const provider = createDarwinProvider({ witness: noopStallWitness, monotonic: () => 0 });
+  const paths = { target: "/topic", admin: "/repo/.git/worktrees/topic" };
+  const snapshot = (table: string, anchors: string): Table => {
+    const result: Table = [];
+    darwinTables.set(result, { ...paths, table, anchors });
+    return result;
+  };
+  const before = snapshot("a", "b");
+  assert.equal(mountReadOnly(before, paths.target), false);
+  assert.equal(mountReadOnly(before, "/unrelated"), true);
+  assert.equal(provider.diffDetailed(before, snapshot("a", "b"), paths).status, "unchanged");
+  for (const after of [snapshot("c", "b"), snapshot("a", "d"), []]) {
+    assert.equal(provider.diffDetailed(before, after, paths).status, "mount-changed");
+  }
+  assert.equal(
+    provider.diffDetailed(before, before, { ...paths, admin: "/other" }).status,
+    "mount-changed",
+  );
+  assert.equal(
+    provider.diffDetailed(before, snapshot("a", ""), paths, "post-git").status,
+    "unchanged",
+  );
+  assert.equal(
+    provider.diffDetailed(before, snapshot("other", ""), paths, "post-git").status,
+    "mount-changed",
+  );
 });

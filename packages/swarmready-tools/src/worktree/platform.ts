@@ -4,7 +4,7 @@ import {
   type AdmissionProbeResult,
   type RetireAdmissionProvider,
 } from "./admission.ts";
-import { inspectDarwin, nativeDarwin } from "./darwin.ts";
+import { createDarwinProvider, inspectDarwin, nativeDarwin } from "./darwin.ts";
 import type { DirectoryCheckOptions } from "./lock-dir.ts";
 import type { Table } from "./mounts.ts";
 import type { View } from "./observation.ts";
@@ -96,6 +96,7 @@ export interface PlatformSeams {
     | {
         readonly supported: true;
         create(options: {
+          readonly reportDarwin?: (sample: import("./darwin.ts").DarwinInspection) => void;
           readonly processSource?: () => string[] | View;
           readonly witness: StallWitnessProvider;
           readonly monotonic: () => number;
@@ -156,9 +157,7 @@ export function platformSeams(platform: NodeJS.Platform = process.platform): Pla
           }),
       },
       inspectDarwin,
-      // A bracketed pair is not an inter-phase snapshot. Keep all mutations
-      // gated until revalidation and seal can compare the same anchors.
-      processMount: missing,
+      processMount: { supported: true, create: createDarwinProvider },
     };
   return { platform, admission: missing, processMount: missing, stallWitness: missing };
 }

@@ -29,6 +29,8 @@ export interface ScanBatchOptions {
 export type LinuxProcessMountProvider = SnapshotProvider;
 
 export interface SnapshotProvider extends ProcessMountProvider {
+  readonly launchWitness?: StallWitnessProvider;
+  readonly readAnchored?: (post: boolean) => Promise<Table>;
   readonly hasMountExceptions?: boolean;
   diffDetailed(
     before: Table,

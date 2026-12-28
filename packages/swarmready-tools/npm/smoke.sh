@@ -156,6 +156,9 @@ console.log(r?.ok === true && r?.data?.name === process.env.TOOL ? "ok" : "bad")
         (umask 077
           printf '%s\n' '{"retire":"auto","autoRetireEnabled":true,"darwinProcessVisibility":"same-uid-visible"}' > owner.json)
         check_retire platform-unsupported --mode auto --process-visibility same-uid-visible --user-config "$PWD/owner.json"
+        if [ "$mode" = native ] && [ "$inventory_parity" = --inventory-parity ] && [ "$(uname -s)" = Darwin ]; then
+          sh "$script_dir/darwin-retire-smoke.sh"
+        fi
         ;;
       linux-*)
         check_retire discovery-failed

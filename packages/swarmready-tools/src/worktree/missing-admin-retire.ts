@@ -115,6 +115,7 @@ export async function removeSealedCandidate(options: Options): Promise<Result> {
     const journal = options.journalDir ?? defaultJournalDir();
     const keys = [pathAdmissionKey(common, target), adminAdmissionKey(common, admin)];
     if (
+      process.platform === "darwin" ||
       missing !== true ||
       journal === undefined ||
       !exclusiveProvider(admission) ||

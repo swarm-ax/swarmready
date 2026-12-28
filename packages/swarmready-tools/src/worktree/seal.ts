@@ -644,8 +644,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   const procNext = "lsof -nP +D " + shellQuote(target);
   let baseline = options.baselineMountTable;
 
+  const readAnchored = options.processMount.readAnchored;
   const runDiff = (
     label: string,
+    anchored: Table | undefined,
   ):
     | { readonly ok: true; readonly table: Table }
     | {
@@ -658,13 +660,16 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     options.onEvent?.("diff:" + label);
     let current: Table;
     try {
-      current = options.processMount.readMountSnapshot();
+      if (readAnchored && !anchored) throw new Error("Missing APFS evidence.");
+      current = anchored ?? options.processMount.readMountSnapshot();
     } catch {
       return {
         ok: false,
         reason: "unknown-checkout-process",
-        next: procNext + " # Unreadable /proc/self/mountinfo",
-        detail: "unreadable mountinfo at " + label,
+        next: options.processMount.readAnchored
+          ? options.retryCommand
+          : procNext + " # Unreadable /proc/self/mountinfo",
+        detail: "Cannot verify mounts at " + label,
       };
     }
     const diff = options.processMount.diffDetailed(baseline, current, { target, admin }, "pre-git");
@@ -688,7 +693,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   };
 
   // --- Step 6.0a: Early mountinfo diff #1 ---
-  const diff1 = runDiff("6.0a");
+  const diff1 = runDiff(
+    "6.0a",
+    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+  );
   if (!diff1.ok) return diff1;
   if (monotonic() >= deadlineMs) {
     return {
@@ -802,6 +810,13 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   if (pref.status === "unknown") {
     return { ok: false, reason: pref.reason, next: pref.next, detail: pref.detail };
   }
+  if (options.processMount.readAnchored && pref.darwinProcessVisibility !== "same-uid-visible")
+    return {
+      ok: false,
+      reason: "unverified-policy",
+      next: "swarmready help worktree",
+      detail: "Missing owner consent for visible same-UID inspection.",
+    };
   if (options.automatic === true) {
     if (pref.autoRetireEnabled === false) {
       return {
@@ -1007,7 +1022,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     }
   }
 
-  const diff2 = runDiff("6.2");
+  const diff2 = runDiff(
+    "6.2",
+    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+  );
   if (!diff2.ok) return diff2;
   if (monotonic() >= deadlineMs) {
     return {
@@ -1604,7 +1622,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   }
 
   // F29 (6.3): mountinfo diff #3a IMMEDIATELY before in-process before-reads!
-  const diff3a = runDiff("6.3a");
+  const diff3a = runDiff(
+    "6.3a",
+    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+  );
   if (!diff3a.ok) return diff3a;
   options.onEvent?.("read:6.3-before");
   const beforeSnap = readCandidateBracketSnapshot(target, admin, options.common);
@@ -1682,7 +1703,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   }
 
   // F29 (6.3): mountinfo diff #3b IMMEDIATELY before in-process after-reads!
-  const diff3b = runDiff("6.3b");
+  const diff3b = runDiff(
+    "6.3b",
+    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+  );
   if (!diff3b.ok) return diff3b;
   options.onEvent?.("read:6.3-after");
   const afterSnap = readCandidateBracketSnapshot(target, admin, options.common);
@@ -1744,7 +1768,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       detail: "cannot record per-worktree refs at 6.4",
     };
   }
-  const diff4 = runDiff("6.4");
+  const diff4 = runDiff(
+    "6.4",
+    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+  );
   if (!diff4.ok) return diff4;
   if (monotonic() >= deadlineMs) {
     return {
@@ -2075,7 +2102,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
 
   // F16b: Final mountinfo diff #5 is the TRUE LAST I/O before Step 7 spawn!
   // On failure or deadline expiry, immediately mark remove-dispatched as aborted.
-  const diff5 = runDiff("6.5");
+  const diff5 = runDiff(
+    "6.5",
+    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+  );
   if (!diff5.ok || monotonic() >= deadlineMs) {
     commitTerminalRecord(
       journalBase,

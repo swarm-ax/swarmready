@@ -12,6 +12,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { shellQuote } from "../shared/output.ts";
 import type { LinuxAdmissionLockProvider } from "./admission.ts";
 import { containerNext } from "./containers.ts";
+import { launchDarwinRemoval } from "./darwin-launch.ts";
 import { gitProgramPath, type GitProgram } from "./git-program.ts";
 import {
   inspectGit,
@@ -633,14 +634,24 @@ export async function removeCandidate(
   // Step 7.1: Launch unforced `git worktree remove` under superviseMutator.
   const commitDeadline = monotonic() + commitBudgetMs;
   await options.onEvent?.("mutator:spawn");
-  const mutResult = await superviseMutator(options.program, [...payload.argv], {
-    cwd: payload.cwd,
-    env: payload.env,
-    lockFds: payload.lockFds,
-    timeoutMs: commitBudgetMs,
-    ...(options.groupAlive === undefined ? {} : { groupAlive: options.groupAlive }),
-    ...(options.graceMs === undefined ? {} : { graceMs: options.graceMs }),
-  });
+  const launch = (lockFds: readonly number[]) =>
+    superviseMutator(options.program, [...payload.argv], {
+      cwd: payload.cwd,
+      env: payload.env,
+      lockFds,
+      timeoutMs: commitBudgetMs,
+      ...(options.groupAlive === undefined ? {} : { groupAlive: options.groupAlive }),
+      ...(options.graceMs === undefined ? {} : { graceMs: options.graceMs }),
+    });
+  const mutResult =
+    process.platform === "darwin"
+      ? await launchDarwinRemoval(options, payload, launch)
+      : await launch(payload.lockFds);
+  if (!mutResult)
+    return abortPreSpawn(
+      "Darwin launch verification failed.",
+      "Cannot confirm the APFS checkout, visible processes or locks.",
+    );
   const exitedBeforeCommitDeadline = monotonic() < commitDeadline;
 
   // Step 7.2 (F19): Surviving mutator group after SIGKILL.
@@ -708,7 +719,9 @@ export async function removeCandidate(
     await options.onEvent?.("post:diff6");
     let afterTable: Table;
     try {
-      afterTable = options.processMount.readMountSnapshot();
+      afterTable = options.processMount.readAnchored
+        ? await options.processMount.readAnchored(true)
+        : options.processMount.readMountSnapshot();
     } catch (error) {
       return {
         ok: false,
@@ -1058,7 +1071,14 @@ export async function removeCandidate(
     dispatchRecord,
     "completed",
     "Worktree removed and verified in Step 7.",
-    { resolvedAt: new Date(now()).toISOString(), dirCheck: journalDirCheck },
+    // Both excluded directories are now verified absent. The native check
+    // requires live names, so retain only the original exclusions.
+    {
+      resolvedAt: new Date(now()).toISOString(),
+      dirCheck: options.processMount.readAnchored
+        ? (options.journalDirCheck ?? {})
+        : journalDirCheck,
+    },
   );
   if (!committed.ok) {
     await options.admission.release(options.hold);

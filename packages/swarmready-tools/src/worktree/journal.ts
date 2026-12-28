@@ -287,6 +287,7 @@ export function withExcludedDirs(
 ): DirectoryCheckOptions {
   return {
     ...(base?.label === undefined ? {} : { label: base.label }),
+    ...(base?.darwinAdmission === true ? { darwinAdmission: true } : {}),
     excluded: [...(base?.excluded ?? []), ...extra],
     ...(base?.euid === undefined ? {} : { euid: base.euid }),
     ...(base?.readMountinfo === undefined ? {} : { readMountinfo: base.readMountinfo }),
@@ -298,6 +299,7 @@ export function withExcludedDirs(
 function withJournalLabel(options: DirectoryCheckOptions): DirectoryCheckOptions {
   return {
     label: options.label ?? "Journal",
+    ...(options.darwinAdmission === true ? { darwinAdmission: true } : {}),
     ...(options.excluded === undefined ? {} : { excluded: options.excluded }),
     ...(options.euid === undefined ? {} : { euid: options.euid }),
     ...(options.readMountinfo === undefined ? {} : { readMountinfo: options.readMountinfo }),

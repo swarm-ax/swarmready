@@ -24,6 +24,10 @@ export interface Mount {
   opaque: boolean;
 }
 export type Table = Mount[];
+export const darwinTables = new WeakMap<
+  Table,
+  { target: string; admin: string; table: string; anchors: string }
+>();
 
 const utf8Fatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -593,6 +597,8 @@ export function resolveMountForPath(table: Table, path: string | Buffer): Mount 
 // F15: check if the selected mount for path has `ro` in either per-mount flags
 // or superblock options. Unresolvable paths fail closed (true).
 export function mountReadOnly(table: Table, path: string | Buffer): boolean {
+  const pair = darwinTables.get(table);
+  if (pair) return path !== pair.target && path !== pair.admin;
   const mount = resolveMountForPath(table, path);
   return mount === undefined ? true : mount.readOnly;
 }

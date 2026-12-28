@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  renameSync,
   statSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -687,8 +688,8 @@ if (mode === darwinFlag) {
     "clean up a stalled witness only after its last holder exits",
   );
   if (process.platform === "darwin") {
-    if (missingSeam(seams) !== "platform-unsupported" || !seams.inspectDarwin)
-      throw new Error("Keep retirement gated while exercising the native observer.");
+    if (missingSeam(seams) !== undefined || !seams.inspectDarwin)
+      throw new Error("Expected all native Darwin retirement providers.");
     const checkout = join(marker, "checkout"),
       admin = join(marker, "admin");
     mkdirSync(checkout);
@@ -749,6 +750,22 @@ if (mode === darwinFlag) {
     requireResult(
       cleared?.mount === "sample" && cleared.processStatus !== "active",
       "the observer must not match its own mount anchors: " + JSON.stringify(cleared),
+    );
+    requireResult(
+      free !== undefined &&
+        cleared !== undefined &&
+        free.table === cleared.table &&
+        free.anchors === cleared.anchors,
+      "match APFS evidence across independent workers",
+    );
+    renameSync(admin, admin + "-old");
+    mkdirSync(admin);
+    const replaced = await pair();
+    requireResult(
+      replaced?.mount === "sample" &&
+        replaced.table === free?.table &&
+        replaced.anchors !== free.anchors,
+      "detect replacement despite two successful mount samples",
     );
     const missing = await seams.inspectDarwin(
       witness,

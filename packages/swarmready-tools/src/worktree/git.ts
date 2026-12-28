@@ -1907,8 +1907,12 @@ function signalGroupSigkill(pgid: number): boolean {
   return true;
 }
 
-function mutatorFailure(stderrTail: string, groupSurvived = false): MutatorResult {
-  return { ok: false, exitCode: null, signal: null, timedOut: false, groupSurvived, stderrTail };
+function mutatorFailure(
+  stderrTail: string,
+  groupSurvived = false,
+  timedOut = false,
+): MutatorResult {
+  return { ok: false, exitCode: null, signal: null, timedOut, groupSurvived, stderrTail };
 }
 
 async function nativeReapOnlyOutcome(
@@ -1955,7 +1959,7 @@ async function superviseNativeMutator(
       },
     );
     const remaining = Math.floor(deadline - performance.now());
-    if (remaining < 1) return { ...mutatorFailure("Mutator deadline expired."), timedOut: true };
+    if (remaining < 1) return mutatorFailure("Mutator deadline expired.", false, true);
     frame.writeUInt32LE(remaining, 20);
     handle = __srProcStart(frame, Buffer.alloc(0));
     if (handle <= 0) return mutatorFailure("Cannot launch native mutator (errno " + -handle + ").");
@@ -2031,7 +2035,7 @@ async function superviseNativeMutator(
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { ...mutatorFailure(message, handle > 0), timedOut };
+    return mutatorFailure(message, handle > 0, timedOut);
   } finally {
     if (handle > 0) __srProcClose(handle);
     reapTransports();

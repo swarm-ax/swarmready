@@ -172,8 +172,7 @@ static bool trusted_data(const struct statfs *fs) {
          !(fs->f_flags & (MNT_RDONLY | MNT_EXPORTED | MNT_UNION | MNT_IGNORE_OWNERSHIP));
 }
 
-static enum mount_result sample_mounts(struct mount_sample *s, struct anchor target,
-                                       struct anchor admin, uint64_t deadline) {
+static enum mount_result sample_table(struct mount_sample *s, uint64_t deadline) {
   if (!s) return MOUNT_UNKNOWN;
   s->verified = false;
   if (mount_expired(deadline)) return MOUNT_EXPIRED;
@@ -196,14 +195,25 @@ static enum mount_result sample_mounts(struct mount_sample *s, struct anchor tar
   }
   if (!root || !data) return MOUNT_UNKNOWN;
   if (!trusted_data(data)) return MOUNT_UNSUPPORTED;
-  enum mount_result result = verify_directory(target, &s->checkout, data);
+  return MOUNT_SAMPLE;
+}
+
+static enum mount_result sample_mounts(struct mount_sample *s, struct anchor target,
+                                       struct anchor admin, uint64_t deadline) {
+  enum mount_result result = sample_table(s, deadline);
+  if (result != MOUNT_SAMPLE) return result;
+  const struct statfs *data = NULL;
+  for (int i = 0; i < s->count; i++)
+    if (!strcmp(s->mounts[i].f_mntonname, DATA_ROOT)) data = &s->mounts[i];
+  if (!data) return MOUNT_UNKNOWN;
+  result = verify_directory(target, &s->checkout, data);
   if (result != MOUNT_SAMPLE) return result;
   result = verify_directory(admin, &s->admin, data);
   if (result != MOUNT_SAMPLE) return result;
   if (s->checkout.device != s->admin.device || s->checkout.inode == s->admin.inode)
     return MOUNT_UNKNOWN;
   unsigned remaining = PREFIX_LIMIT;
-  for (int i = 0; i < n; i++) {
+  for (int i = 0; i < s->count; i++) {
     result = ancestors(s->mounts[i].f_mntonname, s, &remaining, deadline);
     if (result != MOUNT_SAMPLE) return result;
   }
