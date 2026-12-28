@@ -146,7 +146,7 @@ function hasReadOnlyOption(options: string): boolean {
   return options.split(",").includes("ro");
 }
 
-const localStateNext =
+export const localStateNext =
   "Set XDG_STATE_HOME to an owned 0700 directory on a local filesystem outside /tmp.";
 
 export function currentUid(): number | undefined {

@@ -22,6 +22,7 @@ import {
   currentUid,
   defaultJournalDir,
   ensureLockDirectory,
+  localStateNext,
   verifyLockDirectory,
   type DirectoryCheck,
   type DirectoryCheckOptions,
@@ -810,6 +811,22 @@ export function createDispatchRecord(input: CreateDispatchInput): DispatchRecord
   return record;
 }
 
+// Only a live dispatch can attest that these exact journal directories
+// were verified while both checkout exclusions still existed.
+const dispatchAnchors = new WeakMap<
+  DispatchRecord,
+  { identity: string; excluded: readonly string[] }
+>();
+function directoryIdentity(root: string, repo: string): string {
+  return [root, repo]
+    .map((path) => {
+      const st = lstatSync(path, { bigint: true });
+      if (!st.isDirectory()) throw new Error("Journal directory changed.");
+      return [String(st.dev), String(st.ino), String(st.birthtimeNs)].join("/");
+    })
+    .join("/");
+}
+
 export function writeDispatchRecord(
   journalRoot: string,
   record: DispatchRecord,
@@ -833,6 +850,26 @@ export function writeDispatchRecord(
       next: dirCheck.next,
     };
   const filename = "dispatched-" + hashPathBytes(targetBytes) + ".json";
+  if (options.darwinAdmission === true) {
+    try {
+      const identity = directoryIdentity(journalRoot, dirCheck.canonical);
+      const verified = verifyRepoJournalDirectory(journalRoot, commonBytes, options);
+      if (
+        !verified.ok ||
+        verified.canonical !== dirCheck.canonical ||
+        directoryIdentity(journalRoot, verified.canonical) !== identity
+      )
+        throw new Error("Journal changed.");
+      dispatchAnchors.set(record, { identity, excluded: [...(options.excluded ?? [])] });
+    } catch {
+      return {
+        ok: false,
+        reason: "record-failed",
+        detail: "Cannot pin the verified journal directories.",
+        next: localStateNext,
+      };
+    }
+  }
   return writeJournalFile(
     dirCheck.canonical,
     filename,
@@ -899,7 +936,41 @@ export function commitTerminalRecord(
       detail: "Invalid dispatch record path bytes.",
       next: "Set XDG_STATE_HOME to an owned 0700 directory on a local filesystem outside /tmp.",
     };
-  const dirCheck = ensureRepoJournalDirectory(journalRoot, commonBytes, options.dirCheck);
+  const anchors = dispatchAnchors.get(dispatch);
+  let checks = options.dirCheck;
+  let dirCheck: DirectoryCheck;
+  if (anchors) {
+    try {
+      const target = targetBytes.toString("utf8");
+      const admin = hexToPathBytes(dispatch.canonicalAdminHex)?.toString("utf8");
+      // Ignore ENOENT only for the two names verified at dispatch. Live
+      // replacements and unrelated exclusions still get native checks.
+      const excluded = [...anchors.excluded, ...(checks?.excluded ?? [])].filter((path) => {
+        if (path !== target && path !== admin) return true;
+        try {
+          lstatSync(path);
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+          throw error;
+        }
+      });
+      checks = { ...checks, darwinAdmission: true, excluded };
+      dirCheck = verifyRepoJournalDirectory(journalRoot, commonBytes, checks);
+      if (!dirCheck.ok || directoryIdentity(journalRoot, dirCheck.canonical) !== anchors.identity)
+        throw new Error("Journal changed.");
+      const live = readDispatchRecord(dispatchRecordPath(journalRoot, commonBytes, targetBytes));
+      if (live.status !== "ok" || live.record.attemptId !== dispatch.attemptId)
+        throw new Error("Dispatch changed.");
+    } catch {
+      return {
+        ok: false,
+        reason: "record-failed",
+        detail: "Cannot verify the original dispatch and journal directories.",
+        next: localStateNext,
+      };
+    }
+  } else dirCheck = ensureRepoJournalDirectory(journalRoot, commonBytes, checks);
   if (!dirCheck.ok)
     return {
       ok: false,
@@ -930,14 +1001,14 @@ export function commitTerminalRecord(
   // leaves dispatched-*.json unresolved and retry finishes both files cleanly.
   if (status === "completed" && dispatch.generation !== undefined) {
     const genFile = "completed-gen-" + hashPathBytes(utf8PathBytes(dispatch.generation)) + ".json";
-    const genWritten = writeJournalFile(dirCheck.canonical, genFile, payload, options.dirCheck);
+    const genWritten = writeJournalFile(dirCheck.canonical, genFile, payload, checks);
     if (!genWritten.ok) return genWritten;
   }
   const filename = status + "-" + targetHash + ".json";
-  const written = writeJournalFile(dirCheck.canonical, filename, payload, options.dirCheck);
+  const written = writeJournalFile(dirCheck.canonical, filename, payload, checks);
   if (!written.ok) return written;
   const dispatchFile = join(dirCheck.canonical, "dispatched-" + targetHash + ".json");
-  const removed = removeDispatchFile(dispatchFile, dirCheck.canonical, options.dirCheck);
+  const removed = removeDispatchFile(dispatchFile, dirCheck.canonical, checks);
   if (!removed.ok) return removed;
   return written;
 }

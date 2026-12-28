@@ -7,9 +7,10 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export XDG_STATE_HOME="$base/state" XDG_CONFIG_HOME="$base/config"
 mkdir -m 700 state config
 git -C repo update-ref refs/remotes/origin/main HEAD
+git -C repo worktree add -q --detach "$base/peer" HEAD
 git -C repo worktree add -q --detach "$base/topic" HEAD
 admin=$(git -C topic rev-parse --absolute-git-dir)
-find topic "$admin" -exec touch -t 202001010000 {} +
+find topic "$admin" peer "$(git -C peer rev-parse --absolute-git-dir)" -exec touch -t 202001010000 {} +
 (umask 077; printf '%s\n' '{}' > disabled.json)
 run_retire() {
   status=0
@@ -25,7 +26,8 @@ expect() {
     const r = require("./result.json"), row = r.data?.[0];
     const reason = process.env.EXPECT, ok = reason !== "platform-unsupported";
     if (r.ok !== ok || row?.reason !== reason || row.verdict !== (reason === "retired" ? "retired" : "keep") ||
-        (ok && process.env.STATUS !== "0") ||
+        (process.env.STATUS !== (ok ? "0" : "1")) ||
+        (reason === "checkout-process" && !row.process_evidence.some(e => e.processStatus === "active")) ||
         (reason !== "platform-unsupported" && (row.process_visibility !== "same-uid-visible" ||
          !row.exclusions.includes("SIP/TCC") || !row.process_evidence.length ||
          (reason === "retired" && !row.process_evidence.every(e => e.mount === "sample" && e.sameUid > 0))))) {
@@ -39,6 +41,22 @@ expect platform-unsupported
 scoped() {
   run_retire --user-config "$base/owner.json" --process-visibility same-uid-visible "$@"
 }
+cat >project.json <<'JSON'
+{"version":1,"projectId":"demo","exclude":[],"steps":[],
+ "profile":{"allocate":"on-demand","projectId":"demo","slotCount":32,"ports":[{"name":"api","base":45301}],"cachePath":".worktree/profile.json"},
+ "retire":{"requiresStoppedServices":true,"releaseHook":{"command":["/usr/bin/false"],"timeoutMs":5000,"outputFormat":"json"},"onFailure":"keep-worktree","removeCheckoutAfter":"recheck"},
+ "commands":{"setup":"setup","allocateRetry":"allocate","inspectResource":"inspect","applyProfileAfterStop":"apply","releaseRetry":"retry"}}
+JSON
+chmod 0600 project.json
+scoped --config "$base/project.json"
+expect platform-unsupported
+node -e '
+  const row = require("./result.json").data[0];
+  require("node:assert/strict").deepEqual(row, {
+    verdict: "keep", reason: "platform-unsupported",
+    message: "Native macOS retirement cannot run project release hooks. Keep the checkout and inspect its resources.",
+    next: "git -C " + process.cwd() + "/repo" + " worktree list --porcelain"
+  })'
 scoped --discard-evidence foo=invalid
 expect platform-unsupported
 # The parent shell keeps a descriptor open throughout the observer scan.
@@ -53,5 +71,7 @@ expect retired
 test ! -e topic
 test ! -e "$admin"
 git -C repo worktree list --porcelain >registered
-test "$(grep -c '^worktree ' registered)" = 1
+test "$(grep -c '^worktree ' registered)" = 2
+grep -Fxq "worktree $base/peer" registered
+test -f peer/.git
 git -C repo rev-parse --verify refs/heads/main >/dev/null

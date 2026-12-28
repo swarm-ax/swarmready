@@ -22,6 +22,7 @@ export interface LinuxProcessMountOptions {
 export const linuxProcessMountDefaults: { processSource?: () => string[] | View } = {};
 
 export interface ScanBatchOptions {
+  readonly deadlineMs?: number | undefined;
   readonly containerMountAllowlist?: readonly import("./user-config.ts").ContainerMountRule[];
   readonly containersConfig?: "default" | "none";
 }
@@ -30,7 +31,7 @@ export type LinuxProcessMountProvider = SnapshotProvider;
 
 export interface SnapshotProvider extends ProcessMountProvider {
   readonly launchWitness?: StallWitnessProvider;
-  readonly readAnchored?: (post: boolean) => Promise<Table>;
+  readonly readAnchored?: (post: boolean, deadlineMs: number) => Promise<Table>;
   readonly hasMountExceptions?: boolean;
   diffDetailed(
     before: Table,

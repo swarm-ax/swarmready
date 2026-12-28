@@ -47,6 +47,9 @@ export async function revalidateCandidates(
   const proof =
     options.proof === undefined ? undefined : withNeededUntil(options.proof, neededUntil);
   const evalOptions: EligibilityOptions = {
+    selectedTarget: options.processMount?.readAnchored
+      ? Array.from(options.expectedPinsByTarget.keys())[0]
+      : undefined,
     ignored: options.ignored,
     proof,
     evidenceProofCli: options.evidenceProofCli,

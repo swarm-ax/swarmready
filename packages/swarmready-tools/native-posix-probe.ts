@@ -44,6 +44,7 @@ import {
 } from "./src/worktree/git.ts";
 import { peerGitFlag, writePeerGitSnapshot } from "./src/worktree/identity-worker.ts";
 import {
+  commitTerminalRecord,
   createDispatchRecord,
   dispatchRecordPath,
   readDispatchRecord,
@@ -758,7 +759,30 @@ if (mode === darwinFlag) {
         free.anchors === cleared.anchors,
       "match APFS evidence across independent workers",
     );
+    const journal = join(marker, "journal");
+    const dirCheck = { darwinAdmission: true, excluded: [checkout, admin] };
+    const pin = { dev: "1", ino: "2", birthtimeNs: "3" };
+    const record = createDispatchRecord({
+      commonBytes: utf8PathBytes(marker),
+      canonicalTargetBytes: utf8PathBytes(checkout),
+      rawTargetBytes: utf8PathBytes(checkout),
+      canonicalAdminBytes: utf8PathBytes(admin),
+      branch: null,
+      headOid: "a".repeat(40),
+      pins: { target: pin, admin: pin, gitFile: pin },
+    });
+    const dispatch = writeDispatchRecord(journal, record, dirCheck);
+    if (!dispatch.ok) throw new Error(dispatch.detail);
     renameSync(admin, admin + "-old");
+    const aborted = commitTerminalRecord(journal, record, "aborted", "Admin moved before launch.", {
+      dirCheck,
+    });
+    requireResult(
+      aborted.ok &&
+        !existsSync(dispatch.path) &&
+        readTerminalRecord(aborted.path, "aborted").status === "ok",
+      "resolve the dispatch after the admin name disappears",
+    );
     mkdirSync(admin);
     const replaced = await pair();
     requireResult(

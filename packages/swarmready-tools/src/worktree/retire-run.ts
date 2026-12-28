@@ -713,6 +713,10 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     return unsupported(
       "Native macOS arm64 retirement requires one explicit --path and --process-visibility same-uid-visible. Automatic, bulk, discard and missing-admin operations are unavailable.",
     );
+  if (darwin && parsed.project?.config.retire?.releaseHook !== undefined)
+    return unsupported(
+      "Native macOS retirement cannot run project release hooks. Keep the checkout and inspect its resources.",
+    );
   const now = overrides.now ?? Date.now;
   const monotonic = overrides.monotonic ?? (() => performance.now());
   const processEnv = env.env ?? process.env;
@@ -882,6 +886,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
           live.status === "ok" &&
           JSON.stringify(live.containerMountAllowlist) === JSON.stringify(rules);
         effectiveScan = {
+          deadlineMs: scanOptions?.deadlineMs,
           containersConfig: scanOptions?.containersConfig ?? containersConfig,
           containerMountAllowlist: unchanged ? rules : [],
         };
@@ -2033,7 +2038,12 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       }
 
       // --- Step 3: Live eligibility via shared gateVerdicts ---
-      const step3 = await evaluateEligibility(buildEvalOptions(passBudgetMs, true));
+      const evalOptions = buildEvalOptions(passBudgetMs, true);
+      const step3 = await evaluateEligibility(
+        processMount.readAnchored
+          ? { ...evalOptions, selectedTarget: liveSurvivors[0]?.admittedGroup.group.item.target }
+          : evalOptions,
+      );
       const byTargetStep3 = new Map<string, CandidateEligibility>();
       for (const c of step3.candidates) {
         if (c.target !== undefined && (options.detached !== true || isDetachedLinked(c.entry)))

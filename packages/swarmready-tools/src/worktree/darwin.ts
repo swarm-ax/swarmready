@@ -18,6 +18,11 @@ export function nativeDarwin(): boolean {
   return process.platform === "darwin" && process.argv[0] === "scriptc" && __srDarwinArm64() === 1;
 }
 
+export function darwinBudget(deadline: number, now: number, cap: number): number {
+  const left = Math.floor(deadline - now);
+  return left > 0 ? Math.min(cap, left) : 0;
+}
+
 export const darwinFlag = "--worktree-darwin-inspect";
 const visibility = "same-uid-visible";
 
@@ -123,14 +128,21 @@ export async function inspectDarwin(
   target: string,
   admin: string | undefined,
   phase: "scan" | "seal" | "post" = "scan",
+  remaining: () => number = () => 2000,
 ): Promise<DarwinInspection | undefined> {
   if (!nativeDarwin() || scope !== visibility || admin === undefined || admin === "")
     return undefined;
   try {
     const output = await witness.wrapHelper(procWitnessScope, () =>
-      superviseProcess(runtimeProgram(), [darwinFlag, scope, target, admin, phase], 2000, true, {
-        rejectStderr: true,
-      }),
+      superviseProcess(
+        runtimeProgram(),
+        [darwinFlag, scope, target, admin, phase],
+        remaining(),
+        true,
+        {
+          rejectStderr: true,
+        },
+      ),
     );
     return output === undefined ? undefined : decodeDarwinInspection(output.toString("utf8"));
   } catch {
@@ -168,10 +180,18 @@ export function createDarwinProvider(options: {
       return { status: "unchanged" };
     return { status: "mount-changed", detail: "APFS table or checkout identity changed" };
   };
-  async function sample(target: string, admin: string, phase: "scan" | "seal" | "post") {
-    const e = await inspectDarwin(options.witness, visibility, target, admin, phase);
+  async function sample(
+    target: string,
+    admin: string,
+    phase: "scan" | "seal" | "post",
+    deadlineMs = options.monotonic() + 2000,
+  ) {
+    const remaining = () => darwinBudget(deadlineMs, options.monotonic(), 2000);
+    if (!remaining()) return undefined;
+    const e = await inspectDarwin(options.witness, visibility, target, admin, phase, remaining);
     if (e && phase === "scan") options.reportDarwin?.(e);
     if (
+      !remaining() ||
       !e ||
       e.mount !== "sample" ||
       /^0+$/u.test(e.table) ||
@@ -188,9 +208,10 @@ export function createDarwinProvider(options: {
     readMountSnapshot() {
       throw new Error("Use a supervised APFS inspection.");
     },
-    async readAnchored(post) {
+    async readAnchored(post, deadlineMs) {
       const pair = baseline && darwinTables.get(baseline);
-      const current = pair && (await sample(pair.target, pair.admin, post ? "post" : "seal"));
+      const current =
+        pair && (await sample(pair.target, pair.admin, post ? "post" : "seal", deadlineMs));
       if (!current) throw new Error("Cannot verify APFS mounts.");
       return current.snapshot;
     },
@@ -207,7 +228,7 @@ export function createDarwinProvider(options: {
       return pair?.target === target && pair.admin === admin ? undefined : target;
     },
     scanBatch: () => Promise.resolve(failed),
-    async scanBatchWithSnapshot(candidates) {
+    async scanBatchWithSnapshot(candidates, _allowlist, scanOptions) {
       const pairs = candidates.filter((c) => c.admin !== undefined);
       const target = pairs[0]?.target,
         admin = pairs[0]?.admin;
@@ -217,7 +238,7 @@ export function createDarwinProvider(options: {
         mountTable: undefined,
       });
       if (pairs.length !== 1 || target === undefined || admin === undefined) return failure();
-      const result = await sample(target, admin, "scan");
+      const result = await sample(target, admin, "scan", scanOptions?.deadlineMs);
       if (!result) return failure();
       const { snapshot, e } = result;
       if (baseline && diffDetailed(baseline, snapshot, { target, admin }).status !== "unchanged")

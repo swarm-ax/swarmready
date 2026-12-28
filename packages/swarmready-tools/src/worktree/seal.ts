@@ -695,7 +695,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   // --- Step 6.0a: Early mountinfo diff #1 ---
   const diff1 = runDiff(
     "6.0a",
-    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+    readAnchored ? await readAnchored(false, deadlineMs).catch(() => undefined) : undefined,
   );
   if (!diff1.ok) return diff1;
   if (monotonic() >= deadlineMs) {
@@ -717,6 +717,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     const scan = await options.processMount.scanBatchWithSnapshot(
       [{ target, admin }],
       options.processAllowlist,
+      { deadlineMs },
     );
     if (scan.mountTable === undefined || scan.view.failure !== undefined) {
       return {
@@ -1024,7 +1025,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
 
   const diff2 = runDiff(
     "6.2",
-    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+    readAnchored ? await readAnchored(false, deadlineMs).catch(() => undefined) : undefined,
   );
   if (!diff2.ok) return diff2;
   if (monotonic() >= deadlineMs) {
@@ -1624,7 +1625,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   // F29 (6.3): mountinfo diff #3a IMMEDIATELY before in-process before-reads!
   const diff3a = runDiff(
     "6.3a",
-    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+    readAnchored ? await readAnchored(false, deadlineMs).catch(() => undefined) : undefined,
   );
   if (!diff3a.ok) return diff3a;
   options.onEvent?.("read:6.3-before");
@@ -1705,7 +1706,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   // F29 (6.3): mountinfo diff #3b IMMEDIATELY before in-process after-reads!
   const diff3b = runDiff(
     "6.3b",
-    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+    readAnchored ? await readAnchored(false, deadlineMs).catch(() => undefined) : undefined,
   );
   if (!diff3b.ok) return diff3b;
   options.onEvent?.("read:6.3-after");
@@ -1770,7 +1771,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   }
   const diff4 = runDiff(
     "6.4",
-    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+    readAnchored ? await readAnchored(false, deadlineMs).catch(() => undefined) : undefined,
   );
   if (!diff4.ok) return diff4;
   if (monotonic() >= deadlineMs) {
@@ -2104,10 +2105,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   // On failure or deadline expiry, immediately mark remove-dispatched as aborted.
   const diff5 = runDiff(
     "6.5",
-    readAnchored ? await readAnchored(false).catch(() => undefined) : undefined,
+    readAnchored ? await readAnchored(false, deadlineMs).catch(() => undefined) : undefined,
   );
   if (!diff5.ok || monotonic() >= deadlineMs) {
-    commitTerminalRecord(
+    const aborted = commitTerminalRecord(
       journalBase,
       dispatchRecord,
       "aborted",
@@ -2117,6 +2118,14 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         dirCheck: dispatchDirCheck,
       },
     );
+    if (!aborted.ok)
+      return {
+        ok: false,
+        reason: aborted.reason,
+        next: options.recoveryCommand,
+        detail: aborted.detail,
+        batchHalted: true,
+      };
     if (!diff5.ok) return diff5;
     return {
       ok: false,

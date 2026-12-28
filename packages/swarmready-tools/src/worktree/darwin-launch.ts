@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 
+import { darwinBudget } from "./darwin.ts";
 import { nativeLockFd, type MutatorResult } from "./git.ts";
 import type { InodePin } from "./journal.ts";
 import { closeOnExec } from "./lock-dir.ts";
@@ -14,7 +15,9 @@ import { activeWitness } from "./witness-context.ts";
 export async function launchDarwinRemoval(
   options: RemoveCandidateOptions,
   payload: Step7LaunchPayload,
-  launch: (fds: readonly number[]) => Promise<MutatorResult>,
+  deadlineMs: number,
+  monotonic: () => number,
+  launch: (fds: readonly number[], timeoutMs: number) => Promise<MutatorResult>,
 ): Promise<MutatorResult | undefined> {
   const { processMount, admission, hold, dispatchRecord } = options;
   const { canonicalTarget: target, canonicalAdmin: admin } = payload;
@@ -38,7 +41,11 @@ export async function launchDarwinRemoval(
         );
         opened.push(fd);
         if (nativeLockFd(fd, file, "exclusive") !== "ok") return undefined;
-        const { view, mountTable } = await processMount.scanBatchWithSnapshot([{ target, admin }]);
+        const { view, mountTable } = await processMount.scanBatchWithSnapshot(
+          [{ target, admin }],
+          undefined,
+          { deadlineMs },
+        );
         const match = view.match?.(target, undefined, admin);
         if (
           !mountTable ||
@@ -87,8 +94,11 @@ export async function launchDarwinRemoval(
           !pin(join(target, ".git"), pins.gitFile, false)
         )
           return undefined;
-        state.launched = true;
-        result = await launch([...locks, fd]);
+        if (nativeLockFd(fd, file, "exclusive") !== "ok") return undefined;
+        result = await launchWithinDeadline(deadlineMs, monotonic, (timeout) => {
+          state.launched = true;
+          return launch([...locks, fd], timeout);
+        });
         return result;
       } finally {
         for (const handle of opened) closeSync(handle);
@@ -104,4 +114,13 @@ export async function launchDarwinRemoval(
     if (state.launched) throw error;
     return undefined;
   }
+}
+
+export function launchWithinDeadline(
+  deadline: number,
+  monotonic: () => number,
+  launch: (timeoutMs: number) => Promise<MutatorResult>,
+): Promise<MutatorResult> | undefined {
+  const timeout = darwinBudget(deadline, monotonic(), 2147483647);
+  return timeout > 0 ? launch(timeout) : undefined;
 }

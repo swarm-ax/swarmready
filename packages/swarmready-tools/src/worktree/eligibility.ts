@@ -56,6 +56,7 @@ export interface PeerGitBaseline {
 }
 
 export interface EligibilityOptions extends Options {
+  readonly selectedTarget?: string | undefined;
   readonly passBudgetMs?: number | undefined;
   readonly processMount?: LinuxProcessMountProvider | undefined;
   readonly validationChildren?: ReadonlyMap<string, readonly string[]> | undefined;
@@ -212,13 +213,12 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
   let activeContexts: Context[] = [];
   let effectiveOptions: Options | undefined;
   const processes: Context["processes"] = async (candidates, allow) => {
-    scanPromise ??= processMount.scanBatchWithSnapshot(
-      candidates,
-      allow,
-      options.containersConfig === undefined
-        ? undefined
-        : { containersConfig: options.containersConfig },
-    );
+    scanPromise ??= processMount.scanBatchWithSnapshot(candidates, allow, {
+      deadlineMs,
+      ...(options.containersConfig === undefined
+        ? {}
+        : { containersConfig: options.containersConfig }),
+    });
     const scanned = await scanPromise;
     processScanObservedAt = scanned.observedAt;
     if (options.mountTable === undefined) {
@@ -342,6 +342,10 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         ? contexts.filter(({ entry }) => isDetachedLinked(entry))
         : contexts;
 
+    // Keep discovery, shared-target checks, registration indices and the peer
+    // Git baseline global. Only the admitted canonical target enters the gates.
+    if (options.selectedTarget !== undefined)
+      activeContexts = activeContexts.filter((c) => c.target === options.selectedTarget);
     let decisions: Map<Context, EligibilityDecision>;
     if (monotonic() >= deadlineMs) {
       decisions = new Map<Context, EligibilityDecision>();

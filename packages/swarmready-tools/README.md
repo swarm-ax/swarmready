@@ -244,7 +244,7 @@ On macOS arm64, use the native package with one explicit `--path DIR`,
 `--process-visibility same-uid-visible`, and
 `"darwinProcessVisibility": "same-uid-visible"` in the trusted owner file.
 The checkout and Git admin directory must share the startup APFS Data volume.
-Only one eligible linked checkout can be inspected at a time. Automatic and
+Other linked checkouts stay registered. Projects with release hooks, automatic and
 bulk operation, evidence discard, missing-admin cleanup, and the Node fallback
 keep the checkout. Use `swarmready worktree inventory` for a preview.
 

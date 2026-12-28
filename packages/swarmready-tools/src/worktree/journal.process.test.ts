@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -464,3 +465,49 @@ void test("F26: built-in H uses ';' to display the journal even on ENOENT target
   assert.ok(!rejectedUserinfo.includes("token"), rejectedUserinfo);
   assert.ok(rejectedUserinfo.includes("; cat "), rejectedUserinfo);
 });
+
+void test(
+  "A live dispatch can abort after a checkout rename only in the original journal",
+  { skip: process.platform !== "linux" },
+  (t) => {
+    const root = makeTempRoot(t, "sr-abort-"),
+      journal = join(root, "journal"),
+      target = join(root, "topic"),
+      admin = join(root, "admin");
+    const commonBytes = utf8PathBytes(join(root, "common")),
+      targetBytes = utf8PathBytes(target);
+    for (const path of [target, admin]) mkdirSync(path);
+    const record = createDispatchRecord({
+      attemptId: "attempt-1",
+      commonBytes,
+      canonicalTargetBytes: targetBytes,
+      rawTargetBytes: targetBytes,
+      canonicalAdminBytes: utf8PathBytes(admin),
+      branch: null,
+      headOid: sampleHead,
+      pins: samplePins,
+    });
+    const dirCheck = { darwinAdmission: true, excluded: [target, admin] };
+    const written = writeDispatchRecord(journal, record, dirCheck);
+    assert.equal(written.ok, true);
+    renameSync(target, target + "-old");
+    const repo = join(journal, hashPathBytes(commonBytes));
+    renameSync(repo, repo + "-old");
+    mkdirSync(repo, { mode: 0o700 });
+    const abort = () =>
+      commitTerminalRecord(journal, record, "aborted", "Checkout disappeared.", { dirCheck });
+    assert.equal(abort().ok, false);
+    assert.deepEqual(readdirSync(repo), []);
+    rmSync(repo, { recursive: true });
+    renameSync(repo + "-old", repo);
+    assert.equal(abort().ok, true);
+    assert.equal(readDispatchRecord(written.path).status, "missing");
+    assert.equal(
+      readTerminalRecord(
+        terminalRecordPath(journal, commonBytes, targetBytes, "aborted"),
+        "aborted",
+      ).status,
+      "ok",
+    );
+  },
+);

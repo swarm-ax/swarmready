@@ -158,6 +158,8 @@ console.log(r?.ok === true && r?.data?.name === process.env.TOOL ? "ok" : "bad")
         check_retire platform-unsupported --mode auto --process-visibility same-uid-visible --user-config "$PWD/owner.json"
         if [ "$mode" = native ] && [ "$inventory_parity" = --inventory-parity ] && [ "$(uname -s)" = Darwin ]; then
           sh "$script_dir/darwin-retire-smoke.sh"
+        elif [ "$mode" = fallback ] && [ "$inventory_parity" = --inventory-parity ] && [ "$(uname -s)" = Darwin ]; then
+          check_retire platform-unsupported --path "$PWD/topic" --process-visibility same-uid-visible --user-config "$PWD/owner.json"
         fi
         ;;
       linux-*)

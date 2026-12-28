@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createDarwinProvider, decodeDarwinInspection } from "./darwin.ts";
+import { launchWithinDeadline } from "./darwin-launch.ts";
+import { darwinBudget, createDarwinProvider, decodeDarwinInspection } from "./darwin.ts";
 import { darwinTables, mountReadOnly, type Table } from "./mounts.ts";
 import { noopStallWitness, platformSeams } from "./platform.ts";
 
@@ -68,4 +69,28 @@ void test("Darwin seal compares both directory identities and the whole APFS tab
     provider.diffDetailed(before, snapshot("other", ""), paths, "post-git").status,
     "mount-changed",
   );
+});
+
+void test("Darwin transport and Git share the remaining phase budget", () => {
+  assert.equal(darwinBudget(4000, 1, 2000), 2000);
+  assert.equal(darwinBudget(4000, 3998.2, 2000), 1);
+  for (const now of [3999.9, 4000, 4010, NaN]) assert.equal(darwinBudget(4000, now, 2000), 0);
+});
+
+void test("Darwin never spawns after the commit deadline and passes only the remaining time", async () => {
+  const timeouts: number[] = [];
+  const launch = (timeout: number) => {
+    timeouts.push(timeout);
+    return Promise.resolve({
+      ok: true,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      groupSurvived: false,
+      stderrTail: "",
+    });
+  };
+  assert.equal(await launchWithinDeadline(500, () => 500, launch), undefined);
+  await launchWithinDeadline(500, () => 493.6, launch);
+  assert.deepEqual(timeouts, [6]);
 });

@@ -88,7 +88,7 @@ export async function removeSealedCandidate(options: Options): Promise<Result> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") missing = true;
   }
-  if (missing === false) return removeCandidate(options);
+  if (missing === false || process.platform === "darwin") return removeCandidate(options);
   const configured = options.recoveryCommand;
   const next = sanitizeDiagnostic(
     builtInRecoveryCommand({
@@ -115,7 +115,6 @@ export async function removeSealedCandidate(options: Options): Promise<Result> {
     const journal = options.journalDir ?? defaultJournalDir();
     const keys = [pathAdmissionKey(common, target), adminAdmissionKey(common, admin)];
     if (
-      process.platform === "darwin" ||
       missing !== true ||
       journal === undefined ||
       !exclusiveProvider(admission) ||

@@ -634,18 +634,18 @@ export async function removeCandidate(
   // Step 7.1: Launch unforced `git worktree remove` under superviseMutator.
   const commitDeadline = monotonic() + commitBudgetMs;
   await options.onEvent?.("mutator:spawn");
-  const launch = (lockFds: readonly number[]) =>
+  const launch = (lockFds: readonly number[], timeoutMs = commitBudgetMs) =>
     superviseMutator(options.program, [...payload.argv], {
       cwd: payload.cwd,
       env: payload.env,
       lockFds,
-      timeoutMs: commitBudgetMs,
+      timeoutMs,
       ...(options.groupAlive === undefined ? {} : { groupAlive: options.groupAlive }),
       ...(options.graceMs === undefined ? {} : { graceMs: options.graceMs }),
     });
   const mutResult =
     process.platform === "darwin"
-      ? await launchDarwinRemoval(options, payload, launch)
+      ? await launchDarwinRemoval(options, payload, commitDeadline, monotonic, launch)
       : await launch(payload.lockFds);
   if (!mutResult)
     return abortPreSpawn(
@@ -720,7 +720,7 @@ export async function removeCandidate(
     let afterTable: Table;
     try {
       afterTable = options.processMount.readAnchored
-        ? await options.processMount.readAnchored(true)
+        ? await options.processMount.readAnchored(true, postDeadline)
         : options.processMount.readMountSnapshot();
     } catch (error) {
       return {
@@ -1071,14 +1071,7 @@ export async function removeCandidate(
     dispatchRecord,
     "completed",
     "Worktree removed and verified in Step 7.",
-    // Both excluded directories are now verified absent. The native check
-    // requires live names, so retain only the original exclusions.
-    {
-      resolvedAt: new Date(now()).toISOString(),
-      dirCheck: options.processMount.readAnchored
-        ? (options.journalDirCheck ?? {})
-        : journalDirCheck,
-    },
+    { resolvedAt: new Date(now()).toISOString(), dirCheck: journalDirCheck },
   );
   if (!committed.ok) {
     await options.admission.release(options.hold);
