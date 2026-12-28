@@ -42,4 +42,8 @@ int32_t sr_fd_cloexec(int32_t);
 int32_t sr_lock_fd(int32_t fd, int32_t exclusive, const uint8_t *path, size_t length);
 int32_t sr_process_group(int32_t);
 
+int32_t sr_darwin_arm64(void);
+int32_t sr_darwin_directory(int32_t, const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *, size_t);
+int32_t sr_darwin_inspect(const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *, size_t);
+
 #endif

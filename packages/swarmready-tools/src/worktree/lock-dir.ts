@@ -13,6 +13,13 @@ import { isAbsolute, join } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
 
+declare function __srDarwinDirectory(
+  fd: number,
+  name: Buffer,
+  excluded: Buffer,
+  output: Buffer,
+): number;
+
 // Numeric open flags use the target's libc values. fs.constants omits O_CLOEXEC.
 export const closeOnExec =
   process.platform === "linux" ? 0o2000000 : process.platform === "darwin" ? 0x1000000 : 0;
@@ -57,6 +64,7 @@ export type DirectoryCheck =
     };
 
 export interface DirectoryCheckOptions {
+  readonly darwinAdmission?: boolean;
   readonly label?: string;
   readonly excluded?: readonly string[];
   readonly euid?: () => number | undefined;
@@ -171,11 +179,7 @@ export function verifyLockDirectory(
     };
   let fd: number;
   try {
-    const flags =
-      constants.O_RDONLY |
-      constants.O_DIRECTORY |
-      constants.O_NOFOLLOW |
-      (process.platform === "linux" ? closeOnExec : 0);
+    const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | closeOnExec;
     fd = openSync(dir, flags);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -280,6 +284,39 @@ export function verifyLockDirectory(
         next: "chmod 0700 " + shellQuote(dir),
       };
     let canonical: string;
+    if (
+      options.darwinAdmission === true &&
+      process.platform === "darwin" &&
+      process.argv[0] === "scriptc"
+    ) {
+      try {
+        const bytes = Buffer.alloc(1024);
+        const name = Buffer.from(dir + "\0");
+        const length = __srDarwinDirectory(fd, name, Buffer.from("\0"), bytes);
+        if (length > 0 && length < bytes.length) {
+          canonical = new TextDecoder("utf8", { fatal: true }).decode(bytes.subarray(0, length));
+          const check = Buffer.alloc(bytes.length);
+          if (
+            isAbsolute(canonical) &&
+            (options.excluded ?? []).every(
+              (root) =>
+                root !== "" &&
+                __srDarwinDirectory(fd, name, Buffer.from(root + "\0"), check) === length &&
+                check.equals(bytes),
+            )
+          )
+            return { ok: true, canonical, fsType: "apfs" };
+        }
+      } catch {
+        // Unresolvable descriptors and exclusions cannot authorize locks.
+      }
+      return {
+        ok: false,
+        code: "filesystem",
+        detail: "Cannot verify the private APFS directory " + dir + ".",
+        next: localStateNext,
+      };
+    }
     try {
       canonical = (options.readFdPath ?? ((id) => readlinkSync("/proc/self/fd/" + id)))(fd);
     } catch {

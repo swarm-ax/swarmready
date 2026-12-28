@@ -75,6 +75,19 @@ static int test_chdir(const char *path) {
 #define chdir test_chdir
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <libproc.h>
+// Only this standalone test executable fixes the PID set. Query real
+// identities, cwd, descriptor lists and vnode paths on both passes.
+static int pair_pids(uint32_t type, uint32_t arg, void *out, int size) {
+  pid_t pair[] = {getpid(), getppid()};
+  if (type != PROC_ALL_PIDS || arg || size < (int)sizeof pair || pair[1] <= 1) return -1;
+  memcpy(out, pair, sizeof pair);
+  return sizeof pair;
+}
+#define proc_listpids pair_pids
+#endif
+
 #define read test_read
 #define kill test_kill
 #define waitpid test_waitpid
@@ -228,6 +241,26 @@ static void frame_string(uint8_t *frame, size_t *offset, const char *value) {
   *offset += 4 + len;
 }
 
+static int parse_witness_env(uint32_t flags, const char *entry) {
+  uint8_t frame[3 * PATH_MAX] = {0};
+  put_u32(frame + 4, flags | SR_WITNESS_FILE);
+  put_u32(frame + 8, UINT32_MAX);
+  put_u32(frame + 20, 1000);
+  put_u32(frame + 28, 1);
+  put_u32(frame + 32, 1);
+  size_t size = 36;
+  frame_string(frame, &size, "/");
+  frame_string(frame, &size, "/bin/sh");
+  frame_string(frame, &size, "/witness");
+  frame_string(frame, &size, "/bin/sh");
+  frame_string(frame, &size, entry);
+  struct spec s = {0};
+  int error = parse_spec(&s, frame, size, 0);
+  free(s.frame);
+  free(s.strings);
+  return error;
+}
+
 static int launch_fixture(const char *exe, const char *mode, const char *arg, const char *extra,
                           int control, const int *fds, uint32_t timeout, bool mutator) {
   uint8_t frame[3 * PATH_MAX] = {0};
@@ -344,6 +377,19 @@ static void refuse_group_kill(char *const argv[]) {
 #endif
 
 static void test_faults(const char *exe, const char *prefix) {
+  require(!parse_witness_env(0, "key.with-dash=value") &&
+          !parse_witness_env(0, "BASH_FUNC_name%%=value") &&
+          parse_witness_env(0, "SWARMREADY_WITNESS_LOCK=ambient") == EINVAL,
+          "ordinary witness accepts caller names except the reserved lock");
+#if defined(__linux__)
+  require(!parse_witness_env(SR_UMASK_077, "KEY=value") &&
+          parse_witness_env(SR_UMASK_077, "key.with-dash=value") == EINVAL &&
+          parse_witness_env(SR_UMASK_077, "SWARMREADY_WITNESS_LOCK=ambient") == EINVAL,
+          "configured environment remains restricted");
+#else
+  require(parse_witness_env(SR_UMASK_077, "KEY=value") == ENOTSUP,
+          "configured Darwin commands remain disabled");
+#endif
   uint8_t meta[SR_META_SIZE];
   struct sigaction ignored = {.sa_handler = SIG_IGN}, old;
   sigemptyset(&ignored.sa_mask);
@@ -603,6 +649,33 @@ int main(int argc, char **argv) {
   const char *mode = argv[1];
   const char *arg = argc > 2 ? argv[2] : "";
   if (!strcmp(mode, "ok")) return 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (!strcmp(mode, "inspect-pair")) {
+    uint8_t result[36];
+    require(argc == 4 && sr_darwin_inspect((const uint8_t *)arg, strlen(arg)+1,
+            (const uint8_t *)argv[3], strlen(argv[3])+1, result, sizeof result) == 1,
+            "collect controlled Darwin observation");
+    write_all(STDOUT_FILENO, result, sizeof result);
+    return 0;
+  }
+#endif
+  if (!strcmp(mode, "contend")) {
+    int fd = open(arg, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    require(fd >= 0, "open existing lock");
+    int rc = flock(fd, LOCK_SH | LOCK_NB);
+    require(!rc || errno == EWOULDBLOCK, "probe exclusive lock");
+    return rc ? 1 : 0;
+  }
+  if (!strcmp(mode, "observe-witness")) {
+    struct stat st;
+    require(!fstat(3, &st) && S_ISREG(st.st_mode), "observer inherits witness");
+    int copy = dup(3);
+    require(copy >= 0 && close(3) == 0, "duplicate witness");
+    ready(arg, 0);
+    await_release(arg);
+    require(!close(copy), "release witness");
+    return 0;
+  }
   if (!strcmp(mode, "echo")) write_all(STDOUT_FILENO, (const uint8_t *)arg, strlen(arg));
   else if (!strcmp(mode, "closed-stdin") || !strcmp(mode, "short-stdin")) {
     close(STDIN_FILENO);

@@ -4,6 +4,7 @@ import {
   type AdmissionProbeResult,
   type RetireAdmissionProvider,
 } from "./admission.ts";
+import { inspectDarwin, nativeDarwin } from "./darwin.ts";
 import type { DirectoryCheckOptions } from "./lock-dir.ts";
 import type { Table } from "./mounts.ts";
 import type { View } from "./observation.ts";
@@ -78,6 +79,7 @@ export type CreateAdmission = (
 ) => RetireAdmissionProvider;
 
 export interface PlatformSeams {
+  readonly inspectDarwin?: typeof inspectDarwin;
   readonly platform: NodeJS.Platform;
   readonly admission:
     | Missing
@@ -126,6 +128,38 @@ export function platformSeams(platform: NodeJS.Platform = process.platform): Pla
       stallWitness: { supported: true, create: createLinuxStallWitness },
     };
   const missing = { supported: false, reason: "platform-unsupported" } as const;
+  if (platform === "darwin" && nativeDarwin())
+    return {
+      platform,
+      admission: {
+        supported: true,
+        create: (options) =>
+          createLinuxAdmissionProvider({
+            ...options,
+            dirCheck: { ...options.dirCheck, darwinAdmission: true },
+            flock: "native",
+          }),
+        probe: (keys, options) =>
+          probeAdmissionHeld(keys, {
+            ...options,
+            dirCheck: { ...options.dirCheck, darwinAdmission: true },
+            flock: "native",
+          }),
+      },
+      stallWitness: {
+        supported: true,
+        create: (options) =>
+          createLinuxStallWitness({
+            ...options,
+            dirCheck: { ...options.dirCheck, darwinAdmission: true },
+            flock: "native",
+          }),
+      },
+      inspectDarwin,
+      // A bracketed pair is not an inter-phase snapshot. Keep all mutations
+      // gated until revalidation and seal can compare the same anchors.
+      processMount: missing,
+    };
   return { platform, admission: missing, processMount: missing, stallWitness: missing };
 }
 

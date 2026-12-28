@@ -178,8 +178,10 @@ function admissionContention(lockDir: string): (number | null)[] {
   assert.match(locks[1] ?? "", /^1-/u);
   return locks.map((name) => {
     const result = childProcess.spawnSync(
-      "/usr/bin/flock",
-      ["-n", "--", join(lockDir, name), "/bin/true"],
+      process.platform === "darwin" ? fixture : "/usr/bin/flock",
+      process.platform === "darwin"
+        ? ["contend", join(lockDir, name)]
+        : ["-n", "--", join(lockDir, name), "/bin/true"],
       { env, timeout: 1000 },
     );
     assert.ifError(result.error);
@@ -216,6 +218,30 @@ async function mutatorAdmission(parentDies: boolean): Promise<void> {
     await admissionReleases(lockDir);
   } finally {
     release(child, prefix);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function nativeWitness(): Promise<void> {
+  const dir = mkdtempSync(join(persistentFixtureRoot(), "swarmready-witness-"));
+  const prefix = join(dir, "observer");
+  const tempAlias =
+    process.platform === "darwin" ? mkdtempSync("/private/tmp/swarmready-witness-") : undefined;
+  const { child, done } = start(probe, ["native-witness", fixture, dir, tempAlias ?? ""]);
+  try {
+    await readiness(prefix, done);
+    const witness = join(dir, "witness");
+    const entries = readdirSync(witness);
+    assert.equal(entries.length, 1);
+    const file = entries[0] ?? "";
+    assert.match(file, /^active-proc-global-/u);
+    command(fixture, ["contend", join(witness, file)], 1);
+    writeFileSync(prefix + ".release", "");
+    assert.deepEqual(await done, [0, null]);
+    assert.deepEqual(readdirSync(witness), []);
+  } finally {
+    release(child, prefix);
+    if (tempAlias !== undefined) rmSync(tempAlias, { recursive: true, force: true });
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -396,6 +422,7 @@ try {
       await inventorySmoke(cli, fileURLToPath(new URL("../src/cli.ts", import.meta.url)));
   }
   if (target === "darwin-arm64" || target.endsWith("-gnu")) {
+    await nativeWitness();
     const scanner = join(root, "darwin-process");
     const control = join(root, "process-control");
     mkdirSync(control);
@@ -489,6 +516,8 @@ try {
     await step7(limitedProc);
     await configured();
   } else if (target === "darwin-arm64") {
+    await mutatorAdmission(false);
+    await mutatorAdmission(true);
     assert.equal(command(probe, ["configured-platform", fixture]), "configured-platform ok\n");
   }
   const observations = [groupSignal];

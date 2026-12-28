@@ -15,7 +15,7 @@ import { basename, join } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
 import type { ResolvedProgram } from "./git-program.ts";
-import { flockFd, resolveFlock, type FlockOutcome } from "./git.ts";
+import { flockFd, nativeLockFd, resolveFlock, type FlockOutcome } from "./git.ts";
 import {
   closeOnExec,
   defaultWitnessDir,
@@ -225,7 +225,7 @@ export interface GcResult {
 
 export interface LinuxStallWitnessOptions {
   readonly witnessDir?: string;
-  readonly flock?: ResolvedProgram | null;
+  readonly flock?: ResolvedProgram | "native" | null;
   readonly flockRunner?: WitnessFlockRunner;
   readonly graceMs?: number;
   readonly pollMs?: number;
@@ -308,7 +308,7 @@ export function createLinuxStallWitness(
     { readonly file: string; readonly pgid: number | undefined }
   >();
 
-  function getFlock(): ResolvedProgram | undefined {
+  function getFlock(): ResolvedProgram | "native" | undefined {
     return options.flock === undefined ? resolveFlock() : (options.flock ?? undefined);
   }
 
@@ -323,7 +323,7 @@ export function createLinuxStallWitness(
 
   // Open without O_CREAT or symlink follow and probe ONLY with LOCK_SH|LOCK_NB.
   async function sharedProbe(
-    flock: ResolvedProgram,
+    flock: ResolvedProgram | "native",
     filePath: string,
   ): Promise<
     | { readonly status: "gone" }
@@ -337,14 +337,27 @@ export function createLinuxStallWitness(
         filePath,
         constants.O_RDONLY |
           constants.O_NOFOLLOW |
-          (process.platform === "linux" ? closeOnExec : 0),
+          closeOnExec |
+          (flock === "native" ? constants.O_NONBLOCK : 0),
       );
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ELOOP") return { status: "gone" };
+      if (code === "ENOENT" || (flock !== "native" && code === "ELOOP")) return { status: "gone" };
       return { status: "error" };
     }
-    const outcome = await runFlock(flock, fd, "shared");
+    const outcome =
+      flock === "native"
+        ? nativeLockFd(fd, filePath, "shared")
+        : await runFlock(flock, fd, "shared");
+    if (outcome === "changed") {
+      closeSync(fd);
+      try {
+        lstatSync(filePath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "gone" };
+      }
+      return { status: "error" };
+    }
     if (outcome === "ok") return { status: "free", fd };
     if (outcome === "busy") return { status: "busy", fd };
     closeSync(fd);
@@ -374,11 +387,12 @@ export function createLinuxStallWitness(
         return degradeOnError ? { state: "clear" } : { state: "unknown" };
       if (probe.status === "busy") {
         closeSync(probe.fd);
-        const pids = findHolderPids(filePath, procRoot);
+        const pids = flock === "native" ? [] : findHolderPids(filePath, procRoot);
         return {
           state: "stalled",
           witnessPath: filePath,
-          diagnostic: witnessDiagnostic(filePath, pids),
+          diagnostic:
+            flock === "native" ? "lsof " + shellQuote(filePath) : witnessDiagnostic(filePath, pids),
         };
       }
       // Free: holder died. Clean up via fstat === lstat without ever taking LOCK_EX.
@@ -481,7 +495,8 @@ export function createLinuxStallWitness(
     // F33: rename to stalled-* ONLY when a member of the helper's process group
     // is in state 'D'. Healthy large-heap processes still releasing memory in
     // exit_mm stay in R/S and must not trigger a false stall.
-    const dPids = pgid === undefined ? [] : [...dStatePidsForGroup(pgid)];
+    // Darwin has no procfs D-state check. A surviving lock after grace blocks reuse.
+    const dPids = flock === "native" || pgid === undefined ? [] : [...dStatePidsForGroup(pgid)];
     const finalProbe = await sharedProbe(flock, activePath);
     if (finalProbe.status === "gone") return { action: "gone" };
     if (finalProbe.status === "error") return { action: "skipped" };
@@ -496,7 +511,7 @@ export function createLinuxStallWitness(
       return { action: "unlinked" };
     }
     try {
-      if (dPids.length === 0) return { action: "kept-active" };
+      if (flock !== "native" && dPids.length === 0) return { action: "kept-active" };
       if (!sameInode(finalProbe.fd, activePath)) return { action: "gone" };
       const target = stalledPathFor(activePath);
       if (target === undefined) return { action: "skipped" };
@@ -546,7 +561,7 @@ export function createLinuxStallWitness(
           constants.O_EXCL |
           constants.O_RDWR |
           constants.O_NOFOLLOW |
-          (process.platform === "linux" ? closeOnExec : 0),
+          closeOnExec,
         0o600,
       );
       closeSync(fd);

@@ -95,10 +95,7 @@ static char *take_string(uint8_t **p, const uint8_t *end) {
 }
 
 static bool configured_env_name(const char *entry, const char *equal) {
-  static const char witness_var[] = "SWARMREADY_WITNESS_LOCK";
-  if (entry == equal ||
-      (equal - entry == sizeof(witness_var) - 1 && !memcmp(entry, witness_var, sizeof(witness_var) - 1)))
-    return false;
+  if (entry == equal) return false;
   for (const char *c = entry; c < equal; ++c)
     if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '_' ||
           (c != entry && *c >= '0' && *c <= '9')))
@@ -117,13 +114,14 @@ static int parse_spec(struct spec *s, const uint8_t *frame, size_t size, size_t 
   s->keep = get_u32(frame + 24);
   s->argc = get_u32(frame + 28);
   s->envc = get_u32(frame + 32);
-  const uint32_t configured = SR_UMASK_077 | SR_STDERR_NULL | SR_OVERFLOW_GRACE | SR_WITNESS_FILE;
+  const uint32_t configured = SR_UMASK_077 | SR_STDERR_NULL | SR_OVERFLOW_GRACE;
+  const uint32_t observer_only = configured | SR_WITNESS_FILE;
 #if defined(__APPLE__)
   // The deferred shell must not receive the configured command's environment.
   if (s->flags & configured) return ENOTSUP;
 #endif
-  if (s->mode > SR_MUTATOR || (s->flags & ~(SR_STRICT | SR_INPUT | SR_STDIN_FD | configured)) ||
-      (s->mode == SR_MUTATOR && (s->flags & configured)) ||
+  if (s->mode > SR_MUTATOR || (s->flags & ~(SR_STRICT | SR_INPUT | SR_STDIN_FD | observer_only)) ||
+      (s->mode == SR_MUTATOR && (s->flags & observer_only)) ||
       ((s->flags & SR_STDERR_NULL) && ((s->flags & SR_STRICT) || s->stderr_limit)) ||
       ((s->flags & SR_OVERFLOW_GRACE) && (!s->stdout_limit || s->stdout_limit == MAX_BYTES)) ||
       s->stdout_limit > MAX_BYTES || s->stderr_limit > MAX_STDERR ||
@@ -163,7 +161,10 @@ static int parse_spec(struct spec *s, const uint8_t *frame, size_t size, size_t 
   for (uint32_t i = 0; i < s->envc; ++i) {
     if (!(s->envp[i] = take_string(&p, end))) return EINVAL;
     const char *equal = strchr(s->envp[i], '=');
-    if (!equal || ((s->flags & configured) && !configured_env_name(s->envp[i], equal)))
+    static const char reserved[] = "SWARMREADY_WITNESS_LOCK=";
+    if (!equal || ((s->flags & observer_only) &&
+                   !strncmp(s->envp[i], reserved, sizeof reserved - 1)) ||
+        ((s->flags & configured) && !configured_env_name(s->envp[i], equal)))
       return EINVAL;
   }
   return p == end ? 0 : EINVAL;
@@ -327,15 +328,6 @@ static int close_extra(int floor, int error_fd) {
   return close_fd(&dir);
 }
 
-static int local_witness(const char *path) {
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-  if (fd == -1) return -errno;
-  int result = lock_description(fd, LOCK_EX, path);
-  if (!result) return fd;
-  close_fd(&fd);
-  return result == 1 ? -EWOULDBLOCK : result;
-}
-
 static int spawn_child(struct proc *p, const struct spec *s, int fds[], int error_fd) {
   sigset_t all, old;
   sigfillset(&all);
@@ -392,7 +384,7 @@ static int spawn_child(struct proc *p, const struct spec *s, int fds[], int erro
   if (!error) error = posix_spawnattr_setsigmask(&attr, &empty);
   if (!error) error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID |
                       POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
-  for (int i = 0; !error && i < 3 + (int)s->keep; ++i)
+  for (int i = 0; !error && i < 3 + (int)s->keep + (s->witness != NULL); ++i)
     error = fds[i] < 0 ? posix_spawn_file_actions_addopen(&actions, i, "/dev/null", O_RDONLY, 0) :
                          posix_spawn_file_actions_adddup2(&actions, fds[i], i);
   // Spawn only a local executable. The shell changes directory and execs the
@@ -487,6 +479,15 @@ int32_t sr_proc_reap(void) {
   return pending;
 }
 
+static int local_witness(const char *path) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd == -1) return -errno;
+  int result = lock_description(fd, LOCK_EX, path);
+  if (!result) return fd;
+  close_fd(&fd);
+  return result == 1 ? -EWOULDBLOCK : result;
+}
+
 static int start_child(struct proc *p, const struct spec *s) {
   int pipes[CHANNELS][2] = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}};
   int fds[3 + MAX_FDS + 1];
@@ -506,7 +507,6 @@ static int start_child(struct proc *p, const struct spec *s) {
       goto cleanup;
     }
   }
-#if defined(__linux__)
   if (s->witness != NULL) {
     int fd = local_witness(s->witness);
     if (fd < 0) {
@@ -517,7 +517,6 @@ static int start_child(struct proc *p, const struct spec *s) {
     error = relocate(&fds[floor - 1], floor);
     if (error) goto cleanup;
   }
-#endif
   for (int i = 0; i < CHANNELS; ++i) {
 #if defined(__APPLE__)
     if (i == EXEC) continue;
@@ -859,3 +858,5 @@ void sr_proc_kill_all(void) {
   }
   sr_proc_reap();
 }
+
+#include "darwin-inspect.c"

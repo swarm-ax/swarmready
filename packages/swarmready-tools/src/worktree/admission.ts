@@ -13,7 +13,13 @@ import { join } from "node:path";
 
 import { shellQuote } from "../shared/output.ts";
 import type { ResolvedProgram } from "./git-program.ts";
-import { flockFd, nativeCloseOnExec, resolveFlock, type FlockOutcome } from "./git.ts";
+import {
+  flockFd,
+  nativeCloseOnExec,
+  nativeLockFd,
+  resolveFlock,
+  type FlockOutcome,
+} from "./git.ts";
 import {
   closeOnExec,
   currentUid,
@@ -144,18 +150,25 @@ export type FlockRunner = (
   mode: "shared" | "exclusive",
 ) => Promise<FlockOutcome>;
 
-function admissionFlock(run: FlockRunner = flockFd): FlockRunner {
+function admissionFlock(run: FlockRunner = flockFd) {
   // scriptc's numeric fs flags depend on lowering. Confirm the actual FD
   // flag before any spawn can inherit this open description implicitly.
-  return (program, fd, mode) =>
-    process.argv[0] === "scriptc" && !nativeCloseOnExec(fd)
+  return async (
+    program: ResolvedProgram | "native",
+    fd: number,
+    mode: "shared" | "exclusive",
+    path: string,
+  ): Promise<FlockOutcome | "changed"> => {
+    if (program === "native") return nativeLockFd(fd, path, mode);
+    return process.argv[0] === "scriptc" && !nativeCloseOnExec(fd)
       ? Promise.resolve("error")
       : run(program, fd, mode);
+  };
 }
 
 export interface LinuxAdmissionOptions {
   readonly lockDir?: string;
-  readonly flock?: ResolvedProgram | null;
+  readonly flock?: ResolvedProgram | "native" | null;
   readonly flockRunner?: FlockRunner;
   readonly monotonic?: () => number;
   readonly now?: () => number;
@@ -223,7 +236,7 @@ export function createLinuxAdmissionProvider(
     return dir;
   }
 
-  function requireFlock(): ResolvedProgram {
+  function requireFlock(): ResolvedProgram | "native" {
     const program = options.flock === undefined ? resolveFlock() : (options.flock ?? undefined);
     if (program === undefined)
       throw new AdmissionUnavailableError(
@@ -240,7 +253,7 @@ export function createLinuxAdmissionProvider(
   }
 
   async function acquireOne(
-    flock: ResolvedProgram,
+    flock: ResolvedProgram | "native",
     lockPath: string,
     key: AdmissionKey,
     mode: "shared" | "exclusive",
@@ -251,13 +264,9 @@ export function createLinuxAdmissionProvider(
     if (uid === undefined)
       throw new AdmissionUnavailableError(
         "Cannot determine effective user id for admission lock.",
-        "Run on a POSIX Linux environment with an effective user id.",
+        "Run on a POSIX environment with an effective user id.",
       );
-    const openFlags =
-      constants.O_CREAT |
-      constants.O_RDWR |
-      constants.O_NOFOLLOW |
-      (process.platform === "linux" ? closeOnExec : 0);
+    const openFlags = constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | closeOnExec;
     for (let attempt = 0; attempt < maxRelockAttempts; attempt++) {
       let fd: number;
       try {
@@ -291,7 +300,11 @@ export function createLinuxAdmissionProvider(
           "Remove or fix " + shellQuote(lockPath) + " so it is an owned 0600 regular file.",
         );
       }
-      const outcome = await runFlock(flock, fd, mode);
+      const outcome = await runFlock(flock, fd, mode, lockPath);
+      if (outcome === "changed") {
+        closeSync(fd);
+        continue;
+      }
       if (outcome === "busy") {
         closeSync(fd);
         return { status: "busy" };
@@ -300,7 +313,7 @@ export function createLinuxAdmissionProvider(
         closeSync(fd);
         throw new AdmissionUnavailableError(
           "flock failed on " + lockPath + ".",
-          "Verify util-linux flock works on the lock directory filesystem.",
+          "Verify the lock directory is writable on a local filesystem with flock support.",
         );
       }
       let listed: BigIntStats;
@@ -343,7 +356,7 @@ export function createLinuxAdmissionProvider(
   }
 
   async function tryAcquireAll(
-    flock: ResolvedProgram,
+    flock: ResolvedProgram | "native",
     dir: string,
     sortedKeys: readonly AdmissionKey[],
     mode: "shared" | "exclusive",
@@ -498,11 +511,7 @@ export function createLinuxAdmissionProvider(
       const uid = euid();
       if (uid === undefined) return;
       const gcLockPath = join(check.canonical, ".gc.lock");
-      const openFlags =
-        constants.O_CREAT |
-        constants.O_RDWR |
-        constants.O_NOFOLLOW |
-        (process.platform === "linux" ? closeOnExec : 0);
+      const openFlags = constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | closeOnExec;
       let gcFd: number;
       try {
         gcFd = openSync(gcLockPath, openFlags, 0o600);
@@ -510,7 +519,7 @@ export function createLinuxAdmissionProvider(
         return;
       }
       try {
-        const gcOutcome = await runFlock(flock, gcFd, "exclusive");
+        const gcOutcome = await runFlock(flock, gcFd, "exclusive", gcLockPath);
         if (gcOutcome !== "ok") return;
         let entries: string[];
         try {
@@ -532,17 +541,12 @@ export function createLinuxAdmissionProvider(
           if (!info.isFile() || info.uid !== uid || current - info.mtimeMs <= gcMaxAgeMs) continue;
           let fd: number;
           try {
-            fd = openSync(
-              filePath,
-              constants.O_RDWR |
-                constants.O_NOFOLLOW |
-                (process.platform === "linux" ? closeOnExec : 0),
-            );
+            fd = openSync(filePath, constants.O_RDWR | constants.O_NOFOLLOW | closeOnExec);
           } catch {
             continue;
           }
           try {
-            const outcome = await runFlock(flock, fd, "exclusive");
+            const outcome = await runFlock(flock, fd, "exclusive", filePath);
             if (outcome !== "ok") continue;
             const opened = fstatSync(fd, { bigint: true });
             const listed = lstatSync(filePath, { bigint: true });
@@ -721,7 +725,7 @@ export type AdmissionProbeResult = "busy" | "free" | "unknown";
 export interface AdmissionProbeOptions {
   readonly lockDir?: string;
   readonly env?: NodeJS.ProcessEnv;
-  readonly flock?: ResolvedProgram | null;
+  readonly flock?: ResolvedProgram | "native" | null;
   readonly flockRunner?: FlockRunner;
   readonly dirCheck?: DirectoryCheckOptions;
 }
@@ -746,7 +750,10 @@ export async function probeAdmissionHeld(
   if (uid === undefined) return "unknown";
   const runFlock = admissionFlock(options.flockRunner);
   const openFlags =
-    constants.O_RDONLY | constants.O_NOFOLLOW | (process.platform === "linux" ? closeOnExec : 0);
+    constants.O_RDONLY |
+    constants.O_NOFOLLOW |
+    closeOnExec |
+    (flock === "native" ? constants.O_NONBLOCK : 0);
   const sorted = sortAdmissionKeys(keys);
   let sawError = false;
   for (const key of sorted) {
@@ -766,7 +773,7 @@ export async function probeAdmissionHeld(
         sawError = true;
         continue;
       }
-      const outcome = await runFlock(flock, fd, "shared");
+      const outcome = await runFlock(flock, fd, "shared", filePath);
       if (outcome === "busy") return "busy";
       if (outcome !== "ok") sawError = true;
     } catch {
