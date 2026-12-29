@@ -10,6 +10,7 @@ import type {
   PrEventOutcome,
   PrEventPayload,
   PrEventUntil,
+  PrReviewItem,
   PrSnapshot,
   PrTarget,
   StdinEventClassification,
@@ -171,12 +172,50 @@ export function detectMergeQueueEjection(
   return null;
 }
 
+function reviewTimestampMs(review: PrReviewItem): number {
+  const raw = review.submittedAt ?? null;
+  if (raw === null || raw === "") return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+function pickLatestReview(
+  reviews: readonly PrReviewItem[],
+  seenReviewIds?: ReadonlySet<string>,
+): { readonly review: PrReviewItem; readonly isNew: boolean } | undefined {
+  const submitted = reviews.filter((review) => review.state.toUpperCase() !== "PENDING");
+  if (submitted.length === 0) return undefined;
+
+  let latestNew: PrReviewItem | undefined;
+  let latestNewTs = Number.NEGATIVE_INFINITY;
+  let latestAny: PrReviewItem | undefined;
+  let latestAnyTs = Number.NEGATIVE_INFINITY;
+
+  for (const review of submitted) {
+    const ts = reviewTimestampMs(review);
+    if (latestAny === undefined || ts >= latestAnyTs) {
+      latestAny = review;
+      latestAnyTs = ts;
+    }
+    if (seenReviewIds !== undefined && !seenReviewIds.has(review.id)) {
+      if (latestNew === undefined || ts >= latestNewTs) {
+        latestNew = review;
+        latestNewTs = ts;
+      }
+    }
+  }
+  if (latestNew !== undefined) return { review: latestNew, isNew: true };
+  if (latestAny !== undefined) return { review: latestAny, isNew: false };
+  return undefined;
+}
+
 export interface ClassifyContext {
   readonly until: PrEventUntil;
   readonly expectedHead?: string | undefined;
   readonly wasInMergeQueue?: boolean | undefined;
   readonly reviewSubmittedEvent?: boolean | undefined;
   readonly reviewEventState?: string | null | undefined;
+  readonly seenReviewIds?: ReadonlySet<string> | undefined;
 }
 
 // Return a terminal/actionable classification, or null when the PR is still in an
@@ -259,18 +298,46 @@ export function classifyPrState(
     }
   }
 
-  // Emit `review_submitted` when a review event arrived unless the event explicitly carries
-  // `state: "approved"` under `--until merged`. Do not suppress based on `reviewDecision === "APPROVED"`
-  // alone, because a reviewer can submit a COMMENTED review on an already-approved PR.
+  // Resolve thin `review.submitted` CloudEvents (which carry only `data.api_url` and no `state`)
+  // using the latest review from `snapshot.reviews` (preferring newly observed review IDs):
+  // - CHANGES_REQUESTED -> `changes_requested`
+  // - APPROVED under `--until merged` -> keep waiting (returns null)
+  // - COMMENTED -> `review_submitted` (even if `reviewDecision` is already APPROVED)
   if (context.reviewSubmittedEvent === true) {
-    const eventReviewState = (context.reviewEventState ?? "").toUpperCase();
-    if (!(context.until === "merged" && eventReviewState === "APPROVED")) {
+    const picked = pickLatestReview(snapshot.reviews ?? [], context.seenReviewIds);
+    const resolvedState =
+      picked !== undefined
+        ? picked.review.state.toUpperCase()
+        : (context.reviewEventState ?? "").toUpperCase();
+
+    if (resolvedState === "CHANGES_REQUESTED") {
+      return { outcome: "changes_requested", reason: "Reviewer requested changes.", checks };
+    }
+    if (resolvedState === "APPROVED") {
+      if (context.until === "merged") return null;
       return {
         outcome: "review_submitted",
-        reason: "Pull request review submitted.",
+        reason: "Pull request review submitted (approved).",
         checks,
       };
     }
+    if (resolvedState === "DISMISSED") {
+      return null;
+    }
+    if (resolvedState === "COMMENTED") {
+      return {
+        outcome: "review_submitted",
+        reason: "Pull request review submitted (commented).",
+        checks,
+      };
+    }
+    // Fallback when neither `snapshot.reviews` nor the CloudEvent provided a review state.
+    if (context.until === "merged" && reviewDecision === "APPROVED") return null;
+    return {
+      outcome: "review_submitted",
+      reason: "Pull request review submitted.",
+      checks,
+    };
   }
 
   return null;
@@ -286,10 +353,10 @@ function asString(value: unknown): string | null {
 }
 
 interface EventPrRef {
-  readonly owner: string;
-  readonly repo: string;
+  readonly owner: string | null;
+  readonly repo: string | null;
   readonly number: number;
-  readonly url: string;
+  readonly url: string | null;
 }
 
 function parseEventPrUrl(value: unknown): EventPrRef | null {
@@ -322,46 +389,90 @@ function parseEventPrUrl(value: unknown): EventPrRef | null {
   return null;
 }
 
-function extractEventPrRef(
+function extractRepoOwnerName(
+  raw: Record<string, unknown>,
+  data: Record<string, unknown>,
+): { readonly owner: string; readonly repo: string } | null {
+  const repoObj = asRecord(data.repository) ?? asRecord(raw.repository);
+  const fullName = asString(repoObj?.full_name);
+  if (fullName === null) return null;
+  const parts = fullName.split("/");
+  if (parts.length !== 2 || parts[0] === "" || parts[1] === "") return null;
+  return { owner: parts[0] ?? "", repo: parts[1] ?? "" };
+}
+
+function collectPullRequestListRefs(
+  list: unknown,
+  repoPair: { readonly owner: string; readonly repo: string } | null,
+  out: EventPrRef[],
+): void {
+  if (!Array.isArray(list)) return;
+  for (const item of list) {
+    const entry = asRecord(item);
+    if (entry === undefined) continue;
+    const fromUrl = parseEventPrUrl(entry.html_url) ?? parseEventPrUrl(entry.url);
+    if (fromUrl !== null) {
+      out.push(fromUrl);
+      continue;
+    }
+    const num = typeof entry.number === "number" ? entry.number : Number.NaN;
+    if (Number.isSafeInteger(num) && num > 0) {
+      out.push({
+        owner: repoPair?.owner ?? null,
+        repo: repoPair?.repo ?? null,
+        number: num,
+        url:
+          repoPair !== null
+            ? `https://github.com/${repoPair.owner}/${repoPair.repo}/pull/${num}`
+            : null,
+      });
+    }
+  }
+}
+
+function extractEventPrRefs(
   raw: Record<string, unknown>,
   data: Record<string, unknown>,
   prObj: Record<string, unknown> | undefined,
-): EventPrRef | null {
-  const direct =
-    parseEventPrUrl(data.pr_url) ??
-    parseEventPrUrl(data.html_url) ??
-    parseEventPrUrl(prObj?.html_url) ??
-    parseEventPrUrl(raw.subject) ??
-    parseEventPrUrl(data.api_url) ??
-    parseEventPrUrl(data.pull_request_url);
-  if (direct !== null) return direct;
+  checkSuiteObj: Record<string, unknown> | undefined,
+  checkRunObj: Record<string, unknown> | undefined,
+): EventPrRef[] {
+  const refs: EventPrRef[] = [];
+  for (const candidate of [
+    data.pr_url,
+    data.html_url,
+    prObj?.html_url,
+    raw.subject,
+    data.api_url,
+    data.pull_request_url,
+  ]) {
+    const parsed = parseEventPrUrl(candidate);
+    if (parsed !== null) refs.push(parsed);
+  }
 
-  const repoObj = asRecord(data.repository) ?? asRecord(raw.repository);
-  const fullName = asString(repoObj?.full_name);
+  const repoPair = extractRepoOwnerName(raw, data);
   const prNumRaw = prObj?.number ?? data.number;
   const prNum = typeof prNumRaw === "number" ? prNumRaw : Number.NaN;
-  if (fullName !== null && Number.isSafeInteger(prNum) && prNum > 0) {
-    const parts = fullName.split("/");
-    if (parts.length === 2 && parts[0] !== "" && parts[1] !== "") {
-      const owner = parts[0] ?? "";
-      const repo = parts[1] ?? "";
-      return {
-        owner,
-        repo,
-        number: prNum,
-        url: `https://github.com/${owner}/${repo}/pull/${prNum}`,
-      };
-    }
+  if (repoPair !== null && Number.isSafeInteger(prNum) && prNum > 0) {
+    refs.push({
+      owner: repoPair.owner,
+      repo: repoPair.repo,
+      number: prNum,
+      url: `https://github.com/${repoPair.owner}/${repoPair.repo}/pull/${prNum}`,
+    });
   }
-  return null;
+
+  collectPullRequestListRefs(checkSuiteObj?.pull_requests, repoPair, refs);
+  collectPullRequestListRefs(checkRunObj?.pull_requests, repoPair, refs);
+  collectPullRequestListRefs(data.pull_requests, repoPair, refs);
+  return refs;
 }
 
-function samePrTarget(a: EventPrRef, b: PrTarget): boolean {
-  return (
-    a.number === b.number &&
-    a.owner.toLowerCase() === b.owner.toLowerCase() &&
-    a.repo.toLowerCase() === b.repo.toLowerCase()
-  );
+function matchesPrTarget(ref: EventPrRef, target: PrTarget): boolean {
+  if (ref.number !== target.number) return false;
+  if (ref.owner !== null && ref.owner.toLowerCase() !== target.owner.toLowerCase()) return false;
+  if (ref.repo !== null && ref.repo.toLowerCase() !== target.repo.toLowerCase()) return false;
+  return true;
 }
 
 function extractHeadSha(
@@ -403,17 +514,20 @@ export function classifyCloudEvent(
   const checkSuiteObj = asRecord(data.check_suite) ?? asRecord(raw.check_suite);
   const checkRunObj = asRecord(data.check_run) ?? asRecord(raw.check_run);
 
-  const eventPr = extractEventPrRef(raw, data, prObj);
+  const eventPrRefs = extractEventPrRefs(raw, data, prObj, checkSuiteObj, checkRunObj);
   if (
     context.expectedPr !== undefined &&
-    eventPr !== null &&
-    !samePrTarget(eventPr, context.expectedPr)
+    eventPrRefs.length > 0 &&
+    !eventPrRefs.some((ref) => matchesPrTarget(ref, context.expectedPr as PrTarget))
   ) {
     return { kind: "mismatch" };
   }
 
   const head = extractHeadSha(data, prObj, checkSuiteObj, checkRunObj);
-  const prUrl = eventPr?.url ?? null;
+  const prUrl =
+    (context.expectedPr !== undefined
+      ? eventPrRefs.find((ref) => matchesPrTarget(ref, context.expectedPr as PrTarget))?.url
+      : eventPrRefs.find((ref) => ref.url !== null)?.url) ?? null;
 
   const action = (asString(data.action) ?? asString(raw.action) ?? "").toLowerCase();
   const prState = (asString(data.state) ?? asString(prObj?.state) ?? "").toLowerCase();
@@ -639,6 +753,11 @@ export function classifyCloudEvent(
       return { kind: "ignore", head };
     }
     if (FAILING_CONCLUSIONS.has(conclusion) || FAILING_STATUS_STATES.has(commitState)) {
+      // When `--pr` is configured, hydrate live checks so superseded/retried failures are
+      // deduplicated consistently with live mode before emitting `checks_failed`.
+      if (context.canHydrate) {
+        return { kind: "hydrate", eventType, head };
+      }
       return {
         kind: "decision",
         decision: {
@@ -728,6 +847,7 @@ export function actionForOutcome(
   options: PrEventFilterOptions,
   prUrl: string | null,
   head: string | null,
+  pinnedHead?: string,
 ): string | undefined {
   const target = prUrl ?? EXAMPLE_PR_URL;
   switch (outcome) {
@@ -753,6 +873,7 @@ export function actionForOutcome(
     case "timeout":
       return formatRetryCommand(options, {
         prUrl,
+        head: options.head ?? pinnedHead ?? head,
         timeoutRaw: nextTimeoutDuration(options.timeoutMs),
       });
     case "eof":

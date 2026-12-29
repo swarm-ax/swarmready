@@ -209,31 +209,58 @@ void test("classifyPrState detects every terminal/actionable outcome including F
       ?.outcome,
     "changes_requested",
   );
-  // F14: COMMENTED or thin review.submitted on an already-APPROVED PR still emits review_submitted.
+  // R2-1: thin review.submitted resolves via snapshot.reviews (APPROVED under --until merged keeps waiting;
+  // new COMMENTED review on already-APPROVED PR emits review_submitted; CHANGES_REQUESTED emits changes_requested).
   assert.equal(
-    classifyPrState(makeSnapshot({ reviewDecision: "APPROVED" }), {
-      until: "merged",
-      reviewSubmittedEvent: true,
-      reviewEventState: null,
-    })?.outcome,
-    "review_submitted",
-  );
-  assert.equal(
-    classifyPrState(makeSnapshot({ reviewDecision: "APPROVED" }), {
-      until: "merged",
-      reviewSubmittedEvent: true,
-      reviewEventState: "commented",
-    })?.outcome,
-    "review_submitted",
-  );
-  // Explicit state: "approved" under --until merged is suppressed while waiting for merge.
-  assert.equal(
-    classifyPrState(makeSnapshot({ reviewDecision: "APPROVED" }), {
-      until: "merged",
-      reviewSubmittedEvent: true,
-      reviewEventState: "approved",
-    }),
+    classifyPrState(
+      makeSnapshot({
+        reviewDecision: "APPROVED",
+        reviews: [{ id: "r1", state: "APPROVED", submittedAt: "2026-12-29T10:00:00Z" }],
+      }),
+      {
+        until: "merged",
+        reviewSubmittedEvent: true,
+        reviewEventState: null,
+        seenReviewIds: new Set(),
+      },
+    ),
     null,
+  );
+  assert.equal(
+    classifyPrState(
+      makeSnapshot({
+        reviewDecision: "APPROVED",
+        reviews: [
+          { id: "r1", state: "APPROVED", submittedAt: "2026-12-29T10:00:00Z" },
+          { id: "r2", state: "COMMENTED", submittedAt: "2026-12-29T10:05:00Z" },
+        ],
+      }),
+      {
+        until: "merged",
+        reviewSubmittedEvent: true,
+        reviewEventState: null,
+        seenReviewIds: new Set(["r1"]),
+      },
+    )?.outcome,
+    "review_submitted",
+  );
+  assert.equal(
+    classifyPrState(
+      makeSnapshot({
+        reviewDecision: null,
+        reviews: [
+          { id: "r1", state: "APPROVED", submittedAt: "2026-12-29T10:00:00Z" },
+          { id: "r2", state: "CHANGES_REQUESTED", submittedAt: "2026-12-29T10:05:00Z" },
+        ],
+      }),
+      {
+        until: "merged",
+        reviewSubmittedEvent: true,
+        reviewEventState: null,
+        seenReviewIds: new Set(["r1"]),
+      },
+    )?.outcome,
+    "changes_requested",
   );
   assert.equal(
     classifyPrState(
@@ -372,6 +399,54 @@ void test("F3/F4/F5: classifyCloudEvent enforces PR match, rejects thin events w
     ).kind,
     "mismatch",
   );
+  // R2-4: webhook check_suite.pull_requests[] and check_run.pull_requests[] mismatch attribution
+  assert.equal(
+    classifyCloudEvent(
+      {
+        event: "check_suite",
+        repository: { full_name: "octocat/hello-world" },
+        check_suite: {
+          status: "completed",
+          conclusion: "failure",
+          pull_requests: [{ number: 999 }],
+        },
+      },
+      ctxChecksHydrate,
+    ).kind,
+    "mismatch",
+  );
+  assert.equal(
+    classifyCloudEvent(
+      {
+        event: "check_run",
+        check_run: {
+          name: "ci",
+          status: "completed",
+          conclusion: "failure",
+          pull_requests: [{ number: 999 }],
+        },
+      },
+      ctxChecksHydrate,
+    ).kind,
+    "mismatch",
+  );
+  // R2-4: matching failed check_suite hydrates from --pr so F1 deduplication runs
+  assert.equal(
+    classifyCloudEvent(
+      {
+        event: "check_suite",
+        repository: { full_name: "octocat/hello-world" },
+        check_suite: {
+          status: "completed",
+          conclusion: "failure",
+          pull_requests: [{ number: 42 }],
+        },
+      },
+      ctxChecksHydrate,
+    ).kind,
+    "hydrate",
+  );
+
   // Case-insensitive match on owner/repo succeeds.
   const matched = classifyCloudEvent(
     {
@@ -475,6 +550,9 @@ void test("parseGraphqlPrResponse and parseGraphqlChecksPage decode workflow/sta
           mergeable: "MERGEABLE",
           mergeStateStatus: "CLEAN",
           reviewDecision: "APPROVED",
+          reviews: {
+            nodes: [{ id: "PRR_1", state: "APPROVED", submittedAt: "2026-12-29T10:00:00Z" }],
+          },
           mergeQueueEntry: { state: "QUEUED" },
           commits: {
             nodes: [
@@ -524,6 +602,9 @@ void test("parseGraphqlPrResponse and parseGraphqlChecksPage decode workflow/sta
 
   const parsed = parseGraphqlPrResponse(raw, target);
   assert.equal(parsed.nextCursor, "cursor-1");
+  assert.equal(parsed.snapshot.reviews?.length, 1);
+  assert.equal(parsed.snapshot.reviews[0]?.id, "PRR_1");
+  assert.equal(parsed.snapshot.reviews[0].state, "APPROVED");
   assert.equal(parsed.snapshot.checks[0]?.workflow, "Validate");
   assert.equal(parsed.snapshot.checks[0].event, "pull_request");
   assert.equal(parsed.snapshot.checks[0].startedAt, "2026-12-29T10:00:00Z");

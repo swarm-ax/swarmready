@@ -4,6 +4,7 @@ import type {
   EventStreamStarter,
   MergeQueueEvent,
   PrCheckItem,
+  PrReviewItem,
   PrSnapshot,
   PrStateReader,
   PrTarget,
@@ -23,6 +24,13 @@ query($owner: String!, $repo: String!, $number: Int!) {
       mergeable
       mergeStateStatus
       reviewDecision
+      reviews(last: 5) {
+        nodes {
+          id
+          state
+          submittedAt
+        }
+      }
       mergeQueueEntry {
         state
       }
@@ -190,6 +198,24 @@ function parseCheckNodes(nodes: unknown): PrCheckItem[] {
   return items;
 }
 
+function parseReviewNodes(nodes: unknown): PrReviewItem[] {
+  if (!Array.isArray(nodes)) return [];
+  const items: PrReviewItem[] = [];
+  for (const raw of nodes) {
+    const entry = asRecord(raw);
+    if (entry === undefined) continue;
+    const id = asString(entry.id);
+    const state = asString(entry.state);
+    if (id === null || state === null) continue;
+    items.push({
+      id,
+      state,
+      submittedAt: asString(entry.submittedAt),
+    });
+  }
+  return items;
+}
+
 function parseTimelineNodes(nodes: unknown): MergeQueueEvent[] {
   if (!Array.isArray(nodes)) return [];
   const events: MergeQueueEvent[] = [];
@@ -272,6 +298,7 @@ export function parseGraphqlPrResponse(rawJson: string, target: PrTarget): Parse
   const endCursor = hasNextPage ? asString(pageInfo.endCursor) : null;
 
   const timeline = asRecord(pr.timelineItems);
+  const reviews = asRecord(pr.reviews);
 
   return {
     snapshot: {
@@ -281,6 +308,7 @@ export function parseGraphqlPrResponse(rawJson: string, target: PrTarget): Parse
       mergeable: asString(pr.mergeable),
       mergeStateStatus: asString(pr.mergeStateStatus),
       reviewDecision: asString(pr.reviewDecision),
+      reviews: parseReviewNodes(reviews?.nodes),
       inMergeQueue: pr.mergeQueueEntry !== null && pr.mergeQueueEntry !== undefined,
       rollupState: rollup === undefined ? null : asString(rollup.state),
       checks: parseCheckNodes(contexts?.nodes),

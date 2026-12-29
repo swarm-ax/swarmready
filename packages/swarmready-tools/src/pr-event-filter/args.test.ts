@@ -4,8 +4,8 @@ import { test } from "node:test";
 import { ToolError } from "../shared/output.ts";
 import {
   buildListenArgs,
-  DEFAULT_LIVE_MERGED_TIMEOUT_MS,
-  DEFAULT_LIVE_MERGED_TIMEOUT_RAW,
+  DEFAULT_LIVE_TIMEOUT_MS,
+  DEFAULT_LIVE_TIMEOUT_RAW,
   headMatches,
   nextTimeoutDuration,
   parseDuration,
@@ -87,7 +87,7 @@ void test("parseDuration and nextTimeoutDuration handle seconds, Go durations, a
   assert.equal(nextTimeoutDuration(undefined), "60m");
   assert.equal(nextTimeoutDuration(30_000), "1m");
   assert.equal(nextTimeoutDuration(600_000), "20m");
-  assert.equal(nextTimeoutDuration(DEFAULT_LIVE_MERGED_TIMEOUT_MS), "1h");
+  assert.equal(nextTimeoutDuration(DEFAULT_LIVE_TIMEOUT_MS), "1h");
   assert.equal(nextTimeoutDuration(20 * 3_600_000), "24h");
 });
 
@@ -113,15 +113,15 @@ void test("headMatches supports exact SHAs and unambiguous prefixes case-insensi
   assert.equal(headMatches("", full), false);
 });
 
-void test("parsePrEventFilterArgs applies 30m default safety timeout for live merged mode and requires --pr for stdin checks", () => {
+void test("R2-2: parsePrEventFilterArgs applies 30m default safety timeout for all live waits and requires --pr for stdin checks", () => {
   const liveMerged = parsePrEventFilterArgs([
     "--pr",
     "https://github.com/octocat/hello-world/pull/7",
   ]);
   assert.equal(liveMerged.mode, "live");
   assert.equal(liveMerged.until, "merged");
-  assert.equal(liveMerged.timeoutMs, DEFAULT_LIVE_MERGED_TIMEOUT_MS);
-  assert.equal(liveMerged.timeoutRaw, DEFAULT_LIVE_MERGED_TIMEOUT_RAW);
+  assert.equal(liveMerged.timeoutMs, DEFAULT_LIVE_TIMEOUT_MS);
+  assert.equal(liveMerged.timeoutRaw, DEFAULT_LIVE_TIMEOUT_RAW);
   assert.ok(liveMerged.pr !== undefined);
   assert.deepEqual(buildListenArgs(liveMerged.pr, liveMerged.timeoutRaw), [
     "event",
@@ -141,8 +141,8 @@ void test("parsePrEventFilterArgs applies 30m default safety timeout for live me
     "--until",
     "checks",
   ]);
-  assert.equal(liveChecks.timeoutMs, undefined);
-  assert.equal(liveChecks.timeoutRaw, undefined);
+  assert.equal(liveChecks.timeoutMs, DEFAULT_LIVE_TIMEOUT_MS);
+  assert.equal(liveChecks.timeoutRaw, DEFAULT_LIVE_TIMEOUT_RAW);
 
   const stdinMinimal = parsePrEventFilterArgs(["--stdin"]);
   assert.equal(stdinMinimal.mode, "stdin");

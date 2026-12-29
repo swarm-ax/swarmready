@@ -53,6 +53,12 @@ export interface MergeQueueEvent {
   readonly createdAt?: string | null | undefined;
 }
 
+export interface PrReviewItem {
+  readonly id: string;
+  readonly state: string;
+  readonly submittedAt?: string | null | undefined;
+}
+
 export interface PrSnapshot {
   readonly state: string;
   readonly isDraft: boolean;
@@ -60,6 +66,7 @@ export interface PrSnapshot {
   readonly mergeable: string | null;
   readonly mergeStateStatus: string | null;
   readonly reviewDecision: string | null;
+  readonly reviews?: readonly PrReviewItem[] | undefined;
   readonly inMergeQueue: boolean;
   readonly rollupState: string | null;
   readonly checks: readonly PrCheckItem[];
@@ -151,7 +158,10 @@ export interface TimerHandle {
 
 export type TimerStarter = (callback: () => void, ms: number) => TimerHandle;
 
-export type SignalRegistrar = (signal: "SIGINT" | "SIGTERM", listener: () => void) => () => void;
+export type SignalRegistrar = (
+  signal: "SIGINT" | "SIGTERM" | "SIGHUP",
+  listener: () => void,
+) => () => void;
 
 export interface PrEventFilterDeps {
   readonly startEventStream?: EventStreamStarter | undefined;

@@ -52,7 +52,7 @@ interface Harness {
   readonly activeSignals: Map<string, Set<() => void>>;
   readonly pendingTimers: { callback: () => void; ms: number; cancelled: boolean }[];
   advanceNow(ms: number): void;
-  fireSignal(signal: "SIGINT" | "SIGTERM"): void;
+  fireSignal(signal: "SIGINT" | "SIGTERM" | "SIGHUP"): void;
   fireFirstTimer(): void;
 }
 
@@ -127,7 +127,7 @@ function createHarness(
     advanceNow(ms: number): void {
       clock += ms;
     },
-    fireSignal(signal: "SIGINT" | "SIGTERM"): void {
+    fireSignal(signal: "SIGINT" | "SIGTERM" | "SIGHUP"): void {
       for (const listener of Array.from(activeSignals.get(signal) ?? [])) listener();
     },
     fireFirstTimer(): void {
@@ -308,12 +308,24 @@ void test("suppresses intermediate transitions until every terminal or actionabl
       expectedCode: "PR_EVENT_FILTER_CHANGES_REQUESTED",
     },
     {
-      label: "F14: review_submitted on already-approved PR",
+      label: "R2-1: thin review_submitted with new COMMENTED review on already-approved PR",
       args: ["--pr", PR_URL],
-      eventLine: JSON.stringify({ type: "com.github.pull_request.review.submitted.v1" }),
+      eventLine: JSON.stringify({
+        type: "com.github.pull_request.review.submitted.v1",
+        data: { api_url: "https://api.github.com/repos/octocat/hello-world/pulls/99/reviews/2" },
+      }),
       sequence: [
-        snapshot({ reviewDecision: "APPROVED" }),
-        snapshot({ reviewDecision: "APPROVED" }),
+        snapshot({
+          reviewDecision: "APPROVED",
+          reviews: [{ id: "r1", state: "APPROVED", submittedAt: "2026-12-29T10:00:00Z" }],
+        }),
+        snapshot({
+          reviewDecision: "APPROVED",
+          reviews: [
+            { id: "r1", state: "APPROVED", submittedAt: "2026-12-29T10:00:00Z" },
+            { id: "r2", state: "COMMENTED", submittedAt: "2026-12-29T10:05:00Z" },
+          ],
+        }),
       ],
       expectedOutcome: "review_submitted",
       expectedCode: "PR_EVENT_FILTER_REVIEW_SUBMITTED",
@@ -550,6 +562,78 @@ void test("F10: unexpected listener exit preserves all flags in action: line and
   assert.equal(h4.streams[0]?.terminated, 1);
   assert.equal(h4.activeSignals.get("SIGINT")?.size ?? 0, 0);
   assert.equal(h4.activeSignals.get("SIGTERM")?.size ?? 0, 0);
+  assert.equal(h4.activeSignals.get("SIGHUP")?.size ?? 0, 0);
+
+  // R2-6: SIGHUP tears down listener and unregisters all signal handlers
+  const h5 = createHarness(() => Promise.resolve(snapshot()));
+  const p5 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), h5.deps);
+  h5.fireSignal("SIGHUP");
+  await assert.rejects(
+    p5,
+    (error: unknown) =>
+      error instanceof ToolError &&
+      error.code === "PR_EVENT_FILTER_INTERRUPTED" &&
+      error.message.includes("SIGHUP"),
+  );
+  assert.equal(h5.streams[0]?.terminated, 1);
+  assert.equal(h5.activeSignals.get("SIGINT")?.size ?? 0, 0);
+  assert.equal(h5.activeSignals.get("SIGTERM")?.size ?? 0, 0);
+  assert.equal(h5.activeSignals.get("SIGHUP")?.size ?? 0, 0);
+});
+
+void test("R2-1 & R2-7: thin APPROVED review keeps waiting under --until merged, and timeout includes pinned --head", async () => {
+  const responses: PrSnapshot[] = [
+    snapshot({ reviewDecision: null, reviews: [] }),
+    snapshot({
+      reviewDecision: "APPROVED",
+      reviews: [{ id: "r1", state: "APPROVED", submittedAt: "2026-12-29T10:00:00Z" }],
+    }),
+    snapshot({
+      state: "MERGED",
+      reviewDecision: "APPROVED",
+      reviews: [{ id: "r1", state: "APPROVED", submittedAt: "2026-12-29T10:00:00Z" }],
+    }),
+  ];
+  let idx = 0;
+  const h1 = createHarness(() => {
+    const next = responses[idx++];
+    assert.ok(next !== undefined);
+    return Promise.resolve(next);
+  });
+  const p1 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), h1.deps);
+  const s1 = h1.streams[0];
+  assert.ok(s1 !== undefined);
+
+  s1.emitStderr("Listening for events.");
+  await flushMicrotasks();
+  // Thin review.submitted event (no `state` field) with APPROVED latest review keeps waiting.
+  s1.emitStdout(
+    JSON.stringify({
+      type: "com.github.pull_request.review.submitted.v1",
+      data: { api_url: "https://api.github.com/repos/octocat/hello-world/pulls/99/reviews/1" },
+    }),
+  );
+  await flushMicrotasks();
+  assert.equal(idx, 2);
+  assert.equal(s1.terminated, 0);
+
+  s1.emitStdout(JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }));
+  const r1 = await p1;
+  assert.equal(r1.outcome, "merged");
+  assert.equal(r1.reads, 3);
+
+  // R2-7: timeout retry action includes pinned --head even when caller omitted --head.
+  const h2 = createHarness(() => Promise.resolve(snapshot({ headRefOid: HEAD_A })));
+  const p2 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "10m"]), h2.deps);
+  h2.streams[0]?.emitStderr("Listening for events.");
+  await flushMicrotasks();
+  h2.fireFirstTimer();
+  const r2 = await p2;
+  assert.equal(r2.outcome, "timeout");
+  assert.equal(
+    r2.action,
+    `swarmready pr-event-filter --pr ${PR_URL} --until merged --head ${HEAD_A} --timeout 20m`,
+  );
 });
 
 void test("F9: createGhPrStateReader uses -f (raw string) for owner/repo and -F only for number", async () => {

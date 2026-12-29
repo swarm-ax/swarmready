@@ -256,6 +256,97 @@ exit $rc
   );
 });
 
+void test("R2-3: stalled gh api behind non-exec bash wrapper exits promptly on timeout in live and stdin modes", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pr-event-filter-stalled-api-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const liveApiPidFile = join(dir, "live-api.pid");
+  const stdinApiPidFile = join(dir, "stdin-api.pid");
+  const modeMarkerFile = join(dir, "mode.txt");
+
+  const realGh = writeExecutable(
+    dir,
+    "stalled-gh.mjs",
+    `
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "event" && args[1] === "listen") {
+  process.stderr.write("Listening for events.\\n");
+  setInterval(() => {}, 60000);
+} else if (args[0] === "api" && args[1] === "graphql") {
+  const mode = fs.readFileSync(${JSON.stringify(modeMarkerFile)}, "utf8").trim();
+  const pidPath = mode === "stdin" ? ${JSON.stringify(stdinApiPidFile)} : ${JSON.stringify(liveApiPidFile)};
+  fs.writeFileSync(pidPath, String(process.pid));
+  // Stall indefinitely while keeping stdout/stderr open unless process group is killed.
+  setInterval(() => {}, 60000);
+}
+`,
+  );
+
+  // Non-exec bash wrapper: child is bash, grandchild is node running stalled-gh.mjs!
+  writeExecutable(
+    dir,
+    "gh",
+    `#!/usr/bin/env bash
+"${process.execPath}" "${realGh}" "$@"
+rc=$?
+exit $rc
+`,
+  );
+
+  const pathEnv = `${dir}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`;
+
+  // Live mode: attach triggers stalled gh api graphql, 1s timeout aborts & kills grandchild group.
+  writeFileSync(modeMarkerFile, "live", "utf8");
+  const liveRes = runCli(
+    ["pr-event-filter", "--pr", PR_URL, "--until", "checks", "--timeout", "1s", "--json"],
+    { pathOverride: pathEnv },
+  );
+  assert.equal(liveRes.status, 1, liveRes.stdout + liveRes.stderr);
+  const liveEnv = JSON.parse(liveRes.stdout) as {
+    ok: boolean;
+    data: { outcome: string };
+    error: { code: string };
+  };
+  assert.equal(liveEnv.ok, false);
+  assert.equal(liveEnv.data.outcome, "timeout");
+  assert.equal(liveEnv.error.code, "PR_EVENT_FILTER_TIMEOUT");
+  const liveApiPid = Number(readFileSync(liveApiPidFile, "utf8").trim());
+  assert.ok(Number.isInteger(liveApiPid) && liveApiPid > 0);
+  assert.throws(
+    () => process.kill(liveApiPid, 0),
+    (error: NodeJS.ErrnoException) => error.code === "ESRCH",
+  );
+
+  // Stdin hydration mode: thin event triggers stalled gh api graphql, 1s timeout aborts & kills grandchild group.
+  writeFileSync(modeMarkerFile, "stdin", "utf8");
+  const stdinRes = runCli(
+    ["pr-event-filter", "--stdin", "--pr", PR_URL, "--timeout", "1s", "--json"],
+    {
+      pathOverride: pathEnv,
+      input:
+        JSON.stringify({
+          type: "com.github.pull_request.state.changed.v1",
+          data: { api_url: "https://api.github.com/repos/octocat/hello-world/pulls/123" },
+        }) + "\n",
+    },
+  );
+  assert.equal(stdinRes.status, 1, stdinRes.stdout + stdinRes.stderr);
+  const stdinEnv = JSON.parse(stdinRes.stdout) as {
+    ok: boolean;
+    data: { outcome: string };
+    error: { code: string };
+  };
+  assert.equal(stdinEnv.ok, false);
+  assert.equal(stdinEnv.data.outcome, "timeout");
+  assert.equal(stdinEnv.error.code, "PR_EVENT_FILTER_TIMEOUT");
+  const stdinApiPid = Number(readFileSync(stdinApiPidFile, "utf8").trim());
+  assert.ok(Number.isInteger(stdinApiPid) && stdinApiPid > 0);
+  assert.throws(
+    () => process.kill(stdinApiPid, 0),
+    (error: NodeJS.ErrnoException) => error.code === "ESRCH",
+  );
+});
+
 void test("swarmready pr-event-filter emits exit 1 with action: line on checks_failed and timeout exit 8", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pr-event-filter-fail-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

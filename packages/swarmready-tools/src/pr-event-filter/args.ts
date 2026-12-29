@@ -14,11 +14,11 @@ export const PR_EVENT_TYPES: readonly string[] = [
 // Max signed 32-bit timer delay (~24.8 days), matching Node's setTimeout bound.
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 
-// gh event listen does not emit a dedicated merge-queue ejection event.
-// Apply a bounded 30m default safety timeout for live `--until merged` waits when
-// `--timeout` is omitted so queue ejections never stall indefinitely.
-export const DEFAULT_LIVE_MERGED_TIMEOUT_MS = 30 * 60 * 1_000;
-export const DEFAULT_LIVE_MERGED_TIMEOUT_RAW = "30m";
+// gh event listen does not emit a dedicated merge-queue ejection event, and zero-check
+// or commit-status-only repositories may never emit check_suite events. Apply a bounded
+// 30m default safety timeout for every live wait when `--timeout` is omitted.
+export const DEFAULT_LIVE_TIMEOUT_MS = 30 * 60 * 1_000;
+export const DEFAULT_LIVE_TIMEOUT_RAW = "30m";
 
 const EXAMPLE_PR_URL = "https://github.com/OWNER/REPO/pull/123";
 
@@ -240,12 +240,8 @@ export function parsePrEventFilterArgs(args: readonly string[]): PrEventFilterOp
   }
 
   const pr = prRaw === undefined ? undefined : parsePrUrl(prRaw);
-  const effectiveTimeoutMs =
-    timeoutMs ??
-    (!useStdin && resolvedUntil === "merged" ? DEFAULT_LIVE_MERGED_TIMEOUT_MS : undefined);
-  const effectiveTimeoutRaw =
-    timeoutRaw ??
-    (!useStdin && resolvedUntil === "merged" ? DEFAULT_LIVE_MERGED_TIMEOUT_RAW : undefined);
+  const effectiveTimeoutMs = timeoutMs ?? (!useStdin ? DEFAULT_LIVE_TIMEOUT_MS : undefined);
+  const effectiveTimeoutRaw = timeoutRaw ?? (!useStdin ? DEFAULT_LIVE_TIMEOUT_RAW : undefined);
 
   return {
     mode: useStdin ? "stdin" : "live",

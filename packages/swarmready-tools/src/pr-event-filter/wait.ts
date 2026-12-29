@@ -91,6 +91,7 @@ function listenerFailureError(
   stderrTail: readonly string[],
   errorCode: string | undefined,
   errorMessage: string | undefined,
+  pinnedHead?: string,
 ): ToolError {
   if (errorCode === "ENOENT") {
     return new ToolError(
@@ -129,14 +130,14 @@ function listenerFailureError(
   return new ToolError(
     "PR_EVENT_FILTER_LISTENER_FAILED",
     `gh event listen stopped unexpectedly (${statusDesc})${detail}.`,
-    `action: gh auth status && ${formatRetryCommand(options, { prUrl: pr.url })}`,
+    `action: gh auth status && ${formatRetryCommand(options, { prUrl: pr.url, head: options.head ?? pinnedHead })}`,
   );
 }
 
 // Note: `gh event listen` subscribes to 6 pull_request CloudEvent types and does not guarantee
-// a dedicated wake event for merge-queue ejection. Live `--until merged` runs therefore enforce
-// a bounded default safety timeout (30m unless overridden via `--timeout`) so queue ejections
-// never hang silently.
+// a dedicated wake event for merge-queue ejection, zero-check repos, or commit-status-only checks.
+// Every live run therefore enforces a bounded default safety timeout (30m unless overridden via
+// `--timeout`) so waiting never hangs silently.
 export function waitForPrEvents(
   options: PrEventFilterOptions,
   deps: PrEventFilterDeps = {},
@@ -179,6 +180,7 @@ export function waitForPrEvents(
       streamHandle: EventStreamHandle | undefined;
       unregSigint: (() => void) | undefined;
       unregSigterm: (() => void) | undefined;
+      unregSighup: (() => void) | undefined;
     } = {
       settled: false,
       readInFlight: false,
@@ -195,7 +197,9 @@ export function waitForPrEvents(
       streamHandle: undefined,
       unregSigint: undefined,
       unregSigterm: undefined,
+      unregSighup: undefined,
     };
+    const seenReviewIds = new Set<string>();
     const stderrTail: string[] = [];
 
     function isSettled(): boolean {
@@ -223,6 +227,10 @@ export function waitForPrEvents(
       if (state.unregSigterm !== undefined) {
         state.unregSigterm();
         state.unregSigterm = undefined;
+      }
+      if (state.unregSighup !== undefined) {
+        state.unregSighup();
+        state.unregSighup = undefined;
       }
       if (state.streamHandle !== undefined) {
         const handle = state.streamHandle;
@@ -253,7 +261,13 @@ export function waitForPrEvents(
       decision: ClassificationDecision,
       snapshot: PrSnapshot,
     ): PrEventPayload {
-      const action = actionForOutcome(decision.outcome, options, pr.url, snapshot.headRefOid);
+      const action = actionForOutcome(
+        decision.outcome,
+        options,
+        pr.url,
+        snapshot.headRefOid,
+        state.pinnedHead,
+      );
       return {
         outcome: decision.outcome,
         mode: "live",
@@ -285,7 +299,7 @@ export function waitForPrEvents(
         timeoutLabel !== undefined
           ? `Timed out after ${timeoutLabel} waiting for PR state (${options.until}).`
           : `Timed out waiting for PR state (${options.until}).`;
-      const action = actionForOutcome("timeout", options, pr.url, head);
+      const action = actionForOutcome("timeout", options, pr.url, head, state.pinnedHead);
       finishResolve({
         outcome: "timeout",
         mode: "live",
@@ -323,7 +337,9 @@ export function waitForPrEvents(
               wasInMergeQueue: state.wasInMergeQueue,
               reviewSubmittedEvent: sawReview,
               reviewEventState: reviewState,
+              seenReviewIds,
             });
+            for (const review of snapshot.reviews ?? []) seenReviewIds.add(review.id);
             // Pin the first observed head SHA when `--head` was not passed so subsequent
             // unexpected pushes or force-pushes emit `head-changed` consistently with stdin mode.
             if (state.pinnedHead === undefined && snapshot.headRefOid !== "") {
@@ -360,7 +376,7 @@ export function waitForPrEvents(
       void drainReads();
     }
 
-    function handleSignal(signal: "SIGINT" | "SIGTERM"): void {
+    function handleSignal(signal: "SIGINT" | "SIGTERM" | "SIGHUP"): void {
       finishReject(
         new ToolError(
           "PR_EVENT_FILTER_INTERRUPTED",
@@ -372,6 +388,7 @@ export function waitForPrEvents(
 
     state.unregSigint = registerSignal("SIGINT", () => handleSignal("SIGINT"));
     state.unregSigterm = registerSignal("SIGTERM", () => handleSignal("SIGTERM"));
+    state.unregSighup = registerSignal("SIGHUP", () => handleSignal("SIGHUP"));
 
     if (options.timeoutMs !== undefined) {
       state.timeoutTimer = setTimer(() => {
@@ -399,7 +416,16 @@ export function waitForPrEvents(
       onError(errorCode: string | undefined, errorMessage: string): void {
         if (isSettled()) return;
         finishReject(
-          listenerFailureError(options, pr, null, null, stderrTail, errorCode, errorMessage),
+          listenerFailureError(
+            options,
+            pr,
+            null,
+            null,
+            stderrTail,
+            errorCode,
+            errorMessage,
+            state.pinnedHead,
+          ),
         );
       },
       onExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -412,7 +438,16 @@ export function waitForPrEvents(
             return;
           }
           finishReject(
-            listenerFailureError(options, pr, code, signal, stderrTail, undefined, undefined),
+            listenerFailureError(
+              options,
+              pr,
+              code,
+              signal,
+              stderrTail,
+              undefined,
+              undefined,
+              state.pinnedHead,
+            ),
           );
         });
       },

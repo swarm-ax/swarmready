@@ -8,7 +8,7 @@ import { ToolError, type ToolResult } from "../shared/output.ts";
 export const schema = {
   name: "pr-event-filter",
   description:
-    "Filter GitHub PR CloudEvents from gh event listen (30m default safety timeout for --until merged; queue ejection has no dedicated event) or stdin JSONL until a terminal/actionable state.",
+    "Filter GitHub PR CloudEvents from gh event listen (30m default safety timeout for all live waits; queue ejection has no dedicated event) or stdin JSONL until a terminal/actionable state.",
   commands: [] as string[],
   flags: [
     "--pr URL",

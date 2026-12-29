@@ -116,6 +116,7 @@ export function filterStdinEvents(
       eventsSeen: number;
       reads: number;
       wasInMergeQueue: boolean;
+      pinnedHead: string | undefined;
       lastHead: string | null;
       lastPrUrl: string | null;
       lastSnapshot: PrSnapshot | undefined;
@@ -123,6 +124,7 @@ export function filterStdinEvents(
       stdinHandle: StdinStreamHandle | undefined;
       unregSigint: (() => void) | undefined;
       unregSigterm: (() => void) | undefined;
+      unregSighup: (() => void) | undefined;
     } = {
       settled: false,
       readInFlight: false,
@@ -133,6 +135,7 @@ export function filterStdinEvents(
       eventsSeen: 0,
       reads: 0,
       wasInMergeQueue: false,
+      pinnedHead: options.head,
       lastHead: null,
       lastPrUrl: options.pr?.url ?? null,
       lastSnapshot: undefined,
@@ -140,7 +143,9 @@ export function filterStdinEvents(
       stdinHandle: undefined,
       unregSigint: undefined,
       unregSigterm: undefined,
+      unregSighup: undefined,
     };
+    const seenReviewIds = new Set<string>();
 
     function isSettled(): boolean {
       return state.settled;
@@ -168,6 +173,10 @@ export function filterStdinEvents(
         state.unregSigterm();
         state.unregSigterm = undefined;
       }
+      if (state.unregSighup !== undefined) {
+        state.unregSighup();
+        state.unregSighup = undefined;
+      }
       if (state.stdinHandle !== undefined) {
         const handle = state.stdinHandle;
         state.stdinHandle = undefined;
@@ -192,15 +201,15 @@ export function filterStdinEvents(
     function emitDecision(decision: ClassificationDecision, headOverride?: string | null): void {
       const prUrl = decision.prUrl ?? state.lastPrUrl;
       const head = headOverride ?? decision.head ?? state.lastHead;
-      const action = actionForOutcome(decision.outcome, options, prUrl, head);
+      const action = actionForOutcome(decision.outcome, options, prUrl, head, state.pinnedHead);
       finishResolve({
         outcome: decision.outcome,
         mode: "stdin",
         pr: prUrl,
         until: options.until,
         head,
-        ...(decision.outcome === "head-changed" && options.head !== undefined
-          ? { previous_head: options.head }
+        ...(decision.outcome === "head-changed" && state.pinnedHead !== undefined
+          ? { previous_head: state.pinnedHead }
           : {}),
         checks: decision.checks,
         reason: decision.reason,
@@ -224,7 +233,7 @@ export function filterStdinEvents(
         label !== undefined
           ? `Timed out after ${label} reading PR events from stdin (${options.until}).`
           : `Timed out reading PR events from stdin (${options.until}).`;
-      const action = actionForOutcome("timeout", options, state.lastPrUrl, head);
+      const action = actionForOutcome("timeout", options, state.lastPrUrl, head, state.pinnedHead);
       finishResolve({
         outcome: "timeout",
         mode: "stdin",
@@ -246,7 +255,7 @@ export function filterStdinEvents(
         state.lastSnapshot !== undefined
           ? summarizeChecks(state.lastSnapshot.checks)
           : EMPTY_CHECKS;
-      const action = actionForOutcome("eof", options, state.lastPrUrl, head);
+      const action = actionForOutcome("eof", options, state.lastPrUrl, head, state.pinnedHead);
       finishResolve({
         outcome: "eof",
         mode: "stdin",
@@ -283,11 +292,16 @@ export function filterStdinEvents(
             state.lastHead = snapshot.headRefOid;
             const decision = classifyPrState(snapshot, {
               until: options.until,
-              expectedHead: options.head,
+              expectedHead: state.pinnedHead,
               wasInMergeQueue: state.wasInMergeQueue,
               reviewSubmittedEvent: sawReview,
               reviewEventState: reviewState,
+              seenReviewIds,
             });
+            for (const review of snapshot.reviews ?? []) seenReviewIds.add(review.id);
+            if (state.pinnedHead === undefined && snapshot.headRefOid !== "") {
+              state.pinnedHead = snapshot.headRefOid;
+            }
             if (snapshot.inMergeQueue) state.wasInMergeQueue = true;
             if (decision !== null) {
               emitDecision(decision, snapshot.headRefOid);
@@ -319,7 +333,7 @@ export function filterStdinEvents(
       void drainHydration();
     }
 
-    function handleSignal(signal: "SIGINT" | "SIGTERM"): void {
+    function handleSignal(signal: "SIGINT" | "SIGTERM" | "SIGHUP"): void {
       const action =
         state.lastPrUrl !== null
           ? `action: gh pr view ${state.lastPrUrl}`
@@ -335,6 +349,7 @@ export function filterStdinEvents(
 
     state.unregSigint = registerSignal("SIGINT", () => handleSignal("SIGINT"));
     state.unregSigterm = registerSignal("SIGTERM", () => handleSignal("SIGTERM"));
+    state.unregSighup = registerSignal("SIGHUP", () => handleSignal("SIGHUP"));
 
     if (options.timeoutMs !== undefined) {
       state.timeoutTimer = setTimer(() => {
@@ -372,7 +387,7 @@ export function filterStdinEvents(
         }
         const result = classifyCloudEvent(parsed as Record<string, unknown>, {
           until: options.until,
-          expectedHead: options.head,
+          expectedHead: state.pinnedHead,
           expectedPr: options.pr,
           canHydrate: options.pr !== undefined,
         });
@@ -398,7 +413,10 @@ export function filterStdinEvents(
           }
           emitDecision(result.decision);
         } else if (result.kind === "hydrate") {
-          if (result.head !== null) state.lastHead = result.head;
+          if (result.head !== null) {
+            state.lastHead = result.head;
+            state.pinnedHead ??= result.head;
+          }
           scheduleHydration(
             result.eventType === "com.github.pull_request.review.submitted.v1" ||
               result.eventType === "pull_request_review",
@@ -406,6 +424,9 @@ export function filterStdinEvents(
           );
         } else if (result.head !== null) {
           state.lastHead = result.head;
+          if (options.pr !== undefined && state.pinnedHead === undefined) {
+            state.pinnedHead = result.head;
+          }
         }
       },
       onEnd(): void {

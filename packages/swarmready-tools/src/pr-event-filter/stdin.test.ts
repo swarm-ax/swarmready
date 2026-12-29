@@ -313,3 +313,156 @@ void test("stdin mode supports optional --pr hydration on thin CloudEvents and c
   assert.equal(result.head, HEAD_B);
   assert.equal(harness.readCount(), 1);
 });
+
+void test("R2-4: --stdin --pr ignores failed check_suite for another PR and hydrates matching failure for F1 dedup", async () => {
+  const harness = createStdinHarness(() =>
+    Promise.resolve({
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: HEAD_A,
+      mergeable: "MERGEABLE",
+      mergeStateStatus: "CLEAN",
+      reviewDecision: null,
+      reviews: [],
+      inMergeQueue: false,
+      rollupState: "FAILURE",
+      checks: [
+        {
+          kind: "check_run",
+          name: "unit",
+          workflow: "CI",
+          event: "pull_request",
+          status: "COMPLETED",
+          conclusion: "FAILURE",
+          startedAt: "2026-12-29T10:00:00Z",
+        },
+        {
+          kind: "check_run",
+          name: "unit",
+          workflow: "CI",
+          event: "pull_request",
+          status: "COMPLETED",
+          conclusion: "SUCCESS",
+          startedAt: "2026-12-29T10:05:00Z",
+        },
+      ],
+      checksTruncated: false,
+      mergeQueueEvents: [],
+    }),
+  );
+
+  const pending = filterStdinEvents(
+    parsePrEventFilterArgs([
+      "--stdin",
+      "--pr",
+      "https://github.com/octocat/hello-world/pull/1",
+      "--until",
+      "checks",
+    ]),
+    harness.deps,
+  );
+  const stream = harness.streams[0];
+  assert.ok(stream !== undefined);
+
+  // Failed check_suite listing only PR #999 MUST be ignored without hydrating.
+  stream.emitLine(
+    JSON.stringify({
+      event: "check_suite",
+      repository: { full_name: "octocat/hello-world" },
+      check_suite: {
+        status: "completed",
+        conclusion: "failure",
+        pull_requests: [{ number: 999 }],
+      },
+    }),
+  );
+  assert.equal(harness.readCount(), 0);
+
+  // Matching failed check_suite for PR #1 hydrates and F1 deduplication sees newer SUCCESS -> ready!
+  stream.emitLine(
+    JSON.stringify({
+      event: "check_suite",
+      repository: { full_name: "octocat/hello-world" },
+      check_suite: {
+        status: "completed",
+        conclusion: "failure",
+        pull_requests: [{ number: 1 }],
+      },
+    }),
+  );
+
+  const result = await pending;
+  assert.equal(result.outcome, "ready");
+  assert.equal(result.reads, 1);
+  assert.equal(result.events_seen, 1);
+});
+
+void test("R2-5: --stdin --pr without --head pins first observed head SHA and detects thin head.changed", async () => {
+  const snapshots: PrSnapshot[] = [
+    {
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: HEAD_A,
+      mergeable: "MERGEABLE",
+      mergeStateStatus: "BLOCKED",
+      reviewDecision: null,
+      reviews: [],
+      inMergeQueue: false,
+      rollupState: "PENDING",
+      checks: [{ kind: "check_run", name: "ci", status: "IN_PROGRESS", conclusion: null }],
+      checksTruncated: false,
+      mergeQueueEvents: [],
+    },
+    {
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: HEAD_B,
+      mergeable: "MERGEABLE",
+      mergeStateStatus: "BLOCKED",
+      reviewDecision: null,
+      reviews: [],
+      inMergeQueue: false,
+      rollupState: "PENDING",
+      checks: [{ kind: "check_run", name: "ci", status: "IN_PROGRESS", conclusion: null }],
+      checksTruncated: false,
+      mergeQueueEvents: [],
+    },
+  ];
+  let idx = 0;
+  const harness = createStdinHarness(() => {
+    const next = snapshots[idx++];
+    assert.ok(next !== undefined);
+    return Promise.resolve(next);
+  });
+
+  const pending = filterStdinEvents(
+    parsePrEventFilterArgs(["--stdin", "--pr", PR_URL]),
+    harness.deps,
+  );
+  const stream = harness.streams[0];
+  assert.ok(stream !== undefined);
+
+  // First thin state event hydrates HEAD_A and pins it.
+  stream.emitLine(
+    JSON.stringify({
+      type: "com.github.pull_request.state.changed.v1",
+      data: { api_url: "https://api.github.com/repos/octocat/hello-world/pulls/55" },
+    }),
+  );
+  await new Promise<void>((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
+  assert.equal(idx, 1);
+
+  // Subsequent thin head.changed event hydrates HEAD_B -> head-changed with previous_head = HEAD_A.
+  stream.emitLine(
+    JSON.stringify({
+      type: "com.github.pull_request.head.changed.v1",
+      data: { api_url: "https://api.github.com/repos/octocat/hello-world/pulls/55" },
+    }),
+  );
+
+  const result = await pending;
+  assert.equal(result.outcome, "head-changed");
+  assert.equal(result.head, HEAD_B);
+  assert.equal(result.previous_head, HEAD_A);
+  assert.equal(result.reads, 2);
+});
