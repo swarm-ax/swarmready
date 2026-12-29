@@ -237,7 +237,7 @@ export interface Gate {
 }
 export interface Pass {
   storage?: Map<string, Promise<string>>;
-  verified?: Promise<Map<Context, string>>;
+  verified?: Promise<Map<Context, import("./identity.ts").VerifyOutcome>>;
   candidates: Context[];
   remoteResults?: Promise<Map<Context, Failure>>;
 }

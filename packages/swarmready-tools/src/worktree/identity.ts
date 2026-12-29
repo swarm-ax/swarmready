@@ -3,9 +3,10 @@ import { dirname, isAbsolute, join } from "node:path";
 
 import { readOptional } from "../shared/files.ts";
 import type { Context } from "./gate.ts";
-import { outsideBatch, type GitInspection } from "./git.ts";
+import { InspectionTimeoutError, outsideBatch, type GitInspection } from "./git.ts";
 import type { Candidate } from "./identity-batch.ts";
 import type { Registration } from "./registrations.ts";
+import { StalledWitnessError } from "./witness-context.ts";
 
 // Resolve the way Git does: a relative path joins the physical directory
 // before symlinks are resolved, so link/.. follows the link.
@@ -54,10 +55,16 @@ async function matches(
 
 type Input = Pick<Context, "entry" | "candidate" | "common" | "git">;
 
+export type VerifyOutcome =
+  | { readonly kind: "verified"; readonly admin: string }
+  | { readonly kind: "timeout" }
+  | { readonly kind: "unreadable" };
+
 // Batch each phase separately. Only validated links reach Git. Recheck
 // device and inode after Git, never from the earlier path snapshot.
-export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T, string>> {
-  const valid = new Map<T, string>();
+export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T, VerifyOutcome>> {
+  const outcomes = new Map<T, VerifyOutcome>();
+  for (const context of contexts) outcomes.set(context, { kind: "unreadable" });
   for (let start = 0; start < contexts.length; start += 32) {
     const rows = contexts.slice(start, start + 32).flatMap((context) => {
       const { candidate, entry, common } = context;
@@ -88,8 +95,9 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
           try {
             if (await matches(context.entry, candidate, context.common, context.git))
               matched.push(row);
-          } catch {
-            return;
+          } catch (error) {
+            if (error instanceof StalledWitnessError || error instanceof InspectionTimeoutError)
+              outcomes.set(context, { kind: "timeout" });
           }
         }),
       );
@@ -100,10 +108,11 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
       matched.map((row) => row.candidate.admin),
     );
     matched.forEach(({ candidate, context }, i) => {
-      if (current[i] === candidate.dev + ":" + candidate.ino) valid.set(context, candidate.admin);
+      if (current[i] === candidate.dev + ":" + candidate.ino)
+        outcomes.set(context, { kind: "verified", admin: candidate.admin });
     });
   }
-  return valid;
+  return outcomes;
 }
 
 export async function verified(
@@ -113,5 +122,6 @@ export async function verified(
   git: GitInspection,
 ): Promise<string | false> {
   const input = { entry, candidate, common, git };
-  return (await verifyBatch([input])).get(input) ?? false;
+  const outcome = (await verifyBatch([input])).get(input);
+  return outcome?.kind === "verified" ? outcome.admin : false;
 }

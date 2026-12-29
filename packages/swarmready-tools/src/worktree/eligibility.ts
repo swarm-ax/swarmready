@@ -6,6 +6,7 @@ import {
   checkoutCeiling,
   discoverGit,
   inspectGit,
+  InspectionTimeoutError,
   inspectionTimeout,
   outside,
   peerGitSnapshot,
@@ -84,7 +85,7 @@ function scopedGit(
 ): GitInspection {
   return (cwd, args, ceiling) => {
     const cap = remainingTimeout();
-    if (cap <= 0) throw new Error("Eligibility pass exceeded monotonic deadline");
+    if (cap <= 0) throw new InspectionTimeoutError("Eligibility pass exceeded monotonic deadline");
     const effectiveCeiling =
       target !== undefined && (cwd === target || cwd === path) ? checkoutCeiling(target) : ceiling;
     return git(cwd, args, effectiveCeiling);
@@ -154,7 +155,8 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     options.runner ??
     ((cwd, args, ceiling) => {
       const cap = remainingTimeout();
-      if (cap <= 0) return Promise.reject(new Error("Eligibility pass exceeded deadline"));
+      if (cap <= 0)
+        return Promise.reject(new InspectionTimeoutError("Eligibility pass exceeded deadline"));
       return inspectGit(requireProgram(program), cwd, args, ceiling, cap);
     });
   const witnessDir = defaultWitnessDir(options.lockDir);

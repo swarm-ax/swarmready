@@ -68,7 +68,11 @@ import { defaultRunProfileCommand } from "./src/worktree/resource-profile.ts";
 import { computeCheckoutId, type ResourceOwnerRecord } from "./src/worktree/resource-registry.ts";
 import { loadSetupConfig } from "./src/worktree/setup-config.ts";
 import { createLinuxStallWitness } from "./src/worktree/stall-witness.ts";
-import { superviseProcess, type SuperviseOptions } from "./src/worktree/supervise-process.ts";
+import {
+  superviseProcess,
+  superviseProcessResult,
+  type SuperviseOptions,
+} from "./src/worktree/supervise-process.ts";
 import { readUserRetireConfig } from "./src/worktree/user-config.ts";
 import { runWithWitnessContext } from "./src/worktree/witness-context.ts";
 
@@ -82,6 +86,16 @@ function requireResult(condition: boolean, name: string): void {
 
 function observe(args: string[], options?: SuperviseOptions, timeout = 2000) {
   return superviseProcess(
+    shellProgram(),
+    ["-c", 'exec "$@"', "fixture", fixture, ...args],
+    timeout,
+    undefined,
+    options,
+  );
+}
+
+function observeResult(args: string[], options?: SuperviseOptions, timeout = 2000) {
+  return superviseProcessResult(
     shellProgram(),
     ["-c", 'exec "$@"', "fixture", fixture, ...args],
     timeout,
@@ -431,19 +445,24 @@ if (mode === darwinFlag) {
       (await observe([mode], { input: Buffer.alloc(512 * 1024) })) === undefined,
       "early stdin close",
     );
+  const strictErr = await observeResult(["noise"], { rejectStderr: true });
   requireResult(
-    (await observe(["noise"], { rejectStderr: true })) === undefined,
-    "strict stderr rejects one byte",
+    !strictErr.ok && strictErr.kind === "failed",
+    "strict stderr rejects one byte as non-timeout failure",
   );
   requireResult((await observe(["noise"]))?.length === 0, "allow diagnostic stderr");
   requireResult(
     (await observe(["ok"], { rejectStderr: true }))?.length === 0,
     "strict stderr accepts clean EOF",
   );
+  const missingResult = await observeResult(["missing"]);
+  const invalidArgResult = await superviseProcessResult(shellProgram(), ["bad\0argument"]);
   requireResult(
-    (await observe(["missing"])) === undefined &&
-      (await superviseProcess(shellProgram(), ["bad\0argument"])) === undefined,
-    "failed exec or invalid argument",
+    !missingResult.ok &&
+      missingResult.kind === "failed" &&
+      !invalidArgResult.ok &&
+      invalidArgResult.kind === "failed",
+    "failed exec or invalid argument is non-timeout failure",
   );
 } else if (mode === "bounds") {
   const limit = 16 * 1024 * 1024;
@@ -471,8 +490,9 @@ if (mode === darwinFlag) {
     }
     requireResult(rejected, "refuse an incomplete adapter response");
   } else {
+    const result = await observeResult(["group", marker, group], { rejectStderr: true }, timeout);
     requireResult(
-      (await observe(["group", marker, group], { rejectStderr: true }, timeout)) === undefined,
+      !result.ok && result.kind === (group === "deadline" ? "timeout" : "failed"),
       "refuse a surviving process group",
     );
   }
