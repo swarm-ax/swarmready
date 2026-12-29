@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { ToolError } from "../shared/output.ts";
 import { decidePoolBudget } from "./budget.ts";
-import { parseRunnerPoolConfig } from "./config.ts";
+import { loadRunnerPoolConfig, parseRunnerPoolConfig } from "./config.ts";
 import type { PoolSnapshot } from "./types.ts";
 
 const repoA = "example-org/project-a";
@@ -40,13 +43,89 @@ function snapshot(selfRepo: string, ownQueued: number, peerDemand: number): Pool
   };
 }
 
-function configError(field: string) {
+function runnerPoolError(field: string, code: string) {
   return (error: unknown) =>
     error instanceof ToolError &&
-    error.code === "RUNNER_POOL_CONFIG" &&
+    error.code === code &&
     error.message.includes(field) &&
     error.nextAction.startsWith("action: ");
 }
+
+function configError(field: string) {
+  return runnerPoolError(field, "RUNNER_POOL_CONFIG");
+}
+
+void test("loads config from regular JSON files and rejects invalid inputs", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "runner-pool-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "config.json");
+  assert.throws(() => loadRunnerPoolConfig(path), configError("config file"));
+  writeFileSync(path, JSON.stringify(raw));
+  assert.deepEqual(loadRunnerPoolConfig(path), config);
+  const link = join(dir, "alias.json");
+  symlinkSync(path, link);
+  assert.throws(() => loadRunnerPoolConfig(link), configError("regular file"));
+  assert.throws(() => loadRunnerPoolConfig(link + "/"), configError("config file"));
+  writeFileSync(path, Buffer.alloc((1 << 20) + 1));
+  assert.throws(() => loadRunnerPoolConfig(path), configError("larger than"));
+  writeFileSync(path, "{");
+  assert.throws(() => loadRunnerPoolConfig(path), configError("config file"));
+});
+
+void test("rejects invalid budget configuration and unconfigured selfRepo", () => {
+  const measured = snapshot(repoA, 0, 0);
+  for (const [field, value] of [
+    ["poolCapacity", config.burstReserve],
+    ["poolCapacity", 60.5],
+    ["burstReserve", -1],
+    ["burstReserve", Infinity],
+  ] as const) {
+    assert.throws(
+      () => decidePoolBudget({ ...config, [field]: value }, measured, request),
+      configError(field),
+    );
+  }
+  for (const weight of [0, -1, 1.1, NaN, Infinity]) {
+    const repos = [{ repo: repoA, weight }];
+    assert.throws(
+      () => decidePoolBudget({ ...config, repos }, measured, request),
+      configError("weight"),
+    );
+  }
+  assert.throws(
+    () => decidePoolBudget(config, snapshot("example-org/unconfigured", 0, 0), request),
+    configError("repos"),
+  );
+});
+
+void test("rejects invalid demand and request numbers before computing a budget", () => {
+  const measured = snapshot(repoA, 0, 0);
+  for (const field of ["ownDemand", "peerDemand"]) {
+    for (const value of [-1, NaN, Infinity]) {
+      assert.throws(
+        () => decidePoolBudget(config, { ...measured, [field]: value }, request),
+        runnerPoolError(field, "RUNNER_POOL_USAGE"),
+      );
+    }
+  }
+  for (const [field, value] of [
+    ["minShards", 0],
+    ["maxShards", request.minShards - 1],
+    ["idealShards", 0],
+    ["idealShards", 2.5],
+    ["fixedLaneJobs", NaN],
+    ["fixedLaneJobs", -1],
+    ["maxTwoLaneShards", -1],
+    ["secondLaneCost", 0],
+    ["secondLaneCost", -1],
+    ["secondLaneCost", Infinity],
+  ] as const) {
+    assert.throws(
+      () => decidePoolBudget(config, measured, { ...request, [field]: value }),
+      runnerPoolError(field, "RUNNER_POOL_USAGE"),
+    );
+  }
+});
 
 void test("validates closed config, integer bounds, unique repo keys and weight tolerance", () => {
   assert.deepEqual(config, { ...raw, maxConcurrency: 4 });

@@ -6,6 +6,29 @@ import type {
   RunnerPoolConfig,
 } from "./types.ts";
 
+function requireInteger(
+  field: string,
+  value: number,
+  min: number,
+  code = "RUNNER_POOL_USAGE",
+): void {
+  if (!Number.isSafeInteger(value) || value < min)
+    throw new ToolError(
+      code,
+      "Invalid " + field + ".",
+      `action: Set ${field} to a safe integer of at least ${min}.`,
+    );
+}
+
+function requireDemand(field: string, value: number): void {
+  if (!Number.isFinite(value) || value < 0)
+    throw new ToolError(
+      "RUNNER_POOL_USAGE",
+      "Invalid " + field + ".",
+      `action: Set ${field} to a finite non-negative number.`,
+    );
+}
+
 export function decidePoolBudget(
   config: RunnerPoolConfig,
   snapshot: PoolSnapshot,
@@ -22,6 +45,31 @@ export function decidePoolBudget(
 
   const { poolCapacity, burstReserve } = config;
   const { ownDemand, peerDemand, selfReadOk, peerReadOk } = snapshot;
+  requireInteger("poolCapacity", poolCapacity, 1, "RUNNER_POOL_CONFIG");
+  requireInteger("burstReserve", burstReserve, 0, "RUNNER_POOL_CONFIG");
+  if (poolCapacity <= burstReserve)
+    throw new ToolError(
+      "RUNNER_POOL_CONFIG",
+      "poolCapacity must exceed burstReserve.",
+      "action: Increase poolCapacity or reduce burstReserve so at least one runner slot remains.",
+    );
+  if (!Number.isFinite(self.weight) || self.weight <= 0 || self.weight > 1)
+    throw new ToolError(
+      "RUNNER_POOL_CONFIG",
+      "Invalid self repository weight.",
+      "action: Set the matching repos[].weight to a finite number greater than 0 and at most 1.",
+    );
+
+  requireDemand("ownDemand", ownDemand);
+  requireDemand("peerDemand", peerDemand);
+  requireInteger("minShards", req.minShards, 1);
+  requireInteger("maxShards", req.maxShards, req.minShards);
+  requireInteger("idealShards", req.idealShards, 1);
+  requireInteger("fixedLaneJobs", req.fixedLaneJobs, 0);
+  if (req.maxTwoLaneShards !== undefined)
+    requireInteger("maxTwoLaneShards", req.maxTwoLaneShards, 0);
+  if (req.secondLaneCost !== undefined) requireInteger("secondLaneCost", req.secondLaneCost, 1);
+
   const usablePool = poolCapacity - burstReserve;
   const fairShare = Math.min(
     usablePool,
@@ -40,7 +88,7 @@ export function decidePoolBudget(
   const availableSlots = selfReadOk ? Math.max(0, targetCap - ownDemand) : 0;
 
   // The first lane keeps its minimum even when queued jobs consume the budget.
-  const floorShards = Math.min(req.maxShards, Math.max(1, req.minShards));
+  const floorShards = req.minShards;
   const desiredShards = Math.min(req.maxShards, Math.max(floorShards, req.idealShards));
   const affordableShards = Math.max(0, availableSlots - req.fixedLaneJobs);
   const recommendedShards = Math.max(floorShards, Math.min(desiredShards, affordableShards));
