@@ -30,6 +30,23 @@ export interface ProcessMountSnapshotter {
 
 export const defaultMinIdleHours = 24;
 
+export type BranchPublicationMode = "exact-pr" | "remote-reachable";
+
+export interface OriginPublicationState {
+  readonly mode: "local-tracking" | "trusted-remote";
+  readonly defaultRef: string | undefined;
+  readonly localRefs: ReadonlyMap<string, string>;
+  readonly mappedRefs: ReadonlySet<string>;
+  readonly advertised: ReadonlyMap<string, string> | undefined;
+  readonly retry: string | undefined;
+}
+
+export interface OriginPublicationEntry {
+  readonly key: string;
+  readonly remoteLookup: RemoteLookup | undefined;
+  readonly state: Promise<OriginPublicationState>;
+}
+
 export interface Options {
   ignored?: IgnoredPolicy | undefined;
   proof?: ProofPolicy | undefined;
@@ -38,6 +55,7 @@ export interface Options {
   processAllowlist?: string[] | undefined;
   now?: (() => number) | undefined;
   forge?: Forge | undefined;
+  branchPublication?: BranchPublicationMode | undefined;
   remoteLookup?: RemoteLookup | undefined;
   remoteReachability?: "trusted-remote" | "local-tracking" | undefined;
   trustedRemotes?: Map<string, string> | undefined;
@@ -91,6 +109,7 @@ export function emptyOptions(repo: string, cwd: string): Options {
     processAllowlist: undefined,
     now: undefined,
     forge: undefined,
+    branchPublication: undefined,
     remoteLookup: undefined,
     remoteReachability: undefined,
     trustedRemotes: undefined,
@@ -138,6 +157,7 @@ export function createOptions(base: Options): Options {
     processAllowlist: base.processAllowlist,
     now: base.now,
     forge: base.forge,
+    branchPublication: base.branchPublication,
     remoteLookup: base.remoteLookup,
     remoteReachability: base.remoteReachability,
     trustedRemotes: base.trustedRemotes,
@@ -241,6 +261,8 @@ export interface Pass {
   verified?: Promise<Map<Context, import("./identity.ts").VerifyOutcome>>;
   candidates: Context[];
   remoteResults?: Promise<Map<Context, Failure>>;
+  githubOrigins?: Map<string, Promise<string | undefined>>;
+  originPublication?: OriginPublicationEntry[];
 }
 export interface Failure {
   reason: string;

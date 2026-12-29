@@ -65,6 +65,9 @@ export function policyRetry(options: Options): string {
     ...(options.remoteReachability === undefined
       ? []
       : ["--remote-reachability", options.remoteReachability]),
+    ...(options.branchPublication === undefined
+      ? []
+      : ["--branch-publication", options.branchPublication]),
     ...remotes,
     ...(options.forge === undefined
       ? []

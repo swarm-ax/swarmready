@@ -57,6 +57,7 @@ export async function revalidateCandidates(
     processAllowlist: options.processAllowlist,
     now: options.now,
     forge: options.forge,
+    branchPublication: options.branchPublication,
     remoteLookup: options.remoteLookup,
     remoteReachability: options.remoteReachability,
     trustedRemotes: options.trustedRemotes,
