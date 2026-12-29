@@ -77,9 +77,15 @@ function safeReaddir(dir: string, diag?: ScanDiagnostics): string[] {
   }
 }
 
+export function trimTrailingSlashes(dir: string): string {
+  if (dir === "") return "";
+  const trimmed = dir.replace(/\/+$/u, "");
+  return trimmed === "" ? "/" : trimmed;
+}
+
 function isRegularDir(dir: string): boolean {
   try {
-    return lstatSync(dir).isDirectory();
+    return lstatSync(trimTrailingSlashes(dir)).isDirectory();
   } catch {
     return false;
   }
@@ -90,9 +96,10 @@ function walkJsonl(
   byCanonical: Map<string, DiscoveredFile>,
   diag: ScanDiagnostics,
 ): void {
-  if (!isRegularDir(dir)) return;
-  for (const name of safeReaddir(dir, diag)) {
-    const entry = join(dir, name);
+  const cleanDir = trimTrailingSlashes(dir);
+  if (!isRegularDir(cleanDir)) return;
+  for (const name of safeReaddir(cleanDir, diag)) {
+    const entry = join(cleanDir, name);
     let stat;
     try {
       stat = lstatSync(entry);
@@ -172,8 +179,8 @@ export function streamRecentRegularLines(
     if (!fstat.isFile() || fstat.mtimeMs < cutoffMs) return false;
     const buf = Buffer.allocUnsafe(readChunkBytes);
     const decoder = new TextDecoder("utf-8", { fatal: false });
-    const parts: string[] = [];
-    let carryLen = 0;
+    const chunks: Buffer[] = [];
+    let lineBytes = 0;
     let skipping = false;
     let lineIndex = 0;
     let readError = false;
@@ -187,69 +194,55 @@ export function streamRecentRegularLines(
         break;
       }
       if (read === 0) break;
-      const chunk = decoder.decode(buf.subarray(0, read), { stream: true });
+      const slice = buf.subarray(0, read);
       let start = 0;
       for (;;) {
-        const nl = chunk.indexOf("\n", start);
+        const nl = slice.indexOf(0x0a, start);
         if (nl < 0) break;
         if (skipping) {
           skipping = false;
-          parts.length = 0;
-          carryLen = 0;
+          chunks.length = 0;
+          lineBytes = 0;
         } else {
-          const seg = chunk.slice(start, nl);
-          if (carryLen + seg.length > maxLineBytes) {
+          const segLen = nl - start;
+          if (lineBytes + segLen > maxLineBytes) {
             diag.oversizedLines += 1;
-            parts.length = 0;
-            carryLen = 0;
+            chunks.length = 0;
+            lineBytes = 0;
+          } else if (chunks.length === 0) {
+            const end = segLen > 0 && slice[nl - 1] === 0x0d ? nl - 1 : nl;
+            if (end > start) onLine(decoder.decode(slice.subarray(start, end)), lineIndex);
           } else {
-            let line: string;
-            if (parts.length === 0) {
-              line = seg;
-            } else {
-              parts.push(seg);
-              line = parts.join("");
-              parts.length = 0;
-              carryLen = 0;
-            }
-            if (line.endsWith("\r")) line = line.slice(0, -1);
-            if (line.length > 0) onLine(line, lineIndex);
+            if (segLen > 0) chunks.push(Buffer.from(slice.subarray(start, nl)));
+            const full = Buffer.concat(chunks, lineBytes + segLen);
+            chunks.length = 0;
+            lineBytes = 0;
+            const end =
+              full.length > 0 && full[full.length - 1] === 0x0d ? full.length - 1 : full.length;
+            if (end > 0) onLine(decoder.decode(full.subarray(0, end)), lineIndex);
           }
         }
         lineIndex += 1;
         start = nl + 1;
       }
-      if (start < chunk.length && !skipping) {
-        const rem = chunk.slice(start);
-        if (carryLen + rem.length > maxLineBytes) {
+      if (start < read && !skipping) {
+        const remLen = read - start;
+        if (lineBytes + remLen > maxLineBytes) {
           diag.oversizedLines += 1;
-          parts.length = 0;
-          carryLen = 0;
+          chunks.length = 0;
+          lineBytes = 0;
           skipping = true;
         } else {
-          parts.push(rem);
-          carryLen += rem.length;
+          chunks.push(Buffer.from(slice.subarray(start, read)));
+          lineBytes += remLen;
         }
       }
     }
-    if (!readError) {
-      const tail = decoder.decode();
-      if (!skipping) {
-        if (tail.length > 0) {
-          if (carryLen + tail.length > maxLineBytes) {
-            diag.oversizedLines += 1;
-            parts.length = 0;
-            skipping = true;
-          } else {
-            parts.push(tail);
-          }
-        }
-        if (!skipping && parts.length > 0) {
-          let line = parts.length === 1 ? (parts[0] ?? "") : parts.join("");
-          if (line.endsWith("\r")) line = line.slice(0, -1);
-          if (line.length > 0) onLine(line, lineIndex);
-        }
-      }
+    if (!readError && !skipping && lineBytes > 0) {
+      const full =
+        chunks.length === 1 ? (chunks[0] ?? Buffer.alloc(0)) : Buffer.concat(chunks, lineBytes);
+      const end = full.length > 0 && full[full.length - 1] === 0x0d ? full.length - 1 : full.length;
+      if (end > 0) onLine(decoder.decode(full.subarray(0, end)), lineIndex);
     }
     return true;
   } finally {

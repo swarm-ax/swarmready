@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import { atomicWrite, readOptional } from "../shared/files.ts";
 import { exitStatus, shellQuote, ToolError, ToolResult, type Warning } from "../shared/output.ts";
 import { compareProviders, formatHumanReport, summarizeProvider } from "./metrics.ts";
-import { scanProviderSessions } from "./parsers.ts";
+import { scanProviderSessions, trimTrailingSlashes } from "./parsers.ts";
 import {
   DEFAULT_WEIGHTS,
   PROVIDERS,
@@ -77,9 +77,10 @@ function intOption(raw: string, flag: string, min: number, example: string): num
 
 function validateExplicitRoot(provider: ProviderName, dir: string): void {
   const fix = `swarmready token-audit --root ${provider}=<existing-readable-dir>`;
+  const target = trimTrailingSlashes(dir);
   let stat;
   try {
-    stat = lstatSync(dir);
+    stat = lstatSync(target);
   } catch {
     throw fail(
       "TOKEN_AUDIT_CONFIG",
@@ -95,7 +96,7 @@ function validateExplicitRoot(provider: ProviderName, dir: string): void {
     );
   }
   try {
-    readdirSync(dir);
+    readdirSync(target);
   } catch {
     throw fail("TOKEN_AUDIT_CONFIG", `Root directory for ${provider} is not readable.`, fix);
   }

@@ -851,13 +851,17 @@ void test("F2: explicit invalid roots fail with TOKEN_AUDIT_CONFIG and unreadabl
   const notDir = runTokenAudit(["--provider", "claude", "--root", `claude=${regularFile}`]);
   assert.equal(notDir.error?.code, "TOKEN_AUDIT_CONFIG");
 
-  // Symlinked directory -> TOKEN_AUDIT_CONFIG.
+  // Symlinked directory (with and without trailing slashes) -> TOKEN_AUDIT_CONFIG.
   const realDir = join(dir, "real");
   mkdirSync(realDir);
   const symDir = join(dir, "sym");
   symlinkSync(realDir, symDir);
   const symRes = runTokenAudit(["--provider", "claude", "--root", `claude=${symDir}`]);
   assert.equal(symRes.error?.code, "TOKEN_AUDIT_CONFIG");
+  const symSlashRes = runTokenAudit(["--provider", "claude", "--root", `claude=${symDir}/`]);
+  assert.equal(symSlashRes.error?.code, "TOKEN_AUDIT_CONFIG");
+  const symMultiSlashRes = runTokenAudit(["--provider", "claude", "--root", `claude=${symDir}///`]);
+  assert.equal(symMultiSlashRes.error?.code, "TOKEN_AUDIT_CONFIG");
 
   // Unreadable explicit root -> TOKEN_AUDIT_CONFIG.
   const lockedRoot = join(dir, "locked-root");
@@ -1236,4 +1240,42 @@ void test("G1: --path-match matches traversed paths (symlinked parent dir and re
   assert.ok(relClaude !== undefined);
   assert.equal(relClaude.sessions, 0);
   assert.equal(relClaude.calls, 0);
+});
+
+void test("I2: maxLineBytes enforces raw UTF-8 byte length (not UTF-16 code units)", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "token-audit-i2-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const ts = new Date(now - 300_000).toISOString();
+  // "€" is 1 UTF-16 code unit but 3 UTF-8 bytes: 4000 chars = ~4.1k UTF-16 units (< 8192)
+  // but > 12000 UTF-8 bytes (> 8192), so it must be skipped by raw UTF-8 byte cap.
+  writeJsonl(join(dir, "multibyte.jsonl"), [
+    {
+      timestamp: ts,
+      type: "assistant",
+      blob: "€".repeat(4000),
+      message: { id: "utf8-oversized", usage: { input_tokens: 9999, output_tokens: 9999 } },
+    },
+    {
+      timestamp: ts,
+      type: "assistant",
+      message: { id: "after-utf8", usage: { input_tokens: 250, output_tokens: 25 } },
+    },
+  ]);
+
+  const res = runTokenAudit(["--provider", "claude", "--root", `claude=${dir}`], {
+    nowMs: now,
+    maxLineBytes: 8192,
+  });
+  assert.equal(res.error, null);
+  const claude = (res.data as AuditReport).providers.claude;
+  assert.ok(claude !== undefined);
+  assert.equal(claude.calls, 1);
+  assert.equal(claude.inputTokens, 250);
+  assert.equal(claude.outputTokens, 25);
+  assert.equal(res.warnings.length, 1);
+  const warn = res.warnings[0];
+  assert.ok(warn !== undefined);
+  assert.equal(warn.code, "TOKEN_AUDIT_OVERSIZED_LINE");
 });
