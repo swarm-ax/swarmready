@@ -87,3 +87,365 @@ export function detached(argv: string[], env: Record<string, string>): void {
   });
   child.unref();
 }
+
+export interface ExecProgramResult {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  errorCode: string | undefined;
+  errorMessage: string | undefined;
+}
+
+export function execProgram(
+  program: string,
+  args: readonly string[],
+  timeoutMs: number,
+  maxBufferBytes = 4 * 1024 * 1024,
+  signal?: AbortSignal,
+): Promise<ExecProgramResult> {
+  if (signal?.aborted === true) {
+    return Promise.resolve({
+      status: null,
+      signal: null,
+      stdout: "",
+      stderr: "",
+      errorCode: "ABORT_ERR",
+      errorMessage: "Operation aborted",
+    });
+  }
+  return new Promise((resolve) => {
+    const useProcessGroup = process.platform !== "win32";
+    const child = useProcessGroup
+      ? spawn(program, [...args], {
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: true,
+        })
+      : spawn(program, [...args], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    function killGroup(): void {
+      const pid = child.pid;
+      if (useProcessGroup && pid !== undefined && pid > 0) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Child already exited before signal delivery.
+            }
+          }
+        }
+      } else {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Child already exited before signal delivery.
+        }
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+
+    function finish(result: ExecProgramResult): void {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (signal !== undefined) signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    }
+
+    function onAbort(): void {
+      killGroup();
+      finish({
+        status: null,
+        signal: "SIGKILL",
+        stdout: "",
+        stderr: "",
+        errorCode: "ABORT_ERR",
+        errorMessage: "Operation aborted",
+      });
+    }
+
+    if (signal !== undefined) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        killGroup();
+        finish({
+          status: null,
+          signal: "SIGKILL",
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: Buffer.concat(stderrChunks).toString("utf8"),
+          errorCode: "ETIMEDOUT",
+          errorMessage: `Command timed out after ${timeoutMs}ms`,
+        });
+      }, timeoutMs);
+      timer.unref();
+    }
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > maxBufferBytes) {
+        killGroup();
+        finish({
+          status: null,
+          signal: "SIGKILL",
+          stdout: "",
+          stderr: Buffer.concat(stderrChunks).toString("utf8"),
+          errorCode: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+          errorMessage: "stdout maxBuffer length exceeded",
+        });
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > maxBufferBytes) {
+        killGroup();
+        finish({
+          status: null,
+          signal: "SIGKILL",
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: "",
+          errorCode: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+          errorMessage: "stderr maxBuffer length exceeded",
+        });
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
+
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      finish({
+        status: null,
+        signal: null,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        errorCode: typeof error.code === "string" ? error.code : undefined,
+        errorMessage: error.message !== "" ? error.message : String(error),
+      });
+    });
+
+    child.on("close", (code, exitSignal) => {
+      finish({
+        status: code,
+        signal: exitSignal,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        errorCode: undefined,
+        errorMessage: code !== 0 && code !== null ? `Command exited with code ${code}` : undefined,
+      });
+    });
+  });
+}
+
+export interface LineProcessCallbacks {
+  onStdoutLine(line: string): void;
+  onStderrLine(line: string): void;
+  onExit(code: number | null, signal: NodeJS.Signals | null): void;
+  onError(errorCode: string | undefined, errorMessage: string): void;
+}
+
+export interface LineProcessHandle {
+  readonly pid: number | undefined;
+  terminate(graceMs?: number): Promise<void>;
+}
+
+export const MAX_STREAM_LINE_BYTES = 1024 * 1024;
+export const MAX_STREAM_LINE_CHARS = MAX_STREAM_LINE_BYTES;
+
+export interface LineDecoder {
+  push(chunk: Buffer | string): void;
+  flush(): void;
+}
+
+export function createLineDecoder(
+  onLine: (line: string) => void,
+  onOverflow?: (limitBytes: number) => void,
+): LineDecoder {
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let chunks: Buffer[] = [];
+  let lineBytes = 0;
+  let overflowing = false;
+
+  function emitBuffered(): void {
+    if (lineBytes === 0) {
+      onLine("");
+      return;
+    }
+    const raw = chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, lineBytes);
+    chunks = [];
+    lineBytes = 0;
+    const trimmed = raw.length > 0 && raw[raw.length - 1] === 0x0d ? raw.subarray(0, -1) : raw;
+    onLine(decoder.decode(trimmed));
+  }
+
+  return {
+    push(chunk: Buffer | string): void {
+      const raw = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      let start = 0;
+      for (;;) {
+        const nl = raw.indexOf(0x0a, start);
+        if (nl === -1) break;
+        const part = raw.subarray(start, nl);
+        start = nl + 1;
+        if (overflowing) {
+          overflowing = false;
+          chunks = [];
+          lineBytes = 0;
+          continue;
+        }
+        if (lineBytes + part.length > MAX_STREAM_LINE_BYTES) {
+          chunks = [];
+          lineBytes = 0;
+          onOverflow?.(MAX_STREAM_LINE_BYTES);
+          continue;
+        }
+        if (part.length > 0) {
+          chunks.push(Buffer.from(part));
+          lineBytes += part.length;
+        }
+        emitBuffered();
+      }
+      if (start < raw.length && !overflowing) {
+        const tail = raw.subarray(start);
+        if (lineBytes + tail.length > MAX_STREAM_LINE_BYTES) {
+          chunks = [];
+          lineBytes = 0;
+          overflowing = true;
+          onOverflow?.(MAX_STREAM_LINE_BYTES);
+        } else if (tail.length > 0) {
+          chunks.push(Buffer.from(tail));
+          lineBytes += tail.length;
+        }
+      }
+    },
+    flush(): void {
+      if (!overflowing && lineBytes > 0) {
+        emitBuffered();
+      }
+      chunks = [];
+      lineBytes = 0;
+      overflowing = false;
+    },
+  };
+}
+
+export function spawnLineProcess(
+  program: string,
+  args: readonly string[],
+  callbacks: LineProcessCallbacks,
+): LineProcessHandle {
+  const useProcessGroup = process.platform !== "win32";
+  const child = useProcessGroup
+    ? spawn(program, [...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+      })
+    : spawn(program, [...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+  const stdoutLines = createLineDecoder((line) => callbacks.onStdoutLine(line));
+  const stderrLines = createLineDecoder((line) => callbacks.onStderrLine(line));
+  let closed = false;
+  let closeWaiters: (() => void)[] = [];
+  let terminationPromise: Promise<void> | undefined;
+
+  function markClosed(): void {
+    if (closed) return;
+    closed = true;
+    const waiters = closeWaiters;
+    closeWaiters = [];
+    for (const wake of waiters) wake();
+  }
+
+  child.stdout.on("data", (chunk: Buffer | string) => {
+    stdoutLines.push(chunk);
+  });
+  child.stderr.on("data", (chunk: Buffer | string) => {
+    stderrLines.push(chunk);
+  });
+  child.on("error", (error: NodeJS.ErrnoException) => {
+    markClosed();
+    callbacks.onError(
+      typeof error.code === "string" ? error.code : undefined,
+      error.message !== "" ? error.message : String(error),
+    );
+  });
+  child.on("close", (code, signal) => {
+    stdoutLines.flush();
+    stderrLines.flush();
+    markClosed();
+    callbacks.onExit(code, signal);
+  });
+
+  // Signal the entire detached process group on POSIX so non-exec wrapper scripts
+  // (e.g. a bash wrapper invoking gh) cannot leave orphaned grandchild listeners behind.
+  function sendSignal(sig: NodeJS.Signals): void {
+    const pid = child.pid;
+    if (useProcessGroup && pid !== undefined && pid > 0) {
+      try {
+        process.kill(-pid, sig);
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // Child already exited before signal delivery.
+    }
+  }
+
+  return {
+    get pid(): number | undefined {
+      return child.pid;
+    },
+    terminate(graceMs = 500): Promise<void> {
+      if (closed) return Promise.resolve();
+      if (terminationPromise !== undefined) return terminationPromise;
+      terminationPromise = new Promise<void>((resolve) => {
+        let finished = false;
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+        function done(): void {
+          if (finished) return;
+          finished = true;
+          if (graceTimer !== undefined) clearTimeout(graceTimer);
+          if (killTimer !== undefined) clearTimeout(killTimer);
+          child.stdout.destroy();
+          child.stderr.destroy();
+          resolve();
+        }
+
+        closeWaiters.push(done);
+        sendSignal("SIGTERM");
+        graceTimer = setTimeout(() => {
+          if (closed || finished) return;
+          sendSignal("SIGKILL");
+          killTimer = setTimeout(done, 200);
+          killTimer.unref();
+        }, graceMs);
+        graceTimer.unref();
+      });
+      return terminationPromise;
+    },
+  };
+}
