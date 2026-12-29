@@ -1,9 +1,11 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { shellQuote } from "../../shared/output.ts";
 import { defaultMinIdleHours, type TreeStat } from "../gate.ts";
 import { mountReadOnly } from "../mounts.ts";
+import { hasUserinfo } from "../remote-url.ts";
 import { treeGate } from "../tree.ts";
 
 export function unremovableNext(target: string): string {
@@ -16,6 +18,68 @@ export function moveUnderOwnedDirNext(target: string): string {
     shellQuote(target) +
     " <dir-you-own> # move the worktree under a directory you own before retrying"
   );
+}
+
+function formatRecentPath(path: string): string {
+  if (hasUserinfo(path) || hasUserinfo(stripVTControlCharacters(path))) return "<redacted>";
+  if (!/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(path)) return shellQuote(path);
+  const bytes = Buffer.from(path, "utf8");
+  let out = "$'";
+  for (const b of bytes) {
+    if (b === 0x5c) out += "\\\\";
+    else if (b === 0x27) out += "\\'";
+    else if (b === 0x0a) out += "\\n";
+    else if (b === 0x0d) out += "\\r";
+    else if (b === 0x09) out += "\\t";
+    else if (b >= 0x20 && b <= 0x7e) out += String.fromCharCode(b);
+    else out += "\\" + b.toString(8).padStart(3, "0");
+  }
+  return out + "'";
+}
+
+export function recentActivityNext(retry: string, recentPath: string, adminIndex: string): string {
+  const formatted = formatRecentPath(recentPath);
+  if (recentPath === adminIndex) {
+    return (
+      retry +
+      " # recent: " +
+      formatted +
+      " (admin/index); use git --no-optional-locks status to keep the index unchanged"
+    );
+  }
+  return retry + " # recent: " + formatted;
+}
+
+function statMtime(path: string, lstat?: (path: string) => TreeStat): TreeStat | undefined {
+  try {
+    return readTreeStat(path, lstat);
+  } catch {
+    return undefined;
+  }
+}
+
+// Atomic index replacement (index.lock -> index) updates both admin/index and
+// the admin directory mtime. When admin is newer than cutoff because of
+// admin/index while checkout root and HEAD metadata remain aged, attribute the
+// keep directly to admin/index without skipping or discounting it.
+function recentAdminPath(
+  target: string,
+  admin: string,
+  adminIndex: string,
+  cutoff: number,
+  lstat?: (path: string) => TreeStat,
+): string {
+  const indexStat = statMtime(adminIndex, lstat);
+  if (indexStat === undefined || indexStat.isDir || indexStat.mtimeMs <= cutoff) return admin;
+  const targetStat = statMtime(target, lstat);
+  if (targetStat !== undefined && targetStat.mtimeMs > cutoff) return target;
+  const headPath = join(admin, "HEAD");
+  const headStat = statMtime(headPath, lstat);
+  if (headStat !== undefined && headStat.mtimeMs > cutoff) return headPath;
+  const headLogPath = join(admin, "logs", "HEAD");
+  const headLogStat = statMtime(headLogPath, lstat);
+  if (headLogStat !== undefined && headLogStat.mtimeMs > cutoff) return headLogPath;
+  return adminIndex;
 }
 
 export type RemovabilityRootResult =
@@ -114,14 +178,23 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
   const rootCheck = checkRemovabilityRoot(target, admin, mountTable, options.treeLstat);
   if (!rootCheck.ok) return { reason: "unremovable-entry", next: rootCheck.next };
   const stack = [target, admin];
-  const recent = { reason: "recent-activity", next: retry };
+  const adminIndex = join(admin, "index");
+  const recent = (path: string) => ({
+    reason: "recent-activity",
+    next: recentActivityNext(retry, path, adminIndex),
+  });
   while (stack.length) {
     if (clock() >= deadline) return incomplete;
     const path = stack.pop();
     if (path === undefined) return incomplete;
     if (insideExcluded(path, excluded)) continue;
     const stat = readTreeStat(path, options.treeLstat);
-    if (stat.mtimeMs > cutoff) return recent;
+    if (stat.mtimeMs > cutoff)
+      return recent(
+        path === admin
+          ? recentAdminPath(target, admin, adminIndex, cutoff, options.treeLstat)
+          : path,
+      );
     if (!stat.isDir) continue;
     if (!(stat.mode & 0o444)) return incomplete;
     if (!ownedWritableDir(stat, euid)) return unremovable;
@@ -146,7 +219,7 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
       if (item.isDirectory()) stack.push(child);
       else {
         const childStat = readTreeStat(child, options.treeLstat);
-        if (childStat.mtimeMs > cutoff) return recent;
+        if (childStat.mtimeMs > cutoff) return recent(child);
         if (sticky && euid !== undefined && childStat.uid !== euid) return unremovable;
       }
     }

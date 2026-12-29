@@ -1,0 +1,357 @@
+import assert from "node:assert/strict";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import { execFileSync, inspectGit } from "../test/worktree-process.ts";
+import type { Context, Options } from "./gate.ts";
+import { gate as treeWalk, recentActivityNext } from "./gates/tree-walk.ts";
+import { inventory } from "./inventory.ts";
+
+const hour = 3600000;
+
+function ageRecursive(dir: string, past: Date): void {
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    const stat = lstatSync(full);
+    if (stat.isSymbolicLink()) continue;
+    if (stat.isDirectory()) ageRecursive(full, past);
+    else utimesSync(full, past, past);
+  }
+  utimesSync(dir, past, past);
+}
+
+function fixture(t: TestContext) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "recent-activity-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  const tree = join(root, "topic");
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+  };
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, {
+      cwd,
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  git(root, "init", "-b", "main", repo);
+  git(repo, "config", "user.name", "Test");
+  git(repo, "config", "user.email", "test@localhost");
+  writeFileSync(join(repo, "file"), "base\n");
+  writeFileSync(join(repo, ".gitignore"), "ignored/\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-m", "base");
+  git(repo, "worktree", "add", "--detach", tree);
+  const admin = realpathSync(git(tree, "rev-parse", "--absolute-git-dir"));
+  const index = join(admin, "index");
+  const file = join(tree, "file");
+  const ignored = join(tree, "ignored");
+  mkdirSync(ignored);
+
+  const ageAll = (hoursAgo = 48) => {
+    const past = new Date(Date.now() - hoursAgo * hour);
+    ageRecursive(tree, past);
+    ageRecursive(admin, past);
+    return past;
+  };
+
+  const inspect = async (options: Partial<Options> = {}) => {
+    const row = (
+      await inventory(
+        {
+          repo,
+          cwd: repo,
+          refs: [],
+          patterns: [],
+          defaultBranch: "main",
+          minIdleHours: 24,
+          ignored: { disposable: ["ignored/*"] },
+          ownership: "none",
+          processes: () => [],
+          ...options,
+        },
+        inspectGit,
+      )
+    ).find((entry) => entry.path === tree);
+    assert.ok(row !== undefined);
+    assert.equal(row.verdict, "keep");
+    return row;
+  };
+
+  return { root, repo, tree, admin, index, file, ignored, git, ageAll, inspect };
+}
+
+void test("WL-recent-activity real git add with aged checkout mtimes keeps recent-activity and reports admin/index", async (t) => {
+  const { repo, tree, admin, index, file, git, ageAll, inspect } = fixture(t);
+  const past = ageAll(48);
+
+  // Stale stat cache with identical content: --no-optional-locks status leaves index intact.
+  const stale = new Date(past.getTime() - hour);
+  utimesSync(file, stale, stale);
+  const before = {
+    ino: lstatSync(index, { bigint: true }).ino,
+    mtimeNs: lstatSync(index, { bigint: true }).mtimeNs,
+    bytes: readFileSync(index),
+  };
+  git(tree, "--no-optional-locks", "status");
+  assert.equal(lstatSync(index, { bigint: true }).ino, before.ino);
+  assert.equal(lstatSync(index, { bigint: true }).mtimeNs, before.mtimeNs);
+  assert.deepEqual(readFileSync(index), before.bytes);
+  assert.equal((await inspect()).reason, "unpublished-commit");
+
+  // Real git add with aged checkout mtimes replaces admin/index even when status stays clean.
+  git(tree, "add", "file");
+  assert.equal(git(tree, "--no-optional-locks", "status", "--porcelain"), "");
+  assert.notEqual(lstatSync(index, { bigint: true }).ino, before.ino);
+  assert.ok(lstatSync(file).mtimeMs <= past.getTime());
+
+  const afterAdd = await inspect();
+  assert.equal(afterAdd.reason, "recent-activity");
+  assert.match(afterAdd.next, /^swarmready worktree inventory --repo-dir /u);
+  assert.ok(afterAdd.next.includes("# recent: "), afterAdd.next);
+  assert.ok(afterAdd.next.includes(index), afterAdd.next);
+  assert.ok(afterAdd.next.includes("(admin/index)"), afterAdd.next);
+  assert.ok(afterAdd.next.includes("git --no-optional-locks status"), afterAdd.next);
+  assert.doesNotMatch(afterAdd.next, /[\r\n\u2028\u2029]/u);
+
+  // Isolating admin/index mtime by re-aging the admin directory still returns recent-activity.
+  utimesSync(admin, past, past);
+  const isolated = await inspect();
+  assert.equal(isolated.reason, "recent-activity");
+  assert.ok(isolated.next.includes(index), isolated.next);
+  assert.ok(isolated.next.includes("(admin/index)"), isolated.next);
+  assert.ok(isolated.next.includes("git --no-optional-locks status"), isolated.next);
+
+  // Real staging of a modified file with aged checkout mtimes and isolated admin/index mtime:
+  // full inventory blocks at tracked-edits, and Gate 64 independently returns recent-activity.
+  writeFileSync(file, "staged-change\n");
+  utimesSync(file, past, past);
+  git(tree, "add", "file");
+  utimesSync(tree, past, past);
+  utimesSync(admin, past, past);
+  assert.equal((await inspect()).reason, "tracked-edits");
+
+  const directContext: Context = {
+    admin,
+    treeConfig: undefined,
+    ownership: { mode: "none", next: "", check: () => "clear" },
+    processes: () => Promise.resolve({ paths: [], complete: true, partial: false }),
+    entry: {
+      id: "topic",
+      path: tree,
+      raw: tree,
+      pathValid: true,
+      branch: null,
+      valid: true,
+      head: git(tree, "rev-parse", "HEAD"),
+      primary: false,
+      locked: false,
+      prunable: false,
+    },
+    options: {
+      repo,
+      cwd: repo,
+      refs: [],
+      patterns: [],
+      defaultBranch: "main",
+      minIdleHours: 24,
+      ownership: "none",
+    },
+    common: join(repo, ".git"),
+    git: inspectGit,
+    program: undefined,
+    target: tree,
+    sharedTarget: false,
+    candidate: undefined,
+    identityNext: "git worktree list --porcelain",
+    registeredPaths: [repo, tree],
+    gitRepo: "git -C " + repo,
+    retry: "swarmready worktree inventory --repo-dir " + repo + " --json",
+  };
+  const direct = await treeWalk.check(directContext, { candidates: [] });
+  assert.ok(direct !== undefined);
+  assert.equal(direct.reason, "recent-activity");
+  assert.ok(direct.next.includes(index), direct.next);
+  assert.ok(direct.next.includes("(admin/index)"), direct.next);
+  assert.ok(direct.next.includes("git --no-optional-locks status"), direct.next);
+
+  // Staging then unstaging and restoring with aged checkout mtimes still leaves recent admin/index.
+  git(tree, "restore", "--staged", "file");
+  writeFileSync(file, "base\n");
+  utimesSync(file, past, past);
+  utimesSync(tree, past, past);
+  utimesSync(admin, past, past);
+  assert.equal(git(tree, "--no-optional-locks", "status", "--porcelain"), "");
+  const afterUnstage = await inspect();
+  assert.equal(afterUnstage.reason, "recent-activity");
+  assert.ok(afterUnstage.next.includes(index), afterUnstage.next);
+  assert.ok(afterUnstage.next.includes("(admin/index)"), afterUnstage.next);
+});
+
+void test("WL-recent-activity ordinary git status refreshes admin/index while --no-optional-locks preserves it", async (t) => {
+  const { tree, index, file, git, ageAll, inspect } = fixture(t);
+  const past = ageAll(48);
+  const stale = new Date(past.getTime() - hour);
+  utimesSync(file, stale, stale);
+
+  const beforeIno = lstatSync(index, { bigint: true }).ino;
+  git(tree, "--no-optional-locks", "status");
+  assert.equal(lstatSync(index, { bigint: true }).ino, beforeIno);
+  assert.equal((await inspect()).reason, "unpublished-commit");
+
+  git(tree, "status");
+  assert.notEqual(lstatSync(index, { bigint: true }).ino, beforeIno);
+  const row = await inspect();
+  assert.equal(row.reason, "recent-activity");
+  assert.ok(row.next.includes(index), row.next);
+  assert.ok(row.next.includes("(admin/index)"), row.next);
+  assert.ok(row.next.includes("git --no-optional-locks status"), row.next);
+});
+
+void test("WL-recent-activity path-specific diagnostics distinguish non-index paths, quote special names, and protect privacy", async (t) => {
+  const { tree, admin, ignored, ageAll, inspect } = fixture(t);
+
+  // Brand-new checkout (target and admin both recent) reports checkout root without blaming admin/index.
+  const fresh = await inspect();
+  assert.equal(fresh.reason, "recent-activity");
+  assert.ok(fresh.next.includes("# recent: "), fresh.next);
+  assert.ok(fresh.next.includes(tree), fresh.next);
+  assert.equal(fresh.next.includes("(admin/index)"), false, fresh.next);
+  assert.equal(fresh.next.includes("--no-optional-locks"), false, fresh.next);
+
+  // Ignored file updated in place reports that file without admin/index guidance.
+  const cache = join(ignored, "cache");
+  writeFileSync(cache, "old");
+  const past = ageAll(48);
+  const recent = new Date();
+  utimesSync(cache, recent, recent);
+  const cacheRow = await inspect();
+  assert.equal(cacheRow.reason, "recent-activity");
+  assert.ok(cacheRow.next.includes("# recent: " + cache), cacheRow.next);
+  assert.equal(cacheRow.next.includes("(admin/index)"), false, cacheRow.next);
+  assert.equal(cacheRow.next.includes("--no-optional-locks"), false, cacheRow.next);
+
+  // A checkout file literally named admin/index is not Git's admin/index.
+  const fakeAdminDir = join(ignored, "admin");
+  mkdirSync(fakeAdminDir);
+  const fakeAdminIndex = join(fakeAdminDir, "index");
+  writeFileSync(fakeAdminIndex, "web route");
+  ageAll(48);
+  utimesSync(fakeAdminIndex, recent, recent);
+  const fakeRow = await inspect();
+  assert.equal(fakeRow.reason, "recent-activity");
+  assert.ok(fakeRow.next.includes(fakeAdminIndex), fakeRow.next);
+  assert.equal(fakeRow.next.includes("(admin/index)"), false, fakeRow.next);
+  assert.equal(fakeRow.next.includes("--no-optional-locks"), false, fakeRow.next);
+
+  // Non-index admin metadata updated in place reports that admin path without admin/index guidance.
+  const headLog = join(admin, "logs", "HEAD");
+  ageAll(48);
+  utimesSync(headLog, recent, recent);
+  const logRow = await inspect();
+  assert.equal(logRow.reason, "recent-activity");
+  assert.ok(logRow.next.includes("# recent: " + headLog), logRow.next);
+  assert.equal(logRow.next.includes("(admin/index)"), false, logRow.next);
+  assert.equal(logRow.next.includes("--no-optional-locks"), false, logRow.next);
+
+  // Admin directory bumped while admin/index remains aged reports admin without blaming admin/index.
+  ageAll(48);
+  utimesSync(admin, recent, recent);
+  const adminOnlyRow = await inspect();
+  assert.equal(adminOnlyRow.reason, "recent-activity");
+  assert.ok(adminOnlyRow.next.includes("# recent: " + admin), adminOnlyRow.next);
+  assert.equal(adminOnlyRow.next.includes("(admin/index)"), false, adminOnlyRow.next);
+  assert.equal(adminOnlyRow.next.includes("--no-optional-locks"), false, adminOnlyRow.next);
+
+  // Admin and admin/index bumped alongside admin/HEAD reports admin/HEAD without blaming admin/index.
+  const headFile = join(admin, "HEAD");
+  ageAll(48);
+  utimesSync(join(admin, "index"), recent, recent);
+  utimesSync(headFile, recent, recent);
+  utimesSync(admin, recent, recent);
+  const headRow = await inspect();
+  assert.equal(headRow.reason, "recent-activity");
+  assert.ok(headRow.next.includes("# recent: " + headFile), headRow.next);
+  assert.equal(headRow.next.includes("(admin/index)"), false, headRow.next);
+  assert.equal(headRow.next.includes("--no-optional-locks"), false, headRow.next);
+
+  // Special characters: spaces/quotes are shell-quoted; newlines and VT escapes stay single-line ANSI-C.
+  const spaced = join(ignored, "my 'recent' cache");
+  writeFileSync(spaced, "x");
+  ageAll(48);
+  utimesSync(spaced, recent, recent);
+  const spacedRow = await inspect();
+  assert.equal(spacedRow.reason, "recent-activity");
+  assert.ok(spacedRow.next.includes("# recent: '"), spacedRow.next);
+  assert.doesNotMatch(spacedRow.next, /[\r\n\u2028\u2029]/u);
+
+  const tricky = join(ignored, "line1\n\u001b[31mred\u001b[0m");
+  writeFileSync(tricky, "x");
+  ageAll(48);
+  utimesSync(tricky, recent, recent);
+  const trickyRow = await inspect();
+  assert.equal(trickyRow.reason, "recent-activity");
+  assert.ok(trickyRow.next.includes("# recent: $'"), trickyRow.next);
+  assert.ok(trickyRow.next.includes("\\n\\033[31mred\\033[0m"), trickyRow.next);
+  assert.doesNotMatch(trickyRow.next, /[\p{Cc}\u2028\u2029]/u);
+
+  // Restore clean aged state so any final assumption holds.
+  utimesSync(tricky, past, past);
+});
+
+void test("WL-recent-activity recentActivityNext redacts userinfo, escapes line separators, and stays shell-safe", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "recent-next-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const retry = "swarmready worktree inventory --repo-dir /repo --json";
+  const adminIndex = "/repo/.git/worktrees/wt/index";
+
+  const withUserinfo = recentActivityNext(
+    retry,
+    "/wt/https://alice:secret@localhost/a",
+    adminIndex,
+  );
+  assert.equal(withUserinfo, retry + " # recent: <redacted>");
+  assert.equal(withUserinfo.includes("secret"), false);
+
+  const withVtUserinfo = recentActivityNext(
+    retry,
+    "/wt/https:\u001b[0m//alice:secret@localhost/a",
+    adminIndex,
+  );
+  assert.equal(withVtUserinfo, retry + " # recent: <redacted>");
+  assert.equal(withVtUserinfo.includes("secret"), false);
+
+  const adminWithUserinfo = "/repo/https://token@localhost/index";
+  const adminRedacted = recentActivityNext(retry, adminWithUserinfo, adminWithUserinfo);
+  assert.equal(
+    adminRedacted,
+    retry +
+      " # recent: <redacted> (admin/index); use git --no-optional-locks status to keep the index unchanged",
+  );
+  assert.equal(adminRedacted.includes("token"), false);
+
+  const lineSep = recentActivityNext(retry, "/wt/a\u2028b\u2029c\rd\te", adminIndex);
+  assert.doesNotMatch(lineSep, /[\r\n\u2028\u2029]/u);
+  assert.ok(lineSep.includes("# recent: $'"), lineSep);
+
+  // Executing a shell command with the emitted comment cannot break out into a second command.
+  const sentinel = join(root, "ran");
+  const injected = recentActivityNext("true", "/wt/x\ntouch " + sentinel + "; #", adminIndex);
+  execFileSync("sh", ["-c", injected], { encoding: "utf8" });
+  assert.throws(() => lstatSync(sentinel));
+});

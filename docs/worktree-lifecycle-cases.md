@@ -278,7 +278,7 @@ Use a temporary repository and a clean linked checkout. Configure a positive idl
 
 ### WL-recent-activity Recent activity
 
-**Keep.** After aging the fixture, touch an ignored file or the worktree index. **Differs.** Agent-orchestration checks tree and Git metadata mtimes. [T3 Code](#t3-code) uses harness activity.
+**Keep.** After aging the fixture, touch an ignored file or update the worktree `admin/index`, including a real `git add` with aged checkout mtimes. Keep `admin/index` enforced because stateless inspection cannot prove a recent index rewrite was only a stat-cache refresh. Assert `next` preserves the retry command and names the triggering path; when `admin/index` triggered the keep, direct callers to `git --no-optional-locks status` (see [retirement protocol](#retirement-protocol)). **Differs.** The external orchestration check uses tree and Git metadata mtimes. [T3 Code](#t3-code) uses harness activity.
 
 <a name="wl-unreadable-git-identity"></a>
 
