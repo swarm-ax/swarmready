@@ -8,7 +8,7 @@ import {
   readSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { shellQuote, ToolError } from "../shared/output.ts";
 import { builtinCriteria } from "./builtin.generated.ts";
@@ -92,7 +92,8 @@ function read(file: string, user: boolean, required: boolean): JsonObject | unde
         "Use a regular file in place of the symbolic link.",
         "ls -ld -- " + shellQuote(file),
       );
-    if (entry && !entry.isFile()) invalid(file, "Use a regular JSON file.");
+    if (entry && !entry.isFile())
+      invalid(file, "Use a regular JSON file.", "ls -ld -- " + shellQuote(file));
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if (error instanceof ToolError) throw error;
@@ -108,7 +109,7 @@ function read(file: string, user: boolean, required: boolean): JsonObject | unde
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile()) invalid(file, "Use a regular JSON file.");
+    if (!stat.isFile()) invalid(file, "Use a regular JSON file.", "ls -ld -- " + shellQuote(file));
     if (user && stat.uid !== process.getuid?.())
       invalid(
         file,
@@ -200,7 +201,7 @@ export function loadDesignCriteria(options: Options = {}): DesignCriteriaConfig 
     active.set(criterion.id, criterion);
     builtinIds.add(criterion.id);
   }
-  const disabled: DisabledCriterion[] = [];
+  const disabledById = new Map<string, DisabledCriterion>();
   let designPaths = ["docs/designs/**/*.md", "docs/adr/**/*.md"];
   let hookPaths: string[] = [];
   let minReasonLength = 12;
@@ -222,16 +223,11 @@ export function loadDesignCriteria(options: Options = {}): DesignCriteriaConfig 
         invalid(file, id + " is already active. Use override with a reason to change it.");
     } else {
       if (!previous) invalid(file, "Set id to an active criterion for " + action + ": " + id + ".");
-      const explanation = reasonText(
-        reason,
-        "reason",
-        file,
-        action === "override" ? minReasonLength : 1,
-      );
+      const explanation = reasonText(reason, "reason", file, minReasonLength);
       if (action === "disable") {
         active.delete(id);
         builtinIds.delete(id);
-        disabled.push({ id, reason: explanation, source: file });
+        disabledById.set(id, { id, reason: explanation, source: file });
         return false;
       }
     }
@@ -251,6 +247,7 @@ export function loadDesignCriteria(options: Options = {}): DesignCriteriaConfig 
       title: nextTitle,
       statement: nextStatement,
     });
+    if (action === "add") disabledById.delete(id);
     return action === "add";
   }
 
@@ -265,8 +262,13 @@ export function loadDesignCriteria(options: Options = {}): DesignCriteriaConfig 
     let added = false;
     if (base) {
       checkKeys(base, layerKeys, file);
+      if (base.minReasonLength !== undefined) {
+        if (!integer(base.minReasonLength, 1))
+          invalid(file, "Set minReasonLength to a positive integer.");
+        minReasonLength = base.minReasonLength;
+      }
       if (base.extendsBuiltin === false) {
-        reasonText(base.extendsBuiltinReason, "extendsBuiltinReason", file);
+        reasonText(base.extendsBuiltinReason, "extendsBuiltinReason", file, minReasonLength);
         builtinIds.forEach((id) => active.delete(id));
         builtinIds.clear();
       } else if (base.extendsBuiltin !== undefined && base.extendsBuiltin !== true) {
@@ -277,11 +279,6 @@ export function loadDesignCriteria(options: Options = {}): DesignCriteriaConfig 
       if (base.designPaths !== undefined)
         designPaths = paths(base.designPaths, "designPaths", file);
       if (base.hookPaths !== undefined) hookPaths = paths(base.hookPaths, "hookPaths", file);
-      if (base.minReasonLength !== undefined) {
-        if (!integer(base.minReasonLength, 1))
-          invalid(file, "Set minReasonLength to a positive integer.");
-        minReasonLength = base.minReasonLength;
-      }
       if (base.criteria !== undefined) {
         if (!Array.isArray(base.criteria))
           invalid(file, "Set criteria to an array of criterion changes.");
@@ -309,12 +306,10 @@ export function loadDesignCriteria(options: Options = {}): DesignCriteriaConfig 
       if (explicit.length > 0) layer(resolve(explicit.replace(/\/+$/u, "") || "/"), true, true);
       else {
         const xdg = env.XDG_CONFIG_HOME ?? "";
-        layer(
-          join(xdg.length > 0 ? xdg : join(homedir(), ".config"), "swarmready", filename),
-          true,
-          false,
-          true,
-        );
+        const configuredHome = env.HOME ?? "";
+        const home = isAbsolute(configuredHome) ? configuredHome : homedir();
+        const configHome = isAbsolute(xdg) ? xdg : join(home, ".config");
+        layer(join(configHome, "swarmready", filename), true, false, true);
       }
     }
     if (options.noRepoConfig !== true) {
@@ -327,6 +322,8 @@ export function loadDesignCriteria(options: Options = {}): DesignCriteriaConfig 
 
   const criteria: BuiltinCriterion[] = [];
   active.forEach((criterion) => criteria.push(criterion));
-  criteria.sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : 1));
+  criteria.sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const disabled: DisabledCriterion[] = [];
+  disabledById.forEach((criterion) => disabled.push(criterion));
   return { repoRoot, criteria, disabled, designPaths, hookPaths, minReasonLength };
 }

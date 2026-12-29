@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { ToolError } from "../shared/output.ts";
@@ -96,8 +96,13 @@ void test("rejects invalid changes, unknown fields, and an empty active set", (t
     [{ criteria: [{ ...override, reason: "" }] }, /reason/u],
     [{ criteria: [{ ...override, reason: "todo" }] }, /reason/u],
     [{ criteria: [{ ...disable, reason: undefined }] }, /reason/u],
+    [{ criteria: [{ ...disable, reason: "Too short" }] }, /reason.*at least 12/u],
     [{ criteria: [{ ...disable, title: "Invalid" }] }, /Allowed keys: .*reason/u],
     [{ extendsBuiltin: false }, /extendsBuiltinReason/u],
+    [
+      { extendsBuiltin: false, extendsBuiltinReason: reason, minReasonLength: 60, criteria: [add] },
+      /extendsBuiltinReason.*at least 60/u,
+    ],
     [{ unexpected: true }, /Allowed keys: .*schemaVersion/u],
   ] as const) {
     write(repo, data);
@@ -110,6 +115,41 @@ void test("rejects invalid changes, unknown fields, and an empty active set", (t
   assert.deepEqual(
     loadDesignCriteria(options).criteria.map(({ id }) => id),
     [add.id],
+  );
+});
+
+void test("ignores relative XDG paths and honors an absolute configured home", (t) => {
+  const { user, options } = fixture(t);
+  const xdg = dirname(dirname(user));
+  const home = join(xdg, "home");
+  write(user, { minReasonLength: 24 });
+  write(join(home, ".config", "swarmready", "design-criteria.json"), { minReasonLength: 36 });
+  for (const XDG_CONFIG_HOME of [undefined, relative(process.cwd(), xdg)]) {
+    const environment = { XDG_CONFIG_HOME, HOME: home };
+    assert.equal(loadDesignCriteria({ ...options, environment }).minReasonLength, 36);
+  }
+});
+
+void test("re-adding a criterion clears its disabled entry", (t) => {
+  const { config, options, repo, user } = fixture(t);
+  const id = disable.id;
+  write(user, { criteria: [disable] });
+  write(repo, { criteria: [{ ...add, id }] });
+  assert.deepEqual(loadDesignCriteria(options).disabled, []);
+  const latest = "This criterion is disabled for the current invocation.";
+  write(config, { criteria: [{ ...disable, reason: latest }] });
+  assert.deepEqual(loadDesignCriteria({ ...options, config }).disabled, [
+    { id, reason: latest, source: config },
+  ]);
+});
+
+void test("points non-regular config diagnostics to inspection", (t) => {
+  const { config, options } = fixture(t);
+  mkdirSync(config);
+  rejectsConfig(
+    () => loadDesignCriteria({ ...options, config }),
+    /regular JSON file/u,
+    /^ls -ld -- /u,
   );
 });
 
