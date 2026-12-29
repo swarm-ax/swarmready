@@ -18,7 +18,8 @@
     "swarmready-ci-classify": "./dist/aliases/ci-classify.js",
     "swarmready-config-ratchet": "./dist/aliases/config-ratchet.js",
     "swarmready-evidence": "./dist/aliases/evidence.js",
-    "swarmready-hotspots": "./dist/aliases/hotspots.js"
+    "swarmready-hotspots": "./dist/aliases/hotspots.js",
+    "swarmready-token-audit": "./dist/aliases/token-audit.js"
   },
   "files": [
     "dist/",

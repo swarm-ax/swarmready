@@ -230,6 +230,7 @@ try {
   symlinkSync(bin, bin + "-config-ratchet");
   symlinkSync(bin, bin + "-evidence");
   symlinkSync(bin, bin + "-hotspots");
+  symlinkSync(bin, bin + "-token-audit");
   // Verify native readFileSync(0, "utf8") for agent-guard on piped stdin.
   const allowPayload = JSON.stringify({
     hook_event_name: "PreToolUse",
@@ -316,6 +317,43 @@ try {
     hotspotsData.data.findings.map((entry) => entry.path),
     ["settings.json"],
   );
+  // Verify native streaming transcript parsing and alias dispatch for token-audit.
+  const auditDir = join(dir, "token-audit-claude");
+  mkdirSync(auditDir);
+  writeFileSync(
+    join(auditDir, "session.jsonl"),
+    JSON.stringify({
+      timestamp: new Date().toISOString(),
+      type: "assistant",
+      message: {
+        id: "native-smoke-1",
+        usage: {
+          input_tokens: 100,
+          cache_creation_input_tokens: 50,
+          cache_read_input_tokens: 1000,
+          output_tokens: 20,
+        },
+      },
+    }) + "\n",
+  );
+  for (const [cmd, args] of [
+    [bin, ["token-audit", "--provider", "claude", "--root", "claude=" + auditDir, "--json"]],
+    [bin + "-token-audit", ["--provider", "claude", "--root", "claude=" + auditDir, "--json"]],
+  ] as const) {
+    const audit = run(cmd, [...args], 0, cwd);
+    assert.equal(audit.stderr, "");
+    const auditData = JSON.parse(audit.stdout) as {
+      ok: boolean;
+      command: string;
+      data: { providers: { claude?: { calls: number; weightedCost: number } } };
+    };
+    assert.equal(auditData.ok, true);
+    assert.equal(auditData.command, "swarmready token-audit");
+    const claude = auditData.data.providers.claude;
+    assert.ok(claude !== undefined);
+    assert.equal(claude.calls, 1);
+    assert.equal(claude.weightedCost, 400);
+  }
   // Verify native testId extraction by capture index from a consumer signature:
   // a capture before testId, an escaped paren, classes holding brackets and a
   // lookbehind must not shift the index.

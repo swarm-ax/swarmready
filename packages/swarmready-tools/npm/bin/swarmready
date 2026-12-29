@@ -10,6 +10,7 @@ case $name in
   swarmready-config-ratchet) set -- config-ratchet "$@" ;;
   swarmready-evidence) set -- evidence "$@" ;;
   swarmready-hotspots) set -- hotspots "$@" ;;
+  swarmready-token-audit) set -- token-audit "$@" ;;
 esac
 
 # Accept only a package root whose bin/<name> is the invoked file (-ef
