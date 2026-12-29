@@ -1,20 +1,26 @@
 import type { Gate } from "../gate.ts";
+import { isInspectionTimeout } from "../git.ts";
 import { verifyBatch } from "../identity.ts";
 
 export const gate: Gate = {
   order: 40,
   reasons: ["unreadable-git-identity"],
   async check(context, pass) {
-    const { candidate, identityNext } = context;
+    const { candidate, identityNext, retry } = context;
     const failure = { reason: "unreadable-git-identity", next: identityNext };
-    if (candidate === undefined) return failure;
+    const timeout = { reason: "inspection-timeout", next: retry };
+    if (candidate === undefined) return context.identityTimedOut === true ? timeout : failure;
     try {
       pass.verified ??= verifyBatch(pass.candidates);
-      const admin = (await pass.verified).get(context);
-      if (admin === undefined) return failure;
-      context.admin = admin;
-      return undefined;
-    } catch {
+      const outcome = (await pass.verified).get(context);
+      if (outcome?.kind === "verified") {
+        context.admin = outcome.admin;
+        return undefined;
+      }
+      if (outcome?.kind === "timeout") return timeout;
+      return failure;
+    } catch (error) {
+      if (isInspectionTimeout(error)) return timeout;
       return failure;
     }
   },

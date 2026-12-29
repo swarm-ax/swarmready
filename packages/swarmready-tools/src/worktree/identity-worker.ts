@@ -25,6 +25,7 @@ import type { PeerGitEntry } from "./git.ts";
 //   SR1 ABSENT i ROOT C -       lstat of the registered path failed with C
 //   SR1 ABSENT i DOT C T        lstat of <path>/.git failed with C, and no
 //                               .git or HEAD is in or above T or <path>
+//   SR1 TIMEOUT i T             Git exceeded the batch deadline. Ends the batch.
 //   SR1 UNKNOWN i H             anything else; H is T or "-". Ends the batch.
 //   SR1 END n                   n answers were written
 // C is ENOENT or ENOTCONN. classify() is the only place that decides absence.
@@ -120,7 +121,7 @@ function unclaimed(paths) {
 // the directory Git itself resolves, physical path and identity, counts.
 function resolve(runGit, target) {
   const left = (deadline - process.hrtime.bigint()) / 1000000n;
-  check(left > 0n);
+  if (left <= 0n) return undefined;
   const result = runGit(["--no-optional-locks", "rev-parse", "--absolute-git-dir"], {
     cwd: target,
     env: { LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
@@ -129,6 +130,7 @@ function resolve(runGit, target) {
     maxBuffer: 65536,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  if (result.error?.code === "ETIMEDOUT") return undefined;
   check(result.error === undefined && result.status === 0 && result.signal === null);
   check(result.stderr.length === 0);
   const output = result.stdout;
@@ -194,6 +196,7 @@ function classify(value, common, runGit) {
     const head = admin + "/HEAD";
     read(head, fs.lstatSync(head, big));
     const used = resolve(runGit, target);
+    if (used === undefined) return ["TIMEOUT", hex(target)];
     check(used.path === admin);
     same(resolved, used.stat);
     if (kind.isDirectory()) same(kind, fs.statSync(dot, big));
@@ -225,7 +228,7 @@ for (const value of paths) {
   const answer = classify(value, common, runGit);
   emit(answer[0], count, ...answer.slice(1));
   count++;
-  if (answer[0] === "UNKNOWN") break;
+  if (answer[0] === "UNKNOWN" || answer[0] === "TIMEOUT") break;
 }
 emit("END", count);
 `;
@@ -327,7 +330,7 @@ function unclaimed(start: string): void {
 interface IdentityQueries {
   stat(path: string): BigIntStats;
   realpath(path: string): Buffer;
-  gitAdmin(program: string, cwd: string, timeoutMs: number): Buffer;
+  gitAdmin(program: string, cwd: string, timeoutMs: number): Buffer | undefined;
 }
 
 // Keep the Node classifier's order of observations. Only the initial lstat of
@@ -378,8 +381,9 @@ function classifyNative(
     checkIdentity(headStat.size > 0n);
     readWorkerFile(head, headStat, 0);
     const left = Math.floor(deadline - performance.now());
-    checkIdentity(left > 0);
-    const reported = absolutePath(queries.gitAdmin(program, physical, left));
+    const output = left > 0 ? queries.gitAdmin(program, physical, left) : undefined;
+    if (output === undefined) return ["TIMEOUT", pathHex(physical)];
+    const reported = absolutePath(output);
     checkIdentity(absolutePath(queries.realpath(reported)) === admin);
     checkIdentity(sameInode(resolved, queries.stat(reported)));
     const current = queries.stat(dot);
@@ -415,7 +419,7 @@ export function writeIdentityBatch(
     const [kind, ...fields] = classifyNative(path, common, program, deadline, queries);
     writeRecord(["SR1", kind, String(count), ...fields].join(" ") + "\n");
     count++;
-    if (kind === "UNKNOWN") break;
+    if (kind === "UNKNOWN" || kind === "TIMEOUT") break;
   }
   writeRecord("SR1 END " + count + "\n");
 }

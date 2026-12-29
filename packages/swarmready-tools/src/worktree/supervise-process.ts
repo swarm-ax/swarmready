@@ -31,9 +31,21 @@ export interface SuperviseOptions {
   configured?: NativeConfiguredCommand;
 }
 
+export type SuperviseResult =
+  | { readonly ok: true; readonly output: Buffer }
+  | { readonly ok: false; readonly kind: "timeout" }
+  | {
+      readonly ok: false;
+      readonly kind: "blocked";
+      readonly scope: string;
+      readonly witnessPath?: string | undefined;
+      readonly diagnostic: string | undefined;
+    }
+  | { readonly ok: false; readonly kind: "failed" };
+
 // Accept only a complete result and a successful exit within one deadline.
 // A blocked child can retain stdout after SIGKILL. Release it without waiting.
-export async function superviseProcess(
+export async function superviseProcessResult(
   executable: ResolvedProgram,
   args: string[],
   timeout = 2000,
@@ -45,27 +57,34 @@ export async function superviseProcess(
     witnessed = true,
     configured,
   }: SuperviseOptions = {},
-): Promise<Buffer | undefined> {
+): Promise<SuperviseResult> {
   const deadline = performance.now() + timeout;
   if (
+    !Number.isFinite(timeout) ||
     timeout > 2147483647 ||
-    !(timeout > 0) ||
     (configured !== undefined && (!native || process.platform !== "linux")) ||
-    !Number.isFinite(deadline) ||
-    (input && input.length > limit) ||
-    performance.now() >= deadline
+    (input && input.length > limit)
   )
-    return undefined;
+    return { ok: false, kind: "failed" };
+  if (!(timeout > 0) || !Number.isFinite(deadline) || performance.now() >= deadline)
+    return { ok: false, kind: "timeout" };
   const witness = witnessed ? activeWitness() : undefined;
   let witnessLaunch: HelperWitnessLaunch | undefined;
   if (witness !== undefined) {
     const prepared = await witness.prepareHelper(witness.scope);
-    if (prepared.action === "blocked") return undefined;
+    if (prepared.action === "blocked")
+      return {
+        ok: false,
+        kind: "blocked",
+        scope: witness.scope,
+        witnessPath: prepared.witnessPath,
+        diagnostic: prepared.diagnostic,
+      };
     if (prepared.action === "launch") {
       witnessLaunch = prepared.launch;
       if (performance.now() >= deadline) {
         await witness.finishHelper(witness.scope, witnessLaunch.file, false, undefined);
-        return undefined;
+        return { ok: false, kind: "timeout" };
       }
     }
   }
@@ -81,9 +100,13 @@ export async function superviseProcess(
       await witness
         .finishHelper(witness.scope, witnessLaunch.file, result.timedOut, result.pid)
         .catch(() => undefined);
-    return performance.now() < deadline ? result.output : undefined;
+    if (result.output !== undefined)
+      return performance.now() < deadline
+        ? { ok: true, output: result.output }
+        : { ok: false, kind: "timeout" };
+    return { ok: false, kind: result.timedOut ? "timeout" : "failed" };
   }
-  return new Promise<Buffer | undefined>((resolve) => {
+  return new Promise<SuperviseResult>((resolve) => {
     let observer: ReturnType<typeof launchObserver> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
@@ -95,7 +118,7 @@ export async function superviseProcess(
     let size = 0;
     const chunks: Buffer[] = [];
     const cleanup = protectTransports();
-    function finish(success: boolean) {
+    function finish(success: boolean, expired = false) {
       if (done) return;
       done = true;
       clearTimeout(timer);
@@ -113,21 +136,26 @@ export async function superviseProcess(
         result = undefined;
       }
       cleanup();
-      const value = performance.now() < deadline ? result : undefined;
+      let outcome: SuperviseResult;
+      if (result !== undefined && performance.now() < deadline)
+        outcome = { ok: true, output: result };
+      else if (timedOut || expired || (success && performance.now() >= deadline))
+        outcome = { ok: false, kind: "timeout" };
+      else outcome = { ok: false, kind: "failed" };
       if (witness !== undefined && witnessLaunch !== undefined) {
         void witness
           .finishHelper(witness.scope, witnessLaunch.file, timedOut, pid)
           .catch(() => undefined)
-          .then(() => resolve(value));
+          .then(() => resolve(outcome));
         return;
       }
-      resolve(value);
+      resolve(outcome);
     }
     function complete() {
       if (exited && ended && silent && sent) finish(true);
     }
     try {
-      if (performance.now() >= deadline) return finish(false);
+      if (performance.now() >= deadline) return finish(false, true);
       observer = launchObserver(
         executable,
         args,
@@ -193,6 +221,17 @@ export async function superviseProcess(
       child.stdin.end(input);
     }
   });
+}
+
+export async function superviseProcess(
+  executable: ResolvedProgram,
+  args: string[],
+  timeout = 2000,
+  native = process.argv[0] === "scriptc",
+  options: SuperviseOptions = {},
+): Promise<Buffer | undefined> {
+  const result = await superviseProcessResult(executable, args, timeout, native, options);
+  return result.ok ? result.output : undefined;
 }
 
 export interface Descriptors {

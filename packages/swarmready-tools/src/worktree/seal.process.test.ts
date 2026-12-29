@@ -1357,7 +1357,7 @@ void test("r1 Items 3 & 4: lookupIdentities and stalled helpers are bounded by D
   const stallGit = join(stallBin, "git");
   writeFileSync(
     stallGit,
-    `#!/bin/sh\ncase "$*" in\n  *"--no-optional-locks rev-parse --absolute-git-dir"*) sleep 5; exit 1 ;;\nesac\nexec ${JSON.stringify(realGit)} "$@"\n`,
+    `#!/bin/sh\ncase "$*" in\n  *"--no-optional-locks rev-parse --absolute-git-dir"*) exec /bin/sleep 5 ;;\nesac\nexec ${JSON.stringify(realGit)} "$@"\n`,
     { mode: 0o700 },
   );
 
@@ -1366,31 +1366,39 @@ void test("r1 Items 3 & 4: lookupIdentities and stalled helpers are bounded by D
   let idElapsed = 0;
   let idRes: Awaited<ReturnType<typeof sealCandidate>>;
   try {
+    const resolveAfterDrift = (sealBudgetMs: number) =>
+      withGitSelection(() =>
+        sealCandidate({
+          candidateIndex: 0,
+          repo,
+          common,
+          candidate: cand,
+          pins: pinned.pins,
+          baselineMountTable: parseMounts(baseMount),
+          processScanObservedAt: reval.processScanObservedAt,
+          peerGitBaseline: item34PeerBaseline,
+          releasedAt,
+          admission,
+          hold,
+          processMount: makeCleanProcMount(baseMount),
+          journalDir,
+          userConfigPath: cfgPath,
+          sealBudgetMs,
+          now,
+          retryCommand: "R",
+          recoveryCommand: "H",
+          exportCommand: "E",
+        }),
+      );
     const start = performance.now();
-    idRes = await withGitSelection(() =>
-      sealCandidate({
-        candidateIndex: 0,
-        repo,
-        common,
-        candidate: cand,
-        pins: pinned.pins,
-        baselineMountTable: parseMounts(baseMount),
-        processScanObservedAt: reval.processScanObservedAt,
-        peerGitBaseline: item34PeerBaseline,
-        releasedAt,
-        admission,
-        hold,
-        processMount: makeCleanProcMount(baseMount),
-        journalDir,
-        userConfigPath: cfgPath,
-        sealBudgetMs: 300,
-        now,
-        retryCommand: "R",
-        recoveryCommand: "H",
-        exportCommand: "E",
-      }),
-    );
+    idRes = await resolveAfterDrift(300);
     idElapsed = performance.now() - start;
+
+    // The worker runs out of its own Git budget before the outer seal deadline.
+    const workerTimeout = await resolveAfterDrift(5000);
+    assert.equal(workerTimeout.ok, false);
+    assert.equal(workerTimeout.reason, "inspection-timeout");
+    assert.equal(workerTimeout.next, "R");
   } finally {
     process.env.PATH = savedPath;
   }

@@ -390,7 +390,6 @@ void test("WL-unreadable-git-identity classifier confirms the admin with Git", (
     ["a refused checkout", () => ({ status: 128 })],
     ["a warning", () => ({ stderr: Buffer.from("warning: dubious\n") })],
     ["a signal", () => ({ signal: "SIGKILL" })],
-    ["a timeout", () => ({ error: Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT" }) })],
     ["no final newline", (result) => ({ stdout: result.stdout.subarray(0, -1) })],
     ["another final byte", () => ({ stdout: Buffer.from(admin + "x") })],
     // Relative to this process, the path names the admin.
@@ -438,7 +437,12 @@ void test("WL-unreadable-git-identity classifier confirms the admin with Git", (
   // A spent budget starts no Git.
   let now = process.hrtime.bigint();
   const late = evaluate(args, undefined, undefined, undefined, () => (now += 2000000000n));
-  assert.equal(late.output, unknown);
+  const timeout = unknown.replace("UNKNOWN", "TIMEOUT");
+  assert.equal(late.output, timeout);
+  const expired = answer(() => ({
+    error: Object.assign(new Error("deadline"), { code: "ETIMEDOUT" }),
+  }));
+  assert.equal(evaluate(args, undefined, expired).output, timeout);
   assert.ok(!late.calls.some((entry) => entry.name === "spawnSync"));
 });
 

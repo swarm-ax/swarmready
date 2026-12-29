@@ -13,6 +13,8 @@ import {
 } from "./admission.ts";
 import { containerMounts } from "./containers.ts";
 import { reasonExit, rowsError } from "./contract.ts";
+import { gitProgram } from "./git-program.ts";
+import { lookupIdentities } from "./identity-batch.ts";
 import {
   createDispatchRecord,
   terminalRecordPath,
@@ -22,6 +24,7 @@ import {
 import { platformSeams } from "./platform.ts";
 import { alias, extendedAcl, privacyFixture } from "./process-privacy.test.ts";
 import { captureCheckoutPins } from "./recovery.ts";
+import { executeRetire, parseRetireArgs } from "./retire-run.ts";
 import { retire } from "./retire.ts";
 import { createLinuxStallWitness, StalledWitnessError } from "./stall-witness.ts";
 
@@ -777,3 +780,37 @@ for (const change of ["", "writable", "config"])
       assert.equal(existsSync(target), Boolean(change));
     },
   );
+
+void test("initial classifier timeout keeps a checkout even when eligibility later passes", async (t) => {
+  const fx = makeFixture(t);
+  const { target } = fx.addDetached("wt-classifier");
+  const parsed = parseRetireArgs(fx.baseFlags(["--path", target]), fx.env.cwd, fx.env.platform);
+  let lookups = 0;
+  parsed.options.identityLookup = (data) => {
+    if (++lookups > 1) return lookupIdentities(data, gitProgram() ?? null);
+    return {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stderr: Buffer.alloc(0),
+      stdout: Buffer.from(
+        "SR1 BEGIN 0\nSR1 TIMEOUT 0 " + Buffer.from(fx.repo).toString("hex") + "\nSR1 END 1\n",
+      ),
+    };
+  };
+  const request = {
+    parsed,
+    env: {
+      ...fx.env,
+      env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+    },
+    json: true,
+  };
+  const result = await executeRetire({ ...request, overrides: fx.baseOverrides() });
+  const row = first(result.rows);
+  assert.equal(lookups, 2);
+  assert.equal(row.verdict, "keep");
+  assert.ok(existsSync(target));
+  assert.equal(row.reason, "inspection-timeout");
+  assert.ok(row.next.includes("--path " + target));
+});

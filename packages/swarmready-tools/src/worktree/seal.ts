@@ -30,6 +30,7 @@ import {
   inspectGit,
   inspectGitInput,
   inspectionTimeout,
+  InspectionTimeoutError,
   peerGitSnapshot,
   pinnedGitEnvironment,
   pinnedGitSettings,
@@ -1542,28 +1543,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         detail: "D_seal expired before 6.3 identity re-resolution",
       };
     }
-    const lookupState = { timedOut: false };
-    const lookup = async (data: string[]) => {
+    const lookup = (data: string[]) => {
       const rem = remainingCap();
-      if (rem <= 0) {
-        lookupState.timedOut = true;
-        throw new Error("D_seal expired during 6.3 identity lookup");
-      }
-      const batchStart = monotonic();
-      try {
-        const res = await lookupIdentities(data, program, rem);
-        if (monotonic() >= deadlineMs) lookupState.timedOut = true;
-        return res;
-      } catch (error) {
-        if (
-          error instanceof StalledWitnessError ||
-          monotonic() >= deadlineMs ||
-          monotonic() - batchStart >= rem - 10
-        ) {
-          lookupState.timedOut = true;
-        }
-        throw error;
-      }
+      if (rem <= 0) throw new InspectionTimeoutError("D_seal expired during 6.3 identity lookup");
+      return lookupIdentities(data, program, rem);
     };
     const resolved = await resolveIdentities(
       currentEntries,
@@ -1571,12 +1554,15 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       "git -C " + shellQuote(options.repo),
       lookup,
     );
-    if (lookupState.timedOut || monotonic() >= deadlineMs) {
+    if (
+      monotonic() >= deadlineMs ||
+      resolved.identities.some((identity) => identity.timedOut === true)
+    ) {
       return {
         ok: false,
         reason: "inspection-timeout",
         next: options.retryCommand,
-        detail: "6.3 identity lookup exceeded D_seal",
+        detail: "6.3 identity lookup timed out",
       };
     }
     const selfIdx = currentEntries.findIndex((e) => e.raw === entry.raw);

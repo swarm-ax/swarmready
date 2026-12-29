@@ -27,6 +27,7 @@ import type { StallState, StallWitnessProvider } from "./platform.ts";
 import {
   noopStallWitness,
   runWithWitnessContext,
+  StalledWitnessError,
   type ActiveWitnessContext,
 } from "./witness-context.ts";
 
@@ -74,19 +75,7 @@ export function isValidWitnessScope(scope: string): boolean {
   return scopePattern.test(scope);
 }
 
-export class StalledWitnessError extends Error {
-  readonly reason = "inspection-timeout" as const;
-  readonly scope: string;
-  readonly witnessPath: string | undefined;
-  readonly diagnostic: string;
-  constructor(scope: string, witnessPath: string | undefined, diagnostic: string) {
-    super("Opaque I/O blocked by stalled witness for " + scope + ".");
-    this.name = "StalledWitnessError";
-    this.scope = scope;
-    this.witnessPath = witnessPath;
-    this.diagnostic = diagnostic;
-  }
-}
+export { StalledWitnessError };
 
 export interface ParsedProcStat {
   readonly state: string;
@@ -630,7 +619,12 @@ export function createLinuxStallWitness(
         scope,
         async prepareHelper(helperScope) {
           const check = await probeStalledDetail(helperScope);
-          if (check.state === "stalled") return { action: "blocked", diagnostic: check.diagnostic };
+          if (check.state === "stalled")
+            return {
+              action: "blocked",
+              witnessPath: check.witnessPath,
+              diagnostic: check.diagnostic,
+            };
           if (check.state === "unknown")
             return degradeOnError
               ? { action: "bypass" }

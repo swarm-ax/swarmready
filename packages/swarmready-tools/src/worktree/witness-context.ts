@@ -21,10 +21,28 @@ export interface HelperWitnessLaunch {
   readonly file: string;
 }
 
+export class StalledWitnessError extends Error {
+  readonly reason = "inspection-timeout" as const;
+  readonly scope: string;
+  readonly witnessPath: string | undefined;
+  readonly diagnostic: string;
+  constructor(scope: string, witnessPath: string | undefined, diagnostic: string) {
+    super("Opaque I/O blocked by stalled witness for " + scope + ".");
+    this.name = "StalledWitnessError";
+    this.scope = scope;
+    this.witnessPath = witnessPath;
+    this.diagnostic = diagnostic;
+  }
+}
+
 export type PrepareHelperResult =
   | { readonly action: "launch"; readonly launch: HelperWitnessLaunch }
   | { readonly action: "bypass" }
-  | { readonly action: "blocked"; readonly diagnostic: string | undefined };
+  | {
+      readonly action: "blocked";
+      readonly witnessPath?: string | undefined;
+      readonly diagnostic: string | undefined;
+    };
 
 export interface ActiveWitnessContext {
   readonly scope: string;

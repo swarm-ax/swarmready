@@ -228,6 +228,7 @@ export interface Context {
   sharedTarget: boolean;
   candidate: Candidate | undefined;
   identityNext: string;
+  identityTimedOut?: boolean;
   registeredPaths: string[];
   gitRepo: string;
   retry: string;
@@ -257,7 +258,7 @@ export interface Gate {
 }
 export interface Pass {
   storage?: Map<string, Promise<string>>;
-  verified?: Promise<Map<Context, string>>;
+  verified?: Promise<Map<Context, import("./identity.ts").VerifyOutcome>>;
   candidates: Context[];
   remoteResults?: Promise<Map<Context, Failure>>;
   githubOrigins?: Map<string, Promise<string | undefined>>;

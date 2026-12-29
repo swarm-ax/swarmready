@@ -33,7 +33,11 @@ import {
   writeIdentityBatch,
 } from "./identity-worker.ts";
 import type { SuperviseOptions } from "./supervise-process.ts";
-import { withoutWitnessContext, type HelperWitnessLaunch } from "./witness-context.ts";
+import {
+  StalledWitnessError,
+  withoutWitnessContext,
+  type HelperWitnessLaunch,
+} from "./witness-context.ts";
 
 const settings = [
   "--no-optional-locks",
@@ -58,6 +62,20 @@ const checkoutSettings = [
   "core.checkStat=default",
 ];
 export const inspectionTimeout = 2000;
+
+export class InspectionTimeoutError extends Error {
+  readonly reason = "inspection-timeout" as const;
+  constructor(message = "Inspection failed or exceeded its deadline") {
+    super(message);
+    this.name = "InspectionTimeoutError";
+  }
+}
+export function isInspectionTimeout(error: unknown): boolean {
+  return (
+    error instanceof InspectionTimeoutError ||
+    (error instanceof StalledWitnessError && error.witnessPath !== undefined)
+  );
+}
 const limit = 16 * 1024 * 1024;
 const stderrLimit = 64 * 1024;
 // Frame and result flags in native/posix-proc.h.
@@ -311,6 +329,8 @@ export function writeNativeIdentity(args: string[]): void {
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
+      if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT")
+        return undefined;
       const output = result.stdout;
       if (
         result.error !== undefined ||
@@ -457,21 +477,29 @@ async function run(
   // Only status needs a diagnostic to distinguish a failed clean filter.
   if (args.includes("status") && options !== undefined) launch.diagnostic = "";
   launches.set(argv, launch);
-  const { superviseProcess } = await import("./supervise-process.ts");
-  const output = await superviseProcess(
+  const { superviseProcessResult } = await import("./supervise-process.ts");
+  const result = await superviseProcessResult(
     direct ? program : shellProgram(),
     argv,
     timeout,
     native,
     options,
   );
-  if (!output)
+  if (!result.ok) {
+    if (result.kind === "blocked" && result.witnessPath !== undefined)
+      throw new StalledWitnessError(
+        result.scope,
+        result.witnessPath,
+        result.diagnostic ?? "Opaque I/O blocked by stalled witness for " + result.scope + ".",
+      );
+    if (result.kind === "timeout") throw new InspectionTimeoutError();
     throw new Error(
       launch.diagnostic !== undefined && launch.diagnostic !== ""
         ? launch.diagnostic
-        : "Inspection failed or exceeded its deadline",
+        : "Inspection failed",
     );
-  return output;
+  }
+  return result.output;
 }
 
 export async function adapter(
@@ -827,7 +855,8 @@ export async function evidenceProofQuery(
   try {
     bytes = await run(runtimeProgram(), args, bounded, env, "/", { keepLockEnv: true });
   } catch (error) {
-    if (performance.now() >= deadline - 25) throw new EvidenceProofTimeoutError();
+    if (error instanceof InspectionTimeoutError || performance.now() >= deadline)
+      throw new EvidenceProofTimeoutError();
     throw error;
   }
   const parsed: unknown = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes));
@@ -1455,6 +1484,7 @@ export async function superviseNativeObserver(
   let pid: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let settled = false;
   const cleanup = protectTransports();
   try {
     const launch = launches.get(args);
@@ -1488,11 +1518,18 @@ export async function superviseNativeObserver(
     frame.writeUInt32LE(remaining, 20);
     const meta = Buffer.alloc(32);
     handle = __srProcStart(frame, options.input ?? Buffer.alloc(0));
-    if (handle < 1) return { timedOut: performance.now() >= deadline };
+    if (handle < 1)
+      return {
+        timedOut:
+          handle === (process.platform === "darwin" ? -60 : -110) || performance.now() >= deadline,
+      };
     pid = __srProcPid(handle);
     let idle = 0;
     while (performance.now() < deadline) {
-      if (__srProcStep(handle, meta) !== 0) break;
+      if (__srProcStep(handle, meta) !== 0) {
+        settled = performance.now() < deadline;
+        break;
+      }
       const state = meta.readUInt32LE(0);
       if (state !== 0) {
         const resultFlags = meta.readUInt32LE(4);
@@ -1511,19 +1548,24 @@ export async function superviseNativeObserver(
             meta,
             Math.min(deadline, performance.now() + groupGraceMs),
           ))
-        )
+        ) {
+          settled = !timedOut && performance.now() < deadline;
           break;
+        }
         if (
           state === 1 &&
           (overflow || (meta.readInt32LE(8) === 0 && meta.readUInt32LE(12) === 0))
         ) {
           const output = Buffer.alloc(meta.readUInt32LE(20));
-          if (
-            __srProcReadStdout(handle, output, 0) === output.length &&
-            performance.now() < deadline
-          )
-            return { output, pid, timedOut: false };
+          if (__srProcReadStdout(handle, output, 0) === output.length) {
+            if (performance.now() < deadline) return { output, pid, timedOut: false };
+            timedOut = true;
+          } else {
+            settled = !timedOut;
+          }
+          break;
         }
+        settled = !timedOut;
         break;
       }
       const progress = meta.readUInt32LE(28) !== 0;
@@ -1534,6 +1576,7 @@ export async function superviseNativeObserver(
     }
   } catch {
     // The observer cannot certify a partial result.
+    if (handle < 1) settled = true;
   } finally {
     clearTimeout(timer);
     if (handle > 0) {
@@ -1545,7 +1588,7 @@ export async function superviseNativeObserver(
   }
   return {
     ...(pid === undefined ? {} : { pid }),
-    timedOut: timedOut || performance.now() >= deadline,
+    timedOut: timedOut || (!settled && performance.now() >= deadline),
   };
 }
 
