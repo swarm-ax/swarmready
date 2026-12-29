@@ -21,7 +21,12 @@ import {
 } from "../test/retire-e2e-fixture.ts";
 import { childProcess } from "../test/worktree-process.ts";
 import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
-import { advisoryCachePath, publishAdvisoryCache, readAdvisoryCache } from "./advisory.ts";
+import {
+  advisoryCachePath,
+  advisoryPathKey,
+  publishAdvisoryCache,
+  readAdvisoryCache,
+} from "./advisory.ts";
 import { rowsError } from "./contract.ts";
 import {
   createDispatchRecord,
@@ -494,6 +499,121 @@ void test("WL-bulk-preview makes zero mutations, prints scoped --apply, and writ
   });
   assert.equal(cachedAfterApply?.count, 2);
 });
+
+void test("unfiltered --mode auto advertises a failed removal only when the checkout is intact", async (t) => {
+  const fx = makeFixture(t);
+  const gone = fx.addDetached("wt-adv-gone");
+  const intact = fx.addDetached("wt-adv-intact");
+  const userConfig = join(fx.configDir, "worktree.json");
+  writeFileSync(userConfig, JSON.stringify({ retire: "auto", autoRetireEnabled: true }), {
+    mode: 0o600,
+  });
+
+  const res = await retire(
+    fx.baseFlags(["--mode", "auto", "--user-config", userConfig]),
+    true,
+    fx.env,
+    fx.baseOverrides({
+      // Git refuses to remove the dirty checkout, which stays intact.
+      onBeforeRemove: ({ target }) => {
+        if (target === intact.target) writeFileSync(join(target, "late.txt"), "keep\n");
+      },
+      // Git removes the other checkout, but the post-removal check cannot confirm it.
+      lstatPath: (path) => {
+        if (path === gone.target || path === gone.admin) return { status: "error", code: "EIO" };
+        const stat = lstatSync(path, { bigint: true });
+        return {
+          status: "present",
+          kind: stat.isDirectory() ? "dir" : "file",
+          dev: String(stat.dev),
+          ino: String(stat.ino),
+          birthtimeNs: String(stat.birthtimeNs),
+        };
+      },
+    }),
+  );
+
+  for (const { target } of [gone, intact])
+    assert.equal(res.rows.find((row) => row.path === target)?.reason, "remove-failed");
+  assert.equal(existsSync(gone.target), false);
+  assert.equal(existsSync(intact.target), true);
+  const cached = readAdvisoryCache({
+    commonBytes: utf8PathBytes(fx.common),
+    expectedMinIdleHours: 1,
+    stateDir: fx.advisoryDir,
+  });
+  assert.deepEqual(cached?.eligible, [advisoryPathKey(utf8PathBytes(intact.target))]);
+});
+
+void test("retire --branch leaves the existing advisory cache bytes unchanged", async (t) => {
+  const fx = makeFixture(t);
+  const attached = fx.addBranch("wt-adv-branch", "feature");
+  const detached = fx.addDetached("wt-adv-detached");
+  const userConfig = join(fx.configDir, "worktree.json");
+  writeFileSync(userConfig, JSON.stringify({ retire: "auto", autoRetireEnabled: true }), {
+    mode: 0o600,
+  });
+  const published = publishAdvisoryCache({
+    commonBytes: utf8PathBytes(fx.common),
+    eligiblePaths: [utf8PathBytes(detached.target)],
+    minIdleHours: 1,
+    completeUnfilteredRun: true,
+    stateDir: fx.advisoryDir,
+  });
+  assert.equal(published.ok, true);
+  const cachePath = advisoryCachePath(fx.advisoryDir, utf8PathBytes(fx.common));
+  const before = readFileSync(cachePath);
+  const { forge } = makeMergedForge("example/project", { feature: { head: attached.head } });
+
+  const res = await retire(
+    fx.baseFlags(["--branch", "feature", "--user-config", userConfig]),
+    true,
+    fx.env,
+    fx.baseOverrides({ forge }),
+  );
+
+  assert.equal(first(res.rows).verdict, "retired", first(res.rows).reason);
+  assert.deepEqual(readFileSync(cachePath), before);
+});
+
+void test(
+  "a non-UTF-8 peer worktree keeps every retire candidate and publishes none",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const fx = makeFixture(t);
+    const clean = fx.addDetached("wt-clean");
+    const userConfig = join(fx.configDir, "worktree.json");
+    writeFileSync(userConfig, JSON.stringify({ retire: "auto", autoRetireEnabled: true }), {
+      mode: 0o600,
+    });
+    // Node encodes argument strings as UTF-8, so the shell must build the raw bytes.
+    execFileSync(
+      "sh",
+      ["-c", 'git worktree add -q --detach "$(printf "%s/peer-\\377\\376" "$1")"', "sh", fx.root],
+      { cwd: fx.repo, env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root } },
+    );
+
+    for (const flags of [
+      fx.baseFlags(),
+      fx.baseFlags(["--mode", "auto", "--user-config", userConfig]),
+      fx.baseFlags(["--apply", "--path", clean.target]),
+    ]) {
+      const res = await retire(flags, true, fx.env, fx.baseOverrides());
+      assert.equal(
+        res.rows.find((row) => row.path === clean.target)?.reason,
+        "unreadable-git-identity",
+      );
+      assert.ok(res.rows.every((row) => row.verdict === "keep"));
+      assert.equal(existsSync(clean.target), true);
+    }
+    const cached = readAdvisoryCache({
+      commonBytes: utf8PathBytes(fx.common),
+      expectedMinIdleHours: 1,
+      stateDir: fx.advisoryDir,
+    });
+    assert.equal(cached?.count, 0);
+  },
+);
 
 void test("unfiltered retire publishes the default and explicit idle thresholds", async (t) => {
   const fx = makeFixture(t);
