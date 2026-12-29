@@ -904,6 +904,7 @@ void test("WL-process-container-mount exceptions match a single complete read-on
   let list: unknown[] = [container],
     binds: unknown[] = [mount];
   let inspectName: string | undefined;
+  let inspectId: string | undefined;
   const server = createServer((req, res) =>
     res.end(
       JSON.stringify(
@@ -911,7 +912,7 @@ void test("WL-process-container-mount exceptions match a single complete read-on
           ? list
           : req.url === "/volumes/data"
             ? { Driver: "local", Options: { o: "bind", device: "/" } }
-            : { Name: inspectName, Mounts: binds },
+            : { Id: inspectId, Name: inspectName, Mounts: binds },
       ),
     ),
   );
@@ -950,7 +951,15 @@ void test("WL-process-container-mount exceptions match a single complete read-on
   }
   list = [{ ...container, Names: ["/backup", "/exporter"] }];
   for (inspectName of ["/backup", undefined]) assert.equal((await inspect()).length, 1);
+  list = [container, container];
+  assert.equal((await inspect()).length, 2);
   list = [container];
+  inspectId = "different";
+  assert.equal((await inspect()).length, 1);
+  inspectId = undefined;
+  inspectName = "/other";
+  assert.equal((await inspect()).length, 1);
+  inspectName = undefined;
   binds = [{ ...mount, Type: "volume", Name: "data" }];
   assert.equal((await inspect()).length, 1);
   const alias = join(root, "alias");
