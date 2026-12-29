@@ -8,7 +8,14 @@ import { runCommand, runCommandAsync } from "../../../tools/git.ts";
 
 // The smoke only runs on macOS in CI. Run it here against a stub launcher to
 // pin which observations it retries (#809).
-type Answer = { row: Record<string, unknown>; stderr?: string; stdout?: string };
+type Answer = {
+  row: Record<string, unknown>;
+  ok?: boolean;
+  error?: unknown;
+  status?: number;
+  stderr?: string;
+  stdout?: string;
+};
 
 const changed = [{ processStatus: "sample" }, { processStatus: "changed" }];
 const keep = (row: Record<string, unknown> = {}): Answer => ({
@@ -36,10 +43,20 @@ const { execFileSync } = require("node:child_process");
 const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
 const args = process.argv.slice(2), base = process.cwd();
 const value = (flag) => args[args.indexOf(flag) + 1];
-const reply = (row) => {
-  const ok = ["retired", "checkout-process", "primary-checkout"].includes(row.reason);
-  console.log(JSON.stringify({ ok, data: [row] }));
-  process.exitCode = ok ? 0 : 1;
+const reply = (row, override = {}) => {
+  const ok =
+    override.ok ??
+    ["retired", "checkout-process", "primary-checkout", "unknown-checkout-process"].includes(
+      row.reason,
+    );
+  const error = Object.hasOwn(override, "error")
+    ? override.error
+    : ok
+      ? null
+      : { code: "WORKTREE_ACTION_REQUIRED", message: "Action required.", nextAction: "retry" };
+  const status = override.status ?? (ok ? 0 : 1);
+  console.log(JSON.stringify({ ok, data: [row], error }));
+  process.exitCode = status;
 };
 const unsupported = { verdict: "keep", reason: "platform-unsupported" };
 if (value("--path") === base + "/repo") {
@@ -55,13 +72,13 @@ if (value("--path") === base + "/repo") {
   reply(unsupported);
 } else {
   const queue = JSON.parse(readFileSync(process.env.SMOKE_QUEUE, "utf8"));
-  const { row, stderr, stdout } = queue.shift();
+  const { row, stderr, stdout, ...override } = queue.shift();
   writeFileSync(process.env.SMOKE_QUEUE, JSON.stringify(queue));
   appendFileSync(process.env.SMOKE_QUEUE + ".calls", ".");
   if (row.reason === "retired")
     execFileSync("git", ["-C", base + "/repo", "worktree", "remove", "--force", value("--path")]);
   if (stderr) console.error(stderr);
-  if (stdout) { console.log(stdout); process.exitCode = 1; } else reply(row);
+  if (stdout) { console.log(stdout); process.exitCode = 1; } else reply(row, override);
 }
 `;
 
@@ -124,6 +141,22 @@ void describe("darwin retire smoke retries", { concurrency: true }, () => {
     });
 
   const failures: [string, Answer][] = [
+    ["unknown-checkout-process with ok: false", { ...keep(), ok: false, status: 0 }],
+    ["unknown-checkout-process with status: 1", { ...keep(), ok: true, status: 1 }],
+    ["unknown-checkout-process with ok: false and status: 1", { ...keep(), ok: false, status: 1 }],
+    [
+      "unknown-checkout-process with non-null error",
+      { ...keep(), ok: true, status: 0, error: { code: "WORKTREE_ACTION_REQUIRED" } },
+    ],
+    ["remove-failed with ok: true", { ...keep({ reason: "remove-failed" }), ok: true, status: 1 }],
+    [
+      "remove-failed with status: 0",
+      { ...keep({ reason: "remove-failed" }), ok: false, status: 0 },
+    ],
+    [
+      "remove-failed with ok: true and status: 0",
+      { ...keep({ reason: "remove-failed" }), ok: true, status: 0 },
+    ],
     ["active evidence", keep({ process_evidence: [{ processStatus: "active" }, ...changed] })],
     ["mutation", keep({ mutated: true })],
     ["another reason", keep({ reason: "recent-activity" })],
