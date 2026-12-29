@@ -314,72 +314,119 @@ function loadBaseline(filePath: string): BaselineSnapshot {
   return { sinceHours, pathFiltered, weights, providers };
 }
 
+function formatRootFlags(
+  roots: Map<ProviderName, string[]>,
+  providers: readonly ProviderName[],
+): string[] {
+  const flags: string[] = [];
+  for (const provider of providers) {
+    for (const dir of roots.get(provider) ?? []) {
+      flags.push("--root", shellQuote(`${provider}=${dir}`));
+    }
+  }
+  return flags;
+}
+
 function validateBaselineAlignment(
   baseline: BaselineSnapshot,
   comparePath: string,
   current: {
+    providerFilter: ProviderName | "all";
     selected: readonly ProviderName[];
     sinceHours: number;
     pathFiltered: boolean;
     weights: Partial<Record<ProviderName, TokenWeights>>;
+    roots: Map<ProviderName, string[]>;
   },
 ): void {
-  const quoted = shellQuote(comparePath);
+  const problems: string[] = [];
   const overlap = current.selected.filter((p) => baseline.providers[p] !== undefined);
+  let targetProvider: ProviderName | "all" = current.providerFilter;
+  let effectiveOverlap: readonly ProviderName[] = overlap;
   if (overlap.length === 0) {
     const avail = PROVIDERS.find((p) => baseline.providers[p] !== undefined) ?? "all";
-    throw fail(
-      "TOKEN_AUDIT_CONFIG",
-      "Comparison snapshot has no providers overlapping the selected --provider filter.",
-      `swarmready token-audit --provider ${avail} --compare ${quoted}`,
-    );
+    targetProvider = avail;
+    effectiveOverlap = avail === "all" ? PROVIDERS : [avail];
+    problems.push("no providers overlap the selected --provider filter");
   }
+
+  let targetSinceHours = current.sinceHours;
   if (baseline.sinceHours !== undefined && baseline.sinceHours !== current.sinceHours) {
-    throw fail(
-      "TOKEN_AUDIT_CONFIG",
-      `Comparison window mismatch: baseline uses ${baseline.sinceHours}h, current uses ${current.sinceHours}h.`,
-      `swarmready token-audit --since-hours ${baseline.sinceHours} --compare ${quoted}`,
+    problems.push(
+      `window mismatch (baseline ${baseline.sinceHours}h vs current ${current.sinceHours}h)`,
     );
+    targetSinceHours = baseline.sinceHours;
   }
+
+  let targetPathFiltered = current.pathFiltered;
   if (baseline.pathFiltered !== undefined && baseline.pathFiltered !== current.pathFiltered) {
-    const fix = baseline.pathFiltered
-      ? `swarmready token-audit --path-match <substring> --compare ${quoted}`
-      : `swarmready token-audit --compare ${quoted}`;
-    throw fail(
-      "TOKEN_AUDIT_CONFIG",
-      `Comparison path-filter mismatch: baseline has pathFiltered=${baseline.pathFiltered}, current has pathFiltered=${current.pathFiltered}.`,
-      fix,
+    problems.push(
+      `path-filter mismatch (baseline pathFiltered=${baseline.pathFiltered} vs current pathFiltered=${current.pathFiltered})`,
     );
+    targetPathFiltered = baseline.pathFiltered;
   }
-  for (const provider of overlap) {
+
+  let targetCacheRead: number | undefined;
+  let regenerateBaseline = false;
+  for (const provider of effectiveOverlap) {
     const bw = baseline.weights?.[provider];
-    const cw = current.weights[provider];
-    if (bw === undefined || cw === undefined) continue;
-    if (bw.cacheRead !== cw.cacheRead) {
-      throw fail(
-        "TOKEN_AUDIT_CONFIG",
-        `Comparison cache-read weight mismatch for ${provider}: baseline=${bw.cacheRead}, current=${cw.cacheRead}.`,
-        `swarmready token-audit --cache-read-weight ${bw.cacheRead} --compare ${quoted}`,
-      );
-    }
+    const cw = current.weights[provider] ?? DEFAULT_WEIGHTS[provider];
+    if (bw === undefined) continue;
     if (bw.input !== cw.input || bw.cacheWrite !== cw.cacheWrite || bw.output !== cw.output) {
-      throw fail(
-        "TOKEN_AUDIT_CONFIG",
-        `Comparison token weight mismatch for ${provider}.`,
-        compareAction,
+      problems.push(`non-cache-read weight mismatch for ${provider}`);
+      regenerateBaseline = true;
+      continue;
+    }
+    if (bw.cacheRead !== cw.cacheRead) {
+      problems.push(
+        `cache-read weight mismatch for ${provider} (baseline ${bw.cacheRead} vs current ${cw.cacheRead})`,
       );
+      if (targetCacheRead === undefined) targetCacheRead = bw.cacheRead;
+      else if (targetCacheRead !== bw.cacheRead) regenerateBaseline = true;
     }
   }
+
+  if (problems.length === 0) return;
+
+  if (regenerateBaseline) {
+    throw fail("TOKEN_AUDIT_CONFIG", `Comparison mismatch: ${problems.join("; ")}.`, compareAction);
+  }
+
+  const cmd = ["swarmready", "token-audit"];
+  if (targetProvider !== "all") cmd.push("--provider", targetProvider);
+  const rootProviders: readonly ProviderName[] =
+    targetProvider === "all" ? PROVIDERS : [targetProvider];
+  cmd.push(...formatRootFlags(current.roots, rootProviders));
+  if (targetSinceHours !== 24 || baseline.sinceHours !== undefined) {
+    cmd.push("--since-hours", String(targetSinceHours));
+  }
+  if (targetCacheRead !== undefined) {
+    cmd.push("--cache-read-weight", String(targetCacheRead));
+  }
+  if (targetPathFiltered) {
+    cmd.push("--path-match", "<substring>");
+  }
+  cmd.push("--compare", shellQuote(comparePath));
+  throw fail("TOKEN_AUDIT_CONFIG", `Comparison mismatch: ${problems.join("; ")}.`, cmd.join(" "));
 }
 
 function collectWarnings(
   provider: ProviderName,
+  explicitRoots: readonly string[] | undefined,
   diag: ScanDiagnostics,
   warnings: Warning[],
   stderr: string[],
 ): void {
+  const quotedRoots =
+    explicitRoots !== undefined && explicitRoots.length > 0
+      ? explicitRoots.map((dir) => shellQuote(dir))
+      : [`<${provider}-root>`];
   if (diag.unreadableFiles > 0 || diag.unreadableDirs > 0) {
-    const cmd = `chmod -R u+r <${provider}-root> && swarmready token-audit --provider ${provider}`;
+    const rootArgs =
+      explicitRoots !== undefined && explicitRoots.length > 0
+        ? " " + explicitRoots.map((dir) => `--root ${shellQuote(`${provider}=${dir}`)}`).join(" ")
+        : "";
+    const cmd = `chmod -R u+rX ${quotedRoots.join(" ")} && swarmready token-audit --provider ${provider}${rootArgs}`;
     warnings.push({
       code: "TOKEN_AUDIT_UNREADABLE",
       message: `Skipped ${diag.unreadableFiles} unreadable recent file(s) and ${diag.unreadableDirs} unreadable dir(s) for ${provider}. action: ${cmd}`,
@@ -387,10 +434,10 @@ function collectWarnings(
     stderr.push(`action: ${cmd}`);
   }
   if (diag.oversizedLines > 0) {
-    const cmd = `swarmready token-audit --provider ${provider} --json`;
+    const cmd = `find ${quotedRoots.join(" ")} -name '*.jsonl' -size +32M -ls`;
     warnings.push({
       code: "TOKEN_AUDIT_OVERSIZED_LINE",
-      message: `Skipped ${diag.oversizedLines} oversized transcript line(s) for ${provider}. action: ${cmd}`,
+      message: `Skipped ${diag.oversizedLines} oversized transcript line(s) (>32 MiB) for ${provider}; counts are partial and rerunning will not include them. action: ${cmd}`,
     });
     stderr.push(`action: ${cmd}`);
   }
@@ -455,10 +502,12 @@ export function runTokenAudit(
     const baseline = values.compare === undefined ? undefined : loadBaseline(values.compare);
     if (baseline !== undefined && values.compare !== undefined) {
       validateBaselineAlignment(baseline, values.compare, {
+        providerFilter: providerArg,
         selected,
         sinceHours,
         pathFiltered: pathMatch !== undefined,
         weights,
+        roots,
       });
     }
 
@@ -470,14 +519,15 @@ export function runTokenAudit(
 
     for (const provider of selected) {
       const providerWeights = weights[provider] ?? DEFAULT_WEIGHTS[provider];
+      const explicitRoots = roots.get(provider);
       const { sessions, diagnostics } = scanProviderSessions(provider, {
-        customRoots: roots.get(provider),
+        customRoots: explicitRoots,
         cutoffMs,
         pathMatch,
         home: runtime.home,
         maxLineBytes: runtime.maxLineBytes,
       });
-      collectWarnings(provider, diagnostics, warnings, stderr);
+      collectWarnings(provider, explicitRoots, diagnostics, warnings, stderr);
       providers[provider] = summarizeProvider(sessions, providerWeights, { top, prs, subagents });
     }
 

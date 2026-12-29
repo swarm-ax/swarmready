@@ -903,9 +903,10 @@ void test("F2: explicit invalid roots fail with TOKEN_AUDIT_CONFIG and unreadabl
     assert.ok(warn !== undefined);
     assert.equal(warn.code, "TOKEN_AUDIT_UNREADABLE");
     assert.match(warn.message, /1 unreadable recent file\(s\) and 1 unreadable dir\(s\)/u);
-    assert.match(warn.message, /action: /u);
+    assert.match(warn.message, /action: chmod -R u\+rX /u);
+    assert.match(warn.message, /--root claude=/u);
     assert.equal(warn.message.includes("SECRET_PRIVATE"), false);
-    assert.ok(res.stderr.some((line) => line.startsWith("action: ")));
+    assert.ok(res.stderr.some((line) => line.startsWith("action: chmod -R u+rX ")));
   } finally {
     chmodSync(unreadable, 0o600);
     chmodSync(unreadableSub, 0o700);
@@ -960,8 +961,9 @@ void test("F3: O(n) multi-chunk lines parse cleanly and oversized lines skip wit
   const warn = res.warnings[0];
   assert.ok(warn !== undefined);
   assert.equal(warn.code, "TOKEN_AUDIT_OVERSIZED_LINE");
-  assert.match(warn.message, /Skipped 1 oversized transcript line\(s\)/u);
-  assert.match(warn.message, /action: /u);
+  assert.match(warn.message, /Skipped 1 oversized transcript line\(s\) \(>32 MiB\)/u);
+  assert.match(warn.message, /counts are partial/u);
+  assert.match(warn.message, /action: find .* -name '\*\.jsonl' -size \+32M -ls/u);
 });
 
 void test("F4: Codex event_msg repeated from outside cutoff window is not counted as new", (t) => {
@@ -1110,7 +1112,7 @@ void test("F5 & F6: --compare validates alignment, non-empty overlap, and per-PR
   assert.equal(badWeight.error?.code, "TOKEN_AUDIT_CONFIG");
   assert.match(badWeight.error.nextAction, /--cache-read-weight 0\.1/u);
 
-  // pathFiltered mismatch rejected.
+  // pathFiltered mismatch rejected; single action preserves --provider, --root, and --compare.
   const badPath = runTokenAudit(
     [
       "--provider",
@@ -1125,7 +1127,34 @@ void test("F5 & F6: --compare validates alignment, non-empty overlap, and per-PR
     { nowMs: now },
   );
   assert.equal(badPath.error?.code, "TOKEN_AUDIT_CONFIG");
-  assert.match(badPath.error.nextAction, /^action: swarmready token-audit --compare /u);
+  assert.match(
+    badPath.error.nextAction,
+    /^action: swarmready token-audit --provider claude --root /u,
+  );
+  assert.equal(badPath.error.nextAction.includes("--path-match"), false);
+
+  // G3: combined sinceHours + cacheReadWeight mismatch emits one aligned retry command preserving --provider and --root.
+  const multiMismatch = runTokenAudit(
+    [
+      "--provider",
+      "claude",
+      "--root",
+      `claude=${root}`,
+      "--since-hours",
+      "48",
+      "--cache-read-weight",
+      "0.25",
+      "--compare",
+      basePath,
+    ],
+    { nowMs: now },
+  );
+  assert.equal(multiMismatch.error?.code, "TOKEN_AUDIT_CONFIG");
+  assert.match(multiMismatch.error.nextAction, /--provider claude/u);
+  assert.match(multiMismatch.error.nextAction, /--root claude=/u);
+  assert.match(multiMismatch.error.nextAction, /--since-hours 24/u);
+  assert.match(multiMismatch.error.nextAction, /--cache-read-weight 0\.1/u);
+  assert.match(multiMismatch.error.nextAction, /--compare /u);
 
   // F6: string weightedCostPerPr rejected; null accepted cleanly.
   const badPerPr = join(dir, "bad-per-pr.json");
@@ -1150,4 +1179,61 @@ void test("F5 & F6: --compare validates alignment, non-empty overlap, and per-PR
   );
   assert.equal(nullPerPrRes.error, null);
   assert.equal((nullPerPrRes.data as AuditReport).comparison?.claude?.weightedCostPerPr, undefined);
+});
+
+void test("G1: --path-match matches traversed paths (symlinked parent dir and relative root)", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "token-audit-g1-parent-sentinel-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const ts = new Date(now - 300_000).toISOString();
+  const realRoot = join(dir, "real", "projects");
+  writeJsonl(join(realRoot, "sess.jsonl"), [
+    {
+      timestamp: ts,
+      type: "assistant",
+      message: {
+        id: "g1-msg",
+        usage: { input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 10 },
+      },
+    },
+  ]);
+
+  // Symlinked parent directory: alias -> real; explicit --root points to real subdir alias/projects.
+  const aliasParent = join(dir, "alias-link");
+  symlinkSync(join(dir, "real"), aliasParent);
+  const aliasProjects = join(aliasParent, "projects");
+
+  const viaAlias = runTokenAudit(
+    ["--provider", "claude", "--root", `claude=${aliasProjects}`, "--path-match", "alias-link"],
+    { nowMs: now },
+  );
+  assert.equal(viaAlias.error, null);
+  const aliasClaude = (viaAlias.data as AuditReport).providers.claude;
+  assert.ok(aliasClaude !== undefined);
+  assert.equal(aliasClaude.sessions, 1);
+  assert.equal(aliasClaude.calls, 1);
+
+  // Relative root: parent directory sentinel outside the relative path must NOT spuriously match.
+  const relRun = runCommand(
+    process.execPath,
+    [
+      join(toolsSrcDir, "cli.ts"),
+      "token-audit",
+      "--provider",
+      "claude",
+      "--root",
+      "claude=real/projects",
+      "--path-match",
+      "g1-parent-sentinel",
+      "--json",
+    ],
+    dir,
+  );
+  assert.equal(relRun.status, 0, relRun.stderr);
+  const relReport = (JSON.parse(relRun.stdout) as { data: AuditReport }).data;
+  const relClaude = relReport.providers.claude;
+  assert.ok(relClaude !== undefined);
+  assert.equal(relClaude.sessions, 0);
+  assert.equal(relClaude.calls, 0);
 });

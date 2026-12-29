@@ -17,6 +17,11 @@ import type { ProviderName, ScanDiagnostics, SessionCalls, UsageCall } from "./t
 const readChunkBytes = 64 * 1024;
 export const defaultMaxLineBytes = 32 * 1024 * 1024;
 
+export interface DiscoveredFile {
+  canonical: string;
+  traversedPaths: string[];
+}
+
 export const opaqueSessionId = (filePath: string): string =>
   createHash("sha256").update(filePath).digest("hex").slice(0, 8);
 
@@ -53,6 +58,16 @@ function canonicalPath(filePath: string): string {
   }
 }
 
+function recordDiscovered(byCanonical: Map<string, DiscoveredFile>, traversed: string): void {
+  const canonical = canonicalPath(traversed);
+  const existing = byCanonical.get(canonical);
+  if (existing === undefined) {
+    byCanonical.set(canonical, { canonical, traversedPaths: [traversed] });
+  } else if (!existing.traversedPaths.includes(traversed)) {
+    existing.traversedPaths.push(traversed);
+  }
+}
+
 function safeReaddir(dir: string, diag?: ScanDiagnostics): string[] {
   try {
     return readdirSync(dir);
@@ -72,8 +87,7 @@ function isRegularDir(dir: string): boolean {
 
 function walkJsonl(
   dir: string,
-  seenCanonical: Set<string>,
-  out: string[],
+  byCanonical: Map<string, DiscoveredFile>,
   diag: ScanDiagnostics,
 ): void {
   if (!isRegularDir(dir)) return;
@@ -86,14 +100,8 @@ function walkJsonl(
       diag.unreadableDirs += 1;
       continue;
     }
-    if (stat.isDirectory()) walkJsonl(entry, seenCanonical, out, diag);
-    else if (stat.isFile() && name.endsWith(".jsonl")) {
-      const canon = canonicalPath(entry);
-      if (!seenCanonical.has(canon)) {
-        seenCanonical.add(canon);
-        out.push(canon);
-      }
-    }
+    if (stat.isDirectory()) walkJsonl(entry, byCanonical, diag);
+    else if (stat.isFile() && name.endsWith(".jsonl")) recordDiscovered(byCanonical, entry);
   }
 }
 
@@ -102,41 +110,36 @@ export function discoverProviderFiles(
   customRoots: readonly string[] | undefined,
   home = homedir(),
   diag: ScanDiagnostics = { unreadableDirs: 0, unreadableFiles: 0, oversizedLines: 0 },
-): string[] {
-  const seenCanonical = new Set<string>();
-  const files: string[] = [];
+): DiscoveredFile[] {
+  const byCanonical = new Map<string, DiscoveredFile>();
   if (customRoots !== undefined && customRoots.length > 0) {
-    for (const root of customRoots) walkJsonl(root, seenCanonical, files, diag);
-    return files.sort();
-  }
-  if (provider === "antigravity") {
+    for (const root of customRoots) walkJsonl(root, byCanonical, diag);
+  } else if (provider === "antigravity") {
     const base = join(home, ".t3", "userdata", "providers", "antigravity");
-    if (!isRegularDir(base)) return files;
-    for (const profile of safeReaddir(base, diag)) {
-      const brain = join(base, profile, "antigravity-acp", "brain");
-      if (!isRegularDir(brain)) continue;
-      for (const session of safeReaddir(brain, diag)) {
-        const file = join(brain, session, ".system_generated", "logs", "transcript.jsonl");
-        try {
-          if (lstatSync(file).isFile()) {
-            const canon = canonicalPath(file);
-            if (!seenCanonical.has(canon)) {
-              seenCanonical.add(canon);
-              files.push(canon);
-            }
+    if (isRegularDir(base)) {
+      for (const profile of safeReaddir(base, diag)) {
+        const brain = join(base, profile, "antigravity-acp", "brain");
+        if (!isRegularDir(brain)) continue;
+        for (const session of safeReaddir(brain, diag)) {
+          const file = join(brain, session, ".system_generated", "logs", "transcript.jsonl");
+          try {
+            if (lstatSync(file).isFile()) recordDiscovered(byCanonical, file);
+          } catch {
+            // Skip absent or non-regular entries.
           }
-        } catch {
-          // Skip absent or non-regular entries.
         }
       }
     }
-    return files.sort();
+  } else {
+    const [prefix, subdir] =
+      provider === "claude" ? [".claude", "projects"] : [".codex", "sessions"];
+    for (const name of safeReaddir(home)) {
+      if (name.startsWith(prefix)) walkJsonl(join(home, name, subdir), byCanonical, diag);
+    }
   }
-  const [prefix, subdir] = provider === "claude" ? [".claude", "projects"] : [".codex", "sessions"];
-  for (const name of safeReaddir(home)) {
-    if (name.startsWith(prefix)) walkJsonl(join(home, name, subdir), seenCanonical, files, diag);
-  }
-  return files.sort();
+  return Array.from(byCanonical.values()).sort((a, b) =>
+    a.canonical < b.canonical ? -1 : a.canonical > b.canonical ? 1 : 0,
+  );
 }
 
 // Stream lines in bounded 64 KiB chunks with O(n) scanning and bounded max line length.
@@ -378,6 +381,11 @@ function createCodexParser(cutoffMs: number): {
   };
 }
 
+function matchesPathFilter(file: DiscoveredFile, pathMatch: string | undefined): boolean {
+  if (pathMatch === undefined) return true;
+  return file.traversedPaths.some((p) => p.includes(pathMatch));
+}
+
 export function scanProviderSessions(
   provider: ProviderName,
   options: {
@@ -394,11 +402,11 @@ export function scanProviderSessions(
 
   if (provider === "claude") {
     const seen = new Map<string, ClaudeSeenEntry>();
-    for (const filePath of files) {
-      if (options.pathMatch !== undefined && !filePath.includes(options.pathMatch)) continue;
-      const sessionId = opaqueSessionId(filePath);
+    for (const file of files) {
+      if (!matchesPathFilter(file, options.pathMatch)) continue;
+      const sessionId = opaqueSessionId(file.canonical);
       streamRecentRegularLines(
-        filePath,
+        file.canonical,
         options.cutoffMs,
         (line, i) => pushClaudeLine(line, i, sessionId, options.cutoffMs, seen),
         diag,
@@ -420,15 +428,15 @@ export function scanProviderSessions(
   }
 
   const sessions: SessionCalls[] = [];
-  for (const filePath of files) {
-    if (options.pathMatch !== undefined && !filePath.includes(options.pathMatch)) continue;
+  for (const file of files) {
+    if (!matchesPathFilter(file, options.pathMatch)) continue;
     const parser =
       provider === "antigravity"
         ? createAntigravityParser(options.cutoffMs)
         : createCodexParser(options.cutoffMs);
     if (
       !streamRecentRegularLines(
-        filePath,
+        file.canonical,
         options.cutoffMs,
         (line, i) => parser.push(line, i),
         diag,
@@ -438,7 +446,7 @@ export function scanProviderSessions(
       continue;
     }
     const calls = parser.finish();
-    if (calls.length > 0) sessions.push({ sessionId: opaqueSessionId(filePath), calls });
+    if (calls.length > 0) sessions.push({ sessionId: opaqueSessionId(file.canonical), calls });
   }
   return { sessions, diagnostics: diag };
 }
