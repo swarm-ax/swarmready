@@ -466,3 +466,57 @@ void test("R2-5: --stdin --pr without --head pins first observed head SHA and de
   assert.equal(result.previous_head, HEAD_A);
   assert.equal(result.reads, 2);
 });
+
+void test("R3-1: --stdin --pr ignores unrelated commit check_suite with pull_requests: [] instead of emitting false head-changed", async () => {
+  const targetPrUrl = "https://github.com/octocat/hello-world/pull/1";
+  const unrelatedSha = "cccccccccccccccccccccccccccccccccccccccc";
+
+  for (const args of [
+    ["--stdin", "--pr", targetPrUrl, "--head", "aaaaaaaaaa"],
+    ["--stdin", "--pr", targetPrUrl],
+  ]) {
+    const harness = createStdinHarness();
+    const pending = filterStdinEvents(parsePrEventFilterArgs(args), harness.deps);
+    const stream = harness.streams[0];
+    assert.ok(stream !== undefined);
+
+    // 1. Passing suite for PR 1
+    stream.emitLine(
+      JSON.stringify({
+        event: "check_suite",
+        repository: { full_name: "octocat/hello-world" },
+        check_suite: {
+          status: "completed",
+          conclusion: "success",
+          head_sha: HEAD_A,
+          pull_requests: [{ number: 1 }],
+        },
+      }),
+    );
+    // 2. Passing suite for an unrelated commit with empty pull_requests: []
+    stream.emitLine(
+      JSON.stringify({
+        event: "check_suite",
+        repository: { full_name: "octocat/hello-world" },
+        check_suite: {
+          status: "completed",
+          conclusion: "success",
+          head_sha: unrelatedSha,
+          pull_requests: [],
+        },
+      }),
+    );
+    // 3. Merge of PR 1 -> must emit merged (NOT head-changed)
+    stream.emitLine(
+      JSON.stringify({
+        type: "com.github.pull_request.state.changed.v1",
+        data: { merged: true, head_sha: HEAD_A, html_url: targetPrUrl },
+      }),
+    );
+
+    const result = await pending;
+    assert.equal(result.outcome, "merged", JSON.stringify(args));
+    assert.equal(result.head, HEAD_A, JSON.stringify(args));
+    assert.equal(harness.readCount(), 0, JSON.stringify(args));
+  }
+});

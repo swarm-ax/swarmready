@@ -179,6 +179,14 @@ function reviewTimestampMs(review: PrReviewItem): number {
   return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
 }
 
+function reviewActionPriority(state: string): number {
+  const upper = state.toUpperCase();
+  if (upper === "CHANGES_REQUESTED") return 3;
+  if (upper === "COMMENTED") return 2;
+  if (upper === "APPROVED") return 1;
+  return 0;
+}
+
 function pickLatestReview(
   reviews: readonly PrReviewItem[],
   seenReviewIds?: ReadonlySet<string>,
@@ -186,8 +194,9 @@ function pickLatestReview(
   const submitted = reviews.filter((review) => review.state.toUpperCase() !== "PENDING");
   if (submitted.length === 0) return undefined;
 
-  let latestNew: PrReviewItem | undefined;
-  let latestNewTs = Number.NEGATIVE_INFINITY;
+  let bestNew: PrReviewItem | undefined;
+  let bestNewPrio = -1;
+  let bestNewTs = Number.NEGATIVE_INFINITY;
   let latestAny: PrReviewItem | undefined;
   let latestAnyTs = Number.NEGATIVE_INFINITY;
 
@@ -198,13 +207,19 @@ function pickLatestReview(
       latestAnyTs = ts;
     }
     if (seenReviewIds !== undefined && !seenReviewIds.has(review.id)) {
-      if (latestNew === undefined || ts >= latestNewTs) {
-        latestNew = review;
-        latestNewTs = ts;
+      const prio = reviewActionPriority(review.state);
+      if (
+        bestNew === undefined ||
+        prio > bestNewPrio ||
+        (prio === bestNewPrio && ts >= bestNewTs)
+      ) {
+        bestNew = review;
+        bestNewPrio = prio;
+        bestNewTs = ts;
       }
     }
   }
-  if (latestNew !== undefined) return { review: latestNew, isNew: true };
+  if (bestNew !== undefined) return { review: bestNew, isNew: true };
   if (latestAny !== undefined) return { review: latestAny, isNew: false };
   return undefined;
 }
@@ -515,15 +530,18 @@ export function classifyCloudEvent(
   const checkRunObj = asRecord(data.check_run) ?? asRecord(raw.check_run);
 
   const eventPrRefs = extractEventPrRefs(raw, data, prObj, checkSuiteObj, checkRunObj);
-  if (
+  const matchedExpectedPr =
     context.expectedPr !== undefined &&
-    eventPrRefs.length > 0 &&
-    !eventPrRefs.some((ref) => matchesPrTarget(ref, context.expectedPr as PrTarget))
-  ) {
+    eventPrRefs.some((ref) => matchesPrTarget(ref, context.expectedPr as PrTarget));
+  if (context.expectedPr !== undefined && eventPrRefs.length > 0 && !matchedExpectedPr) {
     return { kind: "mismatch" };
   }
 
-  const head = extractHeadSha(data, prObj, checkSuiteObj, checkRunObj);
+  const rawHead = extractHeadSha(data, prObj, checkSuiteObj, checkRunObj);
+  // When `--pr` is configured, only trust an event's head SHA for head comparison or pinning
+  // when the event explicitly names that PR (matching URL or pull_requests[]). An event naming
+  // no PR (e.g. check_suite with `pull_requests: []`) must not cause false `head-changed` or pin.
+  const head = context.expectedPr === undefined || matchedExpectedPr ? rawHead : null;
   const prUrl =
     (context.expectedPr !== undefined
       ? eventPrRefs.find((ref) => matchesPrTarget(ref, context.expectedPr as PrTarget))?.url

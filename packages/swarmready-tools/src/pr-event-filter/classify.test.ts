@@ -262,6 +262,45 @@ void test("classifyPrState detects every terminal/actionable outcome including F
     )?.outcome,
     "changes_requested",
   );
+  // R3-2: among newly arrived unseen reviews in the same read, prefer CHANGES_REQUESTED > COMMENTED > APPROVED
+  // so a COMMENTED review right before an APPROVED review is not dropped under --until merged.
+  assert.equal(
+    classifyPrState(
+      makeSnapshot({
+        reviewDecision: "APPROVED",
+        reviews: [
+          { id: "r1", state: "COMMENTED", submittedAt: "2026-12-29T10:00:00Z" },
+          { id: "r2", state: "APPROVED", submittedAt: "2026-12-29T10:01:00Z" },
+        ],
+      }),
+      {
+        until: "merged",
+        reviewSubmittedEvent: true,
+        reviewEventState: null,
+        seenReviewIds: new Set(),
+      },
+    )?.outcome,
+    "review_submitted",
+  );
+  assert.equal(
+    classifyPrState(
+      makeSnapshot({
+        reviewDecision: "APPROVED",
+        reviews: [
+          { id: "r1", state: "CHANGES_REQUESTED", submittedAt: "2026-12-29T10:00:00Z" },
+          { id: "r2", state: "COMMENTED", submittedAt: "2026-12-29T10:01:00Z" },
+          { id: "r3", state: "APPROVED", submittedAt: "2026-12-29T10:02:00Z" },
+        ],
+      }),
+      {
+        until: "merged",
+        reviewSubmittedEvent: true,
+        reviewEventState: null,
+        seenReviewIds: new Set(),
+      },
+    )?.outcome,
+    "changes_requested",
+  );
   assert.equal(
     classifyPrState(
       makeSnapshot({
