@@ -20,7 +20,7 @@ type Options = {
   noUserConfig?: boolean;
   noRepoConfig?: boolean;
   builtinOnly?: boolean;
-  env?: NodeJS.ProcessEnv;
+  environment?: NodeJS.ProcessEnv;
 };
 type DisabledCriterion = { id: string; reason: string; source: string };
 type DesignCriteriaConfig = {
@@ -303,7 +303,7 @@ export function loadDesignCriteria(options: Options = {}): DesignCriteriaConfig 
 
   let repoRoot: string | undefined;
   if (options.builtinOnly !== true) {
-    const env = options.env ?? process.env;
+    const env = options.environment ?? process.env;
     if (options.noUserConfig !== true) {
       const explicit = env.SWARMREADY_DESIGN_CRITERIA_CONFIG ?? "";
       if (explicit.length > 0) layer(resolve(explicit.replace(/\/+$/u, "") || "/"), true, true);

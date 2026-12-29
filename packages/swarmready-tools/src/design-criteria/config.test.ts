@@ -29,7 +29,7 @@ function fixture(t: TestContext) {
   const user = join(dir, "swarmready", "design-criteria.json");
   const repo = join(dir, "repo", ".swarmready", "design-criteria.json");
   const config = join(dir, "explicit.json");
-  const options = { repoDir, env: { XDG_CONFIG_HOME: dir } };
+  const options = { repoDir, environment: { XDG_CONFIG_HOME: dir } };
   return { config, options, repo, user };
 }
 
@@ -115,7 +115,7 @@ void test("rejects invalid changes, unknown fields, and an empty active set", (t
 
 void test("requires explicit configs and honors config bypass flags", (t) => {
   const { config, options, repo, user } = fixture(t);
-  const explicitUser = { ...options, env: { SWARMREADY_DESIGN_CRITERIA_CONFIG: user } };
+  const explicitUser = { ...options, environment: { SWARMREADY_DESIGN_CRITERIA_CONFIG: user } };
   rejectsConfig(() => loadDesignCriteria(explicitUser), /does not exist/u);
   rejectsConfig(() => loadDesignCriteria({ ...options, config }), /does not exist/u);
   write(repo, { criteria: [disable] });
@@ -135,8 +135,8 @@ void test("rejects user links, unsafe modes and oversized files", (t) => {
   write(user, {});
   symlinkSync(user, config);
   for (const suffix of ["", "/"]) {
-    const env = { SWARMREADY_DESIGN_CRITERIA_CONFIG: config + suffix };
-    rejectsConfig(() => loadDesignCriteria({ ...options, env }), /symbolic link/u);
+    const environment = { SWARMREADY_DESIGN_CRITERIA_CONFIG: config + suffix };
+    rejectsConfig(() => loadDesignCriteria({ ...options, environment }), /symbolic link/u);
   }
   for (const mode of [0o666, 0o622]) {
     chmodSync(user, mode);
