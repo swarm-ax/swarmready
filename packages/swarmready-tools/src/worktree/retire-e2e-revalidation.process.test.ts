@@ -801,40 +801,57 @@ for (const change of ["", "writable", "config"])
     },
   );
 
-void test("initial classifier timeout keeps a checkout even when eligibility later passes", async (t) => {
-  const fx = makeFixture(t);
-  const { target } = fx.addDetached("wt-classifier");
-  const parsed = parseRetireArgs(
-    fx.baseFlags(["--apply", "--path", target]),
-    fx.env.cwd,
-    fx.env.platform,
-  );
-  let lookups = 0;
-  parsed.options.identityLookup = (data) => {
-    if (++lookups > 1) return lookupIdentities(data, gitProgram() ?? null);
-    return {
-      status: 0,
-      signal: null,
-      error: undefined,
-      stderr: Buffer.alloc(0),
-      stdout: Buffer.from(
-        "SR1 BEGIN 0\nSR1 TIMEOUT 0 " + Buffer.from(fx.repo).toString("hex") + "\nSR1 END 1\n",
-      ),
-    };
-  };
-  const request = {
-    parsed,
-    env: {
-      ...fx.env,
-      env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+// Exercise Darwin selector handling with the fixture's Linux inspection providers.
+for (const platform of ["linux", "darwin"] as const)
+  void test(
+    "initial classifier timeout keeps a checkout even when eligibility later passes on " + platform,
+    async (t) => {
+      const fx = makeFixture(t);
+      const { target } = fx.addDetached("wt-classifier");
+      const parsed = parseRetireArgs(
+        fx.baseFlags([
+          "--apply",
+          "--path",
+          target,
+          ...(platform === "darwin" ? ["--process-visibility", "same-uid-visible"] : []),
+        ]),
+        fx.env.cwd,
+        platform,
+      );
+      let lookups = 0;
+      parsed.options.identityLookup = (data) => {
+        if (++lookups > 1) return lookupIdentities(data, gitProgram() ?? null);
+        return {
+          status: 0,
+          signal: null,
+          error: undefined,
+          stderr: Buffer.alloc(0),
+          stdout: Buffer.from(
+            "SR1 BEGIN 0\nSR1 TIMEOUT 0 " + Buffer.from(fx.repo).toString("hex") + "\nSR1 END 1\n",
+          ),
+        };
+      };
+      const request = {
+        parsed,
+        env: {
+          ...fx.env,
+          env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+        },
+        json: true,
+      };
+      const result = await executeRetire({ ...request, overrides: fx.baseOverrides() });
+      const row = first(result.rows);
+      assert.equal(lookups, 2);
+      assert.equal(row.verdict, "keep");
+      assert.ok(existsSync(target));
+      assert.equal(row.reason, "inspection-timeout");
+      assert.equal(reasonExit(row.reason), 0);
+      assert.ok(row.next.includes("--apply --path " + target));
+      if (platform === "darwin") {
+        assert.match(row.next, /--process-visibility same-uid-visible/u);
+        rmSync(join(target, ".git"));
+        const missing = await executeRetire({ ...request, overrides: fx.baseOverrides() });
+        assert.equal(first(missing.rows).reason, "platform-unsupported");
+      }
     },
-    json: true,
-  };
-  const result = await executeRetire({ ...request, overrides: fx.baseOverrides() });
-  const row = first(result.rows);
-  assert.equal(lookups, 2);
-  assert.equal(row.verdict, "keep");
-  assert.ok(existsSync(target));
-  assert.equal(row.reason, "inspection-timeout");
-  assert.ok(row.next.includes("--path " + target));
-});
+  );

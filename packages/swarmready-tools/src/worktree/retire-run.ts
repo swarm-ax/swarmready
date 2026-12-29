@@ -1663,7 +1663,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     return {
       rows: selectedRows,
       warnings,
-      configuredPreview: !isUnfiltered,
+      configuredPreview: !isUnfiltered && parsed.project?.config.retire?.releaseHook !== undefined,
     };
   }
 
@@ -1688,7 +1688,9 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       if (
         parsed.processVisibility === "same-uid-visible" &&
         (idx < 0 ||
-          (entries[idx]?.primary !== true && identities[idx]?.candidate?.admin === undefined))
+          (entries[idx]?.primary !== true &&
+            identities[idx]?.timedOut !== true &&
+            identities[idx]?.candidate?.admin === undefined))
       ) {
         finalRows.push({
           path: canonicalReq,
