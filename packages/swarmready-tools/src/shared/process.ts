@@ -87,3 +87,216 @@ export function detached(argv: string[], env: Record<string, string>): void {
   });
   child.unref();
 }
+
+export interface ExecProgramResult {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  errorCode: string | undefined;
+  errorMessage: string | undefined;
+}
+
+interface ExecError {
+  code?: string | number;
+  signal?: NodeJS.Signals | null;
+  message: string;
+}
+
+export function execProgram(
+  program: string,
+  args: readonly string[],
+  timeoutMs: number,
+  maxBufferBytes = 4 * 1024 * 1024,
+): Promise<ExecProgramResult> {
+  return new Promise((resolve) => {
+    execFile(
+      program,
+      [...args],
+      {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: maxBufferBytes,
+        killSignal: "SIGKILL",
+      },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolve({
+            status: 0,
+            signal: null,
+            stdout,
+            stderr,
+            errorCode: undefined,
+            errorMessage: undefined,
+          });
+          return;
+        }
+        const err = error as ExecError;
+        const status = typeof err.code === "number" ? err.code : null;
+        const errorCode = typeof err.code === "string" ? err.code : undefined;
+        resolve({
+          status,
+          signal: err.signal ?? null,
+          stdout,
+          stderr,
+          errorCode,
+          errorMessage: err.message !== "" ? err.message : undefined,
+        });
+      },
+    );
+  });
+}
+
+export interface LineProcessCallbacks {
+  onStdoutLine(line: string): void;
+  onStderrLine(line: string): void;
+  onExit(code: number | null, signal: NodeJS.Signals | null): void;
+  onError(errorCode: string | undefined, errorMessage: string): void;
+}
+
+export interface LineProcessHandle {
+  readonly pid: number | undefined;
+  terminate(graceMs?: number): Promise<void>;
+}
+
+const MAX_STREAM_LINE_CHARS = 1024 * 1024;
+
+export interface LineDecoder {
+  push(chunk: Buffer | string): void;
+  flush(): void;
+}
+
+export function createLineDecoder(onLine: (line: string) => void): LineDecoder {
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let buffer = "";
+  let overflowing = false;
+  return {
+    push(chunk: Buffer | string): void {
+      const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      let start = 0;
+      for (;;) {
+        const nl = text.indexOf("\n", start);
+        if (nl === -1) break;
+        const part = text.slice(start, nl);
+        start = nl + 1;
+        if (overflowing) {
+          overflowing = false;
+          buffer = "";
+          continue;
+        }
+        const combined = buffer + part;
+        buffer = "";
+        onLine(combined.endsWith("\r") ? combined.slice(0, -1) : combined);
+      }
+      if (start < text.length && !overflowing) {
+        const tail = text.slice(start);
+        if (buffer.length + tail.length > MAX_STREAM_LINE_CHARS) {
+          buffer = "";
+          overflowing = true;
+        } else {
+          buffer += tail;
+        }
+      }
+    },
+    flush(): void {
+      const rest = decoder.decode();
+      if (rest !== "" && !overflowing && buffer.length + rest.length <= MAX_STREAM_LINE_CHARS) {
+        buffer += rest;
+      }
+      if (!overflowing && buffer !== "") {
+        const line = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+        buffer = "";
+        onLine(line);
+      }
+      buffer = "";
+      overflowing = false;
+    },
+  };
+}
+
+export function spawnLineProcess(
+  program: string,
+  args: readonly string[],
+  callbacks: LineProcessCallbacks,
+): LineProcessHandle {
+  const child = spawn(program, [...args], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const stdoutLines = createLineDecoder((line) => callbacks.onStdoutLine(line));
+  const stderrLines = createLineDecoder((line) => callbacks.onStderrLine(line));
+  let closed = false;
+  let closeWaiters: (() => void)[] = [];
+  let terminationPromise: Promise<void> | undefined;
+
+  function markClosed(): void {
+    if (closed) return;
+    closed = true;
+    const waiters = closeWaiters;
+    closeWaiters = [];
+    for (const wake of waiters) wake();
+  }
+
+  child.stdout.on("data", (chunk: Buffer | string) => {
+    stdoutLines.push(chunk);
+  });
+  child.stderr.on("data", (chunk: Buffer | string) => {
+    stderrLines.push(chunk);
+  });
+  child.on("error", (error: NodeJS.ErrnoException) => {
+    markClosed();
+    callbacks.onError(
+      typeof error.code === "string" ? error.code : undefined,
+      error.message !== "" ? error.message : String(error),
+    );
+  });
+  child.on("close", (code, signal) => {
+    stdoutLines.flush();
+    stderrLines.flush();
+    markClosed();
+    callbacks.onExit(code, signal);
+  });
+
+  function sendSignal(sig: NodeJS.Signals): void {
+    try {
+      child.kill(sig);
+    } catch {
+      // Child already exited before signal delivery.
+    }
+  }
+
+  return {
+    get pid(): number | undefined {
+      return child.pid;
+    },
+    terminate(graceMs = 500): Promise<void> {
+      if (closed) return Promise.resolve();
+      if (terminationPromise !== undefined) return terminationPromise;
+      terminationPromise = new Promise<void>((resolve) => {
+        let finished = false;
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+        function done(): void {
+          if (finished) return;
+          finished = true;
+          if (graceTimer !== undefined) clearTimeout(graceTimer);
+          if (killTimer !== undefined) clearTimeout(killTimer);
+          child.stdout.destroy();
+          child.stderr.destroy();
+          resolve();
+        }
+
+        closeWaiters.push(done);
+        sendSignal("SIGTERM");
+        graceTimer = setTimeout(() => {
+          if (closed || finished) return;
+          sendSignal("SIGKILL");
+          killTimer = setTimeout(done, 200);
+          killTimer.unref();
+        }, graceMs);
+        graceTimer.unref();
+      });
+      return terminationPromise;
+    },
+  };
+}

@@ -1,0 +1,651 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { resultEnvelope, ToolError } from "../shared/output.ts";
+import { runPrEventFilter } from "../tools/pr-event-filter.ts";
+import { parsePrEventFilterArgs } from "./args.ts";
+import { createGhPrStateReader } from "./gh.ts";
+import type {
+  EventStreamCallbacks,
+  EventStreamHandle,
+  PrEventFilterDeps,
+  PrSnapshot,
+  SignalRegistrar,
+  TimerHandle,
+  TimerStarter,
+} from "./types.ts";
+import { waitForPrEvents } from "./wait.ts";
+
+const PR_URL = "https://github.com/octocat/hello-world/pull/99";
+const HEAD_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HEAD_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+function snapshot(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
+  return {
+    state: "OPEN",
+    isDraft: false,
+    headRefOid: HEAD_A,
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "BLOCKED",
+    reviewDecision: null,
+    inMergeQueue: false,
+    rollupState: "PENDING",
+    checks: [{ kind: "check_run", name: "ci", status: "IN_PROGRESS", conclusion: null }],
+    checksTruncated: false,
+    mergeQueueEvents: [],
+    ...overrides,
+  };
+}
+
+interface FakeStream {
+  readonly args: readonly string[];
+  terminated: number;
+  emitStdout(line: string): void;
+  emitStderr(line: string): void;
+  emitExit(code: number | null, signal?: NodeJS.Signals | null): void;
+  emitError(code: string | undefined, message: string): void;
+}
+
+interface Harness {
+  readonly deps: PrEventFilterDeps;
+  readonly streams: FakeStream[];
+  readonly activeSignals: Map<string, Set<() => void>>;
+  readonly pendingTimers: { callback: () => void; ms: number; cancelled: boolean }[];
+  advanceNow(ms: number): void;
+  fireSignal(signal: "SIGINT" | "SIGTERM"): void;
+  fireFirstTimer(): void;
+}
+
+function createHarness(readPrState: (target: { url: string }) => Promise<PrSnapshot>): Harness {
+  let clock = 1_000;
+  const streams: FakeStream[] = [];
+  const activeSignals = new Map<string, Set<() => void>>();
+  const pendingTimers: { callback: () => void; ms: number; cancelled: boolean }[] = [];
+
+  const setTimer: TimerStarter = (callback, ms): TimerHandle => {
+    const entry = { callback, ms, cancelled: false };
+    pendingTimers.push(entry);
+    return {
+      cancel(): void {
+        entry.cancelled = true;
+      },
+    };
+  };
+
+  const registerSignal: SignalRegistrar = (signal, listener) => {
+    let set = activeSignals.get(signal);
+    if (set === undefined) {
+      set = new Set();
+      activeSignals.set(signal, set);
+    }
+    set.add(listener);
+    return () => {
+      activeSignals.get(signal)?.delete(listener);
+    };
+  };
+
+  const deps: PrEventFilterDeps = {
+    startEventStream(args: readonly string[], callbacks: EventStreamCallbacks): EventStreamHandle {
+      const stream: FakeStream = {
+        args,
+        terminated: 0,
+        emitStdout(line: string): void {
+          callbacks.onStdoutLine(line);
+        },
+        emitStderr(line: string): void {
+          callbacks.onStderrLine(line);
+        },
+        emitExit(code: number | null, signal: NodeJS.Signals | null = null): void {
+          callbacks.onExit(code, signal);
+        },
+        emitError(code: string | undefined, message: string): void {
+          callbacks.onError(code, message);
+        },
+      };
+      streams.push(stream);
+      return {
+        terminate(): Promise<void> {
+          stream.terminated += 1;
+          return Promise.resolve();
+        },
+      };
+    },
+    readPrState,
+    now: () => clock,
+    setTimer,
+    registerSignal,
+    terminateGraceMs: 0,
+  };
+
+  return {
+    deps,
+    streams,
+    activeSignals,
+    pendingTimers,
+    advanceNow(ms: number): void {
+      clock += ms;
+    },
+    fireSignal(signal: "SIGINT" | "SIGTERM"): void {
+      for (const listener of Array.from(activeSignals.get(signal) ?? [])) listener();
+    },
+    fireFirstTimer(): void {
+      const first = pendingTimers[0];
+      assert.ok(first !== undefined && !first.cancelled);
+      first.callback();
+    },
+  };
+}
+
+function flushMicrotasks(): Promise<void> {
+  return new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
+}
+
+void test("attach status line triggers initial state read even with zero stdout events", async () => {
+  let reads = 0;
+  const harness = createHarness(() => {
+    reads += 1;
+    return Promise.resolve(snapshot({ state: "MERGED" }));
+  });
+
+  const pending = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), harness.deps);
+  assert.equal(harness.streams.length, 1);
+  assert.equal(reads, 0);
+
+  harness.advanceNow(25);
+  harness.streams[0]?.emitStderr("Listening for events.");
+  const result = await pending;
+
+  assert.equal(result.outcome, "merged");
+  assert.equal(result.mode, "live");
+  assert.equal(result.reads, 1);
+  assert.equal(result.events_seen, 0);
+  assert.equal(result.elapsed_ms, 25);
+  assert.equal(harness.streams[0]?.terminated, 1);
+  assert.equal(harness.activeSignals.get("SIGINT")?.size ?? 0, 0);
+  assert.equal(harness.activeSignals.get("SIGTERM")?.size ?? 0, 0);
+});
+
+void test("reconnect status line triggers re-read while unrelated stderr noise does not", async () => {
+  const responses: PrSnapshot[] = [
+    snapshot({ rollupState: "PENDING" }),
+    snapshot({ state: "MERGED" }),
+  ];
+  let readIndex = 0;
+  const harness = createHarness(() => {
+    const next = responses[readIndex++];
+    assert.ok(next !== undefined);
+    return Promise.resolve(next);
+  });
+
+  const pending = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), harness.deps);
+  const stream = harness.streams[0];
+  assert.ok(stream !== undefined);
+
+  stream.emitStderr("Listening for events.");
+  await flushMicrotasks();
+  assert.equal(readIndex, 1);
+
+  stream.emitStderr("Event stream disconnected, reconnecting...");
+  stream.emitStderr("warning: transient connection reset");
+  await flushMicrotasks();
+  assert.equal(readIndex, 1);
+
+  stream.emitStderr("Reconnected to event stream.");
+  const result = await pending;
+  assert.equal(result.outcome, "merged");
+  assert.equal(result.reads, 2);
+  assert.equal(result.events_seen, 0);
+  assert.equal(stream.terminated, 1);
+});
+
+void test("concurrent event burst coalesces into one queued follow-up read with single emission", async () => {
+  const deferreds: { resolve: (value: PrSnapshot) => void }[] = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+
+  const harness = createHarness(() => {
+    inFlight += 1;
+    maxConcurrent = Math.max(maxConcurrent, inFlight);
+    return new Promise<PrSnapshot>((resolve) => {
+      deferreds.push({
+        resolve(value: PrSnapshot): void {
+          inFlight -= 1;
+          resolve(value);
+        },
+      });
+    });
+  });
+
+  const pending = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), harness.deps);
+  const stream = harness.streams[0];
+  assert.ok(stream !== undefined);
+
+  stream.emitStderr("Listening for events.");
+  assert.equal(deferreds.length, 1);
+  for (let i = 0; i < 5; i += 1) {
+    stream.emitStdout(
+      JSON.stringify({ type: "com.github.pull_request.comment.created.v1", id: String(i) }),
+    );
+  }
+  assert.equal(deferreds.length, 1);
+
+  deferreds[0]?.resolve(snapshot({ rollupState: "PENDING" }));
+  await flushMicrotasks();
+  assert.equal(deferreds.length, 2);
+  assert.equal(maxConcurrent, 1);
+
+  stream.emitStdout(JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }));
+  deferreds[1]?.resolve(snapshot({ state: "MERGED" }));
+  const result = await pending;
+
+  assert.equal(result.outcome, "merged");
+  assert.equal(result.reads, 2);
+  assert.equal(result.events_seen, 6);
+  assert.equal(deferreds.length, 2);
+  assert.equal(stream.terminated, 1);
+});
+
+void test("suppresses intermediate transitions until every terminal or actionable outcome", async () => {
+  const cases: readonly {
+    label: string;
+    args: readonly string[];
+    eventLine: string;
+    sequence: readonly PrSnapshot[];
+    expectedOutcome: string;
+    expectedCode: string | null;
+  }[] = [
+    {
+      label: "closed",
+      args: ["--pr", PR_URL],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }),
+      sequence: [snapshot(), snapshot({ state: "CLOSED" })],
+      expectedOutcome: "closed",
+      expectedCode: "PR_EVENT_FILTER_CLOSED",
+    },
+    {
+      label: "checks_failed",
+      args: ["--pr", PR_URL],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.check_suite.status.changed.v1" }),
+      sequence: [
+        snapshot(),
+        snapshot({
+          rollupState: "FAILURE",
+          checks: [
+            { kind: "check_run", name: "tests", status: "COMPLETED", conclusion: "FAILURE" },
+          ],
+        }),
+      ],
+      expectedOutcome: "checks_failed",
+      expectedCode: "PR_EVENT_FILTER_CHECKS_FAILED",
+    },
+    {
+      label: "ejected via queue transition",
+      args: ["--pr", PR_URL],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }),
+      sequence: [
+        snapshot({
+          inMergeQueue: true,
+          rollupState: "SUCCESS",
+          checks: [{ kind: "check_run", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+        }),
+        snapshot({
+          inMergeQueue: false,
+          rollupState: "SUCCESS",
+          checks: [{ kind: "check_run", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+        }),
+      ],
+      expectedOutcome: "ejected",
+      expectedCode: "PR_EVENT_FILTER_EJECTED",
+    },
+    {
+      label: "changes_requested",
+      args: ["--pr", PR_URL],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.review.submitted.v1" }),
+      sequence: [snapshot(), snapshot({ reviewDecision: "CHANGES_REQUESTED" })],
+      expectedOutcome: "changes_requested",
+      expectedCode: "PR_EVENT_FILTER_CHANGES_REQUESTED",
+    },
+    {
+      label: "review_submitted (commented review)",
+      args: ["--pr", PR_URL],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.review.submitted.v1" }),
+      sequence: [snapshot(), snapshot({ reviewDecision: null })],
+      expectedOutcome: "review_submitted",
+      expectedCode: "PR_EVENT_FILTER_REVIEW_SUBMITTED",
+    },
+    {
+      label: "conflict",
+      args: ["--pr", PR_URL],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.merge_conflict.v1" }),
+      sequence: [snapshot({ mergeable: "UNKNOWN" }), snapshot({ mergeable: "CONFLICTING" })],
+      expectedOutcome: "conflict",
+      expectedCode: "PR_EVENT_FILTER_CONFLICT",
+    },
+    {
+      label: "head-changed",
+      args: ["--pr", PR_URL, "--head", HEAD_A],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.head.changed.v1" }),
+      sequence: [snapshot({ headRefOid: HEAD_A }), snapshot({ headRefOid: HEAD_B })],
+      expectedOutcome: "head-changed",
+      expectedCode: "PR_EVENT_FILTER_HEAD_CHANGED",
+    },
+    {
+      label: "ready under --until checks",
+      args: ["--pr", PR_URL, "--until", "checks"],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.check_suite.status.changed.v1" }),
+      sequence: [
+        snapshot({ rollupState: "PENDING" }),
+        snapshot({
+          rollupState: "SUCCESS",
+          checks: [{ kind: "check_run", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+        }),
+      ],
+      expectedOutcome: "ready",
+      expectedCode: null,
+    },
+    {
+      label: "passing checks suppressed under --until merged until merged",
+      args: ["--pr", PR_URL, "--until", "merged"],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }),
+      sequence: [
+        snapshot({
+          rollupState: "SUCCESS",
+          checks: [{ kind: "check_run", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+        }),
+        snapshot({ state: "MERGED" }),
+      ],
+      expectedOutcome: "merged",
+      expectedCode: null,
+    },
+  ];
+
+  for (const entry of cases) {
+    let idx = 0;
+    const harness = createHarness(() => {
+      const next = entry.sequence[idx++];
+      assert.ok(next !== undefined, entry.label);
+      return Promise.resolve(next);
+    });
+    const pending = runPrEventFilter(entry.args, harness.deps);
+    const stream = harness.streams[0];
+    assert.ok(stream !== undefined);
+
+    stream.emitStderr("Listening for events.");
+    await flushMicrotasks();
+    stream.emitStdout(entry.eventLine);
+    const toolResult = await pending;
+    const env = resultEnvelope("swarmready pr-event-filter", toolResult);
+    const data = env.data as { outcome: string; previous_head?: string; action?: string };
+
+    assert.equal(data.outcome, entry.expectedOutcome, entry.label);
+    if (entry.expectedCode === null) {
+      assert.equal(env.ok, true, entry.label);
+      assert.equal(env.error, null, entry.label);
+    } else {
+      assert.equal(env.ok, false, entry.label);
+      assert.equal(env.error?.code, entry.expectedCode, entry.label);
+      assert.ok(typeof data.action === "string" && data.action.length > 0, entry.label);
+      assert.match(env.error.nextAction, /^action: /u, entry.label);
+      assert.ok(
+        toolResult.stderr.some((line) => line.startsWith("action: ")),
+        entry.label,
+      );
+    }
+    if (entry.expectedOutcome === "head-changed") {
+      assert.equal(data.previous_head, HEAD_A);
+    }
+    assert.equal(stream.terminated, 1, entry.label);
+  }
+});
+
+void test("maps gh event listen exit code 8 and wall-clock deadline to timeout outcome", async () => {
+  const h1 = createHarness(() => Promise.resolve(snapshot()));
+  const p1 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "30s"]), h1.deps);
+  h1.streams[0]?.emitStderr("Listening for events.");
+  await flushMicrotasks();
+  h1.advanceNow(30_000);
+  h1.streams[0]?.emitExit(8);
+  const r1 = await p1;
+  assert.equal(r1.outcome, "timeout");
+  assert.equal(r1.reads, 1);
+  assert.equal(r1.head, HEAD_A);
+  assert.equal(h1.pendingTimers[0]?.cancelled, true);
+
+  const h2 = createHarness(() => Promise.resolve(snapshot()));
+  const p2 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "15s"]), h2.deps);
+  assert.equal(h2.pendingTimers[0]?.ms, 15_000);
+  h2.advanceNow(15_000);
+  h2.fireFirstTimer();
+  const r2 = await p2;
+  assert.equal(r2.outcome, "timeout");
+  assert.equal(r2.reads, 0);
+  assert.equal(r2.head, null);
+  assert.equal(h2.streams[0]?.terminated, 1);
+});
+
+void test("processes a final event that arrived right before exit code 8", async () => {
+  let resolveRead: ((value: PrSnapshot) => void) | undefined;
+  const harness = createHarness(
+    () =>
+      new Promise<PrSnapshot>((resolve) => {
+        resolveRead = resolve;
+      }),
+  );
+  const pending = waitForPrEvents(
+    parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "10s"]),
+    harness.deps,
+  );
+  const stream = harness.streams[0];
+  assert.ok(stream !== undefined);
+
+  stream.emitStdout(JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }));
+  stream.emitExit(8);
+  assert.ok(resolveRead !== undefined);
+  resolveRead(snapshot({ state: "MERGED" }));
+
+  const result = await pending;
+  assert.equal(result.outcome, "merged");
+  assert.equal(result.events_seen, 1);
+});
+
+void test("unexpected listener exit, unsupported gh event listen, spawn error, and SIGINT fail with action: line", async () => {
+  const h1 = createHarness(() => Promise.resolve(snapshot()));
+  const p1 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), h1.deps);
+  h1.streams[0]?.emitStderr(
+    "fatal: " + ["https://user:topsecret", "github.com/octocat/hello-world"].join("@") + " failed",
+  );
+  h1.streams[0]?.emitExit(1);
+  await assert.rejects(p1, (error: unknown) => {
+    assert.ok(error instanceof ToolError);
+    assert.equal(error.code, "PR_EVENT_FILTER_LISTENER_FAILED");
+    assert.ok(!error.message.includes("topsecret"));
+    assert.ok(error.message.includes("<redacted-url>"));
+    assert.match(error.nextAction, /^action: /u);
+    return true;
+  });
+  assert.equal(h1.streams[0]?.terminated, 1);
+
+  const h2 = createHarness(() => Promise.resolve(snapshot()));
+  const p2 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), h2.deps);
+  h2.streams[0]?.emitError("ENOENT", "spawn gh ENOENT");
+  await assert.rejects(
+    p2,
+    (error: unknown) =>
+      error instanceof ToolError &&
+      error.code === "PR_EVENT_FILTER_GH_UNAVAILABLE" &&
+      error.nextAction.startsWith("action: "),
+  );
+  assert.equal(h2.streams[0]?.terminated, 1);
+
+  const h3 = createHarness(() => Promise.resolve(snapshot()));
+  const p3 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), h3.deps);
+  h3.streams[0]?.emitStderr('unknown command "event" for "gh"');
+  h3.streams[0]?.emitExit(1);
+  await assert.rejects(
+    p3,
+    (error: unknown) =>
+      error instanceof ToolError &&
+      error.code === "PR_EVENT_FILTER_UNSUPPORTED_STREAM" &&
+      error.nextAction.startsWith("action: "),
+  );
+
+  const h4 = createHarness(() => Promise.resolve(snapshot()));
+  const p4 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), h4.deps);
+  h4.fireSignal("SIGINT");
+  await assert.rejects(
+    p4,
+    (error: unknown) =>
+      error instanceof ToolError &&
+      error.code === "PR_EVENT_FILTER_INTERRUPTED" &&
+      error.nextAction.startsWith("action: "),
+  );
+  assert.equal(h4.streams[0]?.terminated, 1);
+  assert.equal(h4.activeSignals.get("SIGINT")?.size ?? 0, 0);
+  assert.equal(h4.activeSignals.get("SIGTERM")?.size ?? 0, 0);
+});
+
+void test("emits head-changed immediately on attach and handles synchronous startup exit", async () => {
+  const harness = createHarness(() => Promise.resolve(snapshot({ headRefOid: HEAD_B })));
+  const pending = waitForPrEvents(
+    parsePrEventFilterArgs(["--pr", PR_URL, "--head", HEAD_A.slice(0, 10)]),
+    harness.deps,
+  );
+  harness.streams[0]?.emitStderr("Listening for events.");
+  const result = await pending;
+  assert.equal(result.outcome, "head-changed");
+  assert.equal(result.head, HEAD_B);
+  assert.equal(result.previous_head, HEAD_A.slice(0, 10));
+
+  let terminated = 0;
+  const syncTimeout = await waitForPrEvents(
+    parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "5s"]),
+    {
+      startEventStream(_args, callbacks) {
+        callbacks.onExit(8, null);
+        return {
+          terminate(): Promise<void> {
+            terminated += 1;
+            return Promise.resolve();
+          },
+        };
+      },
+      readPrState: () => Promise.resolve(snapshot()),
+      now: () => 5_000,
+      setTimer: () => ({ cancel(): void {} }),
+      registerSignal: () => () => {},
+    },
+  );
+  assert.equal(syncTimeout.outcome, "timeout");
+  assert.equal(terminated, 1);
+});
+
+void test("createGhPrStateReader paginates checks when hasNextPage is true and handles ENOENT", async () => {
+  const calls: (readonly string[])[] = [];
+  const reader = createGhPrStateReader((args) => {
+    calls.push(args);
+    if (calls.length === 1) {
+      return Promise.resolve({
+        status: 0,
+        stdout: JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                state: "OPEN",
+                isDraft: false,
+                headRefOid: HEAD_A,
+                mergeable: "MERGEABLE",
+                mergeStateStatus: "CLEAN",
+                reviewDecision: null,
+                mergeQueueEntry: null,
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        oid: HEAD_A,
+                        statusCheckRollup: {
+                          state: "SUCCESS",
+                          contexts: {
+                            pageInfo: { hasNextPage: true, endCursor: "page-2" },
+                            nodes: [
+                              {
+                                __typename: "CheckRun",
+                                name: "check-1",
+                                status: "COMPLETED",
+                                conclusion: "SUCCESS",
+                              },
+                            ],
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+                timelineItems: { nodes: [] },
+              },
+            },
+          },
+        }),
+        stderr: "",
+        errorCode: undefined,
+        errorMessage: undefined,
+      });
+    }
+    return Promise.resolve({
+      status: 0,
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            pullRequest: {
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      statusCheckRollup: {
+                        contexts: {
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                          nodes: [
+                            {
+                              __typename: "CheckRun",
+                              name: "check-2",
+                              status: "COMPLETED",
+                              conclusion: "SKIPPED",
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      }),
+      stderr: "",
+      errorCode: undefined,
+      errorMessage: undefined,
+    });
+  });
+
+  const result = await reader({ owner: "octocat", repo: "hello-world", number: 99, url: PR_URL });
+  assert.equal(calls.length, 2);
+  assert.equal(result.checksTruncated, false);
+  assert.equal(result.checks.length, 2);
+
+  const missingReader = createGhPrStateReader(() =>
+    Promise.resolve({
+      status: null,
+      stdout: "",
+      stderr: "",
+      errorCode: "ENOENT",
+      errorMessage: "spawn gh ENOENT",
+    }),
+  );
+  await assert.rejects(
+    missingReader({ owner: "octocat", repo: "hello-world", number: 99, url: PR_URL }),
+    (error: unknown) =>
+      error instanceof ToolError &&
+      error.code === "PR_EVENT_FILTER_GH_UNAVAILABLE" &&
+      error.nextAction.startsWith("action: "),
+  );
+});
