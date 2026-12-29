@@ -390,6 +390,13 @@ export function parseRetireArgs(
     } else if (flag === "--github-repo") {
       if (!/^[\w-]+\/[\w.-]+$/u.test(value) || repository !== undefined) usage();
       repository = value;
+    } else if (flag === "--branch-publication") {
+      if (
+        options.branchPublication !== undefined ||
+        (value !== "exact-pr" && value !== "remote-reachable")
+      )
+        usage();
+      options.branchPublication = value;
     } else if (flag === "--remote-reachability") {
       if (
         options.remoteReachability !== undefined ||
@@ -492,6 +499,8 @@ function safetyFlagArgs(
   parts.push(...evidenceProofRetry(options.evidenceProofCli));
   if (options.remoteReachability !== undefined)
     parts.push("--remote-reachability", options.remoteReachability);
+  if (options.branchPublication !== undefined)
+    parts.push("--branch-publication", options.branchPublication);
   for (const [name, url] of Array.from(options.trustedRemotes ?? new Map<string, string>()))
     parts.push("--trusted-remote", shellQuote(name + "=" + url));
   if (options.forge !== undefined)
@@ -1185,6 +1194,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     processAllowlist: options.processAllowlist,
     now: options.now,
     forge: options.forge,
+    branchPublication: options.branchPublication,
     remoteLookup: options.remoteLookup,
     remoteReachability: options.remoteReachability,
     trustedRemotes: options.trustedRemotes,
@@ -1237,6 +1247,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     processAllowlist: options.processAllowlist,
     now: options.now,
     forge: options.forge,
+    branchPublication: options.branchPublication,
     remoteLookup: options.remoteLookup,
     remoteReachability: options.remoteReachability,
     trustedRemotes: options.trustedRemotes,

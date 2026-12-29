@@ -268,6 +268,16 @@ checks detached `HEAD` and `refs/worktree/*` commits against local
 `trusted-remote` mode requires `--trusted-remote NAME=URL` and a live
 `git ls-remote` lookup for those commits.
 
+By default (`--branch-publication exact-pr`), non-detached branch checkouts
+require one unambiguous same-repository merged or closed PR whose head matches
+exact `HEAD`. Opt in with `--branch-publication remote-reachable` on `inventory`
+or `retire` to allow clean, idle, unowned branch checkouts whose exact `HEAD`
+is reachable from `origin/<default-branch>` or equals `refs/remotes/origin/<branch>`
+after fresh, complete forge evidence rules out open PRs and honors automatic
+opt-out labels. Under the default `trusted-remote` reachability mode, `origin`
+must be configured with `--trusted-remote` and confirmed via live `git ls-remote`.
+Retirement removes only the local checkout and leaves remote branches intact.
+
 An external orchestrator can pass `--user-config /path/to/worktree.json`
 with `--mode auto` and use its existing preference file in place of
 `~/.config/swarmready/worktree.json`. Keep the file outside every repository
