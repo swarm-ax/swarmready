@@ -38,7 +38,7 @@ void test("retire uses the platform snapshot before and after resource release",
   const processes = () => [];
   const monotonic = () => performance.now();
   let released = false;
-  const result = await retire(fx.baseFlags(["--path", target]), true, fx.env, {
+  const result = await retire(fx.baseFlags(["--apply", "--path", target]), true, fx.env, {
     lockDir: fx.lockDir,
     journalDir: fx.journalDir,
     advisoryDir: fx.advisoryDir,
@@ -118,7 +118,7 @@ void test("WL-process-container-revalidation keeps a checkout when a runtime rep
 
   const idle = idleProcessMount();
   const res = await retire(
-    fx.baseFlags(["--path", target]),
+    fx.baseFlags(["--apply", "--path", target]),
     true,
     fx.env,
     fx.baseOverrides({
@@ -172,7 +172,7 @@ void test("WL-process-privacy-revalidation keeps a checkout when privacy is lost
       let privacyChecks = 0;
       let settings: Partial<ReturnType<typeof privacyFixture>["settings"]> = {};
       const result = await retire(
-        fx.baseFlags(["--path", target]),
+        fx.baseFlags(["--apply", "--path", target]),
         true,
         fx.env,
         fx.baseOverrides({
@@ -223,7 +223,7 @@ void test("WL-revalidation-race keeps checkout when file, lock, or HEAD changes 
     const fx = makeFixture(t);
     const { target } = fx.addDetached("wt-race-step5");
     const res = await retire(
-      fx.baseFlags(["--path", target]),
+      fx.baseFlags(["--apply", "--path", target]),
       true,
       fx.env,
       fx.baseOverrides({
@@ -244,7 +244,7 @@ void test("WL-revalidation-race keeps checkout when file, lock, or HEAD changes 
     const fx = makeFixture(t);
     const { target } = fx.addDetached("wt-race-lock");
     const res = await retire(
-      fx.baseFlags(["--path", target]),
+      fx.baseFlags(["--apply", "--path", target]),
       true,
       fx.env,
       fx.baseOverrides({
@@ -265,7 +265,7 @@ void test("WL-revalidation-race keeps checkout when file, lock, or HEAD changes 
     const fx = makeFixture(t);
     const { target } = fx.addDetached("wt-race-step6");
     const res = await retire(
-      fx.baseFlags(["--path", target]),
+      fx.baseFlags(["--apply", "--path", target]),
       true,
       fx.env,
       fx.baseOverrides({
@@ -296,7 +296,7 @@ void test("WL-concurrent-retirement returns admission-timeout -> R when contende
 
   // Contender holds lock past admitBudgetMs -> admission-timeout -> R + fuser diagnostic, untouched!
   const timedOut = await retire(
-    fx.baseFlags(["--path", target]),
+    fx.baseFlags(["--apply", "--path", target]),
     true,
     fx.env,
     fx.baseOverrides({ admitBudgetMs: 80 }),
@@ -311,10 +311,20 @@ void test("WL-concurrent-retirement returns admission-timeout -> R when contende
 
   // Release lock, retire once -> retired, then second invocation on same path -> already-retired or registration-missing!
   await admission.release(hold);
-  const firstRes = await retire(fx.baseFlags(["--path", target]), true, fx.env, fx.baseOverrides());
+  const firstRes = await retire(
+    fx.baseFlags(["--apply", "--path", target]),
+    true,
+    fx.env,
+    fx.baseOverrides(),
+  );
   assert.equal(first(firstRes.rows).verdict, "retired");
   assert.equal(existsSync(target), false);
-  const second = await retire(fx.baseFlags(["--path", target]), true, fx.env, fx.baseOverrides());
+  const second = await retire(
+    fx.baseFlags(["--apply", "--path", target]),
+    true,
+    fx.env,
+    fx.baseOverrides(),
+  );
   const secondRow = first(second.rows);
   assert.equal(secondRow.verdict, "keep");
   assert.equal(secondRow.reason, "registration-missing");
@@ -329,7 +339,7 @@ void test("WL-git-removal-failed classifies Branch 1, Branch 3 orphan -> recover
     const fx = makeFixture(t);
     const { target } = fx.addDetached("wt-fail-b1");
     const res = await retire(
-      fx.baseFlags(["--path", target]),
+      fx.baseFlags(["--apply", "--path", target]),
       true,
       fx.env,
       fx.baseOverrides({
@@ -395,7 +405,7 @@ void test("WL-git-removal-failed classifies Branch 1, Branch 3 orphan -> recover
     const fx = makeFixture(t);
     const { target } = fx.addDetached("wt-orphan-b3");
     const res1 = await retire(
-      fx.baseFlags(["--path", target]),
+      fx.baseFlags(["--apply", "--path", target]),
       true,
       fx.env,
       fx.baseOverrides({
@@ -413,7 +423,7 @@ void test("WL-git-removal-failed classifies Branch 1, Branch 3 orphan -> recover
     writeFileSync(join(target, "leftover.txt"), "orphan\n");
 
     const res2Explicit = await retire(
-      fx.baseFlags(["--path", target]),
+      fx.baseFlags(["--apply", "--path", target]),
       true,
       fx.env,
       fx.baseOverrides(),
@@ -441,7 +451,12 @@ void test("rev662-r1 B1: lockDir and env.env.XDG_STATE_HOME override /tmp proces
   process.env.XDG_STATE_HOME = "/tmp/swarmready-b1-tmp-test";
   try {
     // 1. lockDir + env.env.XDG_STATE_HOME outside /tmp must override process.env.XDG_STATE_HOME=/tmp/...
-    const res = await retire(fx.baseFlags(["--path", target]), true, fx.env, fx.baseOverrides());
+    const res = await retire(
+      fx.baseFlags(["--apply", "--path", target]),
+      true,
+      fx.env,
+      fx.baseOverrides(),
+    );
     assert.equal(first(res.rows).verdict, "retired", JSON.stringify(res.rows));
     assert.equal(existsSync(target), false);
 
@@ -449,7 +464,12 @@ void test("rev662-r1 B1: lockDir and env.env.XDG_STATE_HOME override /tmp proces
     const wt2 = fx.addDetached("wt-b1-env-only");
     const envOnlyOverrides = fx.baseOverrides();
     const { lockDir: _dropLockDir, ...withoutLockDir } = envOnlyOverrides;
-    const resEnv = await retire(fx.baseFlags(["--path", wt2.target]), true, fx.env, withoutLockDir);
+    const resEnv = await retire(
+      fx.baseFlags(["--apply", "--path", wt2.target]),
+      true,
+      fx.env,
+      withoutLockDir,
+    );
     assert.equal(first(resEnv.rows).verdict, "retired", JSON.stringify(resEnv.rows));
     assert.equal(existsSync(wt2.target), false);
   } finally {
@@ -461,7 +481,7 @@ void test("rev662-r1 B1: lockDir and env.env.XDG_STATE_HOME override /tmp proces
   const wt3 = fx.addDetached("wt-b1-unusable");
   const unavailDiag = "Stall witness directory or flock is unavailable.";
   const unavailRes = await retire(
-    fx.baseFlags(["--path", wt3.target]),
+    fx.baseFlags(["--apply", "--path", wt3.target]),
     true,
     fx.env,
     fx.baseOverrides({
@@ -484,7 +504,7 @@ void test("rev662-r1 B1: lockDir and env.env.XDG_STATE_HOME override /tmp proces
   const stalledPath = join(fx.lockDir, "witness", "stalled-path-abc.lock");
   const stalledDiag = "fuser -v " + stalledPath;
   const stalledRes = await retire(
-    fx.baseFlags(["--path", wt3.target]),
+    fx.baseFlags(["--apply", "--path", wt3.target]),
     true,
     fx.env,
     fx.baseOverrides({
@@ -573,7 +593,7 @@ void test("rev662-r1 F7: !pinRes.ok returns early Keep, Step 4.1 rejects unset a
     let deletedGitFile = false;
     const basePM = idleProcessMount();
     const res = await retire(
-      fx.baseFlags(["--path", target]),
+      fx.baseFlags(["--apply", "--path", target]),
       true,
       fx.env,
       fx.baseOverrides({
@@ -739,7 +759,7 @@ for (const change of ["", "writable", "config"])
       t.after(() => server.close());
       const idle = idleProcessMount();
       const result = await retire(
-        fx.baseFlags(["--path", target, "--user-config", config]),
+        fx.baseFlags(["--apply", "--path", target, "--user-config", config]),
         true,
         fx.env,
         fx.baseOverrides({
@@ -781,36 +801,57 @@ for (const change of ["", "writable", "config"])
     },
   );
 
-void test("initial classifier timeout keeps a checkout even when eligibility later passes", async (t) => {
-  const fx = makeFixture(t);
-  const { target } = fx.addDetached("wt-classifier");
-  const parsed = parseRetireArgs(fx.baseFlags(["--path", target]), fx.env.cwd, fx.env.platform);
-  let lookups = 0;
-  parsed.options.identityLookup = (data) => {
-    if (++lookups > 1) return lookupIdentities(data, gitProgram() ?? null);
-    return {
-      status: 0,
-      signal: null,
-      error: undefined,
-      stderr: Buffer.alloc(0),
-      stdout: Buffer.from(
-        "SR1 BEGIN 0\nSR1 TIMEOUT 0 " + Buffer.from(fx.repo).toString("hex") + "\nSR1 END 1\n",
-      ),
-    };
-  };
-  const request = {
-    parsed,
-    env: {
-      ...fx.env,
-      env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+// Exercise Darwin selector handling with the fixture's Linux inspection providers.
+for (const platform of ["linux", "darwin"] as const)
+  void test(
+    "initial classifier timeout keeps a checkout even when eligibility later passes on " + platform,
+    async (t) => {
+      const fx = makeFixture(t);
+      const { target } = fx.addDetached("wt-classifier");
+      const parsed = parseRetireArgs(
+        fx.baseFlags([
+          "--apply",
+          "--path",
+          target,
+          ...(platform === "darwin" ? ["--process-visibility", "same-uid-visible"] : []),
+        ]),
+        fx.env.cwd,
+        platform,
+      );
+      let lookups = 0;
+      parsed.options.identityLookup = (data) => {
+        if (++lookups > 1) return lookupIdentities(data, gitProgram() ?? null);
+        return {
+          status: 0,
+          signal: null,
+          error: undefined,
+          stderr: Buffer.alloc(0),
+          stdout: Buffer.from(
+            "SR1 BEGIN 0\nSR1 TIMEOUT 0 " + Buffer.from(fx.repo).toString("hex") + "\nSR1 END 1\n",
+          ),
+        };
+      };
+      const request = {
+        parsed,
+        env: {
+          ...fx.env,
+          env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+        },
+        json: true,
+      };
+      const result = await executeRetire({ ...request, overrides: fx.baseOverrides() });
+      const row = first(result.rows);
+      assert.equal(lookups, 2);
+      assert.equal(row.verdict, "keep");
+      assert.ok(existsSync(target));
+      assert.equal(row.reason, "inspection-timeout");
+      assert.equal(reasonExit(row.reason), 0);
+      assert.ok(row.next.includes("--apply --path " + target));
+      if (platform === "darwin") {
+        assert.match(row.next, /--process-visibility same-uid-visible/u);
+        rmSync(join(target, ".git"));
+        const missing = await executeRetire({ ...request, overrides: fx.baseOverrides() });
+        assert.equal(first(missing.rows).reason, "platform-unsupported");
+      }
     },
-    json: true,
-  };
-  const result = await executeRetire({ ...request, overrides: fx.baseOverrides() });
-  const row = first(result.rows);
-  assert.equal(lookups, 2);
-  assert.equal(row.verdict, "keep");
-  assert.ok(existsSync(target));
-  assert.equal(row.reason, "inspection-timeout");
-  assert.ok(row.next.includes("--path " + target));
-});
+  );

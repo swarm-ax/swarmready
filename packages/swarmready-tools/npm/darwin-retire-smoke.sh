@@ -36,9 +36,9 @@ expect() {
       console.error(JSON.stringify(r)); process.exit(1);
     }'
 }
-run_retire "$base/topic" --user-config "$base/owner.json"
+run_retire "$base/topic" --apply --user-config "$base/owner.json"
 expect platform-unsupported
-run_retire "$base/topic" --user-config "$base/disabled.json" --process-visibility same-uid-visible
+run_retire "$base/topic" --apply --user-config "$base/disabled.json" --process-visibility same-uid-visible
 expect platform-unsupported
 scoped() {
   run_retire "$base/topic" --user-config "$base/owner.json" --process-visibility same-uid-visible "$@"
@@ -66,7 +66,7 @@ transient_keep() {
 scoped_stable() {
   attempt=1
   while :; do
-    scoped
+    scoped --apply
     if [ "$attempt" -ge 4 ] || ! transient_keep "$attempt"; then return; fi
     attempt=$((attempt + 1))
   done
@@ -78,7 +78,7 @@ cat >project.json <<'JSON'
  "commands":{"setup":"setup","allocateRetry":"allocate","inspectResource":"inspect","applyProfileAfterStop":"apply","releaseRetry":"retry"}}
 JSON
 chmod 0600 project.json
-scoped --config "$base/project.json"
+scoped --apply --config "$base/project.json"
 expect platform-unsupported
 node -e '
   const row = require("./result.json").data[0];
@@ -87,7 +87,16 @@ node -e '
     message: "Native macOS retirement cannot run project release hooks. Keep the checkout and inspect its resources.",
     next: "git -C " + process.cwd() + "/repo" + " worktree list --porcelain"
   })'
-scoped --discard-evidence foo=invalid
+# A selector alone never authorizes native removal.
+cp -p "$admin/index" index.before
+scoped
+expect platform-unsupported
+test -f topic/.git
+cmp index.before "$admin/index"
+test ! "$admin/index" -nt index.before
+scoped --apply --path "$base/peer"
+expect platform-unsupported
+scoped --apply --discard-evidence foo=invalid
 expect platform-unsupported
 # The parent shell keeps a descriptor open throughout the observer scan.
 exec 8<topic/.git
@@ -100,13 +109,15 @@ scoped_stable
 expect retired
 test ! -e topic
 test ! -e "$admin"
+scoped --apply
+expect platform-unsupported
 git -C repo worktree list --porcelain >registered
 test "$(grep -c '^worktree ' registered)" = 2
 grep -Fxq "worktree $base/peer" registered
 test -f peer/.git
 git -C repo rev-parse --verify refs/heads/main >/dev/null
 # A single linked peer exercises the observation that a primary Keep must skip.
-run_retire "$base/repo" --user-config "$base/owner.json" --process-visibility same-uid-visible
+run_retire "$base/repo" --apply --user-config "$base/owner.json" --process-visibility same-uid-visible
 STATUS=$status node -e '
   const assert = require("node:assert/strict"), r = require("./result.json");
   assert.equal(process.env.STATUS, "0");

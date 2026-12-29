@@ -59,7 +59,9 @@ const reply = (row, override = {}) => {
   process.exitCode = status;
 };
 const unsupported = { verdict: "keep", reason: "platform-unsupported" };
-if (value("--path") === base + "/repo") {
+if (!require("node:fs").existsSync(value("--path")) || !args.includes("--apply") || args.filter(arg => arg === "--path").length !== 1) {
+  reply(unsupported);
+} else if (value("--path") === base + "/repo") {
   reply({ path: base + "/repo", verdict: "keep", reason: "primary-checkout", process_evidence: [] });
 } else if (args.includes("--config")) {
   reply({

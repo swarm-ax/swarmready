@@ -48,7 +48,7 @@ void test("WL-clean-idle positive full CLI retire removes clean aged checkout an
       cliPath,
       "worktree",
       "retire",
-      ...fx.baseFlags(["--path", target, "--json"]),
+      ...fx.baseFlags(["--apply", "--path", target, "--json"]),
     ],
     { cwd: fx.repo, env: cliEnv, encoding: "utf8" },
   );
@@ -95,7 +95,12 @@ void test("WL-shared-stash retires checkout leaving refs/stash intact and omitte
   const stashOid = fx.git(fx.repo, "rev-parse", "refs/stash");
   ageTree(target, realpathSync(fx.git(target, "rev-parse", "--absolute-git-dir")));
 
-  const res = await retire(fx.baseFlags(["--path", target]), true, fx.env, fx.baseOverrides());
+  const res = await retire(
+    fx.baseFlags(["--apply", "--path", target]),
+    true,
+    fx.env,
+    fx.baseOverrides(),
+  );
   assert.equal(res.rows.length, 1);
   const row = first(res.rows);
   assert.equal(row.verdict, "retired");
@@ -134,7 +139,7 @@ void test("WL-live-retirement derives verdicts from live state for explicit --pa
 
   // Explicit --path on live-dirty checkout -> Keep (tracked-edits) despite cache!
   const dirtyRes = await retire(
-    fx.baseFlags(["--path", dirty.target]),
+    fx.baseFlags(["--apply", "--path", dirty.target]),
     true,
     fx.env,
     fx.baseOverrides(),
@@ -176,7 +181,7 @@ void test("WL-user-retirement-disabled keeps even explicit --path when user conf
 
   let gitCalls = 0;
   const res = await retire(
-    fx.baseFlags(["--path", target, "--user-config", userCfg]),
+    fx.baseFlags(["--apply", "--path", target, "--user-config", userCfg]),
     true,
     fx.env,
     fx.baseOverrides({
@@ -212,7 +217,7 @@ void test("WL-user-retirement-disabled keeps even explicit --path when user conf
       },
     };
     const step4Flip = await retire(
-      fx.baseFlags(["--path", target, "--user-config", userCfg]),
+      fx.baseFlags(["--apply", "--path", target, "--user-config", userCfg]),
       true,
       fx.env,
       fx.baseOverrides({
@@ -234,7 +239,7 @@ void test("WL-user-retirement-disabled keeps even explicit --path when user conf
   // Mid-run flip to retire: "off" between Step 5 and Step 6 (caught by Step 6.1) keeps checkout!
   writeFileSync(userCfg, JSON.stringify({ retire: "advise" }) + "\n", { mode: 0o600 });
   const midFlip = await retire(
-    fx.baseFlags(["--path", target, "--user-config", userCfg]),
+    fx.baseFlags(["--apply", "--path", target, "--user-config", userCfg]),
     true,
     fx.env,
     fx.baseOverrides({
@@ -252,7 +257,7 @@ void test("WL-user-retirement-disabled keeps even explicit --path when user conf
   // Malformed user config -> unknown-retirement-preference -> P.
   writeFileSync(userCfg, "{not-json", { mode: 0o600 });
   const bad = await retire(
-    fx.baseFlags(["--path", target, "--user-config", userCfg]),
+    fx.baseFlags(["--apply", "--path", target, "--user-config", userCfg]),
     true,
     fx.env,
     fx.baseOverrides({ preferenceCommand: "cat " + userCfg }),
@@ -274,7 +279,7 @@ void test("WL-automatic-retirement-opt-out blocks --branch and --mode auto on gl
   {
     const { forge, calls } = makeMergedForge("owner/repo", { "feat/opt-out": { head } });
     const res = await retire(
-      fx.baseFlags(["--branch", "feat/opt-out", "--mode", "advise"]),
+      fx.baseFlags(["--apply", "--branch", "feat/opt-out", "--mode", "advise"]),
       true,
       fx.env,
       fx.baseOverrides({ forge, autoRetireEnabled: false }),
@@ -326,7 +331,7 @@ void test("WL-automatic-retirement-opt-out blocks --branch and --mode auto on gl
       "feat/opt-out": { head, labels: ["keep-worktree"] },
     });
     const res = await retire(
-      fx.baseFlags(["--path", target]),
+      fx.baseFlags(["--apply", "--path", target]),
       true,
       fx.env,
       fx.baseOverrides({ forge, autoRetireEnabled: false, optOutLabels: ["keep-worktree"] }),
@@ -471,7 +476,12 @@ void test("WL-gate-agreement inventory and retire produce identical Keep reason 
     assert.ok(invRow !== undefined, c.name + " must exist in inventory");
     assert.equal(invRow.reason, c.expectedReason, c.name);
 
-    const retRes = await retire(fx.baseFlags(["--path", target]), true, fx.env, fx.baseOverrides());
+    const retRes = await retire(
+      fx.baseFlags(["--apply", "--path", target]),
+      true,
+      fx.env,
+      fx.baseOverrides(),
+    );
     assert.equal(retRes.rows.length, 1, c.name);
     const retRow = first(retRes.rows, c.name);
     assert.equal(retRow.verdict, "keep", c.name);
@@ -501,7 +511,7 @@ void test("WL-validation-children retires two verified children before parent an
     ageTree(parent.target, parent.admin);
 
     const flags = fx
-      .baseFlags(["--path", parent.target])
+      .baseFlags(["--apply", "--path", parent.target])
       .map((v, i, arr) => (arr[i - 1] === "--min-idle-hours" ? "0" : v));
     const res = await retire(
       flags,
@@ -542,7 +552,7 @@ void test("WL-validation-children retires two verified children before parent an
     writeFileSync(join(child2Target, "README.md"), "dirty-child\n");
 
     const flags = fx
-      .baseFlags(["--path", parent.target])
+      .baseFlags(["--apply", "--path", parent.target])
       .map((v, i, arr) => (arr[i - 1] === "--min-idle-hours" ? "0" : v));
     const res = await retire(
       flags,

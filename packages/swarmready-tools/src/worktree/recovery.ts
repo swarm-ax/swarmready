@@ -81,7 +81,7 @@ function singlePathRetryCommand(
   return (
     "swarmready worktree retire --repo-dir " +
     shellQuote(repo) +
-    " --path " +
+    " --apply --path " +
     shellQuote(target.display) +
     " --json"
   );

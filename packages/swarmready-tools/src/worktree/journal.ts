@@ -163,15 +163,15 @@ export type JournalWriteResult =
 // exact operator/reconciliation action for every branch.
 export const builtInRecoveryGuide = Object.freeze({
   branch1:
-    "branch 1 (intact checkout): re-run explicit retire (--path) to mark dispatch aborted and re-inspect live",
+    "branch 1 (intact checkout): re-run explicit retire (--apply --path) to mark dispatch aborted and re-inspect live",
   branch2:
-    "branch 2 (target and admin gone): re-run explicit retire (--path) to record completed / already-retired",
+    "branch 2 (target and admin gone): re-run explicit retire (--apply --path) to record completed / already-retired",
   branch3:
     "branch 3 (orphan dir after deregistration): inspect/rescue files, remove leftover dir, then retry retire (resolves completed or superseded)",
   branch4:
     "branch 4 (ambiguous pins or leftover admin): check git worktree list and admin/target; repair or remove leftover admin/checkout, then retry or move journal aside",
   superseded:
-    "superseded (old inodes gone, path reused by new checkout): re-run explicit retire (--path) to mark superseded and inspect the new checkout live",
+    "superseded (old inodes gone, path reused by new checkout): re-run explicit retire (--apply --path) to mark superseded and inspect the new checkout live",
   missingAdmin:
     "missing admin without verified completion: inspect checkout files and git worktree list, then recover or remove manually",
   invalidJournal:

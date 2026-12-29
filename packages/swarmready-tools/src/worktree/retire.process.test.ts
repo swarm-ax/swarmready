@@ -78,6 +78,31 @@ function cli(childEnv: NodeJS.ProcessEnv, preloads: string[], ...args: string[])
 }
 const parse = (stdout: string) => JSON.parse(stdout) as Envelope;
 
+void test("unconfigured missing path keeps exit zero on preview and apply", (t) => {
+  const { repo, root, childEnv } = fixture(t);
+  for (const flags of [[], ["--apply"]]) {
+    const result = cli(
+      childEnv,
+      ["idle-process"],
+      "retire",
+      "--repo-dir",
+      repo,
+      ...flags,
+      "--path",
+      join(root, "missing"),
+      "--json",
+    );
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const envelope = parse(result.stdout);
+    assert.equal(envelope.ok, true);
+    assert.equal(envelope.error, null);
+    assert.deepEqual(
+      envelope.data.map((row) => row.reason),
+      ["registration-missing"],
+    );
+  }
+});
+
 void test("retire on Linux Node.js previews read-only by default and keeps with missing policy", (t) => {
   const { repo, root, childEnv } = fixture(t);
   const result = cli(childEnv, ["idle-process"], "retire", "--repo-dir", repo, "--json");

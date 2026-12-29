@@ -204,8 +204,8 @@ export async function executeManualEvidenceDiscard(
   });
 
   // Strict explicit single-checkout manual request only.
-  if (options.mode !== "explicit" || options.apply === true || options.branch !== undefined) {
-    return reject("manual evidence discard is forbidden in automatic or bulk mode");
+  if (options.mode !== "explicit" || options.apply !== true || options.branch !== undefined) {
+    return reject("manual evidence discard requires --apply on one explicit --path");
   }
   if (!sha256Pattern.test(options.expectedSha256)) {
     return reject("expected SHA-256 digest must be 64 lowercase hex characters");

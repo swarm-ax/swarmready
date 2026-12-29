@@ -958,7 +958,7 @@ void test("branch-publication remote-reachable preserves all independent gates a
       10_000,
     );
     const res = await retire(
-      fx.baseFlags([...optInFlags, "--path", wt.target, "--walk-budget-ms", "10000"]),
+      fx.baseFlags([...optInFlags, "--apply", "--path", wt.target, "--walk-budget-ms", "10000"]),
       true,
       fx.env,
       fx.baseOverrides({

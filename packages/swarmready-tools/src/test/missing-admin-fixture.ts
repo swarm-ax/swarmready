@@ -239,6 +239,7 @@ export function fixture(t: TestContext, variant = "attached", base = lockFixture
     [
       "--repo-dir",
       repo,
+      ...(variant === "auto" ? ["--mode", "auto"] : ["--apply"]),
       "--path",
       target,
       "--ownership",
@@ -269,7 +270,6 @@ export function fixture(t: TestContext, variant = "attached", base = lockFixture
     repo,
   );
   parsed.options.proof = proof;
-  if (variant === "auto") Object.assign(parsed, { mode: "auto" });
   if (variant === "owner") {
     parsed.options.ownership = join(root, "ownership");
     writeFileSync(
