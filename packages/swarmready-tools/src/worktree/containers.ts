@@ -164,45 +164,10 @@ function query(socketPath: string, path: string): Promise<unknown> {
   });
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-function validName(value: unknown): value is string {
-  return typeof value === "string" && /^\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(value);
-}
-function absentOrFalse(value: unknown): boolean {
-  return value === undefined || value === false;
-}
-function isConclusivelyInactive(
-  container: Record<string, unknown>,
-  inspect: Record<string, unknown>,
-): boolean {
-  const { State: status } = container;
-  const state = inspect.State;
-  if ((status !== "created" && status !== "exited") || !isRecord(state)) return false;
-  if (
-    container.Status !== undefined &&
-    (typeof container.Status !== "string" ||
-      /removal\s+in\s+progress|\bremoving\b/iu.test(container.Status))
-  )
-    return false;
-  if (container.Pid !== undefined && container.Pid !== 0) return false;
-  return (
-    state.Status === status &&
-    state.Running === false &&
-    state.Paused === false &&
-    state.Restarting === false &&
-    state.Dead === false &&
-    state.Pid === 0 &&
-    [container, inspect, state].every(
-      (record) => absentOrFalse(record.RemovalInProgress) && absentOrFalse(record.Removing),
-    )
-  );
-}
 function object(socket: string, value: unknown): Record<string, unknown> {
-  if (!isRecord(value))
+  if (value === null || typeof value !== "object" || Array.isArray(value))
     throw fail("container runtime socket " + socket + ": unexpected runtime record");
-  return value;
+  return value as Record<string, unknown>;
 }
 function name(socket: string, value: unknown) {
   if (typeof value !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(value))
@@ -264,36 +229,30 @@ export async function containerMounts(
     inspected = true;
     if (!Array.isArray(containers))
       throw fail("container runtime socket " + socket + ": missing container list");
-    const idCounts = new Map<string, number>();
-    for (const item of containers) {
-      if (!isRecord(item) || typeof item.Id !== "string") continue;
-      const key = item.Id.toLowerCase();
-      idCounts.set(key, (idCounts.get(key) ?? 0) + 1);
-    }
     for (const container of containers) {
-      const containerRecord = object(socket, container);
-      const { Id, Names, Image } = containerRecord;
+      const { Id, Names, Image } = object(socket, container);
       const id = name(socket, Id);
       const inspect = object(socket, await query(socket, "/containers/" + id + "/json"));
       const { Mounts } = inspect;
-      if (!Array.isArray(Mounts))
-        throw fail("container runtime socket " + socket + ": missing mount list");
       const names =
-        Array.isArray(Names) && Names.every(validName)
+        Array.isArray(Names) &&
+        Names.every(
+          (n: unknown): n is string =>
+            typeof n === "string" && /^\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(n),
+        )
           ? Names.map((n) => n.replace(/^\//u, "")).sort()
           : [];
-      const consistent =
-        idCounts.get(id.toLowerCase()) === 1 &&
-        (inspect.Id === undefined || inspect.Id === id) &&
-        (Names === undefined || names.length > 0) &&
-        (inspect.Name === undefined ||
-          (validName(inspect.Name) &&
-            (Names === undefined || names.includes(inspect.Name.replace(/^\//u, "")))));
-      if (consistent && isConclusivelyInactive(containerRecord, inspect)) continue;
       const image = typeof Image === "string" ? Image : undefined;
       // Inspect.Image is an image ID. Match the exact reference from the list.
       const identity =
-        consistent && image !== undefined && image.trim() !== "" && names.length === 1;
+        image !== undefined &&
+        image.trim() !== "" &&
+        names.length === 1 &&
+        (inspect.Id === undefined || inspect.Id === id) &&
+        (inspect.Name === undefined ||
+          (typeof inspect.Name === "string" && names[0] === inspect.Name.replace(/^\//u, "")));
+      if (!Array.isArray(Mounts))
+        throw fail("container runtime socket " + socket + ": missing mount list");
       for (const value of Mounts) {
         const mount = object(socket, value);
         if (mount.Type === "tmpfs") continue;
