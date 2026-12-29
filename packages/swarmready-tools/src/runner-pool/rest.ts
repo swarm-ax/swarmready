@@ -1,4 +1,5 @@
 import { ToolError } from "../shared/output.ts";
+import { parseRunnerPoolConfig } from "./config.ts";
 import type {
   PoolReadFailureReason,
   PoolSnapshot,
@@ -40,7 +41,12 @@ function apiRoot(value: string) {
   );
 }
 
-function httpReason(status: number): PoolReadFailureReason {
+function httpReason({ status, headers }: Response): PoolReadFailureReason {
+  if (
+    status === 403 &&
+    (headers.get("x-ratelimit-remaining") === "0" || headers.has("retry-after"))
+  )
+    return "rate-limited";
   if (status === 401 || status === 403 || status === 404 || status === 429) return `http-${status}`;
   return status >= 500 ? "http-5xx" : "http-error";
 }
@@ -50,6 +56,7 @@ async function readPage(response: Response, phase: "runs" | "jobs") {
   const reader = response.body?.getReader();
   if (!reader) return "invalid-json";
   const decoder = new TextDecoder("utf-8", { fatal: true });
+  let complete = false;
   let bytes = 0;
   let text = "";
   try {
@@ -57,9 +64,19 @@ async function readPage(response: Response, phase: "runs" | "jobs") {
     while (!chunk.done) {
       bytes += chunk.value.byteLength;
       if (bytes > 8 * 1024 * 1024) return "response-too-large";
-      text += decoder.decode(chunk.value, { stream: true });
+      try {
+        text += decoder.decode(chunk.value, { stream: true });
+      } catch {
+        return "invalid-json";
+      }
       chunk = await reader.read();
     }
+    complete = true;
+  } finally {
+    if (!complete) await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+  try {
     const page = JSON.parse(text + decoder.decode()) as {
       workflow_runs: Row[];
       jobs: Row[];
@@ -94,9 +111,10 @@ function exclude(job: Row, run: number, options: MeasureRunnerPoolOptions) {
 }
 
 export async function measureRunnerPool(
-  config: RunnerPoolConfig,
+  input: RunnerPoolConfig,
   options: MeasureRunnerPoolOptions,
 ): Promise<PoolSnapshot> {
+  const config = parseRunnerPoolConfig(input);
   const now = options.now ?? Date.now;
   const start = now();
   const root = apiRoot(
@@ -104,7 +122,11 @@ export async function measureRunnerPool(
   );
   const token = options.token?.trim() ?? "";
   const missingToken = token === "" && options.allowUnauthenticated !== true;
-  const headers = token ? { Authorization: "Bearer " + token } : {};
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (token) headers.Authorization = "Bearer " + token;
   const selfKey = options.selfRepo.toLowerCase();
   let restCalls = 0;
   const tasks: (() => Promise<void>)[] = [];
@@ -147,7 +169,10 @@ export async function measureRunnerPool(
             root + "/repos/" + repo + "/actions/runs" + path,
             { headers, redirect: "error", signal: controller.signal },
           );
-          if (!response.ok) return fail(httpReason(response.status), response.status);
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => undefined);
+            return fail(httpReason(response), response.status);
+          }
           const page = await readPage(response, phase);
           if (controller.signal.aborted || now() >= requested + timeout) return fail(timeoutReason);
           if (typeof page === "string") return fail(page);

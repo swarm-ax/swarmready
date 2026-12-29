@@ -44,6 +44,8 @@ void test("deduplicates transitioning runs and excludes one self job only", asyn
       fetch: async (url, init) => {
         urls.push(url);
         assert.equal(init.redirect, "error");
+        assert.equal(new Headers(init.headers).get("Accept"), "application/vnd.github+json");
+        assert.equal(new Headers(init.headers).get("X-GitHub-Api-Version"), "2022-11-28");
         assert.equal(new Headers(init.headers).get("Authorization"), "Bearer private-value");
         return url.includes("/jobs?") ? jobs(active) : runs([7]);
       },
@@ -216,4 +218,93 @@ void test("bounds fan-out and skips pending jobs after a repository fails", asyn
   assert.ok(peerCalls > 0 && peerCalls <= 4);
   assert.equal(snapshot.ownDemand, 6);
   assert.equal(snapshot.failedPeers[0]?.phase, "jobs");
+});
+
+void test("rejects invalid configuration before sending requests", async () => {
+  let calls = 0;
+  for (const invalid of [
+    { maxConcurrency: 0 },
+    { maxConcurrency: NaN },
+    { maxRunsPerRepo: 101 },
+    { requestTimeoutMs: 99 },
+    { totalTimeoutMs: 3999 },
+    { repos: [{ repo: "example/..", weight: 1 }] },
+  ]) {
+    await assert.rejects(
+      measureRunnerPool(
+        { ...config, ...invalid },
+        {
+          ...options,
+          fetch: async () => {
+            calls++;
+            return runs([]);
+          },
+        },
+      ),
+      (error: unknown) =>
+        error instanceof ToolError &&
+        error.code === "RUNNER_POOL_CONFIG" &&
+        error.nextAction.startsWith("action:"),
+    );
+  }
+  assert.equal(calls, 0);
+});
+
+void test("cancels unread bodies and releases locks on early returns", async () => {
+  for (const [status, bytes, reason] of [
+    [200, new Uint8Array(8 * 1024 * 1024 + 1), "response-too-large"],
+    [200, Uint8Array.of(255), "invalid-json"],
+    [403, Uint8Array.of(1), "http-403"],
+  ] as const) {
+    let cancelled = 0;
+    const bodies: ReadableStream<Uint8Array>[] = [];
+    const snapshot = await measureRunnerPool(config, {
+      ...options,
+      fetch: async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes);
+          },
+          cancel() {
+            cancelled++;
+          },
+        });
+        bodies.push(body);
+        return new Response(body, { status });
+      },
+    });
+    assert.equal(snapshot.selfFailure?.reason, reason);
+    assert.equal(cancelled, snapshot.restCalls);
+    assert.ok(bodies.every((body) => !body.locked));
+  }
+});
+
+void test("classifies a mid-stream transport failure separately from invalid JSON", async () => {
+  const snapshot = await measureRunnerPool(config, {
+    ...options,
+    fetch: async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(Uint8Array.of(123));
+          },
+          pull() {
+            throw new TypeError("terminated");
+          },
+        }),
+      ),
+  });
+  assert.equal(snapshot.selfFailure?.reason, "network-error");
+});
+
+void test("recognizes rate limits on forbidden responses without retrying", async () => {
+  for (const header of ["x-ratelimit-remaining", "retry-after"]) {
+    const snapshot = await measureRunnerPool(config, {
+      ...options,
+      fetch: async () => new Response(null, { status: 403, headers: { [header]: "0" } }),
+    });
+    assert.equal(snapshot.selfFailure?.reason, "rate-limited");
+    assert.equal(snapshot.selfFailure.httpStatus, 403);
+    assert.equal(snapshot.restCalls, 4);
+  }
 });
