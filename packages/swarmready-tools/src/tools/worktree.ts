@@ -25,16 +25,15 @@ import { closeInherited } from "../worktree/supervise-process.ts";
 
 export const schema = {
   name: "worktree",
-  description: "Use --path DIR with inventory or retire.",
+  description: "--path DIR with inventory or retire",
   commands: ["inventory", "contract", "retire", "setup", "resource", "recover"],
   flags: [
-    "--help",
-    "--json",
-    "--repo-dir DIR",
+    // --help and --json are listed once in the global schema.
+    "--repo-dir D",
     "--path DIR",
     "--detached",
     "--apply",
-    "--branch NAME",
+    "--branch B",
     "--mode advise|auto",
     "--process-visibility MODE",
     "--user-config PATH",
@@ -44,19 +43,20 @@ export const schema = {
     "--process-allowlist LIST",
     "--min-idle-hours N",
     "--walk-budget-ms N",
-    "--default-branch NAME",
+    "--default-branch B",
     "--protected-ref REF",
     "--protected-pattern GLOB",
     ...ignoredFlags,
     ...evidenceProofFlags,
     "--github-repo REPO",
+    "--branch-publication exact-pr|remote-reachable",
     "--forge-max-age-ms N",
     "--trusted-remote NAME=URL",
     "--remote-reachability MODE",
     "--lookup-timeout-ms N",
-    "--config FILE",
-    "--target DIR",
-    "--source DIR",
+    "--config F",
+    "--target D",
+    "--source D",
     "--check",
     "--slot N",
     "--allow-tmp-target",
@@ -113,6 +113,13 @@ export function parseOptions(args: string[]): Options {
     else if (flag === "--github-repo") {
       if (!/^[\w-]+\/[\w.-]+$/u.test(value) || repository !== undefined) usage();
       repository = value;
+    } else if (flag === "--branch-publication") {
+      if (
+        options.branchPublication !== undefined ||
+        (value !== "exact-pr" && value !== "remote-reachable")
+      )
+        usage();
+      options.branchPublication = value;
     } else if (flag === "--remote-reachability") {
       if (
         options.remoteReachability !== undefined ||
