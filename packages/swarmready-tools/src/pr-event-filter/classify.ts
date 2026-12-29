@@ -1,16 +1,17 @@
 import { hasUserinfo } from "../shared/evidence-set.ts";
 import { exitStatus, sanitizeLegacyLine, ToolError, ToolResult } from "../shared/output.ts";
-import { headMatches } from "./args.ts";
+import { headMatches, nextTimeoutDuration } from "./args.ts";
 import type {
   CheckBucket,
   CheckSummary,
   ClassificationDecision,
   PrCheckItem,
-  PrEventInputMode,
+  PrEventFilterOptions,
   PrEventOutcome,
   PrEventPayload,
   PrEventUntil,
   PrSnapshot,
+  PrTarget,
   StdinEventClassification,
 } from "./types.ts";
 
@@ -21,6 +22,8 @@ export const EMPTY_CHECKS: CheckSummary = {
   pending: 0,
   skipped: 0,
 };
+
+const EXAMPLE_PR_URL = "https://github.com/OWNER/REPO/pull/123";
 
 const FAILING_CONCLUSIONS = new Set([
   "FAILURE",
@@ -58,6 +61,37 @@ function sanitizeLabel(name: string): string {
   return text.length > MAX_NAME_CHARS ? text.slice(0, MAX_NAME_CHARS - 1) + "…" : text;
 }
 
+function checkTimestampMs(item: PrCheckItem): number {
+  const raw =
+    item.kind === "check_run"
+      ? (item.startedAt ?? item.completedAt ?? null)
+      : (item.createdAt ?? null);
+  if (raw === null || raw === "") return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+// Keep only the latest run per (name, workflow, event) for CheckRuns and per context name for
+// StatusContexts, matching `gh pr checks` (`eliminateDuplicates`). This prevents superseded
+// failed attempts from reporting `checks_failed` after a rerun succeeded.
+export function eliminateDuplicateChecks(checks: readonly PrCheckItem[]): PrCheckItem[] {
+  const latest = new Map<string, { item: PrCheckItem; ts: number }>();
+  for (const item of checks) {
+    const key =
+      item.kind === "check_run"
+        ? `check_run\0${item.name}\0${item.workflow ?? ""}\0${item.event ?? ""}`
+        : `status_context\0${item.name}`;
+    const ts = checkTimestampMs(item);
+    const existing = latest.get(key);
+    if (existing === undefined || ts >= existing.ts) {
+      latest.set(key, { item, ts });
+    }
+  }
+  const result: PrCheckItem[] = [];
+  for (const entry of latest.values()) result.push(entry.item);
+  return result;
+}
+
 export function classifyCheckItem(item: PrCheckItem): CheckBucket {
   if (item.kind === "check_run") {
     const status = (item.status ?? "").toUpperCase();
@@ -76,13 +110,14 @@ export function classifyCheckItem(item: PrCheckItem): CheckBucket {
 }
 
 export function summarizeChecks(checks: readonly PrCheckItem[]): CheckSummary {
+  const deduped = eliminateDuplicateChecks(checks);
   let passed = 0;
   let failed = 0;
   let pending = 0;
   let skipped = 0;
   const failedNames: string[] = [];
 
-  for (const item of checks) {
+  for (const item of deduped) {
     const bucket = classifyCheckItem(item);
     if (bucket === "passed") passed += 1;
     else if (bucket === "failed") {
@@ -95,7 +130,7 @@ export function summarizeChecks(checks: readonly PrCheckItem[]): CheckSummary {
   }
 
   return {
-    total: checks.length,
+    total: deduped.length,
     passed,
     failed,
     pending,
@@ -105,7 +140,8 @@ export function summarizeChecks(checks: readonly PrCheckItem[]): CheckSummary {
 }
 
 // Inspect merge-queue timeline events in chronological order.
-// A later commit push or re-queue clears an earlier ejection so stale ejections never fire.
+// A later commit push, re-queue, or removal with reason "merged" clears ejection so neither stale
+// ejections nor a momentary OPEN/merged race trigger a false `ejected` outcome.
 export function detectMergeQueueEjection(
   snapshot: PrSnapshot,
   wasInMergeQueue: boolean,
@@ -113,19 +149,24 @@ export function detectMergeQueueEjection(
   if (snapshot.state.toUpperCase() !== "OPEN" || snapshot.inMergeQueue) return null;
 
   let activeEjection: string | null = null;
+  let removedAsMerged = false;
   for (const event of snapshot.mergeQueueEvents) {
     if (event.kind === "added" || event.kind === "commit") {
       activeEjection = null;
+      removedAsMerged = false;
     } else {
       const reason = (event.reason ?? "").trim();
       if (reason.toLowerCase() === "merged") {
         activeEjection = null;
+        removedAsMerged = true;
       } else {
         activeEjection = reason !== "" ? sanitizeLabel(reason) : "removed-from-merge-queue";
+        removedAsMerged = false;
       }
     }
   }
   if (activeEjection !== null) return activeEjection;
+  if (removedAsMerged) return null;
   if (wasInMergeQueue) return "removed-from-merge-queue";
   return null;
 }
@@ -135,6 +176,7 @@ export interface ClassifyContext {
   readonly expectedHead?: string | undefined;
   readonly wasInMergeQueue?: boolean | undefined;
   readonly reviewSubmittedEvent?: boolean | undefined;
+  readonly reviewEventState?: string | null | undefined;
 }
 
 // Return a terminal/actionable classification, or null when the PR is still in an
@@ -185,6 +227,8 @@ export function classifyPrState(
     };
   }
 
+  // Only fall back to raw `rollupState` when check nodes are absent or truncated past pagination,
+  // because GitHub's `rollupState` can still reflect a superseded failed attempt after a rerun.
   const rollupState = (snapshot.rollupState ?? "").toUpperCase();
   const rollupFailed =
     checks.failed > 0 ||
@@ -203,27 +247,30 @@ export function classifyPrState(
 
   if (context.until === "checks") {
     const hasPending =
-      checks.pending > 0 ||
-      ((checks.total === 0 || snapshot.checksTruncated) && PENDING_STATUS_STATES.has(rollupState));
-    if (!hasPending) {
+      checks.pending > 0 || (snapshot.checksTruncated && PENDING_STATUS_STATES.has(rollupState));
+    // Zero reported checks keep waiting (bounded by --timeout) rather than emitting ready
+    // prematurely before CI workflows register on a fresh push.
+    if (checks.total > 0 && !hasPending) {
       const reason =
-        checks.total === 0
-          ? "No checks reported; pull request has no failing or pending checks."
-          : checks.passed > 0
-            ? `All ${checks.total} checks completed without failure (${checks.passed} passed, ${checks.skipped} skipped/neutral).`
-            : `All ${checks.total} checks completed without failure (${checks.skipped} skipped/neutral).`;
+        checks.passed > 0
+          ? `All ${checks.total} checks completed without failure (${checks.passed} passed, ${checks.skipped} skipped/neutral).`
+          : `All ${checks.total} checks completed without failure (${checks.skipped} skipped/neutral).`;
       return { outcome: "ready", reason, checks };
     }
   }
 
-  // A review.submitted event that did not set CHANGES_REQUESTED or APPROVED (e.g. COMMENTED review)
-  // is actionable feedback that callers must inspect.
-  if (context.reviewSubmittedEvent === true && reviewDecision !== "APPROVED") {
-    return {
-      outcome: "review_submitted",
-      reason: "Pull request review submitted.",
-      checks,
-    };
+  // Emit `review_submitted` when a review event arrived unless the event explicitly carries
+  // `state: "approved"` under `--until merged`. Do not suppress based on `reviewDecision === "APPROVED"`
+  // alone, because a reviewer can submit a COMMENTED review on an already-approved PR.
+  if (context.reviewSubmittedEvent === true) {
+    const eventReviewState = (context.reviewEventState ?? "").toUpperCase();
+    if (!(context.until === "merged" && eventReviewState === "APPROVED")) {
+      return {
+        outcome: "review_submitted",
+        reason: "Pull request review submitted.",
+        checks,
+      };
+    }
   }
 
   return null;
@@ -238,13 +285,83 @@ function asString(value: unknown): string | null {
   return typeof value === "string" && value !== "" ? value : null;
 }
 
-function safePrUrl(value: unknown): string | null {
+interface EventPrRef {
+  readonly owner: string;
+  readonly repo: string;
+  readonly number: number;
+  readonly url: string;
+}
+
+function parseEventPrUrl(value: unknown): EventPrRef | null {
   const text = asString(value);
   if (text === null || hasUserinfo(text)) return null;
-  const match = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/[1-9]\d*/u.exec(
-    text,
+  const web =
+    /^https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/pull\/([1-9]\d*)(?:\/|$)/u.exec(
+      text,
+    );
+  if (web !== null) {
+    const owner = web[1] ?? "";
+    const repo = web[2] ?? "";
+    const number = Number(web[3]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      return { owner, repo, number, url: `https://github.com/${owner}/${repo}/pull/${number}` };
+    }
+  }
+  const api =
+    /^https:\/\/api\.github\.com\/repos\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/(?:pulls|issues)\/([1-9]\d*)(?:\/|$)/u.exec(
+      text,
+    );
+  if (api !== null) {
+    const owner = api[1] ?? "";
+    const repo = api[2] ?? "";
+    const number = Number(api[3]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      return { owner, repo, number, url: `https://github.com/${owner}/${repo}/pull/${number}` };
+    }
+  }
+  return null;
+}
+
+function extractEventPrRef(
+  raw: Record<string, unknown>,
+  data: Record<string, unknown>,
+  prObj: Record<string, unknown> | undefined,
+): EventPrRef | null {
+  const direct =
+    parseEventPrUrl(data.pr_url) ??
+    parseEventPrUrl(data.html_url) ??
+    parseEventPrUrl(prObj?.html_url) ??
+    parseEventPrUrl(raw.subject) ??
+    parseEventPrUrl(data.api_url) ??
+    parseEventPrUrl(data.pull_request_url);
+  if (direct !== null) return direct;
+
+  const repoObj = asRecord(data.repository) ?? asRecord(raw.repository);
+  const fullName = asString(repoObj?.full_name);
+  const prNumRaw = prObj?.number ?? data.number;
+  const prNum = typeof prNumRaw === "number" ? prNumRaw : Number.NaN;
+  if (fullName !== null && Number.isSafeInteger(prNum) && prNum > 0) {
+    const parts = fullName.split("/");
+    if (parts.length === 2 && parts[0] !== "" && parts[1] !== "") {
+      const owner = parts[0] ?? "";
+      const repo = parts[1] ?? "";
+      return {
+        owner,
+        repo,
+        number: prNum,
+        url: `https://github.com/${owner}/${repo}/pull/${prNum}`,
+      };
+    }
+  }
+  return null;
+}
+
+function samePrTarget(a: EventPrRef, b: PrTarget): boolean {
+  return (
+    a.number === b.number &&
+    a.owner.toLowerCase() === b.owner.toLowerCase() &&
+    a.repo.toLowerCase() === b.repo.toLowerCase()
   );
-  return match === null ? null : match[0];
 }
 
 function extractHeadSha(
@@ -270,6 +387,7 @@ function extractHeadSha(
 export interface StdinClassifyContext {
   readonly until: PrEventUntil;
   readonly expectedHead?: string | undefined;
+  readonly expectedPr?: PrTarget | undefined;
   readonly canHydrate: boolean;
 }
 
@@ -285,12 +403,17 @@ export function classifyCloudEvent(
   const checkSuiteObj = asRecord(data.check_suite) ?? asRecord(raw.check_suite);
   const checkRunObj = asRecord(data.check_run) ?? asRecord(raw.check_run);
 
+  const eventPr = extractEventPrRef(raw, data, prObj);
+  if (
+    context.expectedPr !== undefined &&
+    eventPr !== null &&
+    !samePrTarget(eventPr, context.expectedPr)
+  ) {
+    return { kind: "mismatch" };
+  }
+
   const head = extractHeadSha(data, prObj, checkSuiteObj, checkRunObj);
-  const prUrl =
-    safePrUrl(data.pr_url) ??
-    safePrUrl(data.html_url) ??
-    safePrUrl(prObj?.html_url) ??
-    safePrUrl(raw.subject);
+  const prUrl = eventPr?.url ?? null;
 
   const action = (asString(data.action) ?? asString(raw.action) ?? "").toLowerCase();
   const prState = (asString(data.state) ?? asString(prObj?.state) ?? "").toLowerCase();
@@ -385,8 +508,11 @@ export function classifyCloudEvent(
     ) {
       return { kind: "ignore", head };
     }
-    if (head === null && context.canHydrate) {
-      return { kind: "hydrate", eventType, head };
+    if (head === null) {
+      if (context.canHydrate) return { kind: "hydrate", eventType, head };
+      if (context.expectedHead !== undefined) {
+        return { kind: "needs_pr", eventType, prUrl };
+      }
     }
     const reason =
       head !== null && context.expectedHead !== undefined
@@ -466,15 +592,18 @@ export function classifyCloudEvent(
         },
       };
     }
-    if (reviewState === "" && context.canHydrate) {
-      return { kind: "hydrate", eventType, head };
+    if (reviewState === "") {
+      if (context.canHydrate) return { kind: "hydrate", eventType, reviewState: null, head };
+      return { kind: "needs_pr", eventType, prUrl };
     }
-    const detail = reviewState !== "" ? ` (${reviewState.toLowerCase()})` : "";
+    if (context.until === "merged" && reviewState === "APPROVED") {
+      return { kind: "ignore", head };
+    }
     return {
       kind: "decision",
       decision: {
         outcome: "review_submitted",
-        reason: `Pull request review submitted${detail}.`,
+        reason: `Pull request review submitted (${reviewState.toLowerCase()}).`,
         checks: EMPTY_CHECKS,
         head,
         prUrl,
@@ -529,37 +658,23 @@ export function classifyCloudEvent(
       };
     }
     if (PASSING_OR_BENIGN_CONCLUSIONS.has(conclusion) || commitState === "SUCCESS") {
-      if (context.until === "checks") {
-        if (context.canHydrate) {
-          return { kind: "hydrate", eventType, head };
-        }
-        const skipped = SKIPPED_CONCLUSIONS.has(conclusion) ? 1 : 0;
-        const passed = skipped === 0 ? 1 : 0;
-        return {
-          kind: "decision",
-          decision: {
-            outcome: "ready",
-            reason:
-              passed === 1
-                ? "Check suite completed without failure."
-                : `Check suite completed (${conclusion.toLowerCase()}).`,
-            checks: { total: 1, passed, failed: 0, pending: 0, skipped },
-            head,
-            prUrl,
-          },
-        };
+      // A single passing check_suite event cannot confirm all suites on a PR; only hydrate
+      // full PR checks when `--until checks` and `--pr` are both provided.
+      if (context.until === "checks" && context.canHydrate) {
+        return { kind: "hydrate", eventType, head };
       }
       return { kind: "ignore", head };
     }
     if (context.canHydrate) {
       return { kind: "hydrate", eventType, head };
     }
-    return { kind: "ignore", head };
+    return { kind: "needs_pr", eventType, prUrl };
   }
 
-  // 8. Thin state.changed event without inline state fields can hydrate if --pr was given
-  if (eventType === "com.github.pull_request.state.changed.v1" && context.canHydrate) {
-    return { kind: "hydrate", eventType, head };
+  // 8. Thin state.changed event without inline state fields: hydrate with --pr or fail explicitly
+  if (eventType === "com.github.pull_request.state.changed.v1" && prState === "" && action === "") {
+    if (context.canHydrate) return { kind: "hydrate", eventType, head };
+    return { kind: "needs_pr", eventType, prUrl };
   }
 
   // 9. Suppress intermediate/non-actionable events (comment.created, draft, labels, etc.)
@@ -578,14 +693,43 @@ const OUTCOME_ERROR_CODE: Readonly<Record<Exclude<PrEventOutcome, "merged" | "re
   eof: "PR_EVENT_FILTER_EOF",
 };
 
+export function formatRetryCommand(
+  options: PrEventFilterOptions,
+  overrides: {
+    readonly prUrl?: string | null | undefined;
+    readonly head?: string | null | undefined;
+    readonly timeoutRaw?: string | undefined;
+    readonly forceLive?: boolean | undefined;
+  } = {},
+): string {
+  const parts = ["swarmready", "pr-event-filter"];
+  const useStdin = options.mode === "stdin" && overrides.forceLive !== true;
+  if (useStdin) parts.push("--stdin");
+  const prUrl = overrides.prUrl ?? options.pr?.url ?? null;
+  if (prUrl !== null) {
+    parts.push("--pr", prUrl);
+  } else if (!useStdin) {
+    parts.push("--pr", EXAMPLE_PR_URL);
+  }
+  parts.push("--until", options.until);
+  const head = overrides.head !== undefined ? overrides.head : options.head;
+  if (head !== undefined && head !== null && head !== "") {
+    parts.push("--head", head);
+  }
+  const timeoutRaw = overrides.timeoutRaw ?? options.timeoutRaw;
+  if (timeoutRaw !== undefined) {
+    parts.push("--timeout", timeoutRaw);
+  }
+  return parts.join(" ");
+}
+
 export function actionForOutcome(
   outcome: PrEventOutcome,
+  options: PrEventFilterOptions,
   prUrl: string | null,
-  mode: PrEventInputMode,
-  until: PrEventUntil,
   head: string | null,
 ): string | undefined {
-  const target = prUrl ?? "<pr-url>";
+  const target = prUrl ?? EXAMPLE_PR_URL;
   switch (outcome) {
     case "merged":
     case "ready":
@@ -602,18 +746,17 @@ export function actionForOutcome(
       return `gh pr view ${target} && gh pr checks ${target}`;
     case "head-changed":
       return prUrl !== null && head !== null && head !== ""
-        ? `swarmready pr-event-filter --pr ${prUrl} --head ${head} --until ${until}`
+        ? formatRetryCommand(options, { prUrl, head })
         : `gh pr view ${target} --json headRefOid,commits`;
     case "closed":
       return `gh pr view ${target}`;
     case "timeout":
-      return mode === "live" && prUrl !== null
-        ? `swarmready pr-event-filter --pr ${prUrl} --until ${until} --timeout <longer-duration>`
-        : `swarmready pr-event-filter --stdin --until ${until} --timeout <longer-duration>`;
+      return formatRetryCommand(options, {
+        prUrl,
+        timeoutRaw: nextTimeoutDuration(options.timeoutMs),
+      });
     case "eof":
-      return prUrl !== null
-        ? `swarmready pr-event-filter --pr ${prUrl} --until ${until}`
-        : `swarmready pr-event-filter --pr https://github.com/<owner>/<repo>/pull/<number> --until ${until}`;
+      return formatRetryCommand(options, { prUrl: prUrl ?? EXAMPLE_PR_URL, forceLive: true });
   }
 }
 
@@ -642,7 +785,7 @@ export function outcomeToToolResult(payload: PrEventPayload): ToolResult {
     return new ToolResult(payload, formatHumanSuccess(payload), null);
   }
   const code = OUTCOME_ERROR_CODE[payload.outcome];
-  const rawAction = payload.action ?? `gh pr view ${payload.pr ?? "<pr-url>"}`;
+  const rawAction = payload.action ?? `gh pr view ${payload.pr ?? EXAMPLE_PR_URL}`;
   const actionLine = formatActionLine(rawAction);
   return new ToolResult(payload, null, new ToolError(code, payload.reason, actionLine), [], {
     stderr: [`${code} ${payload.reason}`, actionLine],

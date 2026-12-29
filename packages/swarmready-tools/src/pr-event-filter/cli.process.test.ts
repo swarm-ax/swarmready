@@ -20,10 +20,15 @@ function runCli(args: readonly string[], options: { pathOverride?: string; input
   });
 }
 
-function writeFakeGh(dir: string, script: string): string {
-  const path = join(dir, "gh");
-  writeFileSync(path, `#!/usr/bin/env node\n${script}\n`, "utf8");
+function writeExecutable(dir: string, name: string, content: string): string {
+  const path = join(dir, name);
+  writeFileSync(path, content, "utf8");
   chmodSync(path, 0o755);
+  return path;
+}
+
+function writeFakeGh(dir: string, script: string): string {
+  writeExecutable(dir, "gh", `#!/usr/bin/env node\n${script}\n`);
   return dir;
 }
 
@@ -34,12 +39,13 @@ void test("swarmready pr-event-filter exposes --help, usage exit 2, and unsuppor
     schema: number;
     ok: boolean;
     command: string;
-    data: { name: string; flags: string[] };
+    data: { name: string; description: string; flags: string[] };
   };
   assert.equal(helpEnv.schema, 1);
   assert.equal(helpEnv.ok, true);
   assert.equal(helpEnv.command, "swarmready help pr-event-filter");
   assert.equal(helpEnv.data.name, "pr-event-filter");
+  assert.match(helpEnv.data.description, /30m/u);
   assert.ok(helpEnv.data.flags.includes("--stdin"));
   assert.ok(helpEnv.data.flags.includes("--input -"));
 
@@ -53,6 +59,16 @@ void test("swarmready pr-event-filter exposes --help, usage exit 2, and unsuppor
   assert.equal(errEnv.ok, false);
   assert.equal(errEnv.error.code, "PR_EVENT_FILTER_USAGE");
   assert.match(errEnv.error.nextAction, /^action: /u);
+
+  // F3: --stdin --until checks without --pr exits 2 with action: line
+  const stdinChecksNoPr = runCli(["pr-event-filter", "--stdin", "--until", "checks", "--json"]);
+  assert.equal(stdinChecksNoPr.status, 2);
+  const scEnv = JSON.parse(stdinChecksNoPr.stdout) as {
+    ok: boolean;
+    error: { code: string; nextAction: string };
+  };
+  assert.equal(scEnv.error.code, "PR_EVENT_FILTER_USAGE");
+  assert.match(scEnv.error.nextAction, /^action: .*--pr /u);
 
   const ghesHuman = runCli([
     "pr-event-filter",
@@ -111,45 +127,51 @@ void test("swarmready pr-event-filter --stdin streams JSONL offline and emits co
   assert.equal(env.error.code, "PR_EVENT_FILTER_CHECKS_FAILED");
   assert.match(env.error.nextAction, /^action: /u);
 
-  const readyHuman = runCli(["pr-event-filter", "--input", "-", "--until", "checks"], {
+  const mergedHuman = runCli(["pr-event-filter", "--input", "-"], {
     input:
       JSON.stringify({
-        type: "com.github.pull_request.check_suite.status.changed.v1",
-        data: { conclusion: "success", head_sha: HEAD_SHA },
+        type: "com.github.pull_request.state.changed.v1",
+        data: { merged: true, head_sha: HEAD_SHA },
       }) + "\n",
     pathOverride: dirname(process.execPath),
   });
-  assert.equal(readyHuman.status, 0, readyHuman.stdout + readyHuman.stderr);
-  assert.equal(readyHuman.stderr, "");
-  assert.match(readyHuman.stdout, /^ready stdin head=03fc1a6402db /u);
+  assert.equal(mergedHuman.status, 0, mergedHuman.stdout + mergedHuman.stderr);
+  assert.equal(mergedHuman.stderr, "");
+  assert.match(mergedHuman.stdout, /^merged stdin head=03fc1a6402db /u);
 });
 
-void test("swarmready pr-event-filter attaches via gh event listen, waits for merged, and terminates listener child", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "pr-event-filter-proc-"));
+void test("F7: non-exec bash wrapper script leaves zero orphaned grandchildren on merged and timeout", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pr-event-filter-pgid-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const pidFile = join(dir, "listener.pid");
+  const grandchildPidMerged = join(dir, "grandchild-merged.pid");
+  const grandchildPidTimeout = join(dir, "grandchild-timeout.pid");
   const stateCounter = join(dir, "reads.count");
 
-  writeFakeGh(
+  const realGh = writeExecutable(
     dir,
+    "real-gh.mjs",
     `
-const fs = require("node:fs");
+import fs from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "event" && args[1] === "listen") {
-  fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-  process.stderr.write("Listening for events.\\n");
-  const timer = setInterval(() => {
-    if (fs.existsSync(${JSON.stringify(stateCounter)}) && Number(fs.readFileSync(${JSON.stringify(stateCounter)}, "utf8")) >= 1) {
-      clearInterval(timer);
-      process.stdout.write(JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }) + "\\n");
-    }
-  }, 10);
+  const isTimeoutCase = args.includes("1s");
+  const pidPath = isTimeoutCase ? ${JSON.stringify(grandchildPidTimeout)} : ${JSON.stringify(grandchildPidMerged)};
+  fs.writeFileSync(pidPath, String(process.pid));
+  if (!isTimeoutCase) {
+    process.stderr.write("Listening for events.\\n");
+    const timer = setInterval(() => {
+      if (fs.existsSync(${JSON.stringify(stateCounter)}) && Number(fs.readFileSync(${JSON.stringify(stateCounter)}, "utf8")) >= 1) {
+        clearInterval(timer);
+        process.stdout.write(JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }) + "\\n");
+      }
+    }, 10);
+  }
   setInterval(() => {}, 60000);
 } else if (args[0] === "api" && args[1] === "graphql") {
   const count = (fs.existsSync(${JSON.stringify(stateCounter)}) ? Number(fs.readFileSync(${JSON.stringify(stateCounter)}, "utf8")) : 0) + 1;
   fs.writeFileSync(${JSON.stringify(stateCounter)}, String(count));
   const merged = count >= 2;
-  const payload = {
+  process.stdout.write(JSON.stringify({
     data: {
       repository: {
         pullRequest: {
@@ -178,42 +200,58 @@ if (args[0] === "event" && args[1] === "listen") {
         },
       },
     },
-  };
-  process.stdout.write(JSON.stringify(payload));
-} else {
-  process.stderr.write("unexpected gh args: " + args.join(" ") + "\\n");
-  process.exit(1);
+  }));
 }
 `,
   );
 
-  const pathEnv = `${dir}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`;
-  const result = runCli(["pr-event-filter", "--pr", PR_URL, "--json"], {
-    pathOverride: pathEnv,
-  });
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(result.stderr, "");
-  const env = JSON.parse(result.stdout) as {
-    schema: number;
-    ok: boolean;
-    command: string;
-    data: { outcome: string; mode: string; reads: number; events_seen: number; head: string };
-    error: null;
-  };
-  assert.equal(env.schema, 1);
-  assert.equal(env.ok, true);
-  assert.equal(env.command, "swarmready pr-event-filter");
-  assert.equal(env.data.outcome, "merged");
-  assert.equal(env.data.mode, "live");
-  assert.equal(env.data.reads, 2);
-  assert.equal(env.data.events_seen, 1);
-  assert.equal(env.data.head, HEAD_SHA);
-  assert.equal(env.error, null);
+  // Non-exec bash wrapper: child is bash, grandchild is node running real-gh.mjs!
+  writeExecutable(
+    dir,
+    "gh",
+    `#!/usr/bin/env bash
+"${process.execPath}" "${realGh}" "$@"
+rc=$?
+exit $rc
+`,
+  );
 
-  const listenerPid = Number(readFileSync(pidFile, "utf8").trim());
-  assert.ok(Number.isInteger(listenerPid) && listenerPid > 0);
+  const pathEnv = `${dir}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`;
+
+  // Case 1: merged terminates wrapper + grandchild process group
+  const merged = runCli(["pr-event-filter", "--pr", PR_URL, "--json"], { pathOverride: pathEnv });
+  assert.equal(merged.status, 0, merged.stdout + merged.stderr);
+  const mergedEnv = JSON.parse(merged.stdout) as {
+    ok: boolean;
+    data: { outcome: string; reads: number; events_seen: number };
+  };
+  assert.equal(mergedEnv.ok, true);
+  assert.equal(mergedEnv.data.outcome, "merged");
+  const gcMergedPid = Number(readFileSync(grandchildPidMerged, "utf8").trim());
+  assert.ok(Number.isInteger(gcMergedPid) && gcMergedPid > 0);
   assert.throws(
-    () => process.kill(listenerPid, 0),
+    () => process.kill(gcMergedPid, 0),
+    (error: NodeJS.ErrnoException) => error.code === "ESRCH",
+  );
+
+  // Case 2: wall-clock timeout terminates wrapper + grandchild process group
+  const timedOut = runCli(
+    ["pr-event-filter", "--pr", PR_URL, "--until", "checks", "--timeout", "1s", "--json"],
+    { pathOverride: pathEnv },
+  );
+  assert.equal(timedOut.status, 1, timedOut.stdout + timedOut.stderr);
+  const timeoutEnv = JSON.parse(timedOut.stdout) as {
+    ok: boolean;
+    data: { outcome: string };
+    error: { code: string };
+  };
+  assert.equal(timeoutEnv.ok, false);
+  assert.equal(timeoutEnv.data.outcome, "timeout");
+  assert.equal(timeoutEnv.error.code, "PR_EVENT_FILTER_TIMEOUT");
+  const gcTimeoutPid = Number(readFileSync(grandchildPidTimeout, "utf8").trim());
+  assert.ok(Number.isInteger(gcTimeoutPid) && gcTimeoutPid > 0);
+  assert.throws(
+    () => process.kill(gcTimeoutPid, 0),
     (error: NodeJS.ErrnoException) => error.code === "ESRCH",
   );
 });
@@ -308,5 +346,8 @@ if (args[0] === "event" && args[1] === "listen") {
   assert.equal(timeoutEnv.ok, false);
   assert.equal(timeoutEnv.data.outcome, "timeout");
   assert.equal(timeoutEnv.error.code, "PR_EVENT_FILTER_TIMEOUT");
-  assert.match(timeoutEnv.error.nextAction, /^action: /u);
+  assert.equal(
+    timeoutEnv.data.action,
+    `swarmready pr-event-filter --pr ${PR_URL} --until merged --timeout 2s`,
+  );
 });

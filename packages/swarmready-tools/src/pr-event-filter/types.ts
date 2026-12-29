@@ -39,6 +39,12 @@ export interface PrCheckItem {
   readonly status?: string | null | undefined;
   readonly conclusion?: string | null | undefined;
   readonly state?: string | null | undefined;
+  readonly workflow?: string | null | undefined;
+  readonly event?: string | null | undefined;
+  readonly startedAt?: string | null | undefined;
+  readonly completedAt?: string | null | undefined;
+  readonly targetUrl?: string | null | undefined;
+  readonly createdAt?: string | null | undefined;
 }
 
 export interface MergeQueueEvent {
@@ -95,7 +101,18 @@ export interface ClassificationDecision {
 
 export type StdinEventClassification =
   | { readonly kind: "decision"; readonly decision: ClassificationDecision }
-  | { readonly kind: "hydrate"; readonly eventType: string; readonly head: string | null }
+  | {
+      readonly kind: "hydrate";
+      readonly eventType: string;
+      readonly reviewState?: string | null | undefined;
+      readonly head: string | null;
+    }
+  | {
+      readonly kind: "needs_pr";
+      readonly eventType: string;
+      readonly prUrl: string | null;
+    }
+  | { readonly kind: "mismatch" }
   | { readonly kind: "ignore"; readonly head: string | null };
 
 export interface EventStreamCallbacks {
@@ -117,7 +134,7 @@ export type EventStreamStarter = (
 export interface StdinStreamCallbacks {
   onLine(line: string): void;
   onEnd(): void;
-  onError(errorMessage: string): void;
+  onError(errorMessage: string, errorCode?: string): void;
 }
 
 export interface StdinStreamHandle {
@@ -126,7 +143,7 @@ export interface StdinStreamHandle {
 
 export type StdinStreamStarter = (callbacks: StdinStreamCallbacks) => StdinStreamHandle;
 
-export type PrStateReader = (target: PrTarget) => Promise<PrSnapshot>;
+export type PrStateReader = (target: PrTarget, signal?: AbortSignal) => Promise<PrSnapshot>;
 
 export interface TimerHandle {
   cancel(): void;

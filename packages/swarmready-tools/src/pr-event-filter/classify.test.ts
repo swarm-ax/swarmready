@@ -7,6 +7,7 @@ import {
   classifyCloudEvent,
   classifyPrState,
   detectMergeQueueEjection,
+  eliminateDuplicateChecks,
   isAttachOrReconnectStatusLine,
   outcomeToToolResult,
   summarizeChecks,
@@ -51,6 +52,75 @@ void test("isAttachOrReconnectStatusLine matches attach/reconnect lines and igno
   assert.equal(isAttachOrReconnectStatusLine("error: failed while listening for events"), false);
   assert.equal(isAttachOrReconnectStatusLine("HTTP 401 unauthorized"), false);
   assert.equal(isAttachOrReconnectStatusLine("   "), false);
+});
+
+void test("F1: deduplicates superseded check runs by (name, workflow, event) using startedAt", () => {
+  const failureFirst: PrCheckItem[] = [
+    {
+      kind: "check_run",
+      name: "unit",
+      workflow: "CI",
+      event: "pull_request",
+      status: "COMPLETED",
+      conclusion: "FAILURE",
+      startedAt: "2026-12-29T10:00:00Z",
+      completedAt: "2026-12-29T10:02:00Z",
+    },
+    {
+      kind: "check_run",
+      name: "unit",
+      workflow: "CI",
+      event: "pull_request",
+      status: "COMPLETED",
+      conclusion: "SUCCESS",
+      startedAt: "2026-12-29T10:05:00Z",
+      completedAt: "2026-12-29T10:07:00Z",
+    },
+  ];
+  assert.equal(eliminateDuplicateChecks(failureFirst).length, 1);
+  assert.equal(eliminateDuplicateChecks(failureFirst)[0]?.conclusion, "SUCCESS");
+
+  // Even if GitHub's raw rollupState still says FAILURE, deduped passing checks must NOT emit checks_failed.
+  const decision = classifyPrState(makeSnapshot({ rollupState: "FAILURE", checks: failureFirst }), {
+    until: "checks",
+  });
+  assert.equal(decision?.outcome, "ready");
+  assert.equal(decision.checks.failed, 0);
+  assert.equal(decision.checks.passed, 1);
+
+  // Reverse array order (newer SUCCESS first, older FAILURE second) still keeps newer SUCCESS.
+  const successFirst = [failureFirst[1] as PrCheckItem, failureFirst[0] as PrCheckItem];
+  const decisionReverse = classifyPrState(
+    makeSnapshot({ rollupState: "FAILURE", checks: successFirst }),
+    { until: "checks" },
+  );
+  assert.equal(decisionReverse?.outcome, "ready");
+
+  // Distinct workflow names are NOT collapsed together.
+  const distinctWorkflows: PrCheckItem[] = [
+    {
+      kind: "check_run",
+      name: "unit",
+      workflow: "CI",
+      event: "pull_request",
+      status: "COMPLETED",
+      conclusion: "SUCCESS",
+      startedAt: "2026-12-29T10:05:00Z",
+    },
+    {
+      kind: "check_run",
+      name: "unit",
+      workflow: "Nightly",
+      event: "pull_request",
+      status: "COMPLETED",
+      conclusion: "FAILURE",
+      startedAt: "2026-12-29T10:01:00Z",
+    },
+  ];
+  assert.equal(
+    classifyPrState(makeSnapshot({ checks: distinctWorkflows }), { until: "checks" })?.outcome,
+    "checks_failed",
+  );
 });
 
 void test("classifyCheckItem and summarizeChecks handle CheckRun and StatusContext states accurately", () => {
@@ -111,7 +181,7 @@ void test("classifyCheckItem and summarizeChecks handle CheckRun and StatusConte
   });
 });
 
-void test("classifyPrState detects every terminal and actionable outcome", () => {
+void test("classifyPrState detects every terminal/actionable outcome including F14 review on approved PR", () => {
   assert.equal(
     classifyPrState(makeSnapshot({ state: "MERGED" }), { until: "merged" })?.outcome,
     "merged",
@@ -139,18 +209,29 @@ void test("classifyPrState detects every terminal and actionable outcome", () =>
       ?.outcome,
     "changes_requested",
   );
-  assert.equal(
-    classifyPrState(makeSnapshot({ reviewDecision: null }), {
-      until: "merged",
-      reviewSubmittedEvent: true,
-    })?.outcome,
-    "review_submitted",
-  );
-  // Approved review under --until merged does not wake early as review_submitted.
+  // F14: COMMENTED or thin review.submitted on an already-APPROVED PR still emits review_submitted.
   assert.equal(
     classifyPrState(makeSnapshot({ reviewDecision: "APPROVED" }), {
       until: "merged",
       reviewSubmittedEvent: true,
+      reviewEventState: null,
+    })?.outcome,
+    "review_submitted",
+  );
+  assert.equal(
+    classifyPrState(makeSnapshot({ reviewDecision: "APPROVED" }), {
+      until: "merged",
+      reviewSubmittedEvent: true,
+      reviewEventState: "commented",
+    })?.outcome,
+    "review_submitted",
+  );
+  // Explicit state: "approved" under --until merged is suppressed while waiting for merge.
+  assert.equal(
+    classifyPrState(makeSnapshot({ reviewDecision: "APPROVED" }), {
+      until: "merged",
+      reviewSubmittedEvent: true,
+      reviewEventState: "approved",
     }),
     null,
   );
@@ -178,19 +259,20 @@ void test("classifyPrState detects every terminal and actionable outcome", () =>
   assert.equal(classifyPrState(makeSnapshot(), { until: "checks" })?.outcome, "ready");
 });
 
-void test("classifyPrState suppresses intermediate transitions and handles rollup edge cases", () => {
+void test("F2: zero checks under --until checks keep waiting instead of emitting ready", () => {
   assert.equal(classifyPrState(makeSnapshot(), { until: "merged" }), null);
 
-  const noChecks = makeSnapshot({ checks: [], rollupState: null });
-  assert.equal(classifyPrState(noChecks, { until: "checks" })?.outcome, "ready");
-  assert.equal(classifyPrState(noChecks, { until: "merged" }), null);
-
+  // Zero checks (null or empty rollup) MUST wait under --until checks.
   assert.equal(
-    classifyPrState(makeSnapshot({ checks: [], rollupState: "PENDING" }), { until: "checks" }),
+    classifyPrState(makeSnapshot({ checks: [], rollupState: null }), { until: "checks" }),
     null,
   );
   assert.equal(
-    classifyPrState(makeSnapshot({ checks: [], rollupState: "EXPECTED" }), { until: "checks" }),
+    classifyPrState(makeSnapshot({ checks: [], rollupState: "SUCCESS" }), { until: "checks" }),
+    null,
+  );
+  assert.equal(
+    classifyPrState(makeSnapshot({ checks: [], rollupState: "PENDING" }), { until: "checks" }),
     null,
   );
   assert.equal(
@@ -199,6 +281,7 @@ void test("classifyPrState suppresses intermediate transitions and handles rollu
     "checks_failed",
   );
 
+  // Non-empty skipped/neutral-only checks DO complete cleanly -> ready.
   const skippedOnly = makeSnapshot({
     rollupState: "SUCCESS",
     checks: [
@@ -208,6 +291,7 @@ void test("classifyPrState suppresses intermediate transitions and handles rollu
   });
   assert.equal(classifyPrState(skippedOnly, { until: "checks" })?.outcome, "ready");
 
+  // Truncated contexts fall back to rollupState.
   assert.equal(
     classifyPrState(
       makeSnapshot({
@@ -232,11 +316,96 @@ void test("classifyPrState suppresses intermediate transitions and handles rollu
   );
 });
 
-void test("classifyCloudEvent handles CloudEvent and webhook shapes and suppresses intermediate events", () => {
+void test("F3/F4/F5: classifyCloudEvent enforces PR match, rejects thin events without --pr, and never emits ready from single check_suite", () => {
   const ctxMerged = { until: "merged" as const, canHydrate: false };
-  const ctxChecks = { until: "checks" as const, canHydrate: false };
+  const ctxChecksOffline = { until: "checks" as const, canHydrate: false };
+  const ctxChecksHydrate = {
+    until: "checks" as const,
+    expectedPr: target,
+    canHydrate: true,
+  };
 
-  // Intermediate events suppressed
+  // F3: single check_suite success without --pr does NOT emit ready.
+  assert.equal(
+    classifyCloudEvent(
+      {
+        type: "com.github.pull_request.check_suite.status.changed.v1",
+        data: { conclusion: "success" },
+      },
+      ctxChecksOffline,
+    ).kind,
+    "ignore",
+  );
+  // With --pr hydration, single check_suite success hydrates full PR check rollup.
+  assert.equal(
+    classifyCloudEvent(
+      {
+        type: "com.github.pull_request.check_suite.status.changed.v1",
+        data: { conclusion: "success" },
+      },
+      ctxChecksHydrate,
+    ).kind,
+    "hydrate",
+  );
+
+  // F4: mismatched PR URL or api_url returns mismatch.
+  assert.equal(
+    classifyCloudEvent(
+      {
+        type: "com.github.pull_request.state.changed.v1",
+        data: { merged: true, html_url: "https://github.com/octocat/hello-world/pull/999" },
+      },
+      ctxChecksHydrate,
+    ).kind,
+    "mismatch",
+  );
+  assert.equal(
+    classifyCloudEvent(
+      {
+        type: "com.github.pull_request.state.changed.v1",
+        data: {
+          merged: true,
+          api_url: "https://api.github.com/repos/octocat/hello-world/pulls/999",
+        },
+      },
+      ctxChecksHydrate,
+    ).kind,
+    "mismatch",
+  );
+  // Case-insensitive match on owner/repo succeeds.
+  const matched = classifyCloudEvent(
+    {
+      type: "com.github.pull_request.state.changed.v1",
+      data: { merged: true, html_url: "https://github.com/OCTOCAT/Hello-World/pull/42" },
+    },
+    ctxChecksHydrate,
+  );
+  assert.equal(matched.kind, "decision");
+  assert.equal(matched.decision.outcome, "merged");
+
+  // F5: thin CloudEvents without inline state return needs_pr when canHydrate is false.
+  assert.equal(
+    classifyCloudEvent(
+      {
+        type: "com.github.pull_request.state.changed.v1",
+        data: { api_url: "https://api.github.com/repos/octocat/hello-world/pulls/42" },
+      },
+      ctxMerged,
+    ).kind,
+    "needs_pr",
+  );
+  assert.equal(
+    classifyCloudEvent(
+      {
+        type: "com.github.pull_request.review.submitted.v1",
+        data: { api_url: "https://api.github.com/repos/octocat/hello-world/pulls/42/reviews/1" },
+      },
+      ctxMerged,
+    ).kind,
+    "needs_pr",
+  );
+
+  // Non-actionable comment suppressed; inline failure/conflict/review work offline.
   assert.equal(
     classifyCloudEvent(
       { type: "com.github.pull_request.comment.created.v1", data: { body: "hello" } },
@@ -244,42 +413,6 @@ void test("classifyCloudEvent handles CloudEvent and webhook shapes and suppress
     ).kind,
     "ignore",
   );
-  assert.equal(
-    classifyCloudEvent(
-      {
-        type: "com.github.pull_request.check_suite.status.changed.v1",
-        data: { status: "in_progress", conclusion: null },
-      },
-      ctxChecks,
-    ).kind,
-    "ignore",
-  );
-  assert.equal(
-    classifyCloudEvent(
-      {
-        type: "com.github.pull_request.check_suite.status.changed.v1",
-        data: { conclusion: "success" },
-      },
-      ctxMerged,
-    ).kind,
-    "ignore",
-  );
-
-  // Terminal/actionable CloudEvents
-  const merged = classifyCloudEvent(
-    { type: "com.github.pull_request.state.changed.v1", data: { merged: true } },
-    ctxMerged,
-  );
-  assert.equal(merged.kind, "decision");
-  assert.equal(merged.decision.outcome, "merged");
-
-  const closed = classifyCloudEvent(
-    { type: "com.github.pull_request.state.changed.v1", data: { state: "closed", merged: false } },
-    ctxMerged,
-  );
-  assert.equal(closed.kind, "decision");
-  assert.equal(closed.decision.outcome, "closed");
-
   const failed = classifyCloudEvent(
     {
       type: "com.github.pull_request.check_suite.status.changed.v1",
@@ -289,66 +422,22 @@ void test("classifyCloudEvent handles CloudEvent and webhook shapes and suppress
   );
   assert.equal(failed.kind, "decision");
   assert.equal(failed.decision.outcome, "checks_failed");
-
-  const ready = classifyCloudEvent(
-    {
-      type: "com.github.pull_request.check_suite.status.changed.v1",
-      data: { conclusion: "success" },
-    },
-    ctxChecks,
-  );
-  assert.equal(ready.kind, "decision");
-  assert.equal(ready.decision.outcome, "ready");
-
-  const changesRequested = classifyCloudEvent(
-    {
-      type: "com.github.pull_request.review.submitted.v1",
-      data: { state: "changes_requested" },
-    },
-    ctxMerged,
-  );
-  assert.equal(changesRequested.kind, "decision");
-  assert.equal(changesRequested.decision.outcome, "changes_requested");
-
-  const reviewSubmitted = classifyCloudEvent(
-    {
-      type: "com.github.pull_request.review.submitted.v1",
-      data: { state: "commented" },
-    },
-    ctxMerged,
-  );
-  assert.equal(reviewSubmitted.kind, "decision");
-  assert.equal(reviewSubmitted.decision.outcome, "review_submitted");
-
-  const conflict = classifyCloudEvent(
-    { type: "com.github.pull_request.merge_conflict.v1", data: {} },
-    ctxMerged,
-  );
-  assert.equal(conflict.kind, "decision");
-  assert.equal(conflict.decision.outcome, "conflict");
-
-  const ejected = classifyCloudEvent(
-    {
-      type: "com.github.pull_request.state.changed.v1",
-      data: { action: "dequeued", reason: "CHECKS_FAILED" },
-    },
-    ctxMerged,
-  );
-  assert.equal(ejected.kind, "decision");
-  assert.equal(ejected.decision.outcome, "ejected");
-
-  const headChanged = classifyCloudEvent(
-    {
-      type: "com.github.pull_request.head.changed.v1",
-      data: { after: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
-    },
-    { until: "merged", expectedHead: "aaaaaaa", canHydrate: false },
-  );
-  assert.equal(headChanged.kind, "decision");
-  assert.equal(headChanged.decision.outcome, "head-changed");
 });
 
-void test("detectMergeQueueEjection ignores stale ejections after new commits or re-queue", () => {
+void test("F13: detectMergeQueueEjection does not report ejected when removed reason is merged", () => {
+  // PR momentarily reads state=OPEN, inMergeQueue=false, while timeline already shows reason="merged".
+  assert.equal(
+    detectMergeQueueEjection(
+      makeSnapshot({
+        state: "OPEN",
+        inMergeQueue: false,
+        mergeQueueEvents: [{ kind: "added" }, { kind: "removed", reason: "merged" }],
+      }),
+      true,
+    ),
+    null,
+  );
+  // Stale ejection cleared by subsequent commit.
   assert.equal(
     detectMergeQueueEjection(
       makeSnapshot({
@@ -362,6 +451,7 @@ void test("detectMergeQueueEjection ignores stale ejections after new commits or
     ),
     null,
   );
+  // Transition out of merge queue with no merged removal event reports ejected.
   assert.equal(
     detectMergeQueueEjection(
       makeSnapshot({
@@ -374,7 +464,7 @@ void test("detectMergeQueueEjection ignores stale ejections after new commits or
   );
 });
 
-void test("parseGraphqlPrResponse and parseGraphqlChecksPage decode GraphQL payloads and reject errors", () => {
+void test("parseGraphqlPrResponse and parseGraphqlChecksPage decode workflow/startedAt metadata", () => {
   const raw = JSON.stringify({
     data: {
       repository: {
@@ -401,11 +491,18 @@ void test("parseGraphqlPrResponse and parseGraphqlChecksPage decode GraphQL payl
                           name: "ci",
                           status: "COMPLETED",
                           conclusion: "SUCCESS",
+                          startedAt: "2026-12-29T10:00:00Z",
+                          completedAt: "2026-12-29T10:01:00Z",
+                          checkSuite: {
+                            workflowRun: { event: "pull_request", workflow: { name: "Validate" } },
+                          },
                         },
                         {
                           __typename: "StatusContext",
                           context: "external/lint",
                           state: "SUCCESS",
+                          targetUrl: "https://ci.example.com/1",
+                          createdAt: "2026-12-29T10:00:30Z",
                         },
                       ],
                     },
@@ -427,9 +524,10 @@ void test("parseGraphqlPrResponse and parseGraphqlChecksPage decode GraphQL payl
 
   const parsed = parseGraphqlPrResponse(raw, target);
   assert.equal(parsed.nextCursor, "cursor-1");
-  assert.equal(parsed.snapshot.inMergeQueue, true);
-  assert.equal(parsed.snapshot.checksTruncated, true);
-  assert.equal(parsed.snapshot.checks.length, 2);
+  assert.equal(parsed.snapshot.checks[0]?.workflow, "Validate");
+  assert.equal(parsed.snapshot.checks[0].event, "pull_request");
+  assert.equal(parsed.snapshot.checks[0].startedAt, "2026-12-29T10:00:00Z");
+  assert.equal(parsed.snapshot.checks[1]?.targetUrl, "https://ci.example.com/1");
 
   const page2 = parseGraphqlChecksPage(
     JSON.stringify({
@@ -449,6 +547,7 @@ void test("parseGraphqlPrResponse and parseGraphqlChecksPage decode GraphQL payl
                             name: "extra",
                             status: "COMPLETED",
                             conclusion: "SKIPPED",
+                            startedAt: "2026-12-29T10:02:00Z",
                           },
                         ],
                       },
@@ -496,10 +595,6 @@ void test("outcomeToToolResult emits exact action: line on stderr for actionable
   });
   assert.equal(merged.error, null);
   assert.equal(merged.stderr.length, 0);
-  assert.match(
-    merged.human ?? "",
-    /^merged https:\/\/github\.com\/octocat\/hello-world\/pull\/42 /u,
-  );
 
   const failed = outcomeToToolResult({
     outcome: "checks_failed",

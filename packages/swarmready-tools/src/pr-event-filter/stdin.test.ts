@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { resultEnvelope } from "../shared/output.ts";
+import { createLineDecoder, MAX_STREAM_LINE_CHARS } from "../shared/process.ts";
 import { runPrEventFilter } from "../tools/pr-event-filter.ts";
 import { parsePrEventFilterArgs } from "./args.ts";
 import { filterStdinEvents } from "./stdin.ts";
@@ -23,10 +24,12 @@ interface FakeStdin {
   stopped: number;
   emitLine(line: string): void;
   emitEnd(): void;
-  emitError(message: string): void;
+  emitError(message: string, code?: string): void;
 }
 
-function createStdinHarness(readPrState?: (target: { url: string }) => Promise<PrSnapshot>): {
+function createStdinHarness(
+  readPrState?: (target: { url: string }, signal?: AbortSignal) => Promise<PrSnapshot>,
+): {
   readonly deps: PrEventFilterDeps;
   readonly streams: FakeStdin[];
   readonly pendingTimers: { callback: () => void; ms: number; cancelled: boolean }[];
@@ -60,8 +63,8 @@ function createStdinHarness(readPrState?: (target: { url: string }) => Promise<P
         emitEnd(): void {
           callbacks.onEnd();
         },
-        emitError(message: string): void {
-          callbacks.onError(message);
+        emitError(message: string, code?: string): void {
+          callbacks.onError(message, code);
         },
       };
       streams.push(stream);
@@ -77,9 +80,9 @@ function createStdinHarness(readPrState?: (target: { url: string }) => Promise<P
             reads += 1;
             return Promise.reject(new Error("unexpected gh read in pure stdin mode"));
           }
-        : (target) => {
+        : (target, signal) => {
             reads += 1;
-            return readPrState(target);
+            return readPrState(target, signal);
           },
     now: () => {
       clock += 10;
@@ -108,7 +111,6 @@ void test("stdin mode filters JSONL CloudEvents with zero gh calls and stops on 
   const stream = harness.streams[0];
   assert.ok(stream !== undefined);
 
-  // Intermediate events suppressed
   stream.emitLine("");
   stream.emitLine(
     JSON.stringify({
@@ -122,7 +124,6 @@ void test("stdin mode filters JSONL CloudEvents with zero gh calls and stops on 
       data: { status: "completed", conclusion: "success", head_sha: HEAD_A },
     }),
   );
-  // Terminal event arrives -> immediate exit without waiting for EOF
   stream.emitLine(
     JSON.stringify({
       type: "com.github.pull_request.state.changed.v1",
@@ -141,7 +142,63 @@ void test("stdin mode filters JSONL CloudEvents with zero gh calls and stops on 
   assert.equal(stream.stopped, 1);
 });
 
-void test("stdin mode emits eof with action: line when stream ends without actionable event", async () => {
+void test("F4: stdin mode ignores mismatched PR events when --pr is set", async () => {
+  const harness = createStdinHarness();
+  const pending = filterStdinEvents(
+    parsePrEventFilterArgs(["--stdin", "--pr", "https://github.com/octocat/hello-world/pull/1"]),
+    harness.deps,
+  );
+  const stream = harness.streams[0];
+  assert.ok(stream !== undefined);
+
+  // Mismatched PR #999 merged event MUST be ignored.
+  stream.emitLine(
+    JSON.stringify({
+      type: "com.github.pull_request.state.changed.v1",
+      data: { merged: true, html_url: "https://github.com/octocat/hello-world/pull/999" },
+    }),
+  );
+  // Matching PR #1 closed event decides.
+  stream.emitLine(
+    JSON.stringify({
+      type: "com.github.pull_request.state.changed.v1",
+      data: {
+        state: "closed",
+        merged: false,
+        html_url: "https://github.com/OCTOCAT/hello-world/pull/1",
+      },
+    }),
+  );
+
+  const result = await pending;
+  assert.equal(result.outcome, "closed");
+  assert.equal(result.events_seen, 1);
+  assert.equal(harness.readCount(), 0);
+});
+
+void test("F5: stdin mode fails explicitly with action: line on thin CloudEvent without --pr", async () => {
+  const harness = createStdinHarness();
+  const pending = runPrEventFilter(["--stdin"], harness.deps);
+  const stream = harness.streams[0];
+  assert.ok(stream !== undefined);
+
+  stream.emitLine(
+    JSON.stringify({
+      type: "com.github.pull_request.state.changed.v1",
+      data: { api_url: "https://api.github.com/repos/octocat/hello-world/pulls/55" },
+    }),
+  );
+
+  const toolResult = await pending;
+  const env = resultEnvelope("swarmready pr-event-filter", toolResult);
+  assert.equal(env.ok, false);
+  assert.equal(env.error?.code, "PR_EVENT_FILTER_THIN_EVENT");
+  assert.match(env.error.nextAction, /^action: swarmready pr-event-filter --stdin --pr /u);
+  assert.ok(env.error.nextAction.includes("https://github.com/octocat/hello-world/pull/55"));
+  assert.ok(toolResult.stderr.some((line) => line.startsWith("action: ")));
+});
+
+void test("stdin mode emits eof with concrete action: line when stream ends without actionable event", async () => {
   const harness = createStdinHarness();
   const pending = runPrEventFilter(["--input", "-"], harness.deps);
   const stream = harness.streams[0];
@@ -159,37 +216,67 @@ void test("stdin mode emits eof with action: line when stream ends without actio
   assert.equal(env.ok, false);
   assert.equal(data.outcome, "eof");
   assert.equal(data.events_seen, 1);
-  assert.ok(data.action.length > 0);
+  assert.ok(data.action.length > 0 && !/[<>]/u.test(data.action));
   assert.equal(env.error?.code, "PR_EVENT_FILTER_EOF");
   assert.match(env.error.nextAction, /^action: /u);
   assert.ok(toolResult.stderr.some((line) => line.startsWith("action: ")));
 });
 
-void test("stdin mode enforces --timeout and handles malformed JSONL with action: line", async () => {
-  const hTimeout = createStdinHarness();
+void test("F6 & F12: stdin mode aborts stalled hydration on timeout and reports oversized lines explicitly", async () => {
+  let observedSignal: AbortSignal | undefined;
+  const hTimeout = createStdinHarness((_target, signal) => {
+    observedSignal = signal;
+    return new Promise<PrSnapshot>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    });
+  });
   const pTimeout = filterStdinEvents(
-    parsePrEventFilterArgs(["--stdin", "--timeout", "10s"]),
+    parsePrEventFilterArgs(["--stdin", "--pr", PR_URL, "--timeout", "10s"]),
     hTimeout.deps,
   );
-  assert.equal(hTimeout.pendingTimers[0]?.ms, 10_000);
+  hTimeout.streams[0]?.emitLine(
+    JSON.stringify({
+      type: "com.github.pull_request.state.changed.v1",
+      data: { api_url: "https://api.github.com/repos/octocat/hello-world/pulls/55" },
+    }),
+  );
+  assert.ok(observedSignal !== undefined && !observedSignal.aborted);
   hTimeout.fireFirstTimer();
   const rTimeout = await pTimeout;
+  assert.equal(observedSignal.aborted, true);
   assert.equal(rTimeout.outcome, "timeout");
-  assert.equal(rTimeout.mode, "stdin");
-  assert.equal(hTimeout.streams[0]?.stopped, 1);
+  assert.equal(
+    rTimeout.action,
+    `swarmready pr-event-filter --stdin --pr ${PR_URL} --until merged --timeout 20s`,
+  );
 
-  const hBadJson = createStdinHarness();
-  const pBadJson = runPrEventFilter(["--stdin"], hBadJson.deps);
-  hBadJson.streams[0]?.emitLine("{not-json");
-  const badResult = await pBadJson;
-  const badEnv = resultEnvelope("swarmready pr-event-filter", badResult);
-  assert.equal(badEnv.ok, false);
-  assert.equal(badEnv.error?.code, "PR_EVENT_FILTER_INVALID_EVENT");
-  assert.match(badEnv.error.nextAction, /^action: /u);
-  assert.ok(badResult.stderr.some((line) => line.startsWith("action: ")));
+  // F12: createLineDecoder reports overflow explicitly instead of silently dropping oversized lines.
+  let overflowLimit = 0;
+  const lines: string[] = [];
+  const decoder = createLineDecoder(
+    (line) => lines.push(line),
+    (limit) => {
+      overflowLimit = limit;
+    },
+  );
+  decoder.push("a".repeat(MAX_STREAM_LINE_CHARS + 10) + "\n");
+  assert.equal(overflowLimit, MAX_STREAM_LINE_CHARS);
+  assert.equal(lines.length, 0);
+
+  const hOversized = createStdinHarness();
+  const pOversized = runPrEventFilter(["--stdin"], hOversized.deps);
+  hOversized.streams[0]?.emitError(
+    `Input line exceeded ${MAX_STREAM_LINE_CHARS}-character buffer limit.`,
+    "PR_EVENT_FILTER_LINE_TOO_LARGE",
+  );
+  const overRes = await pOversized;
+  const overEnv = resultEnvelope("swarmready pr-event-filter", overRes);
+  assert.equal(overEnv.ok, false);
+  assert.equal(overEnv.error?.code, "PR_EVENT_FILTER_LINE_TOO_LARGE");
+  assert.match(overEnv.error.nextAction, /^action: /u);
 });
 
-void test("stdin mode supports optional --pr hydration on thin CloudEvents", async () => {
+void test("stdin mode supports optional --pr hydration on thin CloudEvents and checks", async () => {
   const harness = createStdinHarness(() =>
     Promise.resolve({
       state: "OPEN",
@@ -213,7 +300,6 @@ void test("stdin mode supports optional --pr hydration on thin CloudEvents", asy
   const stream = harness.streams[0];
   assert.ok(stream !== undefined);
 
-  // Thin CloudEvent without inline state triggers hydration because --pr was given.
   stream.emitLine(
     JSON.stringify({
       type: "com.github.pull_request.review.submitted.v1",

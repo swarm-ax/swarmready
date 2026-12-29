@@ -4,6 +4,7 @@ import {
   actionForOutcome,
   classifyPrState,
   EMPTY_CHECKS,
+  formatRetryCommand,
   isAttachOrReconnectStatusLine,
   summarizeChecks,
 } from "./classify.ts";
@@ -41,19 +42,49 @@ const defaultSignalRegistrar: SignalRegistrar = (signal, listener) => {
   };
 };
 
-function isReviewSubmittedCloudEvent(line: string): boolean {
+interface ParsedReviewCloudEvent {
+  readonly isReview: boolean;
+  readonly reviewState: string | null;
+}
+
+function inspectReviewCloudEvent(line: string): ParsedReviewCloudEvent {
   try {
     const parsed: unknown = JSON.parse(line);
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { isReview: false, reviewState: null };
+    }
     const record = parsed as Record<string, unknown>;
     const type = typeof record.type === "string" ? record.type.toLowerCase() : "";
-    return type === "com.github.pull_request.review.submitted.v1";
+    if (type !== "com.github.pull_request.review.submitted.v1") {
+      return { isReview: false, reviewState: null };
+    }
+    const data =
+      record.data !== null && typeof record.data === "object" && !Array.isArray(record.data)
+        ? (record.data as Record<string, unknown>)
+        : undefined;
+    const review =
+      data !== undefined &&
+      data.review !== null &&
+      typeof data.review === "object" &&
+      !Array.isArray(data.review)
+        ? (data.review as Record<string, unknown>)
+        : undefined;
+    const stateValue =
+      typeof review?.state === "string"
+        ? review.state
+        : typeof data?.review_state === "string"
+          ? data.review_state
+          : typeof data?.state === "string"
+            ? data.state
+            : null;
+    return { isReview: true, reviewState: stateValue };
   } catch {
-    return false;
+    return { isReview: false, reviewState: null };
   }
 }
 
 function listenerFailureError(
+  options: PrEventFilterOptions,
   pr: PrTarget,
   code: number | null,
   signal: NodeJS.Signals | null,
@@ -98,10 +129,14 @@ function listenerFailureError(
   return new ToolError(
     "PR_EVENT_FILTER_LISTENER_FAILED",
     `gh event listen stopped unexpectedly (${statusDesc})${detail}.`,
-    `action: gh auth status && swarmready pr-event-filter --pr ${pr.url}`,
+    `action: gh auth status && ${formatRetryCommand(options, { prUrl: pr.url })}`,
   );
 }
 
+// Note: `gh event listen` subscribes to 6 pull_request CloudEvent types and does not guarantee
+// a dedicated wake event for merge-queue ejection. Live `--until merged` runs therefore enforce
+// a bounded default safety timeout (30m unless overridden via `--timeout`) so queue ejections
+// never hang silently.
 export function waitForPrEvents(
   options: PrEventFilterOptions,
   deps: PrEventFilterDeps = {},
@@ -111,7 +146,7 @@ export function waitForPrEvents(
       new ToolError(
         "PR_EVENT_FILTER_USAGE",
         "Missing required --pr option for live event listening.",
-        "action: swarmready pr-event-filter --pr https://github.com/<owner>/<repo>/pull/<number>",
+        "action: swarmready pr-event-filter --pr https://github.com/OWNER/REPO/pull/123",
       ),
     );
   }
@@ -125,6 +160,7 @@ export function waitForPrEvents(
 
   const startedAt = now();
   const listenArgs = buildListenArgs(pr, options.timeoutRaw);
+  const readAbort = new AbortController();
 
   return new Promise<PrEventPayload>((resolve, reject) => {
     const state: {
@@ -132,10 +168,12 @@ export function waitForPrEvents(
       readInFlight: boolean;
       readQueued: boolean;
       queuedReviewEvent: boolean;
+      queuedReviewState: string | null;
       activeDrain: Promise<void> | undefined;
       eventsSeen: number;
       reads: number;
       wasInMergeQueue: boolean;
+      pinnedHead: string | undefined;
       lastSnapshot: PrSnapshot | undefined;
       timeoutTimer: TimerHandle | undefined;
       streamHandle: EventStreamHandle | undefined;
@@ -146,10 +184,12 @@ export function waitForPrEvents(
       readInFlight: false,
       readQueued: false,
       queuedReviewEvent: false,
+      queuedReviewState: null,
       activeDrain: undefined,
       eventsSeen: 0,
       reads: 0,
       wasInMergeQueue: false,
+      pinnedHead: options.head,
       lastSnapshot: undefined,
       timeoutTimer: undefined,
       streamHandle: undefined,
@@ -171,6 +211,7 @@ export function waitForPrEvents(
     }
 
     async function cleanup(): Promise<void> {
+      readAbort.abort();
       if (state.timeoutTimer !== undefined) {
         state.timeoutTimer.cancel();
         state.timeoutTimer = undefined;
@@ -212,21 +253,15 @@ export function waitForPrEvents(
       decision: ClassificationDecision,
       snapshot: PrSnapshot,
     ): PrEventPayload {
-      const action = actionForOutcome(
-        decision.outcome,
-        pr.url,
-        "live",
-        options.until,
-        snapshot.headRefOid,
-      );
+      const action = actionForOutcome(decision.outcome, options, pr.url, snapshot.headRefOid);
       return {
         outcome: decision.outcome,
         mode: "live",
         pr: pr.url,
         until: options.until,
         head: snapshot.headRefOid,
-        ...(decision.outcome === "head-changed" && options.head !== undefined
-          ? { previous_head: options.head }
+        ...(decision.outcome === "head-changed" && state.pinnedHead !== undefined
+          ? { previous_head: state.pinnedHead }
           : {}),
         checks: decision.checks,
         reason: decision.reason,
@@ -250,7 +285,7 @@ export function waitForPrEvents(
         timeoutLabel !== undefined
           ? `Timed out after ${timeoutLabel} waiting for PR state (${options.until}).`
           : `Timed out waiting for PR state (${options.until}).`;
-      const action = actionForOutcome("timeout", pr.url, "live", options.until, head);
+      const action = actionForOutcome("timeout", options, pr.url, head);
       finishResolve({
         outcome: "timeout",
         mode: "live",
@@ -274,17 +309,26 @@ export function waitForPrEvents(
           while (!isSettled()) {
             state.readQueued = false;
             const sawReview = state.queuedReviewEvent;
+            const reviewState = state.queuedReviewState;
             state.queuedReviewEvent = false;
+            state.queuedReviewState = null;
             state.reads += 1;
-            const snapshot = await readPrState(pr);
+            const snapshot = await readPrState(pr, readAbort.signal);
             if (isSettled()) return;
             state.lastSnapshot = snapshot;
+            const expectedHead = state.pinnedHead;
             const decision = classifyPrState(snapshot, {
               until: options.until,
-              expectedHead: options.head,
+              expectedHead,
               wasInMergeQueue: state.wasInMergeQueue,
               reviewSubmittedEvent: sawReview,
+              reviewEventState: reviewState,
             });
+            // Pin the first observed head SHA when `--head` was not passed so subsequent
+            // unexpected pushes or force-pushes emit `head-changed` consistently with stdin mode.
+            if (state.pinnedHead === undefined && snapshot.headRefOid !== "") {
+              state.pinnedHead = snapshot.headRefOid;
+            }
             if (snapshot.inMergeQueue) state.wasInMergeQueue = true;
             if (decision !== null) {
               finishResolve(buildDecisionPayload(decision, snapshot));
@@ -303,9 +347,12 @@ export function waitForPrEvents(
       return run;
     }
 
-    function scheduleRead(reviewSubmitted = false): void {
+    function scheduleRead(review?: ParsedReviewCloudEvent): void {
       if (isSettled()) return;
-      if (reviewSubmitted) state.queuedReviewEvent = true;
+      if (review?.isReview === true) {
+        state.queuedReviewEvent = true;
+        state.queuedReviewState = review.reviewState;
+      }
       if (state.readInFlight) {
         state.readQueued = true;
         return;
@@ -336,7 +383,7 @@ export function waitForPrEvents(
       onStdoutLine(line: string): void {
         if (isSettled() || line.trim() === "") return;
         state.eventsSeen += 1;
-        scheduleRead(isReviewSubmittedCloudEvent(line));
+        scheduleRead(inspectReviewCloudEvent(line));
       },
       onStderrLine(line: string): void {
         if (isSettled()) return;
@@ -351,7 +398,9 @@ export function waitForPrEvents(
       },
       onError(errorCode: string | undefined, errorMessage: string): void {
         if (isSettled()) return;
-        finishReject(listenerFailureError(pr, null, null, stderrTail, errorCode, errorMessage));
+        finishReject(
+          listenerFailureError(options, pr, null, null, stderrTail, errorCode, errorMessage),
+        );
       },
       onExit(code: number | null, signal: NodeJS.Signals | null): void {
         if (isSettled()) return;
@@ -362,7 +411,9 @@ export function waitForPrEvents(
             finishTimeout();
             return;
           }
-          finishReject(listenerFailureError(pr, code, signal, stderrTail, undefined, undefined));
+          finishReject(
+            listenerFailureError(options, pr, code, signal, stderrTail, undefined, undefined),
+          );
         });
       },
     });

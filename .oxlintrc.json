@@ -33,7 +33,10 @@
       }
     },
     {
-      "files": ["packages/swarmready-tools/src/worktree/git.ts"],
+      "files": [
+        "packages/swarmready-tools/src/worktree/git.ts",
+        "packages/swarmready-tools/src/shared/process.ts"
+      ],
       "rules": {
         "swarmready/no-direct-process-group-signals": "off"
       }

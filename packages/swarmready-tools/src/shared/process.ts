@@ -108,9 +108,21 @@ export function execProgram(
   args: readonly string[],
   timeoutMs: number,
   maxBufferBytes = 4 * 1024 * 1024,
+  signal?: AbortSignal,
 ): Promise<ExecProgramResult> {
+  if (signal?.aborted === true) {
+    return Promise.resolve({
+      status: null,
+      signal: null,
+      stdout: "",
+      stderr: "",
+      errorCode: "ABORT_ERR",
+      errorMessage: "Operation aborted",
+    });
+  }
   return new Promise((resolve) => {
-    execFile(
+    let settled = false;
+    const child = execFile(
       program,
       [...args],
       {
@@ -120,6 +132,9 @@ export function execProgram(
         killSignal: "SIGKILL",
       },
       (error, stdout, stderr) => {
+        if (settled) return;
+        settled = true;
+        if (signal !== undefined) signal.removeEventListener("abort", onAbort);
         if (error === null) {
           resolve({
             status: 0,
@@ -144,6 +159,26 @@ export function execProgram(
         });
       },
     );
+    function onAbort(): void {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Child already exited before abort signal delivery.
+      }
+      resolve({
+        status: null,
+        signal: "SIGKILL",
+        stdout: "",
+        stderr: "",
+        errorCode: "ABORT_ERR",
+        errorMessage: "Operation aborted",
+      });
+    }
+    if (signal !== undefined) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
 }
 
@@ -159,14 +194,17 @@ export interface LineProcessHandle {
   terminate(graceMs?: number): Promise<void>;
 }
 
-const MAX_STREAM_LINE_CHARS = 1024 * 1024;
+export const MAX_STREAM_LINE_CHARS = 1024 * 1024;
 
 export interface LineDecoder {
   push(chunk: Buffer | string): void;
   flush(): void;
 }
 
-export function createLineDecoder(onLine: (line: string) => void): LineDecoder {
+export function createLineDecoder(
+  onLine: (line: string) => void,
+  onOverflow?: (limitChars: number) => void,
+): LineDecoder {
   const decoder = new TextDecoder("utf-8", { fatal: false });
   let buffer = "";
   let overflowing = false;
@@ -186,6 +224,10 @@ export function createLineDecoder(onLine: (line: string) => void): LineDecoder {
         }
         const combined = buffer + part;
         buffer = "";
+        if (combined.length > MAX_STREAM_LINE_CHARS) {
+          onOverflow?.(MAX_STREAM_LINE_CHARS);
+          continue;
+        }
         onLine(combined.endsWith("\r") ? combined.slice(0, -1) : combined);
       }
       if (start < text.length && !overflowing) {
@@ -193,6 +235,7 @@ export function createLineDecoder(onLine: (line: string) => void): LineDecoder {
         if (buffer.length + tail.length > MAX_STREAM_LINE_CHARS) {
           buffer = "";
           overflowing = true;
+          onOverflow?.(MAX_STREAM_LINE_CHARS);
         } else {
           buffer += tail;
         }
@@ -200,8 +243,14 @@ export function createLineDecoder(onLine: (line: string) => void): LineDecoder {
     },
     flush(): void {
       const rest = decoder.decode();
-      if (rest !== "" && !overflowing && buffer.length + rest.length <= MAX_STREAM_LINE_CHARS) {
-        buffer += rest;
+      if (rest !== "" && !overflowing) {
+        if (buffer.length + rest.length > MAX_STREAM_LINE_CHARS) {
+          buffer = "";
+          overflowing = true;
+          onOverflow?.(MAX_STREAM_LINE_CHARS);
+        } else {
+          buffer += rest;
+        }
       }
       if (!overflowing && buffer !== "") {
         const line = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
@@ -219,9 +268,15 @@ export function spawnLineProcess(
   args: readonly string[],
   callbacks: LineProcessCallbacks,
 ): LineProcessHandle {
-  const child = spawn(program, [...args], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const useProcessGroup = process.platform !== "win32";
+  const child = useProcessGroup
+    ? spawn(program, [...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
+      })
+    : spawn(program, [...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
   const stdoutLines = createLineDecoder((line) => callbacks.onStdoutLine(line));
   const stderrLines = createLineDecoder((line) => callbacks.onStderrLine(line));
   let closed = false;
@@ -256,7 +311,18 @@ export function spawnLineProcess(
     callbacks.onExit(code, signal);
   });
 
+  // Signal the entire detached process group on POSIX so non-exec wrapper scripts
+  // (e.g. a bash wrapper invoking gh) cannot leave orphaned grandchild listeners behind.
   function sendSignal(sig: NodeJS.Signals): void {
+    const pid = child.pid;
+    if (useProcessGroup && pid !== undefined && pid > 0) {
+      try {
+        process.kill(-pid, sig);
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+      }
+    }
     try {
       child.kill(sig);
     } catch {

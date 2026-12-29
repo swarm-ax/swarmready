@@ -5,6 +5,7 @@ import {
   classifyCloudEvent,
   classifyPrState,
   EMPTY_CHECKS,
+  formatRetryCommand,
   summarizeChecks,
 } from "./classify.ts";
 import { createGhPrStateReader, sanitizeDetail } from "./gh.ts";
@@ -20,6 +21,8 @@ import type {
   TimerHandle,
   TimerStarter,
 } from "./types.ts";
+
+const EXAMPLE_PR_URL = "https://github.com/OWNER/REPO/pull/123";
 
 const defaultTimer: TimerStarter = (callback, ms): TimerHandle => {
   const handle = setTimeout(callback, ms);
@@ -39,13 +42,25 @@ const defaultSignalRegistrar: SignalRegistrar = (signal, listener) => {
 
 export function createProcessStdinStarter(): StdinStreamStarter {
   return (callbacks): StdinStreamHandle => {
-    const decoder = createLineDecoder((line) => callbacks.onLine(line));
     let closed = false;
     function cleanup(): void {
       process.stdin.off("data", onData);
       process.stdin.off("end", onEnd);
       process.stdin.off("error", onError);
     }
+    const decoder = createLineDecoder(
+      (line) => callbacks.onLine(line),
+      (limitChars) => {
+        if (closed) return;
+        closed = true;
+        cleanup();
+        process.stdin.pause();
+        callbacks.onError(
+          `Input line exceeded ${limitChars}-character buffer limit.`,
+          "PR_EVENT_FILTER_LINE_TOO_LARGE",
+        );
+      },
+    );
     function onData(chunk: Buffer): void {
       if (closed) return;
       decoder.push(chunk);
@@ -88,6 +103,7 @@ export function filterStdinEvents(
   const setTimer = deps.setTimer ?? defaultTimer;
   const registerSignal = deps.registerSignal ?? defaultSignalRegistrar;
   const startedAt = now();
+  const readAbort = new AbortController();
 
   return new Promise<PrEventPayload>((resolve, reject) => {
     const state: {
@@ -95,6 +111,7 @@ export function filterStdinEvents(
       readInFlight: boolean;
       readQueued: boolean;
       queuedReviewEvent: boolean;
+      queuedReviewState: string | null;
       activeDrain: Promise<void> | undefined;
       eventsSeen: number;
       reads: number;
@@ -111,6 +128,7 @@ export function filterStdinEvents(
       readInFlight: false,
       readQueued: false,
       queuedReviewEvent: false,
+      queuedReviewState: null,
       activeDrain: undefined,
       eventsSeen: 0,
       reads: 0,
@@ -137,6 +155,7 @@ export function filterStdinEvents(
     }
 
     function cleanup(): void {
+      readAbort.abort();
       if (state.timeoutTimer !== undefined) {
         state.timeoutTimer.cancel();
         state.timeoutTimer = undefined;
@@ -173,7 +192,7 @@ export function filterStdinEvents(
     function emitDecision(decision: ClassificationDecision, headOverride?: string | null): void {
       const prUrl = decision.prUrl ?? state.lastPrUrl;
       const head = headOverride ?? decision.head ?? state.lastHead;
-      const action = actionForOutcome(decision.outcome, prUrl, "stdin", options.until, head);
+      const action = actionForOutcome(decision.outcome, options, prUrl, head);
       finishResolve({
         outcome: decision.outcome,
         mode: "stdin",
@@ -205,7 +224,7 @@ export function filterStdinEvents(
         label !== undefined
           ? `Timed out after ${label} reading PR events from stdin (${options.until}).`
           : `Timed out reading PR events from stdin (${options.until}).`;
-      const action = actionForOutcome("timeout", state.lastPrUrl, "stdin", options.until, head);
+      const action = actionForOutcome("timeout", options, state.lastPrUrl, head);
       finishResolve({
         outcome: "timeout",
         mode: "stdin",
@@ -227,7 +246,7 @@ export function filterStdinEvents(
         state.lastSnapshot !== undefined
           ? summarizeChecks(state.lastSnapshot.checks)
           : EMPTY_CHECKS;
-      const action = actionForOutcome("eof", state.lastPrUrl, "stdin", options.until, head);
+      const action = actionForOutcome("eof", options, state.lastPrUrl, head);
       finishResolve({
         outcome: "eof",
         mode: "stdin",
@@ -254,9 +273,11 @@ export function filterStdinEvents(
           while (!isSettled()) {
             state.readQueued = false;
             const sawReview = state.queuedReviewEvent;
+            const reviewState = state.queuedReviewState;
             state.queuedReviewEvent = false;
+            state.queuedReviewState = null;
             state.reads += 1;
-            const snapshot = await readPrState(prTarget);
+            const snapshot = await readPrState(prTarget, readAbort.signal);
             if (isSettled()) return;
             state.lastSnapshot = snapshot;
             state.lastHead = snapshot.headRefOid;
@@ -265,6 +286,7 @@ export function filterStdinEvents(
               expectedHead: options.head,
               wasInMergeQueue: state.wasInMergeQueue,
               reviewSubmittedEvent: sawReview,
+              reviewEventState: reviewState,
             });
             if (snapshot.inMergeQueue) state.wasInMergeQueue = true;
             if (decision !== null) {
@@ -284,9 +306,12 @@ export function filterStdinEvents(
       return run;
     }
 
-    function scheduleHydration(reviewSubmitted: boolean): void {
+    function scheduleHydration(reviewSubmitted: boolean, reviewState: string | null): void {
       if (isSettled() || options.pr === undefined) return;
-      if (reviewSubmitted) state.queuedReviewEvent = true;
+      if (reviewSubmitted) {
+        state.queuedReviewEvent = true;
+        state.queuedReviewState = reviewState;
+      }
       if (state.readInFlight) {
         state.readQueued = true;
         return;
@@ -298,7 +323,7 @@ export function filterStdinEvents(
       const action =
         state.lastPrUrl !== null
           ? `action: gh pr view ${state.lastPrUrl}`
-          : "action: swarmready pr-event-filter --stdin";
+          : `action: ${formatRetryCommand(options)}`;
       finishReject(
         new ToolError(
           "PR_EVENT_FILTER_INTERRUPTED",
@@ -345,12 +370,25 @@ export function filterStdinEvents(
           );
           return;
         }
-        state.eventsSeen += 1;
         const result = classifyCloudEvent(parsed as Record<string, unknown>, {
           until: options.until,
           expectedHead: options.head,
+          expectedPr: options.pr,
           canHydrate: options.pr !== undefined,
         });
+        if (result.kind === "mismatch") return;
+        state.eventsSeen += 1;
+        if (result.kind === "needs_pr") {
+          const prHint = result.prUrl ?? EXAMPLE_PR_URL;
+          finishReject(
+            new ToolError(
+              "PR_EVENT_FILTER_THIN_EVENT",
+              `Received thin CloudEvent (${result.eventType}) without inline state fields; pass --pr to fetch PR state.`,
+              `action: ${formatRetryCommand(options, { prUrl: prHint })}`,
+            ),
+          );
+          return;
+        }
         if (result.kind === "decision") {
           if (result.decision.head !== undefined && result.decision.head !== null) {
             state.lastHead = result.decision.head;
@@ -364,6 +402,7 @@ export function filterStdinEvents(
           scheduleHydration(
             result.eventType === "com.github.pull_request.review.submitted.v1" ||
               result.eventType === "pull_request_review",
+            result.reviewState ?? null,
           );
         } else if (result.head !== null) {
           state.lastHead = result.head;
@@ -377,13 +416,18 @@ export function filterStdinEvents(
           finishEof();
         });
       },
-      onError(errorMessage: string): void {
+      onError(errorMessage: string, errorCode?: string): void {
         if (isSettled()) return;
+        const code = errorCode ?? "PR_EVENT_FILTER_STDIN_FAILED";
+        const action =
+          code === "PR_EVENT_FILTER_LINE_TOO_LARGE"
+            ? "action: Ensure each JSONL event line on stdin is under 1 MiB before piping into swarmready pr-event-filter --stdin"
+            : "action: Pipe newline-delimited JSON (JSONL) CloudEvents into swarmready pr-event-filter --stdin";
         finishReject(
           new ToolError(
-            "PR_EVENT_FILTER_STDIN_FAILED",
-            `Failed reading stdin stream: ${sanitizeDetail(errorMessage)}.`,
-            "action: Pipe newline-delimited JSON (JSONL) CloudEvents into swarmready pr-event-filter --stdin",
+            code,
+            `Failed reading stdin stream: ${sanitizeDetail(errorMessage)}`,
+            action,
           ),
         );
       },

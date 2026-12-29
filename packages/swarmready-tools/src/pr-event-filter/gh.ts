@@ -43,10 +43,22 @@ query($owner: String!, $repo: String!, $number: Int!) {
                     name
                     status
                     conclusion
+                    startedAt
+                    completedAt
+                    checkSuite {
+                      workflowRun {
+                        event
+                        workflow {
+                          name
+                        }
+                      }
+                    }
                   }
                   ... on StatusContext {
                     context
                     state
+                    targetUrl
+                    createdAt
                   }
                 }
               }
@@ -101,10 +113,22 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String!) {
                     name
                     status
                     conclusion
+                    startedAt
+                    completedAt
+                    checkSuite {
+                      workflowRun {
+                        event
+                        workflow {
+                          name
+                        }
+                      }
+                    }
                   }
                   ... on StatusContext {
                     context
                     state
+                    targetUrl
+                    createdAt
                   }
                 }
               }
@@ -140,17 +164,26 @@ function parseCheckNodes(nodes: unknown): PrCheckItem[] {
     if (entry === undefined) continue;
     const typename = asString(entry.__typename);
     if (typename === "CheckRun") {
+      const checkSuite = asRecord(entry.checkSuite);
+      const workflowRun = checkSuite === undefined ? undefined : asRecord(checkSuite.workflowRun);
+      const workflow = workflowRun === undefined ? undefined : asRecord(workflowRun.workflow);
       items.push({
         kind: "check_run",
         name: asString(entry.name) ?? "unnamed-check",
         status: asString(entry.status),
         conclusion: asString(entry.conclusion),
+        startedAt: asString(entry.startedAt),
+        completedAt: asString(entry.completedAt),
+        workflow: workflow === undefined ? null : asString(workflow.name),
+        event: workflowRun === undefined ? null : asString(workflowRun.event),
       });
     } else if (typename === "StatusContext") {
       items.push({
         kind: "status_context",
         name: asString(entry.context) ?? "unnamed-status",
         state: asString(entry.state),
+        targetUrl: asString(entry.targetUrl),
+        createdAt: asString(entry.createdAt),
       });
     }
   }
@@ -292,6 +325,7 @@ export function parseGraphqlChecksPage(rawJson: string): {
 export type GhExec = (
   args: readonly string[],
   timeoutMs: number,
+  signal?: AbortSignal,
 ) => Promise<{
   readonly status: number | null;
   readonly stdout: string;
@@ -300,19 +334,26 @@ export type GhExec = (
   readonly errorMessage: string | undefined;
 }>;
 
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
 export function createGhPrStateReader(
-  execGh: GhExec = (args, timeoutMs) => execProgram("gh", args, timeoutMs),
+  execGh: GhExec = (args, timeoutMs, signal) =>
+    execProgram("gh", args, timeoutMs, 4 * 1024 * 1024, signal),
 ): PrStateReader {
-  return async (target: PrTarget): Promise<PrSnapshot> => {
+  return async (target: PrTarget, signal?: AbortSignal): Promise<PrSnapshot> => {
+    // Use `-f` (raw string) for owner and repo so numeric/boolean-like names (e.g. `1234`, `true`)
+    // are never coerced by gh's `-F` typed parser; use `-F` only for the integer PR number.
     const firstResult = await execGh(
       [
         "api",
         "graphql",
         "--hostname",
         "github.com",
-        "-F",
+        "-f",
         `owner=${target.owner}`,
-        "-F",
+        "-f",
         `repo=${target.repo}`,
         "-F",
         `number=${target.number}`,
@@ -320,7 +361,15 @@ export function createGhPrStateReader(
         `query=${PR_STATE_QUERY}`,
       ],
       GRAPHQL_TIMEOUT_MS,
+      signal,
     );
+    if (firstResult.errorCode === "ABORT_ERR" || isAborted(signal)) {
+      throw new ToolError(
+        "PR_EVENT_FILTER_ABORTED",
+        "Pull request state read was aborted.",
+        `action: gh pr view ${target.url}`,
+      );
+    }
     if (firstResult.errorCode === "ENOENT") {
       throw new ToolError(
         "PR_EVENT_FILTER_GH_UNAVAILABLE",
@@ -351,15 +400,22 @@ export function createGhPrStateReader(
     let truncated = true;
 
     for (let page = 1; page < MAX_CHECK_PAGES && cursor !== null; page += 1) {
+      if (isAborted(signal)) {
+        throw new ToolError(
+          "PR_EVENT_FILTER_ABORTED",
+          "Pull request state read was aborted.",
+          `action: gh pr view ${target.url}`,
+        );
+      }
       const pageResult = await execGh(
         [
           "api",
           "graphql",
           "--hostname",
           "github.com",
-          "-F",
+          "-f",
           `owner=${target.owner}`,
-          "-F",
+          "-f",
           `repo=${target.repo}`,
           "-F",
           `number=${target.number}`,
@@ -369,7 +425,15 @@ export function createGhPrStateReader(
           `query=${PR_CHECKS_PAGE_QUERY}`,
         ],
         GRAPHQL_TIMEOUT_MS,
+        signal,
       );
+      if (pageResult.errorCode === "ABORT_ERR" || isAborted(signal)) {
+        throw new ToolError(
+          "PR_EVENT_FILTER_ABORTED",
+          "Pull request state read was aborted.",
+          `action: gh pr view ${target.url}`,
+        );
+      }
       if (pageResult.status !== 0) {
         truncated = true;
         break;

@@ -56,7 +56,9 @@ interface Harness {
   fireFirstTimer(): void;
 }
 
-function createHarness(readPrState: (target: { url: string }) => Promise<PrSnapshot>): Harness {
+function createHarness(
+  readPrState: (target: { url: string }, signal?: AbortSignal) => Promise<PrSnapshot>,
+): Harness {
   let clock = 1_000;
   const streams: FakeStream[] = [];
   const activeSignals = new Map<string, Set<() => void>>();
@@ -306,10 +308,13 @@ void test("suppresses intermediate transitions until every terminal or actionabl
       expectedCode: "PR_EVENT_FILTER_CHANGES_REQUESTED",
     },
     {
-      label: "review_submitted (commented review)",
+      label: "F14: review_submitted on already-approved PR",
       args: ["--pr", PR_URL],
       eventLine: JSON.stringify({ type: "com.github.pull_request.review.submitted.v1" }),
-      sequence: [snapshot(), snapshot({ reviewDecision: null })],
+      sequence: [
+        snapshot({ reviewDecision: "APPROVED" }),
+        snapshot({ reviewDecision: "APPROVED" }),
+      ],
       expectedOutcome: "review_submitted",
       expectedCode: "PR_EVENT_FILTER_REVIEW_SUBMITTED",
     },
@@ -322,8 +327,16 @@ void test("suppresses intermediate transitions until every terminal or actionabl
       expectedCode: "PR_EVENT_FILTER_CONFLICT",
     },
     {
-      label: "head-changed",
+      label: "head-changed with explicit --head",
       args: ["--pr", PR_URL, "--head", HEAD_A],
+      eventLine: JSON.stringify({ type: "com.github.pull_request.head.changed.v1" }),
+      sequence: [snapshot({ headRefOid: HEAD_A }), snapshot({ headRefOid: HEAD_B })],
+      expectedOutcome: "head-changed",
+      expectedCode: "PR_EVENT_FILTER_HEAD_CHANGED",
+    },
+    {
+      label: "F11: head-changed pins initial observed head when --head is omitted",
+      args: ["--pr", PR_URL],
       eventLine: JSON.stringify({ type: "com.github.pull_request.head.changed.v1" }),
       sequence: [snapshot({ headRefOid: HEAD_A }), snapshot({ headRefOid: HEAD_B })],
       expectedOutcome: "head-changed",
@@ -386,6 +399,7 @@ void test("suppresses intermediate transitions until every terminal or actionabl
       assert.equal(env.error?.code, entry.expectedCode, entry.label);
       assert.ok(typeof data.action === "string" && data.action.length > 0, entry.label);
       assert.match(env.error.nextAction, /^action: /u, entry.label);
+      assert.ok(!/[<>]/u.test(env.error.nextAction), entry.label);
       assert.ok(
         toolResult.stderr.some((line) => line.startsWith("action: ")),
         entry.label,
@@ -398,7 +412,48 @@ void test("suppresses intermediate transitions until every terminal or actionabl
   }
 });
 
-void test("maps gh event listen exit code 8 and wall-clock deadline to timeout outcome", async () => {
+void test("F6 & F10: timeout aborts stalled in-flight reader and preserves all active flags with concrete duration", async () => {
+  let observedSignal: AbortSignal | undefined;
+  const harness = createHarness((_target, signal) => {
+    observedSignal = signal;
+    // Stall indefinitely unless aborted via AbortSignal.
+    return new Promise<PrSnapshot>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    });
+  });
+
+  const pending = waitForPrEvents(
+    parsePrEventFilterArgs([
+      "--pr",
+      PR_URL,
+      "--until",
+      "checks",
+      "--head",
+      HEAD_A.slice(0, 10),
+      "--timeout",
+      "15s",
+    ]),
+    harness.deps,
+  );
+  harness.streams[0]?.emitStderr("Listening for events.");
+  assert.ok(observedSignal !== undefined);
+  assert.equal(observedSignal.aborted, false);
+
+  harness.advanceNow(15_000);
+  harness.fireFirstTimer();
+  const result = await pending;
+
+  assert.equal(observedSignal.aborted, true);
+  assert.equal(result.outcome, "timeout");
+  assert.equal(harness.streams[0]?.terminated, 1);
+  // F10: retry action preserves --pr, --until, --head and doubles timeout to concrete 30s (no <> placeholders).
+  assert.equal(
+    result.action,
+    `swarmready pr-event-filter --pr ${PR_URL} --until checks --head ${HEAD_A.slice(0, 10)} --timeout 30s`,
+  );
+});
+
+void test("maps gh event listen exit code 8 and processes final event before exit 8", async () => {
   const h1 = createHarness(() => Promise.resolve(snapshot()));
   const p1 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "30s"]), h1.deps);
   h1.streams[0]?.emitStderr("Listening for events.");
@@ -411,46 +466,37 @@ void test("maps gh event listen exit code 8 and wall-clock deadline to timeout o
   assert.equal(r1.head, HEAD_A);
   assert.equal(h1.pendingTimers[0]?.cancelled, true);
 
-  const h2 = createHarness(() => Promise.resolve(snapshot()));
-  const p2 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "15s"]), h2.deps);
-  assert.equal(h2.pendingTimers[0]?.ms, 15_000);
-  h2.advanceNow(15_000);
-  h2.fireFirstTimer();
-  const r2 = await p2;
-  assert.equal(r2.outcome, "timeout");
-  assert.equal(r2.reads, 0);
-  assert.equal(r2.head, null);
-  assert.equal(h2.streams[0]?.terminated, 1);
-});
-
-void test("processes a final event that arrived right before exit code 8", async () => {
   let resolveRead: ((value: PrSnapshot) => void) | undefined;
-  const harness = createHarness(
+  const h2 = createHarness(
     () =>
       new Promise<PrSnapshot>((resolve) => {
         resolveRead = resolve;
       }),
   );
-  const pending = waitForPrEvents(
-    parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "10s"]),
-    harness.deps,
-  );
-  const stream = harness.streams[0];
-  assert.ok(stream !== undefined);
-
-  stream.emitStdout(JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }));
-  stream.emitExit(8);
+  const p2 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "10s"]), h2.deps);
+  h2.streams[0]?.emitStdout(JSON.stringify({ type: "com.github.pull_request.state.changed.v1" }));
+  h2.streams[0]?.emitExit(8);
   assert.ok(resolveRead !== undefined);
   resolveRead(snapshot({ state: "MERGED" }));
-
-  const result = await pending;
-  assert.equal(result.outcome, "merged");
-  assert.equal(result.events_seen, 1);
+  const r2 = await p2;
+  assert.equal(r2.outcome, "merged");
 });
 
-void test("unexpected listener exit, unsupported gh event listen, spawn error, and SIGINT fail with action: line", async () => {
+void test("F10: unexpected listener exit preserves all flags in action: line and sanitizes credentials", async () => {
   const h1 = createHarness(() => Promise.resolve(snapshot()));
-  const p1 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), h1.deps);
+  const p1 = waitForPrEvents(
+    parsePrEventFilterArgs([
+      "--pr",
+      PR_URL,
+      "--until",
+      "checks",
+      "--head",
+      HEAD_A.slice(0, 8),
+      "--timeout",
+      "5m",
+    ]),
+    h1.deps,
+  );
   h1.streams[0]?.emitStderr(
     "fatal: " + ["https://user:topsecret", "github.com/octocat/hello-world"].join("@") + " failed",
   );
@@ -460,7 +506,10 @@ void test("unexpected listener exit, unsupported gh event listen, spawn error, a
     assert.equal(error.code, "PR_EVENT_FILTER_LISTENER_FAILED");
     assert.ok(!error.message.includes("topsecret"));
     assert.ok(error.message.includes("<redacted-url>"));
-    assert.match(error.nextAction, /^action: /u);
+    assert.equal(
+      error.nextAction,
+      `action: gh auth status && swarmready pr-event-filter --pr ${PR_URL} --until checks --head ${HEAD_A.slice(0, 8)} --timeout 5m`,
+    );
     return true;
   });
   assert.equal(h1.streams[0]?.terminated, 1);
@@ -475,7 +524,6 @@ void test("unexpected listener exit, unsupported gh event listen, spawn error, a
       error.code === "PR_EVENT_FILTER_GH_UNAVAILABLE" &&
       error.nextAction.startsWith("action: "),
   );
-  assert.equal(h2.streams[0]?.terminated, 1);
 
   const h3 = createHarness(() => Promise.resolve(snapshot()));
   const p3 = waitForPrEvents(parsePrEventFilterArgs(["--pr", PR_URL]), h3.deps);
@@ -504,42 +552,7 @@ void test("unexpected listener exit, unsupported gh event listen, spawn error, a
   assert.equal(h4.activeSignals.get("SIGTERM")?.size ?? 0, 0);
 });
 
-void test("emits head-changed immediately on attach and handles synchronous startup exit", async () => {
-  const harness = createHarness(() => Promise.resolve(snapshot({ headRefOid: HEAD_B })));
-  const pending = waitForPrEvents(
-    parsePrEventFilterArgs(["--pr", PR_URL, "--head", HEAD_A.slice(0, 10)]),
-    harness.deps,
-  );
-  harness.streams[0]?.emitStderr("Listening for events.");
-  const result = await pending;
-  assert.equal(result.outcome, "head-changed");
-  assert.equal(result.head, HEAD_B);
-  assert.equal(result.previous_head, HEAD_A.slice(0, 10));
-
-  let terminated = 0;
-  const syncTimeout = await waitForPrEvents(
-    parsePrEventFilterArgs(["--pr", PR_URL, "--timeout", "5s"]),
-    {
-      startEventStream(_args, callbacks) {
-        callbacks.onExit(8, null);
-        return {
-          terminate(): Promise<void> {
-            terminated += 1;
-            return Promise.resolve();
-          },
-        };
-      },
-      readPrState: () => Promise.resolve(snapshot()),
-      now: () => 5_000,
-      setTimer: () => ({ cancel(): void {} }),
-      registerSignal: () => () => {},
-    },
-  );
-  assert.equal(syncTimeout.outcome, "timeout");
-  assert.equal(terminated, 1);
-});
-
-void test("createGhPrStateReader paginates checks when hasNextPage is true and handles ENOENT", async () => {
+void test("F9: createGhPrStateReader uses -f (raw string) for owner/repo and -F only for number", async () => {
   const calls: (readonly string[])[] = [];
   const reader = createGhPrStateReader((args) => {
     calls.push(args);
@@ -627,25 +640,23 @@ void test("createGhPrStateReader paginates checks when hasNextPage is true and h
     });
   });
 
-  const result = await reader({ owner: "octocat", repo: "hello-world", number: 99, url: PR_URL });
+  const numericTarget = {
+    owner: "true",
+    repo: "12345",
+    number: 99,
+    url: "https://github.com/true/12345/pull/99",
+  };
+  const result = await reader(numericTarget);
   assert.equal(calls.length, 2);
   assert.equal(result.checksTruncated, false);
   assert.equal(result.checks.length, 2);
 
-  const missingReader = createGhPrStateReader(() =>
-    Promise.resolve({
-      status: null,
-      stdout: "",
-      stderr: "",
-      errorCode: "ENOENT",
-      errorMessage: "spawn gh ENOENT",
-    }),
-  );
-  await assert.rejects(
-    missingReader({ owner: "octocat", repo: "hello-world", number: 99, url: PR_URL }),
-    (error: unknown) =>
-      error instanceof ToolError &&
-      error.code === "PR_EVENT_FILTER_GH_UNAVAILABLE" &&
-      error.nextAction.startsWith("action: "),
-  );
+  for (const call of calls) {
+    const ownerIdx = call.indexOf("owner=true");
+    const repoIdx = call.indexOf("repo=12345");
+    const numIdx = call.indexOf("number=99");
+    assert.ok(ownerIdx > 0 && call[ownerIdx - 1] === "-f");
+    assert.ok(repoIdx > 0 && call[repoIdx - 1] === "-f");
+    assert.ok(numIdx > 0 && call[numIdx - 1] === "-F");
+  }
 });

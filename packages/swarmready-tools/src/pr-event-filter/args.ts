@@ -14,6 +14,14 @@ export const PR_EVENT_TYPES: readonly string[] = [
 // Max signed 32-bit timer delay (~24.8 days), matching Node's setTimeout bound.
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 
+// gh event listen does not emit a dedicated merge-queue ejection event.
+// Apply a bounded 30m default safety timeout for live `--until merged` waits when
+// `--timeout` is omitted so queue ejections never stall indefinitely.
+export const DEFAULT_LIVE_MERGED_TIMEOUT_MS = 30 * 60 * 1_000;
+export const DEFAULT_LIVE_MERGED_TIMEOUT_RAW = "30m";
+
+const EXAMPLE_PR_URL = "https://github.com/OWNER/REPO/pull/123";
+
 const GITHUB_PR_URL_PATTERN =
   /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\/([A-Za-z0-9._-]+)\/pull\/([1-9]\d*)\/?$/u;
 const NON_GITHUB_PR_URL_PATTERN =
@@ -37,8 +45,8 @@ function usageError(message: string, action: string): never {
 export function parsePrUrl(raw: string): PrTarget {
   if (raw === "" || hasUserinfo(raw)) {
     usageError(
-      "Invalid --pr URL. Expected https://github.com/<owner>/<repo>/pull/<number> without credentials.",
-      "swarmready pr-event-filter --pr https://github.com/<owner>/<repo>/pull/<number>",
+      `Invalid --pr URL. Expected ${EXAMPLE_PR_URL} without credentials.`,
+      `swarmready pr-event-filter --pr ${EXAMPLE_PR_URL}`,
     );
   }
   const match = GITHUB_PR_URL_PATTERN.exec(raw);
@@ -48,12 +56,12 @@ export function parsePrUrl(raw: string): PrTarget {
       throw new ToolError(
         "PR_EVENT_FILTER_UNSUPPORTED_HOST",
         "gh event listen only supports pull requests on github.com, not GitHub Enterprise Server or GHE.com.",
-        "action: Pipe CloudEvents JSONL into swarmready pr-event-filter --stdin or inspect directly with gh pr view <pr-url>",
+        "action: Pipe CloudEvents JSONL into swarmready pr-event-filter --stdin or inspect directly with gh pr view",
       );
     }
     usageError(
-      "Invalid --pr URL. Expected https://github.com/<owner>/<repo>/pull/<number>.",
-      "swarmready pr-event-filter --pr https://github.com/<owner>/<repo>/pull/<number>",
+      `Invalid --pr URL. Expected ${EXAMPLE_PR_URL}.`,
+      `swarmready pr-event-filter --pr ${EXAMPLE_PR_URL}`,
     );
   }
   const owner = match[1] ?? "";
@@ -62,8 +70,8 @@ export function parsePrUrl(raw: string): PrTarget {
   const prNumber = Number(numberText);
   if (repo === "." || repo === ".." || !Number.isSafeInteger(prNumber) || prNumber < 1) {
     usageError(
-      "Invalid --pr URL. Expected https://github.com/<owner>/<repo>/pull/<number>.",
-      "swarmready pr-event-filter --pr https://github.com/<owner>/<repo>/pull/<number>",
+      `Invalid --pr URL. Expected ${EXAMPLE_PR_URL}.`,
+      `swarmready pr-event-filter --pr ${EXAMPLE_PR_URL}`,
     );
   }
   return {
@@ -81,7 +89,7 @@ export function parseDuration(raw: string): { ms: number; ghArg: string } {
     if (!Number.isSafeInteger(ms) || ms < 1 || ms > MAX_TIMEOUT_MS) {
       usageError(
         "Invalid --timeout duration: exceeds maximum supported range.",
-        "swarmready pr-event-filter --timeout 10m --pr https://github.com/<owner>/<repo>/pull/<number>",
+        `swarmready pr-event-filter --timeout 10m --pr ${EXAMPLE_PR_URL}`,
       );
     }
     return { ms, ghArg: `${seconds}s` };
@@ -89,7 +97,7 @@ export function parseDuration(raw: string): { ms: number; ghArg: string } {
   if (!DURATION_FULL_PATTERN.test(raw)) {
     usageError(
       "Invalid --timeout duration. Expected positive seconds or a duration such as 30s, 10m, or 1h.",
-      "swarmready pr-event-filter --timeout 30s --pr https://github.com/<owner>/<repo>/pull/<number>",
+      `swarmready pr-event-filter --timeout 30s --pr ${EXAMPLE_PR_URL}`,
     );
   }
   let totalMs = 0;
@@ -100,7 +108,7 @@ export function parseDuration(raw: string): { ms: number; ghArg: string } {
     if (!Number.isFinite(amount) || factor === undefined) {
       usageError(
         "Invalid --timeout duration.",
-        "swarmready pr-event-filter --timeout 30s --pr https://github.com/<owner>/<repo>/pull/<number>",
+        `swarmready pr-event-filter --timeout 30s --pr ${EXAMPLE_PR_URL}`,
       );
     }
     totalMs += amount * factor;
@@ -109,10 +117,22 @@ export function parseDuration(raw: string): { ms: number; ghArg: string } {
   if (!Number.isFinite(rounded) || rounded < 1 || rounded > MAX_TIMEOUT_MS) {
     usageError(
       "Invalid --timeout duration: must be positive and within the supported range.",
-      "swarmready pr-event-filter --timeout 10m --pr https://github.com/<owner>/<repo>/pull/<number>",
+      `swarmready pr-event-filter --timeout 10m --pr ${EXAMPLE_PR_URL}`,
     );
   }
   return { ms: rounded, ghArg: raw };
+}
+
+export function formatDurationMs(ms: number): string {
+  const clamped = Math.max(1_000, Math.min(ms, 24 * 60 * 60 * 1_000));
+  if (clamped % 3_600_000 === 0) return `${clamped / 3_600_000}h`;
+  if (clamped % 60_000 === 0) return `${clamped / 60_000}m`;
+  return `${Math.ceil(clamped / 1_000)}s`;
+}
+
+export function nextTimeoutDuration(currentMs?: number): string {
+  if (currentMs === undefined || !Number.isFinite(currentMs) || currentMs <= 0) return "60m";
+  return formatDurationMs(currentMs * 2);
 }
 
 // Match an expected commit SHA against the observed PR head SHA.
@@ -173,7 +193,7 @@ export function parsePrEventFilterArgs(args: readonly string[]): PrEventFilterOp
       if (value !== "checks" && value !== "merged") {
         usageError(
           "Invalid --until value. Expected checks or merged.",
-          "swarmready pr-event-filter --until checks --pr https://github.com/<owner>/<repo>/pull/<number>",
+          `swarmready pr-event-filter --until checks --pr ${EXAMPLE_PR_URL}`,
         );
       }
       until = value;
@@ -184,7 +204,7 @@ export function parsePrEventFilterArgs(args: readonly string[]): PrEventFilterOp
       if (!HEAD_SHA_PATTERN.test(value)) {
         usageError(
           "Invalid --head SHA. Expected 7 to 64 hexadecimal characters.",
-          "swarmready pr-event-filter --head <commit-sha> --pr https://github.com/<owner>/<repo>/pull/<number>",
+          `swarmready pr-event-filter --head 0123456 --pr ${EXAMPLE_PR_URL}`,
         );
       }
       head = value.toLowerCase();
@@ -205,20 +225,36 @@ export function parsePrEventFilterArgs(args: readonly string[]): PrEventFilterOp
   }
 
   const useStdin = stdinFlag || inputRaw === "-";
+  const resolvedUntil: PrEventUntil = until ?? "merged";
   if (!useStdin && prRaw === undefined) {
     usageError(
-      "Missing required --pr <url> (or --stdin / --input - for JSONL input).",
-      "swarmready pr-event-filter --pr https://github.com/<owner>/<repo>/pull/<number>",
+      `Missing required --pr URL (or --stdin / --input - for JSONL input).`,
+      `swarmready pr-event-filter --pr ${EXAMPLE_PR_URL}`,
+    );
+  }
+  if (useStdin && resolvedUntil === "checks" && prRaw === undefined) {
+    usageError(
+      "Using --until checks with --stdin requires --pr URL because a single check_suite event cannot confirm all check suites on a PR.",
+      `swarmready pr-event-filter --stdin --pr ${EXAMPLE_PR_URL} --until checks`,
     );
   }
 
   const pr = prRaw === undefined ? undefined : parsePrUrl(prRaw);
+  const effectiveTimeoutMs =
+    timeoutMs ??
+    (!useStdin && resolvedUntil === "merged" ? DEFAULT_LIVE_MERGED_TIMEOUT_MS : undefined);
+  const effectiveTimeoutRaw =
+    timeoutRaw ??
+    (!useStdin && resolvedUntil === "merged" ? DEFAULT_LIVE_MERGED_TIMEOUT_RAW : undefined);
+
   return {
     mode: useStdin ? "stdin" : "live",
     ...(pr === undefined ? {} : { pr }),
-    until: until ?? "merged",
+    until: resolvedUntil,
     ...(head === undefined ? {} : { head }),
-    ...(timeoutMs === undefined ? {} : { timeoutMs, timeoutRaw }),
+    ...(effectiveTimeoutMs === undefined
+      ? {}
+      : { timeoutMs: effectiveTimeoutMs, timeoutRaw: effectiveTimeoutRaw }),
   };
 }
 
