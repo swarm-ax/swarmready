@@ -426,6 +426,11 @@ void test("WL-process-container-volume checks local bind devices and runtime dat
   for (const o of ["rw,bind", "rbind"]) {
     options = { o, device: root };
     assert.ok((await containerMounts([socket]))(root));
+    options = { o, device: join(root, "missing") };
+    await assert.rejects(
+      containerMounts([socket]),
+      /container abc volume device could not be resolved \(ENOENT\)/u,
+    );
     options = { o };
     await assert.rejects(containerMounts([socket]));
   }
@@ -995,7 +1000,7 @@ void test("WL-process-container-mount redacts URL credentials in mount evidence"
 });
 
 void test(
-  "WL-process-container-mount scanBatch distinguishes allowlisted RO bind, HTTP 500, and non-matching rule",
+  "WL-process-container-mount scanBatch distinguishes allowlisted RO bind, HTTP 500, non-matching rule, and unresolved bind (#803)",
   { skip: process.platform !== "linux" },
   async (t) => {
     const { scanBatch } = await import("./observation.ts");
@@ -1006,6 +1011,8 @@ void test(
     mkdirSync(admin);
     const sock = join(root, "docker.sock");
     let inspectStatus = 200;
+    let source = target;
+    let image = "prom/node-exporter";
     const requested: string[] = [];
     const server = createServer((req, res) => {
       if (req.url !== undefined) requested.push(req.url);
@@ -1017,8 +1024,11 @@ void test(
       res.end(
         JSON.stringify(
           req.url === "/containers/json"
-            ? [{ Id: "c1", Names: ["/exporter"], Image: "prom/node-exporter" }]
-            : { Mounts: [{ Type: "bind", Source: target, Destination: "/host", RW: false }] },
+            ? [{ Id: "c1", Names: ["/exporter"], Image: image, State: "running" }]
+            : {
+                State: { Running: true, Status: "running" },
+                Mounts: [{ Type: "bind", Source: source, Destination: "/host", RW: false }],
+              },
         ),
       );
     });
@@ -1101,5 +1111,30 @@ void test(
     assert.equal(blocked.partial, false);
     assert.ok(blocked.matches?.[0]);
     assert.equal(blocked.matches[0].container, true);
+
+    // A missing source on a running container blocks even an unrelated checkout.
+    const other = join(root, "other");
+    mkdirSync(other);
+    source = join(target, "private-source");
+    image = "https://token@localhost/private/app:v1";
+    const unresolved = await scanBatch(
+      [target, other],
+      undefined,
+      process.pid,
+      [admin, undefined],
+      [sock],
+      inactiveHost,
+    );
+    assert.equal(unresolved.complete, false);
+    assert.equal(unresolved.partial, true);
+    assert.equal(unresolved.matches?.length, 2);
+    for (const match of unresolved.matches) {
+      assert.equal(
+        match?.uncertain,
+        "container runtime socket " +
+          sock +
+          ": container c1 bind source could not be resolved (ENOENT)",
+      );
+    }
   },
 );

@@ -174,26 +174,22 @@ function name(socket: string, value: unknown) {
     throw fail("container runtime socket " + socket + ": invalid runtime ID");
   return value;
 }
-function canonical(socket: string, value: unknown, kind: string) {
+function canonical(socket: string, value: unknown, kind: string, containerId: string) {
+  const context = "container runtime socket " + socket + ": container " + containerId + " ";
   if (typeof value !== "string" || !value.startsWith("/"))
-    throw fail("container runtime socket " + socket + ": expected absolute " + kind + " path");
+    throw fail(context + "expected absolute " + kind + " path");
   try {
     return scanRealpath(value);
   } catch (error) {
     const code = errorCode(error);
     throw fail(
-      "container runtime socket " +
-        socket +
-        ": " +
-        kind +
-        " could not be resolved" +
-        (code === undefined ? "" : " (" + code + ")"),
+      context + kind + " could not be resolved" + (code === undefined ? "" : " (" + code + ")"),
       code,
       error,
     );
   }
 }
-async function volume(socket: string, mount: Record<string, unknown>) {
+async function volume(socket: string, mount: Record<string, unknown>, containerId: string) {
   const { Driver, Options } = object(
     socket,
     await query(socket, "/volumes/" + name(socket, mount.Name)),
@@ -204,12 +200,13 @@ async function volume(socket: string, mount: Record<string, unknown>) {
     if (typeof options.o !== "string")
       throw fail("container runtime socket " + socket + ": invalid volume options");
     if (options.o.split(",").some((flag) => flag === "bind" || flag === "rbind"))
-      return canonical(socket, options.device, "volume device");
+      return canonical(socket, options.device, "volume device", containerId);
   }
   return canonical(
     socket,
     object(socket, await query(socket, "/info")).DockerRootDir,
     "runtime data root",
+    containerId,
   );
 }
 export async function containerMounts(
@@ -263,8 +260,8 @@ export async function containerMounts(
           throw fail("container runtime socket " + socket + ": unknown mount type");
         const source =
           mount.Type === "bind"
-            ? canonical(socket, mount.Source, "bind source")
-            : await volume(socket, mount);
+            ? canonical(socket, mount.Source, "bind source", id)
+            : await volume(socket, mount, id);
         const destination = typeof mount.Destination === "string" ? mount.Destination : undefined;
         const mode = mount.RW === false ? "ro" : mount.RW === true ? "rw" : "unknown";
         if (
