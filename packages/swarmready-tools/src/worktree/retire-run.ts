@@ -455,8 +455,8 @@ export function parseRetireArgs(
   // Preserve --discard-evidence combinations with conflicting selectors so Step 1.2
   // emits discard-rejected -> E per WL-evidence-discard.
   if (discardEvidence.length === 0) {
-    if (apply && paths.length === 0) usage();
-    if (branch !== undefined && (paths.length > 0 || apply)) usage();
+    if (apply && paths.length === 0 && branch === undefined) usage();
+    if (branch !== undefined && paths.length > 0) usage();
     if (options.detached === true && (branch !== undefined || paths.length > 0 || apply)) usage();
   }
 
@@ -541,7 +541,7 @@ function projectArgs(parsed: ParsedRetireArgs): string[] {
 }
 
 // Command shorthand R: explicit single-path retry with zero placeholders,
-// no --mode auto, no --branch, no --discard-evidence, no --apply.
+// no --mode auto, no --branch, no --discard-evidence.
 export function buildSinglePathRetry(
   parsed: ParsedRetireArgs,
   options: Options,
@@ -552,6 +552,7 @@ export function buildSinglePathRetry(
   const cmd = [
     "swarmready worktree retire --repo-dir",
     shellQuote(options.repo),
+    "--apply",
     "--path",
     shellQuote(targetPath),
     ...visibilityArgs(parsed),
@@ -574,7 +575,9 @@ export function buildBulkApplyCommand(
     "swarmready worktree retire --repo-dir",
     shellQuote(options.repo),
     "--apply",
-    ...eligibleTargets.flatMap((p) => ["--path", shellQuote(p)]),
+    ...(parsed.branch === undefined
+      ? eligibleTargets.flatMap((p) => ["--path", shellQuote(p)])
+      : ["--branch", shellQuote(parsed.branch)]),
     ...visibilityArgs(parsed),
     ...projectArgs(parsed),
     ...safetyFlagArgs(options, userConfigPath, commitTimeoutMs),
@@ -714,13 +717,13 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     darwin &&
     (parsed.processVisibility !== "same-uid-visible" ||
       parsed.paths.length !== 1 ||
-      parsed.apply ||
+      !parsed.apply ||
       parsed.discardEvidence.length ||
       parsed.mode === "auto" ||
       parsed.branch !== undefined)
   )
     return unsupported(
-      "Native macOS arm64 retirement requires one explicit --path and --process-visibility same-uid-visible. Automatic, bulk, discard and missing-admin operations are unavailable.",
+      "Native macOS arm64 retirement requires --apply with one explicit --path and --process-visibility same-uid-visible. Automatic, bulk, discard and missing-admin operations are unavailable.",
     );
   if (darwin && parsed.project?.config.retire?.releaseHook !== undefined)
     return unsupported(
@@ -776,20 +779,20 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     buildSinglePathRetry(parsed, options, targetPath, parsed.userConfigPath, commitBudgetMs);
 
   // Step 1.2: Automatic trigger switch (non-downgradeable by repo config or env).
-  const isAutomatic = parsed.mode === "auto" || parsed.branch !== undefined;
+  const isAutomatic = parsed.mode === "auto" || (parsed.apply && parsed.branch !== undefined);
   const isUnfiltered = !parsed.apply && parsed.paths.length === 0 && parsed.branch === undefined;
-  const isBulkPreview = isUnfiltered && !isAutomatic && parsed.discardEvidence.length === 0;
+  const isPreview = !parsed.apply && !isAutomatic;
 
-  // Manual discard sidebar guard: forbidden on automatic, bulk apply, or multi/missing path.
+  // Manual discard sidebar guard: require manual apply on exactly one path.
   if (parsed.discardEvidence.length > 0) {
-    if (isAutomatic || options.detached === true || parsed.apply || parsed.paths.length !== 1) {
+    if (isAutomatic || options.detached === true || !parsed.apply || parsed.paths.length !== 1) {
       return {
         rows: [
           {
             verdict: "keep",
             reason: "discard-rejected",
             message:
-              "Manual evidence discard requires a single explicit --path without --mode auto, --branch, --detached, or --apply.",
+              "Manual evidence discard requires --apply with one --path and no --mode auto, --branch or --detached.",
             next: exportCmd,
           },
         ],
@@ -935,7 +938,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     singlePathRetry,
     isAutomatic,
     isUnfiltered,
-    isBulkPreview,
+    isPreview,
     readPref,
     effectiveUserConfigPath,
     effectiveAutoEnabled,
@@ -1037,7 +1040,7 @@ interface RetireSelectionContext {
   readonly singlePathRetry: (targetPath: string) => string;
   readonly isAutomatic: boolean;
   readonly isUnfiltered: boolean;
-  readonly isBulkPreview: boolean;
+  readonly isPreview: boolean;
   readonly readPref: (excludedRoots: readonly string[]) => ReturnType<typeof readUserRetireConfig>;
   readonly effectiveUserConfigPath: string | undefined;
   readonly effectiveAutoEnabled: boolean | undefined;
@@ -1076,7 +1079,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     singlePathRetry,
     isAutomatic,
     isUnfiltered,
-    isBulkPreview,
+    isPreview,
     readPref,
     effectiveUserConfigPath,
     effectiveAutoEnabled,
@@ -1407,12 +1410,20 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     return { rows, warnings };
   }
 
-  // --- WL-bulk-preview: unfiltered default run makes ZERO mutations ---
-  if (
-    isBulkPreview ||
-    (!parsed.apply && parsed.project?.config.retire?.releaseHook !== undefined)
-  ) {
-    const step3 = await evaluateEligibility(buildEvalOptions(passBudgetMs, true));
+  // --- WL-bulk-preview: preview selectors never authorize mutation ---
+  if (isPreview || (!parsed.apply && parsed.project?.config.retire?.releaseHook !== undefined)) {
+    const requested = await Promise.all(
+      parsed.paths.map(async (raw) => ({ raw, canonical: await canonicalPath(raw) })),
+    );
+    const paths = new Set(requested.flatMap(({ raw, canonical }) => [raw, canonical]));
+    const step3 = await evaluateEligibility({
+      ...buildEvalOptions(passBudgetMs, true),
+      previewFilter: ({ entry, target }) =>
+        paths.size > 0
+          ? (target !== undefined && paths.has(target)) ||
+            (entry.pathValid && paths.has(entry.path))
+          : parsed.branch === undefined || entry.branch === parsed.branch,
+    });
 
     const rows: RetireRow[] = step3.candidates.map((c): RetireRow => {
       if (c.decision.verdict === "pass") {
@@ -1559,8 +1570,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         }
       }
     } else {
-      for (const reqPath of parsed.paths) {
-        const path = await canonicalPath(reqPath);
+      for (const { raw: reqPath, canonical: path } of requested) {
         const indices = selectMatchedIndices(
           registrations,
           targets,
@@ -1674,6 +1684,22 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           targets[i] === reqPath ||
           (entry.pathValid && (entry.path === canonicalReq || entry.path === reqPath)),
       );
+      // Native macOS has no missing-admin cleanup or orphan reconciliation.
+      if (
+        parsed.processVisibility === "same-uid-visible" &&
+        (idx < 0 ||
+          (entries[idx]?.primary !== true && identities[idx]?.candidate?.admin === undefined))
+      ) {
+        finalRows.push({
+          path: canonicalReq,
+          verdict: "keep",
+          reason: "platform-unsupported",
+          message:
+            "Native macOS retirement requires a registered checkout with a verified Git admin directory.",
+          next: listCmd,
+        });
+        continue;
+      }
       if (idx < 0) {
         // Step 1.5 B12: check orphan journal BEFORE returning registration-missing!
         const orphan = await explicitOrphan(reqPath);

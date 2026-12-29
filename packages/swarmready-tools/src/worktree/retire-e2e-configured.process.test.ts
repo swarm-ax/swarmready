@@ -290,12 +290,16 @@ void test("configured preview resolves aliases, respects automatic policy and re
   const alias = join(f.root, "alias");
   symlinkSync(f.target, alias);
   preview(["--path", alias], 0, "eligible");
-  preview(["--branch", "feature"], 0, "unverified-policy");
+  preview(["--apply", "--branch", "feature"], 0, "unverified-policy");
   const user = join(f.root, "preferences");
   writeFileSync(user, JSON.stringify({ retire: "auto", autoRetireEnabled: false }), {
     mode: 0o600,
   });
-  preview(["--branch", "feature", "--user-config", user], 0, "automatic-retirement-opt-out");
+  preview(
+    ["--apply", "--branch", "feature", "--user-config", user],
+    0,
+    "automatic-retirement-opt-out",
+  );
   preview(["--path", join(f.root, "unknown")], 1, "registration-missing");
   const pins = await captureCheckoutPins(utf8PathBytes(f.target), utf8PathBytes(f.admin));
   assert.equal(pins.ok, true);

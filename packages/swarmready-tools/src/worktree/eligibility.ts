@@ -57,6 +57,7 @@ export interface PeerGitBaseline {
 }
 
 export interface EligibilityOptions extends Options {
+  readonly previewFilter?: (context: Context) => boolean;
   readonly selectedTarget?: string | undefined;
   readonly selectedRegistration?: string | undefined;
   readonly passBudgetMs?: number | undefined;
@@ -348,7 +349,9 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         : contexts;
 
     // Keep discovery, shared-target checks, registration indices and the peer
-    // Git baseline global. Only the admitted canonical target enters the gates.
+    // Git baseline global. Run gates only for the requested scope.
+    if (options.previewFilter !== undefined)
+      activeContexts = activeContexts.filter(options.previewFilter);
     if (options.selectedTarget !== undefined)
       activeContexts = activeContexts.filter((c) => c.target === options.selectedTarget);
     if (options.selectedRegistration !== undefined)

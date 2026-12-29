@@ -649,7 +649,7 @@ Ignore the cache and issue no advice from it. Parameterize over a FIFO, symlink,
 
 ### WL-bulk-preview Bulk retirement
 
-Preview two eligible checkouts by default. Assert zero mutations including unchanged index mtimes. Print the exact configured command with `--apply` scoped to the previewed identities. Make a third checkout eligible. **Retire** only previewed candidates that pass live checks on explicit apply and leave the third untouched. Lock one after preview and expect **Keep** with `git worktree list --porcelain` for that checkout.
+Preview two eligible checkouts by default. Repeat with one or more `--path` selectors and with `--branch`. Return only matching rows and preserve the advisory file for filtered previews. Apply the branch with `--apply --branch` under automatic policy. Assert zero mutations including unchanged index mtimes. Print the exact configured command with `--apply` scoped to the previewed identities. Make a third checkout eligible. **Retire** only previewed candidates that pass live checks on explicit apply and leave the third untouched. Lock one after preview and expect **Keep** with `git worktree list --porcelain` for that checkout.
 
 <a name="wl-release-plan"></a>
 

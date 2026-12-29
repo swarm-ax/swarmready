@@ -100,7 +100,7 @@ void test(
     let scans = 0;
     const { row } = await preview(
       () => unreadable(++scans === 1 ? "ssh-agent" : "worker"),
-      ["--path", target],
+      ["--apply", "--path", target],
     );
     assert.ok(scans >= 2, JSON.stringify(row));
     assert.equal(row.verdict, "keep");

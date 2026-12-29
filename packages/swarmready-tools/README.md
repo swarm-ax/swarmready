@@ -240,13 +240,14 @@ is available. Configured release hooks still need their own interpreters.
 Linux uses `--process-visibility strict` by default and rejects
 `same-uid-visible`.
 
-On macOS arm64, use the native package with one explicit `--path DIR`,
+On macOS arm64, use the native package with one explicit `--apply --path DIR`,
 `--process-visibility same-uid-visible`, and
 `"darwinProcessVisibility": "same-uid-visible"` in the trusted owner file.
 The checkout and Git admin directory must share the startup APFS Data volume.
 Other linked checkouts stay registered. Projects with release hooks, automatic and
 bulk operation, evidence discard, missing-admin cleanup, and the Node fallback
-keep the checkout. Use `swarmready worktree inventory` for a preview.
+keep the checkout. Without `--apply`, native macOS returns `platform-unsupported`.
+Use `swarmready worktree inventory` for a preview.
 
 Text and JSON rows report aggregate samples of visible same-UID working directories and
 readable vnode descriptors. They exclude other users, denied identities and
@@ -256,10 +257,17 @@ anywhere in the table or an inaccessible ancestor can keep a checkout even
 when the mount appears unrelated. A missing administrative directory also
 keeps the checkout until that removal path can be verified.
 
-On Linux, an unfiltered run previews eligible checkouts without mutating them
-and prints the exact `--apply --path ...` command; `--path`, `--apply --path`,
-`--branch`, and `--mode auto` retire eligible checkouts after admission, live
-revalidation, sealing, and unforced Git removal.
+On Linux, `retire` previews by default. Limit the preview with one or more
+`--path DIR` selectors or one `--branch NAME`. Review the eligible rows and
+run their `next` command. Only unfiltered runs can refresh the advisory cache.
+
+- `--apply --path DIR` retires the selected checkout after live checks. Repeat
+  `--path` for a batch. Manual `--discard-evidence REL=SHA256` requires exactly
+  one path and `--apply`. It can delete the confirmed file before retirement.
+- `--apply --branch NAME` and `--mode auto` trigger automatic retirement,
+  subject to the owner switch and PR opt-out checks. Automatic mode accepts
+  a branch filter without `--apply`. Configured release hooks require `--apply`.
+- `--apply` alone exits with usage error 2.
 
 For offline use in plain Git repositories, opt in with
 `--remote-reachability local-tracking` on `inventory` or `retire`. This

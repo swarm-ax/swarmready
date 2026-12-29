@@ -167,7 +167,7 @@ void test("an orphan inspection timeout retries with the caller's scoped command
       buildSinglePathRetry(parsed, parsed.options, path, undefined, parsed.commitTimeoutMs),
   });
   assert.equal(result.outcome, "inspection-timeout");
-  assert.match(result.next, /--path \/tree --process-visibility same-uid-visible/u);
+  assert.match(result.next, /--apply --path \/tree --process-visibility same-uid-visible/u);
 });
 
 void test("the repository is found after boolean flags and never after --", async () => {

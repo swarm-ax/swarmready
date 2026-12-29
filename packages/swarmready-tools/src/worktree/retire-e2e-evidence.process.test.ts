@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   symlinkSync,
@@ -20,16 +21,19 @@ import { retire } from "./retire.ts";
 const { spawnSync } = childProcess;
 
 // =========================================================================
-// 13. WL-evidence-discard sidebar rejection on --mode auto / --branch / --apply
+// 13. WL-evidence-discard sidebar rejection on --mode auto / --branch / missing --apply
 // =========================================================================
-void test("WL-evidence-discard rejects confirmation on --mode auto, --branch, and --apply with discard-rejected -> E", async (t) => {
+void test("WL-evidence-discard rejects confirmation on --mode auto, --branch, and missing --apply with discard-rejected -> E", async (t) => {
   const fx = makeFixture(t);
   const { target } = fx.addDetached("wt-discard-guard");
-  const digest = "a".repeat(64);
+  const file = join(target, "out.log");
+  writeFileSync(file, "confirmed");
+  const digest = createHash("sha256").update("confirmed").digest("hex");
   for (const extra of [
-    ["--mode", "auto", "--path", target, "--discard-evidence", "out.log=" + digest],
-    ["--branch", "feat", "--discard-evidence", "out.log=" + digest],
-    ["--apply", "--path", target, "--discard-evidence", "out.log=" + digest],
+    ["--apply", "--mode", "auto", "--path", target, "--discard-evidence", "out.log=" + digest],
+    ["--apply", "--branch", "feat", "--discard-evidence", "out.log=" + digest],
+    ["--apply", "--path", target, "--path", target, "--discard-evidence", "out.log=" + digest],
+    ["--path", target, "--discard-evidence", "out.log=" + digest],
   ]) {
     const res = await retire(fx.baseFlags(extra), true, fx.env, fx.baseOverrides());
     assert.equal(res.rows.length, 1, extra.join(" "));
@@ -37,8 +41,15 @@ void test("WL-evidence-discard rejects confirmation on --mode auto, --branch, an
     assert.equal(row.verdict, "keep", extra.join(" "));
     assert.equal(row.reason, "discard-rejected", extra.join(" "));
     assert.equal(row.next, "echo export", extra.join(" "));
-    assert.equal(existsSync(target), true, extra.join(" "));
+    assert.equal(readFileSync(file, "utf8"), "confirmed", extra.join(" "));
   }
+  const applied = await retire(
+    fx.baseFlags(["--apply", "--path", target, "--discard-evidence", "out.log=" + digest]),
+    true,
+    fx.env,
+    fx.baseOverrides(),
+  );
+  assert.equal(existsSync(file), false, JSON.stringify(applied.rows));
 });
 
 function evidenceRetireFixture(t: TestContext, evidenceConfig?: Record<string, unknown>) {
@@ -124,6 +135,7 @@ function evidenceRetireFixture(t: TestContext, evidenceConfig?: Record<string, u
         "worktree",
         "retire",
         ...fx.baseFlags([
+          "--apply",
           "--path",
           target,
           "--ignored-evidence",

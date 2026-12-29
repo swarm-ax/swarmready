@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -545,6 +546,55 @@ void test("unfiltered --mode auto advertises a failed removal only when the chec
   assert.deepEqual(cached?.eligible, [advisoryPathKey(utf8PathBytes(intact.target))]);
 });
 
+for (const selector of ["path", "paths", "branch"]) {
+  void test(
+    "retire previews only the selected " + selector + " without changing state",
+    async (t) => {
+      const fx = makeFixture(t);
+      const attached = fx.addBranch("wt-branch", "feature");
+      const one = fx.addDetached("wt-one");
+      const two = fx.addDetached("wt-two");
+      const selected =
+        selector === "branch" ? [attached] : selector === "path" ? [one] : [one, two];
+      const flags =
+        selector === "branch"
+          ? ["--branch", "feature"]
+          : selected.flatMap((w) => ["--path", w.target]);
+      const cache = advisoryCachePath(fx.advisoryDir, utf8PathBytes(fx.common));
+      writeFileSync(cache, "sentinel");
+      const snapshot = () => ({
+        cache: readFileSync(cache),
+        cacheTime: lstatSync(cache, { bigint: true }).mtimeNs,
+        journal: readdirSync(fx.journalDir, { recursive: true }),
+        indexes: [attached, one, two].map(
+          (w) => lstatSync(join(w.admin, "index"), { bigint: true }).mtimeNs,
+        ),
+      });
+      const before = snapshot();
+      const { forge, calls } = makeMergedForge("example/project", {
+        feature: { head: attached.head },
+      });
+      const { rows } = await retire(
+        fx.baseFlags(flags),
+        true,
+        fx.env,
+        fx.baseOverrides({ forge, autoRetireEnabled: false }),
+      );
+      assert.deepEqual(
+        rows.map((r) => r.path),
+        selected.map((w) => w.target),
+      );
+      if (selector !== "branch") assert.deepEqual(calls, []);
+      for (const row of rows) {
+        assert.equal(row.reason, "eligible");
+        assert.ok(row.next.includes("--apply " + flags.map(shellQuote).join(" ")), row.next);
+      }
+      assert.deepEqual(snapshot(), before);
+      for (const w of [attached, one, two]) assert.ok(existsSync(join(w.target, ".git")));
+    },
+  );
+}
+
 void test("retire --branch leaves the existing advisory cache bytes unchanged", async (t) => {
   const fx = makeFixture(t);
   const attached = fx.addBranch("wt-adv-branch", "feature");
@@ -566,7 +616,7 @@ void test("retire --branch leaves the existing advisory cache bytes unchanged", 
   const { forge } = makeMergedForge("example/project", { feature: { head: attached.head } });
 
   const res = await retire(
-    fx.baseFlags(["--branch", "feature", "--user-config", userConfig]),
+    fx.baseFlags(["--apply", "--branch", "feature", "--user-config", userConfig]),
     true,
     fx.env,
     fx.baseOverrides({ forge }),
@@ -647,7 +697,7 @@ void test("WL-invalid-advisory-cache retire never reads FIFO or non-0600 advisor
 
   // Explicit --path retire must NOT open/hang on FIFO and must NOT overwrite it.
   const explicitRes = await retire(
-    fx.baseFlags(["--path", target]),
+    fx.baseFlags(["--apply", "--path", target]),
     true,
     fx.env,
     fx.baseOverrides(),
