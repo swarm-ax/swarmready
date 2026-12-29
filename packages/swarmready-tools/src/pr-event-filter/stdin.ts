@@ -50,13 +50,13 @@ export function createProcessStdinStarter(): StdinStreamStarter {
     }
     const decoder = createLineDecoder(
       (line) => callbacks.onLine(line),
-      (limitChars) => {
+      (limitBytes) => {
         if (closed) return;
         closed = true;
         cleanup();
         process.stdin.pause();
         callbacks.onError(
-          `Input line exceeded ${limitChars}-character buffer limit.`,
+          `Input line exceeded ${limitBytes}-byte buffer limit.`,
           "PR_EVENT_FILTER_LINE_TOO_LARGE",
         );
       },

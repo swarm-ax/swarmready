@@ -266,7 +266,8 @@ export interface LineProcessHandle {
   terminate(graceMs?: number): Promise<void>;
 }
 
-export const MAX_STREAM_LINE_CHARS = 1024 * 1024;
+export const MAX_STREAM_LINE_BYTES = 1024 * 1024;
+export const MAX_STREAM_LINE_CHARS = MAX_STREAM_LINE_BYTES;
 
 export interface LineDecoder {
   push(chunk: Buffer | string): void;
@@ -275,61 +276,71 @@ export interface LineDecoder {
 
 export function createLineDecoder(
   onLine: (line: string) => void,
-  onOverflow?: (limitChars: number) => void,
+  onOverflow?: (limitBytes: number) => void,
 ): LineDecoder {
   const decoder = new TextDecoder("utf-8", { fatal: false });
-  let buffer = "";
+  let chunks: Buffer[] = [];
+  let lineBytes = 0;
   let overflowing = false;
+
+  function emitBuffered(): void {
+    if (lineBytes === 0) {
+      onLine("");
+      return;
+    }
+    const raw = chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, lineBytes);
+    chunks = [];
+    lineBytes = 0;
+    const trimmed = raw.length > 0 && raw[raw.length - 1] === 0x0d ? raw.subarray(0, -1) : raw;
+    onLine(decoder.decode(trimmed));
+  }
+
   return {
     push(chunk: Buffer | string): void {
-      const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      const raw = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       let start = 0;
       for (;;) {
-        const nl = text.indexOf("\n", start);
+        const nl = raw.indexOf(0x0a, start);
         if (nl === -1) break;
-        const part = text.slice(start, nl);
+        const part = raw.subarray(start, nl);
         start = nl + 1;
         if (overflowing) {
           overflowing = false;
-          buffer = "";
+          chunks = [];
+          lineBytes = 0;
           continue;
         }
-        const combined = buffer + part;
-        buffer = "";
-        if (combined.length > MAX_STREAM_LINE_CHARS) {
-          onOverflow?.(MAX_STREAM_LINE_CHARS);
+        if (lineBytes + part.length > MAX_STREAM_LINE_BYTES) {
+          chunks = [];
+          lineBytes = 0;
+          onOverflow?.(MAX_STREAM_LINE_BYTES);
           continue;
         }
-        onLine(combined.endsWith("\r") ? combined.slice(0, -1) : combined);
+        if (part.length > 0) {
+          chunks.push(Buffer.from(part));
+          lineBytes += part.length;
+        }
+        emitBuffered();
       }
-      if (start < text.length && !overflowing) {
-        const tail = text.slice(start);
-        if (buffer.length + tail.length > MAX_STREAM_LINE_CHARS) {
-          buffer = "";
+      if (start < raw.length && !overflowing) {
+        const tail = raw.subarray(start);
+        if (lineBytes + tail.length > MAX_STREAM_LINE_BYTES) {
+          chunks = [];
+          lineBytes = 0;
           overflowing = true;
-          onOverflow?.(MAX_STREAM_LINE_CHARS);
-        } else {
-          buffer += tail;
+          onOverflow?.(MAX_STREAM_LINE_BYTES);
+        } else if (tail.length > 0) {
+          chunks.push(Buffer.from(tail));
+          lineBytes += tail.length;
         }
       }
     },
     flush(): void {
-      const rest = decoder.decode();
-      if (rest !== "" && !overflowing) {
-        if (buffer.length + rest.length > MAX_STREAM_LINE_CHARS) {
-          buffer = "";
-          overflowing = true;
-          onOverflow?.(MAX_STREAM_LINE_CHARS);
-        } else {
-          buffer += rest;
-        }
+      if (!overflowing && lineBytes > 0) {
+        emitBuffered();
       }
-      if (!overflowing && buffer !== "") {
-        const line = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
-        buffer = "";
-        onLine(line);
-      }
-      buffer = "";
+      chunks = [];
+      lineBytes = 0;
       overflowing = false;
     },
   };

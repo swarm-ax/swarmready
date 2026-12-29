@@ -121,6 +121,38 @@ void test("F1: deduplicates superseded check runs by (name, workflow, event) usi
     classifyPrState(makeSnapshot({ checks: distinctWorkflows }), { until: "checks" })?.outcome,
     "checks_failed",
   );
+
+  // Final F3: undated QUEUED/pending check MUST beat an older completed SUCCESS (in either order)
+  // and keep waiting under --until checks rather than false-passing as ready.
+  const datedSuccess: PrCheckItem = {
+    kind: "check_run",
+    name: "unit",
+    workflow: "CI",
+    event: "pull_request",
+    status: "COMPLETED",
+    conclusion: "SUCCESS",
+    startedAt: "2026-12-29T10:00:00Z",
+    completedAt: "2026-12-29T10:02:00Z",
+  };
+  const undatedQueued: PrCheckItem = {
+    kind: "check_run",
+    name: "unit",
+    workflow: "CI",
+    event: "pull_request",
+    status: "QUEUED",
+    conclusion: null,
+    startedAt: null,
+    completedAt: null,
+  };
+  for (const order of [
+    [datedSuccess, undatedQueued],
+    [undatedQueued, datedSuccess],
+  ]) {
+    assert.equal(
+      classifyPrState(makeSnapshot({ rollupState: "PENDING", checks: order }), { until: "checks" }),
+      null,
+    );
+  }
 });
 
 void test("classifyCheckItem and summarizeChecks handle CheckRun and StatusContext states accurately", () => {
@@ -185,6 +217,14 @@ void test("classifyPrState detects every terminal/actionable outcome including F
   assert.equal(
     classifyPrState(makeSnapshot({ state: "MERGED" }), { until: "merged" })?.outcome,
     "merged",
+  );
+  // Final F1: PR merged at commit B while expectedHead is commit A MUST emit head-changed (NOT merged).
+  assert.equal(
+    classifyPrState(
+      makeSnapshot({ state: "MERGED", headRefOid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }),
+      { until: "merged", expectedHead: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+    )?.outcome,
+    "head-changed",
   );
   assert.equal(
     classifyPrState(makeSnapshot({ state: "CLOSED" }), { until: "merged" })?.outcome,
@@ -481,6 +521,39 @@ void test("F3/F4/F5: classifyCloudEvent enforces PR match, rejects thin events w
           pull_requests: [{ number: 42 }],
         },
       },
+      ctxChecksHydrate,
+    ).kind,
+    "hydrate",
+  );
+
+  // Final F1: stdin merged event at commit B while expectedHead is commit A emits head-changed (NOT merged).
+  const mergedWrongHead = classifyCloudEvent(
+    {
+      type: "com.github.pull_request.state.changed.v1",
+      data: {
+        merged: true,
+        head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        html_url: target.url,
+      },
+    },
+    {
+      until: "merged",
+      expectedHead: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      expectedPr: target,
+      canHydrate: true,
+    },
+  );
+  assert.equal(mergedWrongHead.kind, "decision");
+  assert.equal(mergedWrongHead.decision.outcome, "head-changed");
+
+  // Final F2: pull_request.number without URL/full_name rejects wrong PR; unattributed merged hydrates.
+  assert.equal(
+    classifyCloudEvent({ pull_request: { number: 2, merged: true } }, ctxChecksHydrate).kind,
+    "mismatch",
+  );
+  assert.equal(
+    classifyCloudEvent(
+      { type: "com.github.pull_request.state.changed.v1", data: { merged: true } },
       ctxChecksHydrate,
     ).kind,
     "hydrate",

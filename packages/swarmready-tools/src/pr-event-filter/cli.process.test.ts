@@ -138,6 +138,21 @@ void test("swarmready pr-event-filter --stdin streams JSONL offline and emits co
   assert.equal(mergedHuman.status, 0, mergedHuman.stdout + mergedHuman.stderr);
   assert.equal(mergedHuman.stderr, "");
   assert.match(mergedHuman.stdout, /^merged stdin head=03fc1a6402db /u);
+
+  // Final F5: multibyte UTF-8 line (>1 MiB bytes, <1M UTF-16 chars) fails with PR_EVENT_FILTER_LINE_TOO_LARGE
+  const oversizedMultibyte = runCli(["pr-event-filter", "--stdin", "--json"], {
+    input: `{"data":{"body":"${"€".repeat(400_000)}"}}\n`,
+    pathOverride: dirname(process.execPath),
+  });
+  assert.equal(oversizedMultibyte.status, 1, oversizedMultibyte.stdout + oversizedMultibyte.stderr);
+  assert.equal(oversizedMultibyte.stderr, "");
+  const overEnv = JSON.parse(oversizedMultibyte.stdout) as {
+    ok: boolean;
+    error: { code: string; nextAction: string };
+  };
+  assert.equal(overEnv.ok, false);
+  assert.equal(overEnv.error.code, "PR_EVENT_FILTER_LINE_TOO_LARGE");
+  assert.match(overEnv.error.nextAction, /^action: /u);
 });
 
 void test("F7: non-exec bash wrapper script leaves zero orphaned grandchildren on merged and timeout", (t) => {

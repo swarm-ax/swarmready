@@ -109,6 +109,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String!) {
       commits(last: 1) {
         nodes {
           commit {
+            oid
             statusCheckRollup {
               contexts(first: 100, after: $cursor) {
                 pageInfo {
@@ -248,6 +249,7 @@ function extractFirstGraphqlError(payload: Record<string, unknown>): string | un
 
 export interface ParsedPrPage {
   readonly snapshot: PrSnapshot;
+  readonly commitOid: string | null;
   readonly nextCursor: string | null;
 }
 
@@ -315,11 +317,13 @@ export function parseGraphqlPrResponse(rawJson: string, target: PrTarget): Parse
       checksTruncated: hasNextPage,
       mergeQueueEvents: parseTimelineNodes(timeline?.nodes),
     },
+    commitOid: commit === undefined ? null : asString(commit.oid),
     nextCursor: endCursor,
   };
 }
 
 export function parseGraphqlChecksPage(rawJson: string): {
+  readonly oid: string | null;
   readonly checks: readonly PrCheckItem[];
   readonly hasNextPage: boolean;
   readonly nextCursor: string | null;
@@ -328,7 +332,7 @@ export function parseGraphqlChecksPage(rawJson: string): {
   try {
     parsed = JSON.parse(rawJson);
   } catch {
-    return { checks: [], hasNextPage: true, nextCursor: null };
+    return { oid: null, checks: [], hasNextPage: true, nextCursor: null };
   }
   const root = asRecord(parsed);
   const data = root === undefined ? undefined : asRecord(root.data);
@@ -344,6 +348,7 @@ export function parseGraphqlChecksPage(rawJson: string): {
   const pageInfo = contexts === undefined ? undefined : asRecord(contexts.pageInfo);
   const hasNextPage = pageInfo?.hasNextPage === true;
   return {
+    oid: commit === undefined ? null : asString(commit.oid),
     checks: parseCheckNodes(contexts?.nodes),
     hasNextPage,
     nextCursor: hasNextPage ? asString(pageInfo.endCursor) : null,
@@ -423,9 +428,11 @@ export function createGhPrStateReader(
       return firstPage.snapshot;
     }
 
+    const expectedOid = (firstPage.commitOid ?? firstPage.snapshot.headRefOid).toLowerCase();
     const allChecks: PrCheckItem[] = [...firstPage.snapshot.checks];
     let cursor: string | null = firstPage.nextCursor;
     let truncated = true;
+    let pageInvalid = false;
 
     for (let page = 1; page < MAX_CHECK_PAGES && cursor !== null; page += 1) {
       if (isAborted(signal)) {
@@ -463,14 +470,31 @@ export function createGhPrStateReader(
         );
       }
       if (pageResult.status !== 0) {
-        truncated = true;
+        pageInvalid = true;
         break;
       }
       const next = parseGraphqlChecksPage(pageResult.stdout);
+      // Verify the head commit did not change mid-pagination and that a promised page is not empty.
+      if (
+        next.oid === null ||
+        next.oid.toLowerCase() !== expectedOid ||
+        (next.checks.length === 0 && !next.hasNextPage)
+      ) {
+        pageInvalid = true;
+        break;
+      }
       for (const item of next.checks) allChecks.push(item);
       truncated = next.hasNextPage;
       cursor = next.nextCursor;
       if (!truncated) break;
+    }
+
+    if (pageInvalid) {
+      return {
+        ...firstPage.snapshot,
+        checks: firstPage.snapshot.checks,
+        checksTruncated: true,
+      };
     }
 
     return {

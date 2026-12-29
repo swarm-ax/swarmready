@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { resultEnvelope, ToolError } from "../shared/output.ts";
 import { runPrEventFilter } from "../tools/pr-event-filter.ts";
 import { parsePrEventFilterArgs } from "./args.ts";
+import { classifyPrState } from "./classify.ts";
 import { createGhPrStateReader } from "./gh.ts";
 import type {
   EventStreamCallbacks,
@@ -697,6 +698,7 @@ void test("F9: createGhPrStateReader uses -f (raw string) for owner/repo and -F 
                 nodes: [
                   {
                     commit: {
+                      oid: HEAD_A,
                       statusCheckRollup: {
                         contexts: {
                           pageInfo: { hasNextPage: false, endCursor: null },
@@ -743,4 +745,153 @@ void test("F9: createGhPrStateReader uses -f (raw string) for owner/repo and -F 
     assert.ok(repoIdx > 0 && call[repoIdx - 1] === "-f");
     assert.ok(numIdx > 0 && call[numIdx - 1] === "-F");
   }
+});
+
+void test("Final F4: pagination rejects mid-read commit change or empty page and never emits ready", async () => {
+  function page1Json(rollupState: string): string {
+    return JSON.stringify({
+      data: {
+        repository: {
+          pullRequest: {
+            state: "OPEN",
+            isDraft: false,
+            headRefOid: HEAD_A,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewDecision: null,
+            reviews: { nodes: [] },
+            mergeQueueEntry: null,
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    oid: HEAD_A,
+                    statusCheckRollup: {
+                      state: rollupState,
+                      contexts: {
+                        pageInfo: { hasNextPage: true, endCursor: "page-2" },
+                        nodes: [
+                          {
+                            __typename: "CheckRun",
+                            name: "check-1",
+                            status: "COMPLETED",
+                            conclusion: "SUCCESS",
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+            timelineItems: { nodes: [] },
+          },
+        },
+      },
+    });
+  }
+
+  const target = { owner: "octocat", repo: "hello-world", number: 99, url: PR_URL };
+
+  // Case 1: Page 1 has passing check on commit A + rollup FAILURE; Page 2 returns commit B -> checksTruncated: true -> checks_failed (NOT ready)
+  let call1 = 0;
+  const readerMismatch = createGhPrStateReader(() => {
+    call1 += 1;
+    if (call1 === 1) {
+      return Promise.resolve({
+        status: 0,
+        stdout: page1Json("FAILURE"),
+        stderr: "",
+        errorCode: undefined,
+        errorMessage: undefined,
+      });
+    }
+    return Promise.resolve({
+      status: 0,
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            pullRequest: {
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      oid: HEAD_B,
+                      statusCheckRollup: {
+                        contexts: {
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                          nodes: [
+                            {
+                              __typename: "CheckRun",
+                              name: "check-2",
+                              status: "COMPLETED",
+                              conclusion: "SUCCESS",
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      }),
+      stderr: "",
+      errorCode: undefined,
+      errorMessage: undefined,
+    });
+  });
+  const snap1 = await readerMismatch(target);
+  assert.equal(snap1.checksTruncated, true);
+  assert.equal(snap1.checks.length, 1);
+  assert.equal(classifyPrState(snap1, { until: "checks" })?.outcome, "checks_failed");
+
+  // Case 2: Page 1 has passing check on commit A + rollup SUCCESS; Page 2 returns empty page -> checksTruncated: true -> keeps waiting (NOT ready)
+  let call2 = 0;
+  const readerEmpty = createGhPrStateReader(() => {
+    call2 += 1;
+    if (call2 === 1) {
+      return Promise.resolve({
+        status: 0,
+        stdout: page1Json("SUCCESS"),
+        stderr: "",
+        errorCode: undefined,
+        errorMessage: undefined,
+      });
+    }
+    return Promise.resolve({
+      status: 0,
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            pullRequest: {
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      oid: HEAD_A,
+                      statusCheckRollup: {
+                        contexts: {
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                          nodes: [],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      }),
+      stderr: "",
+      errorCode: undefined,
+      errorMessage: undefined,
+    });
+  });
+  const snap2 = await readerEmpty(target);
+  assert.equal(snap2.checksTruncated, true);
+  assert.equal(classifyPrState(snap2, { until: "checks" }), null);
 });

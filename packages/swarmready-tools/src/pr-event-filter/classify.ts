@@ -62,30 +62,40 @@ function sanitizeLabel(name: string): string {
   return text.length > MAX_NAME_CHARS ? text.slice(0, MAX_NAME_CHARS - 1) + "…" : text;
 }
 
-function checkTimestampMs(item: PrCheckItem): number {
+function checkTimestampMs(item: PrCheckItem): number | null {
   const raw =
     item.kind === "check_run"
       ? (item.startedAt ?? item.completedAt ?? null)
       : (item.createdAt ?? null);
-  if (raw === null || raw === "") return Number.NEGATIVE_INFINITY;
+  if (raw === null || raw === "") return null;
   const parsed = Date.parse(raw);
-  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+  return Number.isNaN(parsed) ? null : parsed;
 }
 
 // Keep only the latest run per (name, workflow, event) for CheckRuns and per context name for
-// StatusContexts, matching `gh pr checks` (`eliminateDuplicates`). This prevents superseded
-// failed attempts from reporting `checks_failed` after a rerun succeeded.
+// StatusContexts, matching `gh pr checks` (`eliminateDuplicates`). When either run lacks a
+// timestamp, prefer an active/pending run over a completed run so an undated QUEUED rerun never
+// loses to an older completed SUCCESS.
 export function eliminateDuplicateChecks(checks: readonly PrCheckItem[]): PrCheckItem[] {
-  const latest = new Map<string, { item: PrCheckItem; ts: number }>();
+  const latest = new Map<string, { item: PrCheckItem; ts: number | null; pending: boolean }>();
   for (const item of checks) {
     const key =
       item.kind === "check_run"
         ? `check_run\0${item.name}\0${item.workflow ?? ""}\0${item.event ?? ""}`
         : `status_context\0${item.name}`;
     const ts = checkTimestampMs(item);
+    const pending = classifyCheckItem(item) === "pending";
     const existing = latest.get(key);
-    if (existing === undefined || ts >= existing.ts) {
-      latest.set(key, { item, ts });
+    if (existing === undefined) {
+      latest.set(key, { item, ts, pending });
+      continue;
+    }
+    if (ts !== null && existing.ts !== null) {
+      if (ts >= existing.ts) latest.set(key, { item, ts, pending });
+    } else if (pending && !existing.pending) {
+      latest.set(key, { item, ts, pending });
+    } else if (pending === existing.pending) {
+      latest.set(key, { item, ts, pending });
     }
   }
   const result: PrCheckItem[] = [];
@@ -242,12 +252,8 @@ export function classifyPrState(
   const checks = summarizeChecks(snapshot.checks);
   const state = snapshot.state.toUpperCase();
 
-  if (state === "MERGED") {
-    return { outcome: "merged", reason: "Pull request merged.", checks };
-  }
-  if (state === "CLOSED") {
-    return { outcome: "closed", reason: "Pull request closed without merging.", checks };
-  }
+  // Check expected head BEFORE emitting `merged`: a PR merged at commit B while watching commit A
+  // must report `head-changed` rather than false-passing as `merged`.
   if (
     context.expectedHead !== undefined &&
     !headMatches(context.expectedHead, snapshot.headRefOid)
@@ -259,6 +265,12 @@ export function classifyPrState(
       reason: `Pull request head changed from ${shortOld} to ${shortNew}.`,
       checks,
     };
+  }
+  if (state === "MERGED") {
+    return { outcome: "merged", reason: "Pull request merged.", checks };
+  }
+  if (state === "CLOSED") {
+    return { outcome: "closed", reason: "Pull request closed without merging.", checks };
   }
 
   const mergeable = (snapshot.mergeable ?? "").toUpperCase();
@@ -300,10 +312,13 @@ export function classifyPrState(
   }
 
   if (context.until === "checks") {
+    const hasUndatedCheck = snapshot.checks.some((item) => checkTimestampMs(item) === null);
     const hasPending =
-      checks.pending > 0 || (snapshot.checksTruncated && PENDING_STATUS_STATES.has(rollupState));
-    // Zero reported checks keep waiting (bounded by --timeout) rather than emitting ready
-    // prematurely before CI workflows register on a fresh push.
+      checks.pending > 0 ||
+      snapshot.checksTruncated ||
+      (hasUndatedCheck && PENDING_STATUS_STATES.has(rollupState));
+    // Zero reported checks and truncated/mixed-commit pages keep waiting (bounded by --timeout)
+    // rather than emitting `ready` on incomplete data.
     if (checks.total > 0 && !hasPending) {
       const reason =
         checks.passed > 0
@@ -468,12 +483,15 @@ function extractEventPrRefs(
   const repoPair = extractRepoOwnerName(raw, data);
   const prNumRaw = prObj?.number ?? data.number;
   const prNum = typeof prNumRaw === "number" ? prNumRaw : Number.NaN;
-  if (repoPair !== null && Number.isSafeInteger(prNum) && prNum > 0) {
+  if (Number.isSafeInteger(prNum) && prNum > 0) {
     refs.push({
-      owner: repoPair.owner,
-      repo: repoPair.repo,
+      owner: repoPair?.owner ?? null,
+      repo: repoPair?.repo ?? null,
       number: prNum,
-      url: `https://github.com/${repoPair.owner}/${repoPair.repo}/pull/${prNum}`,
+      url:
+        repoPair !== null
+          ? `https://github.com/${repoPair.owner}/${repoPair.repo}/pull/${prNum}`
+          : null,
     });
   }
 
@@ -552,38 +570,8 @@ export function classifyCloudEvent(
   const merged =
     data.merged === true || prObj?.merged === true || prState === "merged" || action === "merged";
 
-  // 1. Terminal PR state: merged / closed
-  if (merged) {
-    return {
-      kind: "decision",
-      decision: {
-        outcome: "merged",
-        reason: "Pull request merged.",
-        checks: EMPTY_CHECKS,
-        head,
-        prUrl,
-      },
-    };
-  }
-  if (
-    (eventType === "com.github.pull_request.state.changed.v1" ||
-      eventType === "pull_request" ||
-      eventType === "") &&
-    (prState === "closed" || action === "closed")
-  ) {
-    return {
-      kind: "decision",
-      decision: {
-        outcome: "closed",
-        reason: "Pull request closed without merging.",
-        checks: EMPTY_CHECKS,
-        head,
-        prUrl,
-      },
-    };
-  }
-
-  // 2. Explicit head mismatch on any event carrying a head SHA
+  // 1. Explicit head mismatch BEFORE emitting `merged`: a PR merged at commit B while watching
+  // commit A must report `head-changed` rather than false-passing as `merged`.
   if (
     context.expectedHead !== undefined &&
     head !== null &&
@@ -594,6 +582,42 @@ export function classifyCloudEvent(
       decision: {
         outcome: "head-changed",
         reason: `Pull request head changed from ${context.expectedHead.slice(0, 12)} to ${head.slice(0, 12)}.`,
+        checks: EMPTY_CHECKS,
+        head,
+        prUrl,
+      },
+    };
+  }
+
+  // 2. Terminal PR state: merged / closed.
+  // When `--pr` is configured and the event carries no verifiable PR attribution, hydrate from
+  // `--pr` instead of trusting an unattributed terminal event.
+  const isClosedEvent =
+    (eventType === "com.github.pull_request.state.changed.v1" ||
+      eventType === "pull_request" ||
+      eventType === "") &&
+    (prState === "closed" || action === "closed");
+  if (merged || isClosedEvent) {
+    if (context.expectedPr !== undefined && !matchedExpectedPr && context.canHydrate) {
+      return { kind: "hydrate", eventType, head: null };
+    }
+    if (merged) {
+      return {
+        kind: "decision",
+        decision: {
+          outcome: "merged",
+          reason: "Pull request merged.",
+          checks: EMPTY_CHECKS,
+          head,
+          prUrl,
+        },
+      };
+    }
+    return {
+      kind: "decision",
+      decision: {
+        outcome: "closed",
+        reason: "Pull request closed without merging.",
         checks: EMPTY_CHECKS,
         head,
         prUrl,
@@ -895,7 +919,11 @@ export function actionForOutcome(
         timeoutRaw: nextTimeoutDuration(options.timeoutMs),
       });
     case "eof":
-      return formatRetryCommand(options, { prUrl: prUrl ?? EXAMPLE_PR_URL, forceLive: true });
+      return formatRetryCommand(options, {
+        prUrl: prUrl ?? EXAMPLE_PR_URL,
+        head: options.head ?? pinnedHead ?? head,
+        forceLive: true,
+      });
   }
 }
 

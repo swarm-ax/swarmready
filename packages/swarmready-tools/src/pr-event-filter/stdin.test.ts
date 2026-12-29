@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { resultEnvelope } from "../shared/output.ts";
-import { createLineDecoder, MAX_STREAM_LINE_CHARS } from "../shared/process.ts";
+import { createLineDecoder, MAX_STREAM_LINE_BYTES } from "../shared/process.ts";
 import { runPrEventFilter } from "../tools/pr-event-filter.ts";
 import { parsePrEventFilterArgs } from "./args.ts";
 import { filterStdinEvents } from "./stdin.ts";
@@ -250,7 +250,7 @@ void test("F6 & F12: stdin mode aborts stalled hydration on timeout and reports 
     `swarmready pr-event-filter --stdin --pr ${PR_URL} --until merged --timeout 20s`,
   );
 
-  // F12: createLineDecoder reports overflow explicitly instead of silently dropping oversized lines.
+  // F12 & Final F5: createLineDecoder counts UTF-8 bytes (not UTF-16 chars) and reports overflow.
   let overflowLimit = 0;
   const lines: string[] = [];
   const decoder = createLineDecoder(
@@ -259,14 +259,15 @@ void test("F6 & F12: stdin mode aborts stalled hydration on timeout and reports 
       overflowLimit = limit;
     },
   );
-  decoder.push("a".repeat(MAX_STREAM_LINE_CHARS + 10) + "\n");
-  assert.equal(overflowLimit, MAX_STREAM_LINE_CHARS);
+  // 400,000 euro signs = 400,000 UTF-16 chars (< 1 MiB chars) but 1,200,000 UTF-8 bytes (> 1 MiB bytes).
+  decoder.push("€".repeat(400_000) + "\n");
+  assert.equal(overflowLimit, MAX_STREAM_LINE_BYTES);
   assert.equal(lines.length, 0);
 
   const hOversized = createStdinHarness();
   const pOversized = runPrEventFilter(["--stdin"], hOversized.deps);
   hOversized.streams[0]?.emitError(
-    `Input line exceeded ${MAX_STREAM_LINE_CHARS}-character buffer limit.`,
+    `Input line exceeded ${MAX_STREAM_LINE_BYTES}-byte buffer limit.`,
     "PR_EVENT_FILTER_LINE_TOO_LARGE",
   );
   const overRes = await pOversized;
@@ -519,4 +520,53 @@ void test("R3-1: --stdin --pr ignores unrelated commit check_suite with pull_req
     assert.equal(result.head, HEAD_A, JSON.stringify(args));
     assert.equal(harness.readCount(), 0, JSON.stringify(args));
   }
+});
+
+void test("Final F2 & F6: ignores pull_request.number mismatch, hydrates unattributed merged, and preserves pinnedHead on EOF", async () => {
+  const targetPrUrl = "https://github.com/octocat/hello-world/pull/1";
+
+  // F2: pull_request.number=2 ignored; unattributed merged hydrates from --pr and sees OPEN -> EOF.
+  // F6: EOF retry action preserves pinnedHead learned during the run.
+  const harness = createStdinHarness(() =>
+    Promise.resolve({
+      state: "OPEN",
+      isDraft: false,
+      headRefOid: HEAD_A,
+      mergeable: "MERGEABLE",
+      mergeStateStatus: "BLOCKED",
+      reviewDecision: null,
+      reviews: [],
+      inMergeQueue: false,
+      rollupState: "PENDING",
+      checks: [{ kind: "check_run", name: "ci", status: "IN_PROGRESS", conclusion: null }],
+      checksTruncated: false,
+      mergeQueueEvents: [],
+    }),
+  );
+  const pending = filterStdinEvents(
+    parsePrEventFilterArgs(["--stdin", "--pr", targetPrUrl]),
+    harness.deps,
+  );
+  const stream = harness.streams[0];
+  assert.ok(stream !== undefined);
+
+  // Wrong PR number without URL/full_name must be ignored with 0 reads.
+  stream.emitLine(JSON.stringify({ pull_request: { number: 2, merged: true } }));
+  assert.equal(harness.readCount(), 0);
+
+  // Unattributed merged event must hydrate from --pr instead of trusting payload blindly.
+  stream.emitLine(
+    JSON.stringify({ type: "com.github.pull_request.state.changed.v1", data: { merged: true } }),
+  );
+  await new Promise<void>((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
+  assert.equal(harness.readCount(), 1);
+
+  stream.emitEnd();
+  const result = await pending;
+  assert.equal(result.outcome, "eof");
+  assert.equal(result.head, HEAD_A);
+  assert.equal(
+    result.action,
+    `swarmready pr-event-filter --pr ${targetPrUrl} --until merged --head ${HEAD_A}`,
+  );
 });
