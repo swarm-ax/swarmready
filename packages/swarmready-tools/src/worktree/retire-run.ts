@@ -1847,7 +1847,9 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       const decision =
         c.decision.verdict === "keep"
           ? c.decision
-          : { reason: "unreadable-git-identity", next: listCmd };
+          : identities[idx]?.timedOut === true
+            ? { reason: "inspection-timeout", next: singlePathRetry(c.target ?? c.entry.path) }
+            : { reason: "unreadable-git-identity", next: listCmd };
       finalRows.push({
         id: c.entry.id,
         path: c.target ?? c.entry.path,
