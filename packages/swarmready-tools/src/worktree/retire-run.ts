@@ -2867,7 +2867,12 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
               : { container_inspection: cand.context.containerInspection }),
           });
         } else {
-          if (cand.entry.branch === null) {
+          // Advertise only a checkout known to remain intact: untouched, or B13 branch 1.
+          // Other failures after mutation may have removed it.
+          if (
+            cand.entry.branch === null &&
+            (!remRes.mutated || ("branch" in remRes && remRes.branch === 1))
+          ) {
             retainedEligibleDetached.push(utf8PathBytes(item.target));
           }
           finalRows.push({
