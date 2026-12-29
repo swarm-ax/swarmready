@@ -1,6 +1,6 @@
 import { shellQuote } from "../shared/output.ts";
 import { nodeProgram, type GitProgram } from "./git-program.ts";
-import { superviseIdentity } from "./git.ts";
+import { isInspectionTimeout, superviseIdentity } from "./git.ts";
 import { worker } from "./identity-worker.ts";
 import type { Registration } from "./registrations.ts";
 
@@ -12,7 +12,7 @@ export type Answer =
       cause: "ENOENT" | "ENOTCONN";
       target: string | undefined;
     }
-  | { kind: "unknown"; target: string | undefined };
+  | { kind: "unknown"; target: string | undefined; timedOut?: true };
 export interface Transport {
   status: number | null;
   signal: string | null;
@@ -30,6 +30,7 @@ export interface Candidate {
   ino: string;
 }
 export interface Identity {
+  timedOut?: true;
   candidate: Candidate | undefined;
   next: string;
 }
@@ -48,6 +49,7 @@ const found = new RegExp(
 );
 const absentRoot = new RegExp("^SR1 ABSENT " + count + " ROOT " + cause + " -$", "u");
 const absentDot = new RegExp("^SR1 ABSENT " + count + " DOT " + cause + " " + path + "$", "u");
+const timeout = new RegExp("^SR1 TIMEOUT " + count + " " + path + "$", "u");
 const unknown = new RegExp("^SR1 UNKNOWN " + count + " (?:-|" + path + ")$", "u");
 
 function decode(hex: string): string {
@@ -85,6 +87,11 @@ function answer(line: string, ordinal: number): Answer | undefined {
           cause: match[2] as "ENOENT",
           target: decode(match[3] ?? ""),
         }
+      : undefined;
+  match = timeout.exec(line);
+  if (match !== null)
+    return match[1] === index
+      ? { kind: "unknown", target: decode(match[2] ?? ""), timedOut: true }
       : undefined;
   match = unknown.exec(line);
   if (match !== null)
@@ -174,7 +181,7 @@ export async function classifyAll(
   raw: readonly string[],
   common: string,
   lookup: Lookup,
-): Promise<{ rows: Answer[]; failed: boolean; at: number | undefined }> {
+): Promise<{ rows: Answer[]; timedOut?: true; failed: boolean; at: number | undefined }> {
   const classified: Answer[] = [];
   const root = Buffer.from(common).toString("hex");
   while (classified.length < raw.length) {
@@ -192,7 +199,9 @@ export async function classifyAll(
     let batch: ReturnType<typeof parseBatch>;
     try {
       batch = parseBatch(await lookup(data), data.length - 1);
-    } catch {
+    } catch (error) {
+      if (isInspectionTimeout(error))
+        return { rows: classified, failed: true, at: undefined, timedOut: true };
       return { rows: classified, failed: true, at: undefined };
     }
     if (!batch.ok)
@@ -202,8 +211,14 @@ export async function classifyAll(
         at: batch.open === undefined ? undefined : start + batch.open,
       };
     classified.push(...batch.rows);
-    if (classified[classified.length - 1]?.kind === "unknown")
-      return { rows: classified, failed: true, at: classified.length - 1 };
+    const last = classified[classified.length - 1];
+    if (last?.kind === "unknown")
+      return {
+        rows: classified,
+        failed: true,
+        at: classified.length - 1,
+        ...(last.timedOut ? { timedOut: true } : {}),
+      };
   }
   return { rows: classified, failed: false, at: undefined };
 }
@@ -247,7 +262,12 @@ export async function resolveIdentities(
         : gitRepo + " worktree list --porcelain -z | od -An -tx1";
   const identities = entries.map((entry, index): Identity => {
     const own = "git -C " + shellQuote(entry.path) + " rev-parse --absolute-git-dir";
-    if (problem !== undefined) return { candidate: undefined, next: problem };
+    if (problem !== undefined)
+      return {
+        candidate: undefined,
+        next: problem,
+        ...(result.timedOut ? { timedOut: true } : {}),
+      };
     const row = result.rows[index];
     if (row === undefined) return { candidate: undefined, next: own };
     switch (row.kind) {

@@ -146,11 +146,7 @@ export async function superviseProcessResult(
         void witness
           .finishHelper(witness.scope, witnessLaunch.file, timedOut, pid)
           .catch(() => undefined)
-          .then(() => {
-            if (outcome.ok && performance.now() >= deadline)
-              resolve({ ok: false, kind: "timeout" });
-            else resolve(outcome);
-          });
+          .then(() => resolve(outcome));
         return;
       }
       resolve(outcome);

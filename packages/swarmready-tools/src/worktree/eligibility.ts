@@ -325,6 +325,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         target: targets[index],
         sharedTarget: shared[index] === true,
         candidate: identities[index]?.candidate,
+        identityTimedOut: identities[index]?.timedOut === true,
         identityNext: identities[index]?.next ?? gitRepo + " worktree list --porcelain",
         registeredPaths,
         gitRepo,

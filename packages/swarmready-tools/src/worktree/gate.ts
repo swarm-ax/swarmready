@@ -208,6 +208,7 @@ export interface Context {
   sharedTarget: boolean;
   candidate: Candidate | undefined;
   identityNext: string;
+  identityTimedOut?: boolean;
   registeredPaths: string[];
   gitRepo: string;
   retry: string;

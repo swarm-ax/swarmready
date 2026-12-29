@@ -3,10 +3,9 @@ import { dirname, isAbsolute, join } from "node:path";
 
 import { readOptional } from "../shared/files.ts";
 import type { Context } from "./gate.ts";
-import { InspectionTimeoutError, outsideBatch, type GitInspection } from "./git.ts";
+import { isInspectionTimeout, outsideBatch, type GitInspection } from "./git.ts";
 import type { Candidate } from "./identity-batch.ts";
 import type { Registration } from "./registrations.ts";
-import { StalledWitnessError } from "./witness-context.ts";
 
 // Resolve the way Git does: a relative path joins the physical directory
 // before symlinks are resolved, so link/.. follows the link.
@@ -96,8 +95,7 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
             if (await matches(context.entry, candidate, context.common, context.git))
               matched.push(row);
           } catch (error) {
-            if (error instanceof StalledWitnessError || error instanceof InspectionTimeoutError)
-              outcomes.set(context, { kind: "timeout" });
+            if (isInspectionTimeout(error)) outcomes.set(context, { kind: "timeout" });
           }
         }),
       );

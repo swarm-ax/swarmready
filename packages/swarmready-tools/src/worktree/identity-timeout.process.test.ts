@@ -19,6 +19,7 @@ import {
 } from "./git.ts";
 import type { Candidate } from "./identity-batch.ts";
 import { verified, verifyBatch } from "./identity.ts";
+import { inventory } from "./inventory.ts";
 import { registrations, type Registration } from "./registrations.ts";
 import { StalledWitnessError } from "./stall-witness.ts";
 import { superviseProcess, superviseProcessResult } from "./supervise-process.ts";
@@ -255,7 +256,12 @@ void test("git-identity reports inspection-timeout on StalledWitnessError and bl
     const blockedFailure = await runWithWitnessContext(
       {
         scope: "repo-blocked",
-        prepareHelper: () => Promise.resolve({ action: "blocked", diagnostic: "fuser -v /lock" }),
+        prepareHelper: () =>
+          Promise.resolve({
+            action: "blocked",
+            witnessPath: "/lock",
+            diagnostic: "fuser -v /lock",
+          }),
         finishHelper: () => Promise.resolve(),
       },
       async () => gitIdentityGate.check(blockedCtx, { candidates: [blockedCtx] }),
@@ -573,4 +579,103 @@ void test("superviseProcessResult classifies native observer deadlines vs non-ti
     ok: false,
     kind: "failed",
   });
+});
+
+void test("classifier Git deadline keeps every checkout with inspection-timeout", async (t) => {
+  const { root, repo, first, second, common } = makeFixture(t);
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+  const saved = process.env.PATH;
+  t.after(() => {
+    if (saved === undefined) delete process.env.PATH;
+    else process.env.PATH = saved;
+  });
+  writeFileSync(
+    join(root, "git"),
+    [
+      "#!/bin/sh",
+      'if [ "$PWD" = ' +
+        shellQuote(first) +
+        ' ] && [ "$3" = --absolute-git-dir ]; then exec /bin/sleep 10; fi',
+      "exec " + shellQuote(realGit) + ' "$@"',
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  process.env.PATH = root + ":/usr/bin:/bin";
+  const rows = await inventory({ repo, cwd: repo, defaultBranch: "main", refs: [], patterns: [] });
+  for (const path of [first, second])
+    assert.equal(rows.find((row) => row.path === path)?.reason, "inspection-timeout");
+  // Exercise the native worker entry under Node with the same slow Git.
+  const hex = (path: string) => Buffer.from(path).toString("hex");
+  const worker = new URL("./git.ts", import.meta.url);
+  const output = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      "const {writeNativeIdentity} = await import(process.argv[1]); writeNativeIdentity(process.argv.slice(2));",
+      worker.href,
+      ...[join(root, "git"), common, first, second].map(hex),
+    ],
+    { timeout: 10000 },
+  );
+  assert.equal(output.toString(), "SR1 BEGIN 0\nSR1 TIMEOUT 0 " + hex(first) + "\nSR1 END 1\n");
+});
+
+for (const error of [
+  new InspectionTimeoutError(),
+  new StalledWitnessError("scope", "/lock", "blocked"),
+  new Error("Inspection failed or exceeded its deadline"),
+])
+  void test("classifier fails closed on " + error.name, async (t) => {
+    const { repo, first, second } = makeFixture(t);
+    const rows = await inventory({
+      repo,
+      cwd: repo,
+      defaultBranch: "main",
+      refs: [],
+      patterns: [],
+      identityLookup: () => Promise.reject(error),
+    });
+    for (const path of [first, second])
+      assert.equal(
+        rows.find((row) => row.path === path)?.reason,
+        error.name === "Error" ? "unreadable-git-identity" : "inspection-timeout",
+      );
+  });
+
+void test("Node keeps timely output when witness cleanup crosses the deadline", async (t) => {
+  let now = 1000;
+  t.mock.method(performance, "now", () => now);
+  const output = await runWithWitnessContext(
+    {
+      scope: "test",
+      prepareHelper: () =>
+        Promise.resolve({
+          action: "launch",
+          launch: { program: shellProgram(), args: ["-c", 'exec "$@"', "test"], file: "/lock" },
+        }),
+      finishHelper: () => {
+        now += 3000;
+        return Promise.resolve();
+      },
+    },
+    () => superviseProcess(shellProgram(), ["-c", "printf ok"], 2000, false),
+  );
+  assert.equal(output?.toString(), "ok");
+});
+
+void test("unavailable witness keeps identity unreadable without claiming a stall", async (t) => {
+  const f = makeFixture(t);
+  const ctx = makeContext(f, f.firstEntry, f.firstCandidate, () =>
+    assert.fail("blocked before Git"),
+  );
+  const failure = await runWithWitnessContext(
+    {
+      scope: "test",
+      prepareHelper: () => Promise.resolve({ action: "blocked", diagnostic: undefined }),
+      finishHelper: () => Promise.resolve(),
+    },
+    async () => gitIdentityGate.check(ctx, { candidates: [ctx] }),
+  );
+  assert.deepEqual(failure, { reason: "unreadable-git-identity", next: ctx.identityNext });
 });

@@ -70,6 +70,12 @@ export class InspectionTimeoutError extends Error {
     this.name = "InspectionTimeoutError";
   }
 }
+export function isInspectionTimeout(error: unknown): boolean {
+  return (
+    error instanceof InspectionTimeoutError ||
+    (error instanceof StalledWitnessError && error.witnessPath !== undefined)
+  );
+}
 const limit = 16 * 1024 * 1024;
 const stderrLimit = 64 * 1024;
 // Frame and result flags in native/posix-proc.h.
@@ -323,6 +329,8 @@ export function writeNativeIdentity(args: string[]): void {
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
+      if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT")
+        return undefined;
       const output = result.stdout;
       if (
         result.error !== undefined ||
@@ -478,7 +486,7 @@ async function run(
     options,
   );
   if (!result.ok) {
-    if (result.kind === "blocked")
+    if (result.kind === "blocked" && result.witnessPath !== undefined)
       throw new StalledWitnessError(
         result.scope,
         result.witnessPath,
