@@ -50,9 +50,12 @@ transient_keep() {
     let r;
     try { r = require("./result.json"); } catch { process.exit(1); }
     const row = r?.data?.[0], evidence = row?.process_evidence;
-    if (!(process.env.STATUS === "1" && r.ok === false && Array.isArray(r.data) && r.data.length === 1 &&
+    const expectedEnvelope =
+      row?.reason === "unknown-checkout-process"
+        ? process.env.STATUS === "0" && r.ok === true && r.error === null
+        : row?.reason === "remove-failed" && process.env.STATUS === "1" && r.ok === false;
+    if (!(expectedEnvelope && Array.isArray(r.data) && r.data.length === 1 &&
         row.verdict === "keep" && row.mutated === false &&
-        (row.reason === "unknown-checkout-process" || row.reason === "remove-failed") &&
         row.process_visibility === "same-uid-visible" &&
         typeof row.exclusions === "string" && row.exclusions.includes("SIP/TCC") &&
         Array.isArray(evidence) && evidence.at(-1)?.processStatus === "changed" &&
