@@ -27,6 +27,12 @@ export interface SessionCalls {
   calls: UsageCall[];
 }
 
+export interface ScanDiagnostics {
+  unreadableDirs: number;
+  unreadableFiles: number;
+  oversizedLines: number;
+}
+
 export interface TopSessionSummary {
   sessionId: string;
   weightedCost: number;

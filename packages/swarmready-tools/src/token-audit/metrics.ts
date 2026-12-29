@@ -91,10 +91,9 @@ export function summarizeProvider(
     cacheHitRatio: contextSum > 0 ? r4(cacheReadTokens / contextSum) : 0,
     rereadShare: weighted > 0 ? r4(weightedRead / weighted) : 0,
     weightedCost: r2(weighted),
-    ...(options.prs === undefined ? {} : { weightedCostPerPr: r2(weighted / options.prs) }),
-    ...(options.subagents === undefined
-      ? {}
-      : { weightedCostPerSubagent: r2(weighted / options.subagents) }),
+    weightedCostPerPr: options.prs === undefined ? undefined : r2(weighted / options.prs),
+    weightedCostPerSubagent:
+      options.subagents === undefined ? undefined : r2(weighted / options.subagents),
     topSessions,
   };
 }

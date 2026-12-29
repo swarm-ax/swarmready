@@ -55,12 +55,13 @@ gh release download "tools-v$VERSION" --repo swarm-ax/swarmready \
 Add `"$HOME/.local/bin"` to `PATH` if it is not already present (for example,
 `export PATH="$HOME/.local/bin:$PATH"`). The standalone binary dispatches tool
 aliases by basename: symlink `swarmready-agent-guard`, `swarmready-ci-classify`,
-`swarmready-config-ratchet`, `swarmready-evidence`, or `swarmready-hotspots`
-to the installed `swarmready` binary.
+`swarmready-config-ratchet`, `swarmready-evidence`, `swarmready-hotspots`, or
+`swarmready-token-audit` to the installed `swarmready` binary.
 
 No Node.js runtime is required for `schema`, `help`, `agent-guard`,
-`ci-classify`, `config-ratchet`, `evidence`, `hotspots`, `worktree contract`,
-`worktree inventory`, or `worktree retire`. The standalone binary has no
+`ci-classify`, `config-ratchet`, `evidence`, `hotspots`, `token-audit`,
+`worktree contract`, `worktree inventory`, or `worktree retire`. The standalone
+binary has no
 `dist/cli.js` fallback. For `worktree setup`, `resource`, and `recover`, install
 the npm package and Node.js 22.17.0 or later.
 

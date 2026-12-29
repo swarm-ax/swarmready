@@ -386,8 +386,6 @@ void test("normalization, repeatable roots, path-match, atomic 0600 out, compare
       `claude=${rootA}`,
       "--root",
       `claude=${rootB}`,
-      "--root",
-      `claude=${join(dir, "missing-dir")}`,
       "--prs",
       "4",
       "--subagents",
@@ -410,8 +408,8 @@ void test("normalization, repeatable roots, path-match, atomic 0600 out, compare
   assert.equal(beforeClaude.weightedCostPerSubagent, 1620);
   assert.equal(statSync(beforePath).mode & 0o777, 0o600);
 
-  // Compare after filtering with --path-match (keeps only s1: weighted 11900, avgContext 100000).
-  const afterRes = runTokenAudit(
+  // Verify --path-match filters cleanly without leaking the filter string.
+  const filtered = runTokenAudit(
     [
       "--provider",
       "claude",
@@ -421,15 +419,22 @@ void test("normalization, repeatable roots, path-match, atomic 0600 out, compare
       `claude=${rootB}`,
       "--path-match",
       "match-me",
-      "--prs",
-      "4",
-      "--compare",
-      beforePath,
     ],
+    { nowMs: now },
+  ).data as AuditReport;
+  assert.equal(filtered.pathFiltered, true);
+  const filteredClaude = filtered.providers.claude;
+  assert.ok(filteredClaude !== undefined);
+  assert.equal(filteredClaude.sessions, 1);
+  assert.equal(filteredClaude.weightedCost, 11900);
+
+  // Compare unfiltered rootA (weighted 11900) against unfiltered beforePath (weighted 16200).
+  const afterRes = runTokenAudit(
+    ["--provider", "claude", "--root", `claude=${rootA}`, "--prs", "4", "--compare", beforePath],
     { nowMs: now },
   );
   const after = afterRes.data as AuditReport;
-  assert.equal(after.pathFiltered, true);
+  assert.equal(after.pathFiltered, false);
   assert.equal(after.providers.claude?.sessions, 1);
   const cmp = after.comparison?.claude;
   assert.ok(cmp !== undefined);
@@ -725,4 +730,424 @@ void test("streaming handles multi-chunk (>64 KiB) transcripts, mtime pre-filter
   assert.equal(claude.outputTokens, 100);
   // Zero files created on disk when --out is omitted.
   assert.deepEqual(readdirSync(dir).sort(), beforeFiles);
+});
+
+void test("F1: cross-file Claude message.id dedup and overlapping --root path dedup", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "token-audit-f1-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const ts1 = new Date(now - 3_600_000).toISOString();
+  const ts2 = new Date(now - 1_800_000).toISOString();
+  const sub = join(dir, "claude", "sub");
+
+  // Two Claude files share message.id "shared-msg"; second has higher output_tokens.
+  writeJsonl(join(dir, "claude", "a-first.jsonl"), [
+    {
+      timestamp: ts1,
+      type: "assistant",
+      message: {
+        id: "shared-msg",
+        usage: {
+          input_tokens: 100,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 1000,
+          output_tokens: 20,
+        },
+      },
+    },
+  ]);
+  writeJsonl(join(sub, "b-second.jsonl"), [
+    {
+      timestamp: ts2,
+      type: "assistant",
+      message: {
+        id: "shared-msg",
+        usage: {
+          input_tokens: 100,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 1000,
+          output_tokens: 80,
+        },
+      },
+    },
+  ]);
+
+  // Also test overlapping roots for Antigravity and Codex.
+  const agSub = join(dir, "ag", "nested");
+  writeJsonl(join(agSub, "transcript.jsonl"), [
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: ts2,
+      input_tokens: 100,
+      cache_read_tokens: 900,
+      output_tokens: 10,
+    },
+  ]);
+  const codexSub = join(dir, "codex", "nested");
+  writeJsonl(join(codexSub, "sess.jsonl"), [
+    {
+      timestamp: ts2,
+      type: "token_usage_record",
+      payload: {
+        response_id: "r-1",
+        usage: {
+          input_tokens: 1000,
+          cached_input_tokens: 900,
+          output_tokens: 10,
+          total_tokens: 1010,
+        },
+      },
+    },
+  ]);
+
+  const report = runTokenAudit(
+    [
+      "--root",
+      `claude=${join(dir, "claude")}`,
+      "--root",
+      `claude=${sub}`,
+      "--root",
+      `claude=${join(dir, "claude")}`,
+      "--root",
+      `antigravity=${join(dir, "ag")}`,
+      "--root",
+      `antigravity=${agSub}`,
+      "--root",
+      `codex=${join(dir, "codex")}`,
+      "--root",
+      `codex=${codexSub}`,
+    ],
+    { nowMs: now },
+  ).data as AuditReport;
+
+  const claude = report.providers.claude;
+  assert.ok(claude !== undefined);
+  assert.equal(claude.sessions, 1);
+  assert.equal(claude.calls, 1);
+  // Keeps highest-token update (output=80): 100 + 100 + 400 = 600.
+  assert.equal(claude.outputTokens, 80);
+  assert.equal(claude.weightedCost, 600);
+  assert.equal(report.providers.antigravity?.calls, 1);
+  assert.equal(report.providers.codex?.calls, 1);
+});
+
+void test("F2: explicit invalid roots fail with TOKEN_AUDIT_CONFIG and unreadable recent files warn with action:", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "token-audit-f2-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const ts = new Date(now - 300_000).toISOString();
+
+  // Missing explicit root -> TOKEN_AUDIT_CONFIG + action:.
+  const missing = runTokenAudit(["--provider", "claude", "--root", `claude=${join(dir, "nope")}`]);
+  assert.equal(missing.error?.code, "TOKEN_AUDIT_CONFIG");
+  assert.match(missing.error.nextAction, /^action: swarmready token-audit --root claude=/u);
+
+  // File instead of directory -> TOKEN_AUDIT_CONFIG.
+  const regularFile = join(dir, "not-a-dir.jsonl");
+  writeFileSync(regularFile, "");
+  const notDir = runTokenAudit(["--provider", "claude", "--root", `claude=${regularFile}`]);
+  assert.equal(notDir.error?.code, "TOKEN_AUDIT_CONFIG");
+
+  // Symlinked directory -> TOKEN_AUDIT_CONFIG.
+  const realDir = join(dir, "real");
+  mkdirSync(realDir);
+  const symDir = join(dir, "sym");
+  symlinkSync(realDir, symDir);
+  const symRes = runTokenAudit(["--provider", "claude", "--root", `claude=${symDir}`]);
+  assert.equal(symRes.error?.code, "TOKEN_AUDIT_CONFIG");
+
+  // Unreadable explicit root -> TOKEN_AUDIT_CONFIG.
+  const lockedRoot = join(dir, "locked-root");
+  mkdirSync(lockedRoot);
+  chmodSync(lockedRoot, 0o000);
+  try {
+    const lockedRes = runTokenAudit(["--provider", "claude", "--root", `claude=${lockedRoot}`]);
+    assert.equal(lockedRes.error?.code, "TOKEN_AUDIT_CONFIG");
+  } finally {
+    chmodSync(lockedRoot, 0o700);
+  }
+
+  // Unreadable recent file & unreadable subdir inside a valid root emit actionable warning without path leaks.
+  const validRoot = join(dir, "valid");
+  const readable = join(validRoot, "ok.jsonl");
+  const unreadable = join(validRoot, "SECRET_PRIVATE_FILE.jsonl");
+  const unreadableSub = join(validRoot, "SECRET_PRIVATE_DIR");
+  writeJsonl(readable, [
+    {
+      timestamp: ts,
+      type: "assistant",
+      message: { id: "ok-1", usage: { input_tokens: 100, output_tokens: 10 } },
+    },
+  ]);
+  writeJsonl(unreadable, [
+    {
+      timestamp: ts,
+      type: "assistant",
+      message: { id: "bad-1", usage: { input_tokens: 500, output_tokens: 50 } },
+    },
+  ]);
+  mkdirSync(unreadableSub);
+  chmodSync(unreadable, 0o000);
+  chmodSync(unreadableSub, 0o000);
+  try {
+    const res = runTokenAudit(["--provider", "claude", "--root", `claude=${validRoot}`], {
+      nowMs: now,
+    });
+    assert.equal(res.error, null);
+    assert.equal((res.data as AuditReport).providers.claude?.calls, 1);
+    assert.equal(res.warnings.length, 1);
+    const warn = res.warnings[0];
+    assert.ok(warn !== undefined);
+    assert.equal(warn.code, "TOKEN_AUDIT_UNREADABLE");
+    assert.match(warn.message, /1 unreadable recent file\(s\) and 1 unreadable dir\(s\)/u);
+    assert.match(warn.message, /action: /u);
+    assert.equal(warn.message.includes("SECRET_PRIVATE"), false);
+    assert.ok(res.stderr.some((line) => line.startsWith("action: ")));
+  } finally {
+    chmodSync(unreadable, 0o600);
+    chmodSync(unreadableSub, 0o700);
+  }
+
+  // Default discovery on an empty home succeeds with zero errors and zero warnings.
+  const emptyHome = join(dir, "empty-home");
+  mkdirSync(emptyHome);
+  const defRes = runTokenAudit(["--provider", "all"], { nowMs: now, home: emptyHome });
+  assert.equal(defRes.error, null);
+  assert.equal(defRes.warnings.length, 0);
+});
+
+void test("F3: O(n) multi-chunk lines parse cleanly and oversized lines skip with warning", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "token-audit-f3-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const ts = new Date(now - 300_000).toISOString();
+  // One line ~250 KiB (spans 4 chunks) + one oversized line skipped at custom maxLineBytes + one small line after it.
+  writeJsonl(join(dir, "large.jsonl"), [
+    {
+      timestamp: ts,
+      type: "assistant",
+      blob: "a".repeat(250_000),
+      message: { id: "big-ok", usage: { input_tokens: 100, output_tokens: 10 } },
+    },
+    {
+      timestamp: ts,
+      type: "assistant",
+      blob: "b".repeat(400_000),
+      message: { id: "too-big", usage: { input_tokens: 9999, output_tokens: 9999 } },
+    },
+    {
+      timestamp: ts,
+      type: "assistant",
+      message: { id: "after-big", usage: { input_tokens: 200, output_tokens: 20 } },
+    },
+  ]);
+
+  const res = runTokenAudit(["--provider", "claude", "--root", `claude=${dir}`], {
+    nowMs: now,
+    maxLineBytes: 300_000,
+  });
+  assert.equal(res.error, null);
+  const claude = (res.data as AuditReport).providers.claude;
+  assert.ok(claude !== undefined);
+  assert.equal(claude.calls, 2);
+  assert.equal(claude.inputTokens, 300);
+  assert.equal(claude.outputTokens, 30);
+  assert.equal(res.warnings.length, 1);
+  const warn = res.warnings[0];
+  assert.ok(warn !== undefined);
+  assert.equal(warn.code, "TOKEN_AUDIT_OVERSIZED_LINE");
+  assert.match(warn.message, /Skipped 1 oversized transcript line\(s\)/u);
+  assert.match(warn.message, /action: /u);
+});
+
+void test("F4: Codex event_msg repeated from outside cutoff window is not counted as new", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "token-audit-f4-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const oldTs = new Date(now - 30 * 3_600_000).toISOString();
+  const recentTs = new Date(now - 1 * 3_600_000).toISOString();
+
+  writeJsonl(join(dir, "codex-old-echo.jsonl"), [
+    {
+      timestamp: oldTs,
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          total_token_usage: {
+            input_tokens: 10000,
+            cached_input_tokens: 8000,
+            output_tokens: 200,
+            total_tokens: 10200,
+          },
+          last_token_usage: {
+            input_tokens: 10000,
+            cached_input_tokens: 8000,
+            output_tokens: 200,
+            total_tokens: 10200,
+          },
+        },
+      },
+    },
+    // Same cumulative total echoed 1h ago: must NOT be counted as a new call.
+    {
+      timestamp: recentTs,
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          total_token_usage: {
+            input_tokens: 10000,
+            cached_input_tokens: 8000,
+            output_tokens: 200,
+            total_tokens: 10200,
+          },
+          last_token_usage: {
+            input_tokens: 10000,
+            cached_input_tokens: 8000,
+            output_tokens: 200,
+            total_tokens: 10200,
+          },
+        },
+      },
+    },
+  ]);
+
+  const report = runTokenAudit(["--provider", "codex", "--root", `codex=${dir}`], {
+    nowMs: now,
+  }).data as AuditReport;
+  const codex = report.providers.codex;
+  assert.ok(codex !== undefined);
+  assert.equal(codex.sessions, 0);
+  assert.equal(codex.calls, 0);
+});
+
+void test("F5 & F6: --compare validates alignment, non-empty overlap, and per-PR/subagent numeric types", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "token-audit-f56-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const root = join(dir, "claude");
+  writeJsonl(join(root, "s.jsonl"), [
+    {
+      timestamp: new Date(now - 300_000).toISOString(),
+      type: "assistant",
+      message: {
+        id: "m1",
+        usage: { input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 10 },
+      },
+    },
+  ]);
+
+  // Empty providers snapshot rejected.
+  const emptySnap = join(dir, "empty.json");
+  writeFileSync(emptySnap, JSON.stringify({ providers: {} }));
+  const emptyRes = runTokenAudit([
+    "--provider",
+    "claude",
+    "--root",
+    `claude=${root}`,
+    "--compare",
+    emptySnap,
+  ]);
+  assert.equal(emptyRes.error?.code, "TOKEN_AUDIT_CONFIG");
+  assert.match(emptyRes.error.nextAction, /^action: /u);
+
+  // Save a valid 24h claude baseline with default weights.
+  const basePath = join(dir, "base.json");
+  const saved = runTokenAudit(
+    ["--provider", "claude", "--root", `claude=${root}`, "--out", basePath],
+    { nowMs: now },
+  );
+  assert.equal(saved.error, null);
+
+  // Non-overlapping provider filter rejected.
+  const codexRoot = join(dir, "codex");
+  mkdirSync(codexRoot);
+  const noOverlap = runTokenAudit(
+    ["--provider", "codex", "--root", `codex=${codexRoot}`, "--compare", basePath],
+    { nowMs: now },
+  );
+  assert.equal(noOverlap.error?.code, "TOKEN_AUDIT_CONFIG");
+  assert.match(noOverlap.error.nextAction, /--provider claude/u);
+
+  // Window mismatch rejected with aligning --since-hours action.
+  const badHours = runTokenAudit(
+    [
+      "--provider",
+      "claude",
+      "--root",
+      `claude=${root}`,
+      "--since-hours",
+      "48",
+      "--compare",
+      basePath,
+    ],
+    { nowMs: now },
+  );
+  assert.equal(badHours.error?.code, "TOKEN_AUDIT_CONFIG");
+  assert.match(badHours.error.nextAction, /--since-hours 24/u);
+
+  // Weight mismatch rejected with aligning --cache-read-weight action.
+  const badWeight = runTokenAudit(
+    [
+      "--provider",
+      "claude",
+      "--root",
+      `claude=${root}`,
+      "--cache-read-weight",
+      "0.25",
+      "--compare",
+      basePath,
+    ],
+    { nowMs: now },
+  );
+  assert.equal(badWeight.error?.code, "TOKEN_AUDIT_CONFIG");
+  assert.match(badWeight.error.nextAction, /--cache-read-weight 0\.1/u);
+
+  // pathFiltered mismatch rejected.
+  const badPath = runTokenAudit(
+    [
+      "--provider",
+      "claude",
+      "--root",
+      `claude=${root}`,
+      "--path-match",
+      "s.jsonl",
+      "--compare",
+      basePath,
+    ],
+    { nowMs: now },
+  );
+  assert.equal(badPath.error?.code, "TOKEN_AUDIT_CONFIG");
+  assert.match(badPath.error.nextAction, /^action: swarmready token-audit --compare /u);
+
+  // F6: string weightedCostPerPr rejected; null accepted cleanly.
+  const badPerPr = join(dir, "bad-per-pr.json");
+  const baseObj = JSON.parse(readFileSync(basePath, "utf8")) as {
+    providers: { claude: Record<string, unknown> };
+  };
+  baseObj.providers.claude.weightedCostPerPr = "not-a-number";
+  writeFileSync(badPerPr, JSON.stringify(baseObj));
+  const badPerPrRes = runTokenAudit(
+    ["--provider", "claude", "--root", `claude=${root}`, "--prs", "2", "--compare", badPerPr],
+    { nowMs: now },
+  );
+  assert.equal(badPerPrRes.error?.code, "TOKEN_AUDIT_CONFIG");
+
+  const nullPerPr = join(dir, "null-per-pr.json");
+  baseObj.providers.claude.weightedCostPerPr = null;
+  baseObj.providers.claude.weightedCostPerSubagent = null;
+  writeFileSync(nullPerPr, JSON.stringify(baseObj));
+  const nullPerPrRes = runTokenAudit(
+    ["--provider", "claude", "--root", `claude=${root}`, "--prs", "2", "--compare", nullPerPr],
+    { nowMs: now },
+  );
+  assert.equal(nullPerPrRes.error, null);
+  assert.equal((nullPerPrRes.data as AuditReport).comparison?.claude?.weightedCostPerPr, undefined);
 });
