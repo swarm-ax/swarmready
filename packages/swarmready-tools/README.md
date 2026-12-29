@@ -273,8 +273,11 @@ require one unambiguous same-repository merged or closed PR whose head matches
 exact `HEAD`. Opt in with `--branch-publication remote-reachable` on `inventory`
 or `retire` to allow clean, idle, unowned branch checkouts whose exact `HEAD`
 is reachable from `origin/<default-branch>` or equals `refs/remotes/origin/<branch>`
-after fresh, complete forge evidence rules out open PRs and honors automatic
-opt-out labels. Under the default `trusted-remote` reachability mode, `origin`
+after a fresh, complete GitHub query rules out open PRs for that branch,
+including PRs from forks. Configured opt-out labels also block manual retirement
+in this mode. The fetch and push URLs of `origin` must identify the same
+`--github-repo` on github.com via HTTPS or Git SSH, even with `local-tracking`.
+Under the default `trusted-remote` reachability mode, `origin`
 must be configured with `--trusted-remote` and confirmed via live `git ls-remote`.
 Retirement removes only the local checkout and leaves remote branches intact.
 

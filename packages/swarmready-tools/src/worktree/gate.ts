@@ -260,6 +260,7 @@ export interface Pass {
   verified?: Promise<Map<Context, string>>;
   candidates: Context[];
   remoteResults?: Promise<Map<Context, Failure>>;
+  githubOrigins?: Map<string, Promise<string | undefined>>;
   originPublication?: OriginPublicationEntry[];
 }
 export interface Failure {

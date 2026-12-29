@@ -1,5 +1,3 @@
-import { dirname, isAbsolute } from "node:path";
-
 import { shellQuote } from "../../shared/output.ts";
 import { advertisedRefs, matches, type Observation, type Pull } from "../forge.ts";
 import type { Context, Gate, OriginPublicationState, Pass } from "../gate.ts";
@@ -90,15 +88,51 @@ function serverRef(specs: string[], tracking: string): string | undefined {
   return sources.length === 1 ? sources[0] : undefined;
 }
 
-function localTarget(base: string, url: string): string {
-  if (isAbsolute(url)) return url;
-  let dir = base;
-  let rest = url;
-  while (rest.startsWith("../")) {
-    dir = dirname(dir);
-    rest = rest.slice(3);
+// Check both configured and effective URLs so a rewrite, push override or
+// second URL cannot bind a negative PR lookup to another repository.
+async function githubOrigin(context: Context): Promise<string | undefined> {
+  const {
+    options: { repo },
+  } = context;
+  try {
+    const program = requireProgram(context.program);
+    const raw = await transportConfig(program, repo, ["config", "--get-all", "remote.origin.url"]);
+    const url = raw.toString().replace(/\n$/u, "");
+    if (
+      !/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)[\w-]+\/[\w.-]+$/u.test(
+        url,
+      )
+    )
+      return undefined;
+    if (
+      !(await transportConfig(program, repo, ["remote", "get-url", "--all", "origin"])).equals(
+        raw,
+      ) ||
+      !(
+        await transportConfig(program, repo, ["remote", "get-url", "--push", "--all", "origin"])
+      ).equals(raw)
+    )
+      return undefined;
+    return url;
+  } catch (error) {
+    if (error instanceof StalledWitnessError) throw error;
+    return undefined;
   }
-  return (dir === "/" ? dir : dir + "/") + rest;
+}
+
+async function sameRepository(context: Context, pass: Pass, repository: string) {
+  const { repo, trustedRemotes } = context.options;
+  pass.githubOrigins ??= new Map();
+  let lookup = pass.githubOrigins.get(repo);
+  if (!lookup) {
+    lookup = githubOrigin(context);
+    pass.githubOrigins.set(repo, lookup);
+  }
+  const url = await lookup;
+  const trusted = trustedRemotes?.get("origin");
+  if (url === undefined || (trusted !== undefined && trusted !== url)) return false;
+  const slug = url.slice(url.indexOf("github.com") + "github.com/".length).replace(/\.git$/u, "");
+  return slug.toLowerCase() === repository.toLowerCase();
 }
 
 async function isAncestor({ git, options }: Context, sha: string, tip: string): Promise<boolean> {
@@ -162,7 +196,6 @@ async function loadOriginPublication(
   group: readonly Context[],
 ): Promise<OriginPublicationState> {
   const {
-    git,
     options: { repo, remoteReachability, defaultBranch, trustedRemotes, lookupTimeoutMs = 15000 },
   } = first;
   const mode = remoteReachability === "local-tracking" ? "local-tracking" : "trusted-remote";
@@ -208,19 +241,6 @@ async function loadOriginPublication(
       .split("\0");
     if (["vcs", "uploadpack", "receivepack"].some((key) => names.includes("remote.origin." + key)))
       return empty;
-    const expected = Buffer.from(originUrl + "\n");
-    if (
-      !(await transportConfig(program, repo, ["config", "--get-all", "remote.origin.url"])).equals(
-        expected,
-      ) ||
-      !(await transportConfig(program, repo, ["remote", "get-url", "--all", "origin"])).equals(
-        expected,
-      ) ||
-      !(
-        await transportConfig(program, repo, ["remote", "get-url", "--push", "--all", "origin"])
-      ).equals(expected)
-    )
-      return empty;
     const specs = decodeLines(
       await transportConfig(program, repo, ["config", "--get-all", "remote.origin.fetch"]),
     );
@@ -249,19 +269,13 @@ async function loadOriginPublication(
     }
     const patterns = [...patternSet].sort();
     if (patterns.length === 0) return empty;
-    const transportUrl = /^[^/]+:/u.test(originUrl);
-    const base =
-      transportUrl || isAbsolute(originUrl)
-        ? repo
-        : (await git(repo, ["rev-parse", "--show-toplevel"])).toString().replace(/\n$/u, "");
-    const target = transportUrl ? originUrl : localTarget(base, originUrl);
     const args = [
       "ls-remote",
       "--refs",
       "--heads",
       "--upload-pack=git-upload-pack",
       "--",
-      target,
+      originUrl,
       ...patterns,
     ];
     retry = remoteCommand(args);
@@ -394,14 +408,16 @@ export const gate: Gate = {
       if (!Array.isArray(result.pulls)) return automatic === true ? autoOptOut : unknown;
       // B4: in automatic mode validate label completeness and opt-out labels
       // before generic unknown-pr so automatic opt-out is never masked.
-      if (automatic === true) {
+      if (automatic === true || branchPublication === "remote-reachable") {
         const optOutSet = new Set((optOutLabels ?? []).map((label) => label.toLowerCase()));
         for (const pull of result.pulls) {
-          if (!validLabels(pull)) return autoOptOut;
+          if (!validLabels(pull)) return automatic === true ? autoOptOut : unknown;
           if (
             typeof pull.repository === "string" &&
             typeof pull.branch === "string" &&
-            matches(pull, forge.repository, branch) &&
+            (branchPublication === "remote-reachable"
+              ? pull.branch === branch
+              : matches(pull, forge.repository, branch)) &&
             pull.labels.some((label) => optOutSet.has(label.toLowerCase()))
           )
             return autoOptOut;
@@ -412,7 +428,14 @@ export const gate: Gate = {
     } catch {
       return automatic === true ? autoOptOut : unknown;
     }
-    if (pulls.some((p) => p.state === "open")) return { reason: "open-pr", next };
+    const open = branchPublication === "remote-reachable" ? result.pulls : pulls;
+    if (open.some((p) => p.branch === branch && p.state === "open"))
+      return { reason: "open-pr", next };
+    if (
+      branchPublication === "remote-reachable" &&
+      !(await sameRepository(context, pass, forge.repository))
+    )
+      return unknown;
     const pull = pulls[0];
     const strictExactPr =
       pull !== undefined &&

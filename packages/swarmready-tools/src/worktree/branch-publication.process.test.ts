@@ -8,7 +8,7 @@ import {
   ageTree,
   cliPath,
   first,
-  makeFixture,
+  makeFixture as localFixture,
   type RepoFixture,
 } from "../test/retire-e2e-fixture.ts";
 import { childProcess, inspectGit, inspectRemote } from "../test/worktree-process.ts";
@@ -17,6 +17,46 @@ import type { Forge, Observation, Pull } from "./forge.ts";
 import type { Options } from "./gate.ts";
 import { inventory } from "./inventory.ts";
 import { retire, type RetireRow } from "./retire.ts";
+
+const githubOrigin = "https://github.com/example/project.git";
+
+// Only fixture setup pushes and fetches. Route inspection to the bare fixture
+// through the existing transport seam, leaving the GitHub identity visible.
+function makeFixture(t: TestContext): RepoFixture {
+  const fx = localFixture(t);
+  const setOrigin = (url: string) => fx.git(fx.repo, "remote", "set-url", "origin", url);
+  setOrigin(githubOrigin);
+  function local<T>(run: () => T) {
+    setOrigin(fx.remote);
+    try {
+      return run();
+    } finally {
+      setOrigin(githubOrigin);
+    }
+  }
+  return {
+    ...fx,
+    addBranch: (name, branch) => local(() => fx.addBranch(name, branch)),
+    git: (cwd, ...args) =>
+      args.includes("push") || args.includes("fetch")
+        ? local(() => fx.git(cwd, ...args))
+        : fx.git(cwd, ...args),
+    baseFlags: (extra) =>
+      fx
+        .baseFlags(extra)
+        .map((arg) => (arg === "origin=" + fx.remote ? "origin=" + githubOrigin : arg)),
+    baseOverrides: (extra) =>
+      fx.baseOverrides({
+        remoteLookup: (cwd, args, timeout) =>
+          inspectRemote(
+            cwd,
+            args.map((arg) => (arg === githubOrigin ? fx.remote : arg)),
+            timeout,
+          ),
+        ...extra,
+      }),
+  };
+}
 
 const pending = "inspection-incomplete";
 const repository = "example/project";
@@ -86,10 +126,14 @@ function inventoryOptions(
     ownership: "none",
     minIdleHours: 1,
     processes: () => [],
-    trustedRemotes: new Map([["origin", fx.remote]]),
+    trustedRemotes: new Map([["origin", githubOrigin]]),
     remoteLookup: (cwd, args, timeout) => {
       remoteCalls.push(args);
-      return inspectRemote(cwd, args, timeout);
+      return inspectRemote(
+        cwd,
+        args.map((arg) => (arg === githubOrigin ? fx.remote : arg)),
+        timeout,
+      );
     },
     forge,
     ...extra,
@@ -587,7 +631,7 @@ void test("branch-publication remote-reachable enforces exact ref names, exact b
         branchPublication: "remote-reachable",
         remoteReachability: reachability,
         trustedRemotes:
-          reachability === "trusted-remote" ? new Map([["origin", fx.remote]]) : undefined,
+          reachability === "trusted-remote" ? new Map([["origin", githubOrigin]]) : undefined,
       });
       const row = await runInventoryRow(options, target);
       assert.equal(row.reason, "unpublished-head", label + " (" + reachability + ")");
@@ -948,7 +992,9 @@ void test("branch-publication remote-reachable preserves all independent gates a
 });
 
 void test("branch-publication CLI flags validate values, keep schema under 1024 bytes, and preserve flags in printed next commands", (t) => {
-  assert.ok(schema.flags.includes("--branch-publication MODE"));
+  assert.ok(schema.flags.includes("--branch-publication exact-pr|remote-reachable"));
+  assert.ok(schema.flags.includes("--mode advise|auto"));
+  assert.ok(schema.flags.includes("--ownership none|CONFIG"));
   assert.ok(Buffer.byteLength(JSON.stringify(schema), "utf8") < 1024);
 
   const parsedDefault = parseOptions([]);
@@ -1015,6 +1061,7 @@ void test("branch-publication CLI flags validate values, keep schema under 1024 
     "10000",
     "--json",
   ]);
+  flags.splice(flags.indexOf("--trusted-remote"), 2, "--remote-reachability", "local-tracking");
   const preview = childProcess.spawnSync("swarmready", ["worktree", "retire", ...flags], {
     cwd: fx.repo,
     env: cliEnv,
@@ -1062,4 +1109,92 @@ void test("branch-publication CLI flags validate values, keep schema under 1024 
   const unverifiedRow = invRows.find((r) => r.path === wtStrict.target);
   assert.equal(unverifiedRow?.reason, "unverified-policy");
   assert.match(unverifiedRow.next, /--branch-publication remote-reachable/u);
+});
+
+for (const scenario of ["fork", "wrong repository", "manual label", "unknown origin"] as const) {
+  void test("branch-publication apply keeps " + scenario, async (t) => {
+    const { fx, wt } = makeBranchFixture(t);
+    if (scenario === "unknown origin") fx.git(fx.repo, "remote", "set-url", "origin", fx.remote);
+    const pulls =
+      scenario === "fork"
+        ? [makePull("topic", wt.head, { repository: "fork/project", state: "open" })]
+        : scenario === "manual label"
+          ? [makePull("topic", fx.head, { state: "closed", labels: ["Do-Not-Retire"] })]
+          : [];
+    const { forge } = makeCustomForge(
+      () => ({
+        pulls,
+        complete: true,
+        observedAt: Date.now(),
+        expiresAt: Date.now() + 60000,
+        upstream: "present",
+      }),
+      Date.now,
+      60000,
+    );
+    if (scenario === "wrong repository") forge.repository = "another/project";
+    const flags = fx.baseFlags([...optInFlags, "--apply", "--path", wt.target]);
+    if (scenario !== "wrong repository")
+      flags.splice(flags.indexOf("--trusted-remote"), 2, "--remote-reachability", "local-tracking");
+    const config = join(fx.configDir, "manual.json");
+    writeFileSync(config, JSON.stringify({ retire: "advise", optOutLabels: ["do-not-retire"] }), {
+      mode: 0o600,
+    });
+    flags.push("--user-config", config);
+    const result = await retire(
+      flags,
+      true,
+      fx.env,
+      fx.baseOverrides({
+        forge,
+        ...testBudgets,
+      }),
+    );
+    const row = first(result.rows);
+    assert.equal(row.verdict, "keep", row.reason);
+    assert.equal(
+      row.reason,
+      scenario === "fork"
+        ? "open-pr"
+        : scenario === "manual label"
+          ? "automatic-retirement-opt-out"
+          : "unknown-pr",
+    );
+    assert.equal(existsSync(wt.target), true);
+  });
+}
+
+void test("branch-publication checks GitHub identity even with an exact PR and local tracking", async (t) => {
+  const { fx, wt } = makeBranchFixture(t);
+  const { forge } = makeCustomForge(() => ({
+    pulls: [makePull("topic", wt.head)],
+    complete: true,
+    observedAt: 95,
+    expiresAt: 105,
+    upstream: "present",
+  }));
+  const { options } = inventoryOptions(fx, forge, {
+    branchPublication: "remote-reachable",
+    remoteReachability: "local-tracking",
+    trustedRemotes: undefined,
+  });
+  const sshHost = "git@" + new URL(githubOrigin).hostname;
+  for (const url of [sshHost + ":Example/Project.git", "ssh://" + sshHost + "/example/project"]) {
+    fx.git(fx.repo, "remote", "set-url", "origin", url);
+    assert.equal((await runInventoryRow(options, wt.target)).reason, pending);
+  }
+  for (const url of [
+    "https://github.com.invalid/example/project",
+    "https://github.com/example/other",
+  ]) {
+    fx.git(fx.repo, "remote", "set-url", "origin", url);
+    assert.equal((await runInventoryRow(options, wt.target)).reason, "unknown-pr");
+  }
+  fx.git(fx.repo, "remote", "set-url", "origin", githubOrigin);
+  fx.git(fx.repo, "remote", "set-url", "--push", "origin", sshHost + ":other/project.git");
+  assert.equal((await runInventoryRow(options, wt.target)).reason, "unknown-pr");
+  assert.equal(
+    (await runInventoryRow({ ...options, branchPublication: "exact-pr" }, wt.target)).reason,
+    pending,
+  );
 });
