@@ -29,6 +29,11 @@ const docsTest = /(?:\/docs(?:\/|-)|\/release-fragments[.-]|^tools\/check\.proce
 // These existing loaders have bounded inputs. An edit invalidates the audit and
 // selects the full suite; the graph still records their known input edges.
 export const boundedAuditPins: ReadonlyMap<string, string> = new Map([
+  // The registry validates the built-ins it discovers under its local input directory.
+  [
+    "packages/swarmready-tools/registry.ts",
+    "56621500b39ac94758a2e16c744231eb5dc4a4ee98338c33e30297251d27a86b",
+  ],
   // The native check, schema and YAML loaders resolve pinned external packages.
   [
     "packages/swarmready-tools/check-native.ts",
@@ -177,6 +182,8 @@ function implicitInputs(file: string, files: readonly string[]): string[] {
   // These entry points enumerate their modules or validate repository-wide source policy.
   if (file === "tools/lint.ts")
     return [...under("tools/lint-checks"), lintPackage + "/src/index.ts"];
+  if (file === toolsPackage + "/registry.ts")
+    return under(toolsPackage + "/src/design-criteria/builtin");
   if (file === lintPackage + "/src/index.ts" || file === lintPackage + "/src/index.test.ts")
     return under(lintPackage + "/src/rules");
   if (file === toolsPackage + "/src/worktree/retire.process.test.ts")
@@ -288,6 +295,11 @@ function repoGraph(root: string, known: ReadonlySet<string>): ModuleGraph {
       toolsPackage + "/src/worktree/gates/",
       toolsPackage + "/src/worktree/gates.generated.ts",
       /^[a-z][a-z0-9-]*\.ts$/u,
+    ],
+    [
+      toolsPackage + "/src/design-criteria/builtin/",
+      toolsPackage + "/src/design-criteria/builtin.generated.ts",
+      /^[0-9]{2}-[a-z][a-z0-9]*(?:-[a-z0-9]+)*\.ts$/u,
     ],
   ] as const) {
     const imports = [...sources.keys()]
