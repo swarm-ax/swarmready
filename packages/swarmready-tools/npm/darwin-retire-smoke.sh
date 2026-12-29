@@ -43,6 +43,31 @@ expect platform-unsupported
 scoped() {
   run_retire "$base/topic" --user-config "$base/owner.json" --process-visibility same-uid-visible "$@"
 }
+# Shared runners start and exit same-UID processes between process samples, so
+# retirement safely keeps the checkout. Retry only that result (#809).
+transient_keep() {
+  ATTEMPT=$1 STATUS=$status node -e '
+    let r;
+    try { r = require("./result.json"); } catch { process.exit(1); }
+    const row = r?.data?.[0], evidence = row?.process_evidence;
+    if (!(process.env.STATUS === "1" && r.ok === false && Array.isArray(r.data) && r.data.length === 1 &&
+        row.verdict === "keep" && row.mutated === false &&
+        (row.reason === "unknown-checkout-process" || row.reason === "remove-failed") &&
+        row.process_visibility === "same-uid-visible" &&
+        typeof row.exclusions === "string" && row.exclusions.includes("SIP/TCC") &&
+        Array.isArray(evidence) && evidence.at(-1)?.processStatus === "changed" &&
+        !evidence.some(e => e.processStatus === "active"))) process.exit(1);
+    console.error("darwin-retire-smoke: retrying after attempt " + process.env.ATTEMPT + "/4, reason=" +
+      row.reason + " process_evidence=" + JSON.stringify(evidence));'
+}
+scoped_stable() {
+  attempt=1
+  while :; do
+    scoped
+    if [ "$attempt" -ge 4 ] || ! transient_keep "$attempt"; then return; fi
+    attempt=$((attempt + 1))
+  done
+}
 cat >project.json <<'JSON'
 {"version":1,"projectId":"demo","exclude":[],"steps":[],
  "profile":{"allocate":"on-demand","projectId":"demo","slotCount":32,"ports":[{"name":"api","base":45301}],"cachePath":".worktree/profile.json"},
@@ -63,12 +88,12 @@ scoped --discard-evidence foo=invalid
 expect platform-unsupported
 # The parent shell keeps a descriptor open throughout the observer scan.
 exec 8<topic/.git
-scoped
+scoped_stable
 exec 8<&-
 expect checkout-process
 test -d topic
 test -d "$admin"
-scoped
+scoped_stable
 expect retired
 test ! -e topic
 test ! -e "$admin"
