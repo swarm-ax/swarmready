@@ -474,12 +474,8 @@ export function createGhPrStateReader(
         break;
       }
       const next = parseGraphqlChecksPage(pageResult.stdout);
-      // Verify the head commit did not change mid-pagination and that a promised page is not empty.
-      if (
-        next.oid === null ||
-        next.oid.toLowerCase() !== expectedOid ||
-        (next.checks.length === 0 && !next.hasNextPage)
-      ) {
+      // Verify the head commit did not change mid-pagination and that no promised page is empty.
+      if (next.oid === null || next.oid.toLowerCase() !== expectedOid || next.checks.length === 0) {
         pageInvalid = true;
         break;
       }

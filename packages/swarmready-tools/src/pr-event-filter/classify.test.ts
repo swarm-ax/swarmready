@@ -153,6 +153,38 @@ void test("F1: deduplicates superseded check runs by (name, workflow, event) usi
       null,
     );
   }
+
+  // Delta F3: undated completed SUCCESS MUST NOT override a dated FAILURE (in either order).
+  const datedFailure: PrCheckItem = {
+    kind: "check_run",
+    name: "unit",
+    workflow: "CI",
+    event: "pull_request",
+    status: "COMPLETED",
+    conclusion: "FAILURE",
+    startedAt: "2026-12-29T10:00:00Z",
+    completedAt: "2026-12-29T10:02:00Z",
+  };
+  const undatedSuccess: PrCheckItem = {
+    kind: "check_run",
+    name: "unit",
+    workflow: "CI",
+    event: "pull_request",
+    status: "COMPLETED",
+    conclusion: "SUCCESS",
+    startedAt: null,
+    completedAt: null,
+  };
+  for (const order of [
+    [datedFailure, undatedSuccess],
+    [undatedSuccess, datedFailure],
+  ]) {
+    assert.equal(
+      classifyPrState(makeSnapshot({ rollupState: "FAILURE", checks: order }), { until: "checks" })
+        ?.outcome,
+      "checks_failed",
+    );
+  }
 });
 
 void test("classifyCheckItem and summarizeChecks handle CheckRun and StatusContext states accurately", () => {

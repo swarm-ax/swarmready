@@ -570,3 +570,40 @@ void test("Final F2 & F6: ignores pull_request.number mismatch, hydrates unattri
     `swarmready pr-event-filter --pr ${targetPrUrl} --until merged --head ${HEAD_A}`,
   );
 });
+
+void test("Delta F1: --stdin --pr --head hydrates merged event lacking head.sha before accepting merged", async () => {
+  const targetPrUrl = "https://github.com/octocat/hello-world/pull/1";
+  const harness = createStdinHarness(() =>
+    Promise.resolve({
+      state: "MERGED",
+      isDraft: false,
+      headRefOid: HEAD_B,
+      mergeable: "UNKNOWN",
+      mergeStateStatus: "UNKNOWN",
+      reviewDecision: null,
+      reviews: [],
+      inMergeQueue: false,
+      rollupState: "SUCCESS",
+      checks: [{ kind: "check_run", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+      checksTruncated: false,
+      mergeQueueEvents: [],
+    }),
+  );
+
+  const pending = filterStdinEvents(
+    parsePrEventFilterArgs(["--stdin", "--pr", targetPrUrl, "--head", "aaaaaaa"]),
+    harness.deps,
+  );
+  harness.streams[0]?.emitLine(
+    JSON.stringify({
+      type: "com.github.pull_request.state.changed.v1",
+      data: { merged: true, html_url: targetPrUrl },
+    }),
+  );
+
+  const result = await pending;
+  assert.equal(harness.readCount(), 1);
+  assert.equal(result.outcome, "head-changed");
+  assert.equal(result.head, HEAD_B);
+  assert.equal(result.previous_head, "aaaaaaa");
+});

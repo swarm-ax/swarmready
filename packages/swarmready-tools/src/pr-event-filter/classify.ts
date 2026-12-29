@@ -74,28 +74,37 @@ function checkTimestampMs(item: PrCheckItem): number | null {
 
 // Keep only the latest run per (name, workflow, event) for CheckRuns and per context name for
 // StatusContexts, matching `gh pr checks` (`eliminateDuplicates`). When either run lacks a
-// timestamp, prefer an active/pending run over a completed run so an undated QUEUED rerun never
-// loses to an older completed SUCCESS.
+// timestamp, prefer an active/pending run over a completed run, and among completed runs prefer
+// failure or dated entries over undated successes so an undated SUCCESS never masks a FAILURE.
 export function eliminateDuplicateChecks(checks: readonly PrCheckItem[]): PrCheckItem[] {
-  const latest = new Map<string, { item: PrCheckItem; ts: number | null; pending: boolean }>();
+  const latest = new Map<
+    string,
+    { item: PrCheckItem; ts: number | null; pending: boolean; failed: boolean }
+  >();
   for (const item of checks) {
     const key =
       item.kind === "check_run"
         ? `check_run\0${item.name}\0${item.workflow ?? ""}\0${item.event ?? ""}`
         : `status_context\0${item.name}`;
     const ts = checkTimestampMs(item);
-    const pending = classifyCheckItem(item) === "pending";
+    const bucket = classifyCheckItem(item);
+    const pending = bucket === "pending";
+    const failed = bucket === "failed";
     const existing = latest.get(key);
     if (existing === undefined) {
-      latest.set(key, { item, ts, pending });
+      latest.set(key, { item, ts, pending, failed });
       continue;
     }
     if (ts !== null && existing.ts !== null) {
-      if (ts >= existing.ts) latest.set(key, { item, ts, pending });
-    } else if (pending && !existing.pending) {
-      latest.set(key, { item, ts, pending });
-    } else if (pending === existing.pending) {
-      latest.set(key, { item, ts, pending });
+      if (ts >= existing.ts) latest.set(key, { item, ts, pending, failed });
+    } else if (pending !== existing.pending) {
+      if (pending) latest.set(key, { item, ts, pending, failed });
+    } else if (failed !== existing.failed) {
+      if (failed) latest.set(key, { item, ts, pending, failed });
+    } else if (ts !== null && existing.ts === null) {
+      latest.set(key, { item, ts, pending, failed });
+    } else if (ts === null && existing.ts === null) {
+      latest.set(key, { item, ts, pending, failed });
     }
   }
   const result: PrCheckItem[] = [];
@@ -602,6 +611,14 @@ export function classifyCloudEvent(
       return { kind: "hydrate", eventType, head: null };
     }
     if (merged) {
+      if (context.expectedHead !== undefined && head === null) {
+        if (context.canHydrate) return { kind: "hydrate", eventType, head: null };
+        return {
+          kind: "needs_pr",
+          eventType: eventType !== "" ? eventType : "pull_request",
+          prUrl,
+        };
+      }
       return {
         kind: "decision",
         decision: {

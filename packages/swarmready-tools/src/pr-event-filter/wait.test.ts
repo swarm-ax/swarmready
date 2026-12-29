@@ -894,4 +894,52 @@ void test("Final F4: pagination rejects mid-read commit change or empty page and
   const snap2 = await readerEmpty(target);
   assert.equal(snap2.checksTruncated, true);
   assert.equal(classifyPrState(snap2, { until: "checks" }), null);
+
+  // Case 3 (Delta F4): Page 2 returns empty nodes with hasNextPage: true -> breaks immediately as truncated (2 calls, never ready)
+  let call3 = 0;
+  const readerEmptyHasNext = createGhPrStateReader(() => {
+    call3 += 1;
+    if (call3 === 1) {
+      return Promise.resolve({
+        status: 0,
+        stdout: page1Json("SUCCESS"),
+        stderr: "",
+        errorCode: undefined,
+        errorMessage: undefined,
+      });
+    }
+    return Promise.resolve({
+      status: 0,
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            pullRequest: {
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      oid: HEAD_A,
+                      statusCheckRollup: {
+                        contexts: {
+                          pageInfo: { hasNextPage: true, endCursor: "page-3" },
+                          nodes: [],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      }),
+      stderr: "",
+      errorCode: undefined,
+      errorMessage: undefined,
+    });
+  });
+  const snap3 = await readerEmptyHasNext(target);
+  assert.equal(call3, 2);
+  assert.equal(snap3.checksTruncated, true);
+  assert.equal(classifyPrState(snap3, { until: "checks" }), null);
 });
