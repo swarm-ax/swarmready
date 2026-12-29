@@ -6,5 +6,5 @@ export const criterion: BuiltinCriterion = {
   category: "agents",
   title: "Low token cost",
   statement:
-    "on every provider in use, including re-read context and wake-ups that change nothing.",
+    "Low token cost on every provider in use, including re-read context and wake-ups that change nothing.",
 };

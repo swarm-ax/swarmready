@@ -13,12 +13,16 @@ void test("built-in design criteria have unique IDs and contiguous order", () =>
   );
 });
 
-void test("built-in design criteria have valid categories and non-empty text", () => {
+void test("built-in design criteria have valid categories, titles and standalone statements", () => {
   const categories = new Set(["agents", "architecture", "quality", "way-of-working"]);
   for (const criterion of builtinCriteria) {
     assert.ok(categories.has(criterion.category), "Invalid category at order " + criterion.order);
     assert.ok(criterion.title.trim(), "Empty title at order " + criterion.order);
-    assert.ok(criterion.statement.trim(), "Empty statement at order " + criterion.order);
+    assert.match(
+      criterion.statement,
+      /^\p{Lu}.*\.$/u,
+      "Incomplete statement at order " + criterion.order,
+    );
   }
 });
 

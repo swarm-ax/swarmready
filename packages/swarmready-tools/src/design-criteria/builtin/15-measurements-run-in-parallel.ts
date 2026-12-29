@@ -5,5 +5,6 @@ export const criterion: BuiltinCriterion = {
   order: 15,
   category: "way-of-working",
   title: "Measurements run in parallel",
-  statement: "with implementation, and only when a change merits them.",
+  statement:
+    "Measurements run in parallel with implementation, and only when a change merits them.",
 };

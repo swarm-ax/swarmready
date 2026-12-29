@@ -5,5 +5,5 @@ export const criterion: BuiltinCriterion = {
   order: 16,
   category: "way-of-working",
   title: "Every improvement counts",
-  statement: ", even 15 %.",
+  statement: "Every improvement counts, even 15 %.",
 };

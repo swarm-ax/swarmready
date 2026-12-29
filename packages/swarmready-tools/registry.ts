@@ -58,8 +58,12 @@ for (const [index, file] of builtins.entries()) {
     criterion?: BuiltinCriterion;
   };
   const order = index + 1;
-  const expectedFile = String(order).padStart(2, "0") + "-" + criterion?.id + ".ts";
-  if (criterion?.order !== order || file !== expectedFile || ids.has(criterion.id))
+  if (
+    typeof criterion?.id !== "string" ||
+    criterion.order !== order ||
+    file !== String(order).padStart(2, "0") + "-" + criterion.id + ".ts" ||
+    ids.has(criterion.id)
+  )
     throw new Error(
       "Give " + file + " a unique ID and match its filename and order to position " + order + ".",
     );

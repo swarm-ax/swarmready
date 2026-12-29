@@ -32,7 +32,7 @@ export const boundedAuditPins: ReadonlyMap<string, string> = new Map([
   // The registry validates the built-ins it discovers under its local input directory.
   [
     "packages/swarmready-tools/registry.ts",
-    "a6e980e8f842317d69af05c16f222d2ccdb559425c6ed9bc926a09c0fcde64a7",
+    "56621500b39ac94758a2e16c744231eb5dc4a4ee98338c33e30297251d27a86b",
   ],
   // The native check, schema and YAML loaders resolve pinned external packages.
   [
