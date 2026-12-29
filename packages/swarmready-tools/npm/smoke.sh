@@ -121,7 +121,7 @@ console.log(typeof r?.name === "string" ? r.name : "no JSON schema")')
       exit 1
     fi
   done
-  for tool in agent-guard ci-classify config-ratchet hotspots; do
+  for tool in agent-guard ci-classify config-ratchet hotspots token-audit; do
     status=0
     PATH=$path "node_modules/.bin/swarmready-$tool" --help --json >tool.json 2>messages || status=$?
     got=$(TOOL=$tool node -e 'let r; try { r = require("./tool.json") } catch {}

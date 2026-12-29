@@ -17,6 +17,7 @@ package() {
   cp "${2:-$launcher}" "$1/bin/swarmready-config-ratchet"
   cp "${2:-$launcher}" "$1/bin/swarmready-evidence"
   cp "${2:-$launcher}" "$1/bin/swarmready-hotspots"
+  cp "${2:-$launcher}" "$1/bin/swarmready-token-audit"
   touch "$1/dist/cli.js"
 }
 fake() {
@@ -115,7 +116,7 @@ for runner in dash busybox bash; do
   package "$root"
   fake "$native"
   mkdir -p "$modules/.bin"
-  for name in swarmready swarmready-agent-guard swarmready-ci-classify swarmready-config-ratchet swarmready-evidence swarmready-hotspots; do
+  for name in swarmready swarmready-agent-guard swarmready-ci-classify swarmready-config-ratchet swarmready-evidence swarmready-hotspots swarmready-token-audit; do
     ln -s "../@swarm-ax/swarmready-tools/bin/$name" "$modules/.bin/$name"
   done
   bin=$modules/.bin/swarmready
@@ -127,7 +128,7 @@ for runner in dash busybox bash; do
   printf '%s\0' swarmready "${args[@]}" | cmp - "$tmp/out"
   PATH=$tmp/empty "${shell[@]}" "$bin-evidence" schema --json > "$tmp/out"
   printf '%s\0' swarmready evidence schema --json | cmp - "$tmp/out"
-  for alias in agent-guard ci-classify config-ratchet hotspots; do
+  for alias in agent-guard ci-classify config-ratchet hotspots token-audit; do
     PATH=$tmp/empty "${shell[@]}" "$bin-$alias" --help --json > "$tmp/out" 2>"$tmp/err"
     test ! -s "$tmp/err"
     printf '%s\0' swarmready "$alias" --help --json | cmp - "$tmp/out"

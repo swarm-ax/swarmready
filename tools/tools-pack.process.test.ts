@@ -153,6 +153,7 @@ void test(
         assert.ok(schema.tools.some((tool) => tool.name === "ci-classify"));
         assert.ok(schema.tools.some((tool) => tool.name === "config-ratchet"));
         assert.ok(schema.tools.some((tool) => tool.name === "hotspots"));
+        assert.ok(schema.tools.some((tool) => tool.name === "token-audit"));
         for (const tool of schema.tools) assert.ok(Buffer.byteLength(JSON.stringify(tool)) < 1024);
         // The built entry has no gate sources to index. It must not look for them.
         const contract = run(bin, ["worktree", "contract", "--json"], project);
@@ -163,6 +164,7 @@ void test(
           "config-ratchet",
           "evidence",
           "hotspots",
+          "token-audit",
         ]) {
           const alias = bin + "-" + tool;
           for (const flags of [["--help"], ["--help", "--json"]])

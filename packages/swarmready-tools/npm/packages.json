@@ -8,7 +8,8 @@
       "swarmready-ci-classify": "bin/swarmready",
       "swarmready-config-ratchet": "bin/swarmready",
       "swarmready-evidence": "bin/swarmready",
-      "swarmready-hotspots": "bin/swarmready"
+      "swarmready-hotspots": "bin/swarmready",
+      "swarmready-token-audit": "bin/swarmready"
     },
     "includeDist": true
   },
