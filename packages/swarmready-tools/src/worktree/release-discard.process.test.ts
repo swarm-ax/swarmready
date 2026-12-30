@@ -275,6 +275,26 @@ void test("Darwin process visibility is read only from a trusted owner preferenc
   }
 });
 
+void test("Linux process visibility requires a trusted owner preference", async (t) => {
+  const { repo, configDir } = makeFixture(t);
+  const configPath = join(configDir, "visibility.json");
+  const options = { configPath, excludedRoots: [repo] };
+  const absent = await readUserRetireConfig(options);
+  assert.equal(absent.status, "ok");
+  assert.equal(absent.linuxProcessVisibility, undefined);
+  for (const value of ["same-uid-visible", "strict", null, true, 1, {}]) {
+    writeFileSync(configPath, JSON.stringify({ linuxProcessVisibility: value }), { mode: 0o600 });
+    const result = await readUserRetireConfig(options);
+    if (value === "same-uid-visible") {
+      assert.equal(result.status, "ok");
+      assert.equal(result.linuxProcessVisibility, value);
+    } else {
+      assert.equal(result.status, "unknown");
+      assert.match(result.detail, /linuxProcessVisibility/u);
+    }
+  }
+});
+
 void test("Step 4: F9/F12 rechecks, WL-unsafe-record-entry, WL-release-plan, WL-release-progress resume, rank-2 pool lock, and SIGTERM-ignoring hook", async (t) => {
   const { root, repo, common, lockDir, journalDir, configDir, git } = makeFixture(t);
   const wt = join(root, "wt-rel");

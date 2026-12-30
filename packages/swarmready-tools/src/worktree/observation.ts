@@ -4,13 +4,13 @@ import { containerMounts, runtimeSockets } from "./containers.ts";
 import { runtimeProgram } from "./git-program.ts";
 import { scanTool } from "./git.ts";
 import { canonicalPath, linuxPaths } from "./linux-process.ts";
-import { nestedMount, parseMounts } from "./mounts.ts";
-import type { Match } from "./mounts.ts";
+import { nestedMount, parseMounts, withLinuxProcessEvidence, type Match } from "./mounts.ts";
 import type { StallWitnessProvider } from "./platform.ts";
 import { procWitnessScope, StalledWitnessError } from "./stall-witness.ts";
 import { closeInherited, superviseProcess, type Descriptors } from "./supervise-process.ts";
 import { validMountRules, type ContainerMountRule } from "./user-config.ts";
 export { linuxPaths };
+export type LinuxProcessVisibility = "strict" | "same-uid-visible";
 export interface View {
   paths: string[];
   complete: boolean;
@@ -60,6 +60,7 @@ export async function scanBatch(
   sockets: string[],
   readPaths = linuxPaths,
   rules: readonly ContainerMountRule[] = [],
+  visibility: LinuxProcessVisibility = "strict",
 ): Promise<Scan> {
   if (process.platform !== "linux")
     return { paths: macPaths(undefined, inspector).paths, complete: false };
@@ -93,7 +94,13 @@ export async function scanBatch(
     containerFailure = error instanceof Error ? error.message : String(error);
     return undefined;
   });
-  const view = readPaths(undefined, inspector);
+  const view =
+    visibility === "strict"
+      ? readPaths(undefined, inspector)
+      : readPaths(undefined, inspector, {
+          visibility,
+          containerInspectionComplete: overlaps !== undefined && !inspection.absent,
+        });
   const toCanonical = (path: string) => Buffer.from(canonicalPath(path), "latin1").toString();
   for (const [i, path] of targets.entries()) {
     if (matches[i]) continue;
@@ -117,6 +124,9 @@ export async function scanBatch(
           ? { active: false, exposed: true, container: true, containerMounts }
           : (result ?? null);
       }
+      const verdict = matches[i];
+      if (verdict && verdict !== result && result?.linuxProcessEvidence)
+        matches[i] = withLinuxProcessEvidence(verdict, result.linuxProcessEvidence);
     } catch {
       matches[i] = null;
     }
@@ -146,8 +156,9 @@ export function writeProcessScan(args: string[], descriptors?: Descriptors): Pro
     Array.isArray(value) && value.every(isPath);
   if (
     !Array.isArray(metadata) ||
-    (metadata.length !== 2 && metadata.length !== 3) ||
-    (metadata.length === 3 && !validMountRules(metadata[2])) ||
+    (metadata.length !== 2 && metadata.length !== 3 && metadata.length !== 4) ||
+    (metadata.length >= 3 && !validMountRules(metadata[2])) ||
+    (metadata.length === 4 && metadata[3] !== "same-uid-visible") ||
     !isAdmins(metadata[0]) ||
     !isSockets(metadata[1]) ||
     (metadata[0].length > 0 && metadata[0].length !== targets.length)
@@ -172,6 +183,7 @@ export function writeProcessScan(args: string[], descriptors?: Descriptors): Pro
     sockets,
     undefined,
     metadata[2] as ContainerMountRule[] | undefined,
+    metadata[3] === "same-uid-visible" ? "same-uid-visible" : "strict",
   ).then((view) => {
     process.stdout.write(JSON.stringify(view));
   });
@@ -188,6 +200,7 @@ async function batch(
   witness?: StallWitnessProvider,
   containersConfig?: "default" | "none",
   rules: readonly ContainerMountRule[] = [],
+  visibility: LinuxProcessVisibility = "strict",
 ): Promise<View> {
   const sockets: string[] = containersConfig === "none" ? [] : runtimeSockets(process.env);
   const mountsPayload: readonly [
@@ -198,7 +211,9 @@ async function batch(
   const data = [
     JSON.stringify(allow ?? null),
     "--mounts",
-    JSON.stringify(mountsPayload),
+    visibility === "strict"
+      ? JSON.stringify(mountsPayload)
+      : JSON.stringify([admins, sockets, rules, visibility] as const),
     ...targets,
   ];
   // Native builds re-enter their CLI. Node can load the worker module directly.
@@ -254,6 +269,7 @@ export function processObservation(
   witness?: StallWitnessProvider,
   containersConfig?: "default" | "none",
   rules: readonly ContainerMountRule[] = [],
+  visibility: LinuxProcessVisibility = "strict",
 ): (candidates: Candidates, allow?: string[]) => Promise<View> {
   let result: Promise<View> | undefined;
   async function collect(candidates: Candidates, allow?: string[]): Promise<View> {
@@ -266,6 +282,7 @@ export function processObservation(
           witness,
           containersConfig,
           rules,
+          visibility,
         );
       const view = source();
       return Array.isArray(view) ? { paths: view, complete: true } : view;
