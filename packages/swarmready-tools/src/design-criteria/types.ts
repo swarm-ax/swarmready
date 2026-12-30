@@ -44,7 +44,11 @@ export type MatrixRow = {
   readonly line: number;
 };
 
-export type CheckDiagnostic = { readonly line: number; readonly message: string };
+export type CheckDiagnostic = {
+  readonly line: number;
+  readonly message: string;
+  readonly action: string;
+};
 
 export type CheckResult = {
   readonly ok: boolean;
