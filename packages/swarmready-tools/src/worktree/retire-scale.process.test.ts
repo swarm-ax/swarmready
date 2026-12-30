@@ -3,6 +3,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, writeFileSync } 
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { createEvidenceStore } from "../evidence/create.ts";
 import { ageTree, first, idleProcessMount, makeFixture } from "../test/retire-e2e-fixture.ts";
 import { childProcess, withTestGit } from "../test/worktree-process.ts";
 import { adaptivePassBudgetMs, defaultPassBudgetMs, evaluateEligibility } from "./eligibility.ts";
@@ -315,4 +316,149 @@ void test("retire honors --walk-budget-ms above 5000 ms and fails closed on expl
     true,
     "stalled witness diagnostic must reference the stalled lock file",
   );
+});
+
+void test("retire --apply with --evidence-proof set refreshes pin horizon after >5s Step 5 and keeps genuinely short pins", async (t) => {
+  const fx = makeFixture(t);
+  const storeRoot = join(fx.root, "evidence-store");
+  const previousWithin = process.env.AGENT_EVIDENCE_ROOT_WITHIN;
+  process.env.AGENT_EVIDENCE_ROOT_WITHIN = fx.root;
+  t.after(() => {
+    if (previousWithin === undefined) delete process.env.AGENT_EVIDENCE_ROOT_WITHIN;
+    else process.env.AGENT_EVIDENCE_ROOT_WITHIN = previousWithin;
+  });
+
+  const makeEvidenceWorktree = async (name: string) => {
+    const { target, admin } = fx.addDetached(name);
+    writeFileSync(join(target, ".gitignore"), "evidence/\n");
+    fx.git(target, "add", ".gitignore");
+    fx.git(
+      target,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=fixture@localhost",
+      "commit",
+      "-q",
+      "-m",
+      "Ignore evidence",
+    );
+    const head = fx.git(target, "rev-parse", "HEAD");
+    fx.git(target, "push", "-q", "origin", head + ":refs/heads/pub-" + name);
+    mkdirSync(join(target, "evidence"), { recursive: true });
+    writeFileSync(join(target, "evidence", "report.txt"), `report-${name}\n`);
+    ageTree(target, admin);
+
+    const repoStore = createEvidenceStore({
+      root: storeRoot,
+      quotas: { diskHeadroomBytes: 0 },
+    }).openRepo({ worktree: target });
+    const { runId } = await repoStore.putFiles({ producer: "scale-test" }, ["evidence/report.txt"]);
+    const pinned = await repoStore.pin({
+      runIds: [runId],
+      ref: "scale-" + name,
+      reason: "scale proof test",
+      days: 1,
+    });
+    const expiresAt = pinned.expiresAt;
+    assert.ok(expiresAt !== null, "1-day pin must have an explicit expiry timestamp");
+    return { target, repo: repoStore.repo, pinExpiresMs: Date.parse(expiresAt) };
+  };
+
+  const validShortPin = await makeEvidenceWorktree("wt-ev-valid");
+  const expiringPin = await makeEvidenceWorktree("wt-ev-short");
+
+  const envWithWithin = {
+    ...fx.env,
+    env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+  };
+  const baseEvFlags = (target: string, repoKey: string) => {
+    const flags = fx.baseFlags([
+      "--apply",
+      "--path",
+      target,
+      "--remote-reachability",
+      "local-tracking",
+      "--ignored-evidence",
+      "evidence/*",
+      "--evidence-proof",
+      "set",
+      "--evidence-root",
+      storeRoot,
+      "--evidence-repo",
+      repoKey,
+    ]);
+    const trustedIdx = flags.indexOf("--trusted-remote");
+    if (trustedIdx >= 0) flags.splice(trustedIdx, 2);
+    return flags;
+  };
+
+  // 1. Valid 10-minute pin survives a 7.5 s Step 5 pass (exceeding D_seal = 5000 ms)
+  //    and retires cleanly through Step 6.1 and Step 6.4.
+  let validMono = 1000;
+  let validNow = validShortPin.pinExpiresMs - 600_000;
+  let validScans = 0;
+  const baseMount = idleProcessMount();
+  const slowValidMount: typeof baseMount = {
+    ...baseMount,
+    async scanBatchWithSnapshot(candidates, allowlist, scanOptions) {
+      validScans++;
+      // Step 3 (call 1) is fast; Step 5 (call 2) takes 7.5 s (> D_seal = 5000 ms).
+      if (validScans === 2) {
+        validMono += 7500;
+        validNow += 7500;
+      }
+      const res = await baseMount.scanBatchWithSnapshot(candidates, allowlist, scanOptions);
+      return { ...res, observedAt: validMono };
+    },
+  };
+  const validRes = await retire(
+    baseEvFlags(validShortPin.target, validShortPin.repo),
+    true,
+    envWithWithin,
+    fx.baseOverrides({
+      now: () => validNow,
+      monotonic: () => validMono,
+      processMount: slowValidMount,
+    }),
+  );
+  assert.equal(validScans, 2, "Step 3 and Step 5 must each run one scan");
+  assert.equal(validRes.rows.length, 1);
+  const validRow = first(validRes.rows, "valid pin row");
+  assert.equal(validRow.verdict, "retired", validRow.reason + ": " + (validRow.message ?? ""));
+  assert.equal(existsSync(validShortPin.target), false);
+
+  // 2. Genuinely short pin (covers D_seal + D_commit = 305 s at Step 5 start with 1 s margin,
+  //    but after a 7.5 s Step 5 only 298.5 s remain < D_commit = 300 s) MUST fail closed.
+  let shortMono = 1000;
+  let shortNow = expiringPin.pinExpiresMs - 306_000;
+  let shortScans = 0;
+  const slowShortMount: typeof baseMount = {
+    ...baseMount,
+    async scanBatchWithSnapshot(candidates, allowlist, scanOptions) {
+      shortScans++;
+      if (shortScans === 2) {
+        shortMono += 7500;
+        shortNow += 7500;
+      }
+      const res = await baseMount.scanBatchWithSnapshot(candidates, allowlist, scanOptions);
+      return { ...res, observedAt: shortMono };
+    },
+  };
+  const shortRes = await retire(
+    baseEvFlags(expiringPin.target, expiringPin.repo),
+    true,
+    envWithWithin,
+    fx.baseOverrides({
+      now: () => shortNow,
+      monotonic: () => shortMono,
+      processMount: slowShortMount,
+    }),
+  );
+  assert.equal(shortScans, 2, "Step 3 and Step 5 must each run one scan");
+  assert.equal(shortRes.rows.length, 1);
+  const shortRow = first(shortRes.rows, "short pin row");
+  assert.equal(shortRow.verdict, "keep");
+  assert.equal(shortRow.reason, "evidence-export-proof");
+  assert.equal(existsSync(expiringPin.target), true);
 });

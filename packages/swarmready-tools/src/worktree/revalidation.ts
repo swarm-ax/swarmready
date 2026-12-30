@@ -6,7 +6,14 @@ import {
   type EligibilityOptions,
   type EligibilityResult,
 } from "./eligibility.ts";
-import { withNeededUntil } from "./export-proof.ts";
+import {
+  exported,
+  exportedSet,
+  withNeededUntil,
+  type CheckoutEvidenceCandidate,
+  type ProofPolicy,
+} from "./export-proof.ts";
+import { createOptions } from "./gate.ts";
 import { inspectionTimeout, outsideLstatBatch } from "./git.ts";
 import { utf8PathBytes, type CheckoutPins } from "./journal.ts";
 import { captureCheckoutPins, pinsEqual, type LstatBatchFn } from "./recovery.ts";
@@ -27,6 +34,74 @@ export interface RevalidationOptions extends Omit<
   readonly sealBudgetMs?: number;
   readonly commitBudgetMs?: number;
   readonly lstatBatch?: LstatBatchFn;
+}
+
+type ProofRefreshResult =
+  | { readonly ok: true; readonly proof: ProofPolicy }
+  | { readonly ok: false; readonly reason: string; readonly next: string };
+
+async function refreshProofHorizon(
+  item: CandidateEligibility,
+  target: string,
+  admin: string,
+  proof: ProofPolicy,
+  freshNeededUntil: number,
+  monotonic: () => number,
+  deadlineMs: number,
+  retryNext: string,
+  listNext: string,
+  exportNext: string,
+): Promise<ProofRefreshResult> {
+  const freshProof = withNeededUntil(proof, freshNeededUntil);
+  const evidence = item.context.evidenceFiles ?? [];
+  if (evidence.length === 0) return { ok: true, proof: freshProof };
+
+  const proofDeadlineMs =
+    freshProof.timeoutMs === undefined
+      ? deadlineMs
+      : Math.min(deadlineMs, monotonic() + freshProof.timeoutMs);
+  const expired = () => monotonic() >= proofDeadlineMs;
+  const remainingMs = () => proofDeadlineMs - monotonic();
+  if (expired()) return { ok: false, reason: "inspection-timeout", next: retryNext };
+
+  if (freshProof.mode === "set") {
+    const expectedDigest = item.context.evidenceSetProof?.setDigest;
+    if (expectedDigest === undefined || evidence.some((ev) => ev.sha256 === undefined)) {
+      return { ok: false, reason: "evidence-export-proof", next: exportNext };
+    }
+    const candidates: CheckoutEvidenceCandidate[] = [];
+    for (const ev of evidence) {
+      candidates.push({ relPath: ev.relPath, size: ev.size, sha256: ev.sha256 ?? "" });
+    }
+    const result = await exportedSet(freshProof, target, candidates, admin, expired, remainingMs);
+    if (result.timedOut === true || expired())
+      return { ok: false, reason: "inspection-timeout", next: retryNext };
+    if (result.treeChanged === true)
+      return { ok: false, reason: "checkout-changed", next: listNext };
+    if (!result.ok || result.setDigest !== expectedDigest)
+      return { ok: false, reason: "evidence-export-proof", next: exportNext };
+    return { ok: true, proof: freshProof };
+  }
+
+  for (const ev of evidence) {
+    const proofTimeout = { hit: false };
+    const valid = await exported(
+      freshProof,
+      target,
+      ev.relPath,
+      ev.size,
+      admin,
+      expired,
+      remainingMs,
+      () => {
+        proofTimeout.hit = true;
+      },
+    );
+    if (proofTimeout.hit || expired())
+      return { ok: false, reason: "inspection-timeout", next: retryNext };
+    if (!valid) return { ok: false, reason: "evidence-export-proof", next: exportNext };
+  }
+  return { ok: true, proof: freshProof };
 }
 
 // Step 5: repeat every gate from scratch under the same uninterrupted admission
@@ -166,6 +241,37 @@ export async function revalidateCandidates(
     if (!pinsEqual(expectedPins, livePins.pins)) {
       updated.push(withKeep(item, "checkout-changed", listNext));
       continue;
+    }
+    // When Step 5 consumed half or more of D_seal (e.g. multi-second identity
+    // resolution on large worktree repos), refresh neededUntil to a fresh
+    // post-Step-5 horizon and re-verify live pins before Step 6.1 checks it.
+    const currentProof = item.context.options.proof;
+    if (currentProof !== undefined) {
+      const postNow = now();
+      if (currentProof.neededUntil <= postNow + commitBudgetMs + Math.floor(sealBudgetMs / 2)) {
+        const freshNeededUntil = postNow + sealBudgetMs + commitBudgetMs;
+        const rawExportNext = options.ignored?.exportCommand ?? "swarmready help worktree";
+        const exportNext = hasUserinfo(rawExportNext) ? "swarmready help worktree" : rawExportNext;
+        const refreshed = await refreshProofHorizon(
+          item,
+          target,
+          admin,
+          currentProof,
+          freshNeededUntil,
+          monotonic,
+          deadlineMs,
+          safeRetryFor(item),
+          listNext,
+          exportNext,
+        );
+        if (!refreshed.ok) {
+          updated.push(withKeep(item, refreshed.reason, refreshed.next));
+          continue;
+        }
+        const nextOptions = createOptions(item.context.options);
+        nextOptions.proof = refreshed.proof;
+        item.context.options = nextOptions;
+      }
     }
     updated.push(item);
   }
