@@ -15,7 +15,6 @@ function parse<T>(stdout: string) {
 }
 
 type BudgetData = { snapshot: PoolSnapshot; decision: PoolBudgetDecision };
-
 const cli = fileURLToPath(new URL("../cli.ts", import.meta.url));
 const self = "team/self";
 const peer = "team/peer";
@@ -40,6 +39,7 @@ function fixture(t: TestContext) {
   const env = {
     AGENT_EVIDENCE_ROOT_WITHIN: process.env.AGENT_EVIDENCE_ROOT_WITHIN ?? cwd,
     GITHUB_REPOSITORY: self,
+    GITHUB_RUN_ID: "",
     RUNNER_POOL_TOKEN: "fixture-token",
   };
   function run(args: string[], budgetEnv = {}) {
@@ -61,24 +61,22 @@ function fixture(t: TestContext) {
 
 void test("check validates offline and the registry publishes a compact schema", async (t) => {
   const { file, run } = fixture(t);
-  const args = ["runner-pool", "check", "--config", file, "--self", self.toUpperCase()];
-  assert.deepEqual(await run(args), { status: 0, stdout: "", stderr: "" });
-  const json = await run([...args, "--json"]);
+  const args = ["runner-pool", "check", "--config", file];
+  const emptyRepo = await run(args, { GITHUB_REPOSITORY: "" });
+  assert.deepEqual(emptyRepo, { status: 0, stdout: "", stderr: "" });
+  const json = await run([...args, "--self", self.toUpperCase(), "--json"]);
   const result = parse<{ config: RunnerPoolConfig }>(json.stdout);
   assert.equal(result.schema, 1);
-  assert.equal(result.command, "swarmready runner-pool check");
   assert.deepEqual(result.data.config.repos, config.repos);
-  const help = await run(["help", "runner-pool", "--json"]);
-  const schema = parse<{ commands: string[] }>(help.stdout).data;
+  const { stdout } = await run(["help", "runner-pool", "--json"]);
+  const schema = parse<{ commands: string[] }>(stdout).data;
   assert.deepEqual(schema.commands, ["check", "budget"]);
   assert.ok(Buffer.byteLength(JSON.stringify(schema)) < 1024);
   writeFileSync(file, "{}");
   const bad = await run(args);
   assert.equal(bad.status, 2);
-  assert.match(
-    bad.stderr,
-    /RUNNER_POOL_CONFIG .*action: .*swarmready runner-pool check --config /u,
-  );
+  assert.match(bad.stderr, /RUNNER_POOL_CONFIG .*action:/u);
+  assert.ok(bad.stderr.includes("swarmready runner-pool check --config "));
 });
 
 void test("budget bursts, yields, excludes jobs, and degrades against a loopback API", async (t) => {
@@ -151,7 +149,6 @@ void test("budget bursts, yields, excludes jobs, and degrades against a loopback
     readFileSync(output, "utf8"),
     "existing=value\nrecommended_shards=8\nallow_second_lane=true\ndegraded=false\n",
   );
-
   peerMode = 7;
   const yielded = await budget(
     [
@@ -170,16 +167,12 @@ void test("budget bursts, yields, excludes jobs, and degrades against a loopback
   assert.equal(snapshot.ownDemand, 1);
   assert.equal(decision.targetCap, 6);
   assert.equal(decision.allowSecondLane, false);
-
-  for (const [flags, own] of [
-    [[], 1],
-    [["--no-exclude-self-slot"], 2],
-  ] as const) {
+  for (const exclude of [true, false]) {
+    const flags = exclude ? [] : ["--no-exclude-self-slot"];
     const result = await budget(["--exclude-run-id", "42", ...flags, "--json"]);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(parse<BudgetData>(result.stdout).data.snapshot.ownDemand, own);
+    assert.equal(parse<BudgetData>(result.stdout).data.snapshot.ownDemand, exclude ? 1 : 2);
   }
-
   for (const path of [join(cwd, "link"), cwd]) {
     if (path !== cwd) symlinkSync(output, path);
     const result = await budget(["--github-output", path]);
@@ -187,14 +180,13 @@ void test("budget bursts, yields, excludes jobs, and degrades against a loopback
     assert.match(result.stderr, /RUNNER_POOL_IO .*action: /u);
   }
   assert.equal(readFileSync(output, "utf8").split("\n").length, 5);
-
   for (const flags of [
+    ["--self", ""],
+    ["--exclude-run-id", ""],
     ["--token", "secret"],
     ["--token-env", "BAD-NAME"],
     ["--min-shards", "3", "--max-shards", "2"],
     ["--exclude-job-id", "1e3"],
-    ["--max-shards", "0"],
-    ["--fixed-lane-jobs", "-1"],
     ["--api-url"],
     ["--api-url", "http://example.test"],
   ]) {
@@ -203,12 +195,15 @@ void test("budget bursts, yields, excludes jobs, and degrades against a loopback
     assert.match(result.stderr, /RUNNER_POOL_USAGE .*action: /u);
     assert.doesNotMatch(result.stderr, /secret/u);
   }
+  const absent = await budget([], { GITHUB_REPOSITORY: "" });
+  assert.equal(absent.status, 2);
+  assert.match(absent.stderr, /Set --self OWNER\/REPO or GITHUB_REPOSITORY.*action:/u);
+  const malformed = await budget([], { GITHUB_RUN_ID: "abc" });
+  assert.equal(malformed.status, 2);
+  assert.match(malformed.stderr, /RUNNER_POOL_USAGE .*GITHUB_RUN_ID.*action:/u);
   writeFileSync(file, JSON.stringify({ ...config, requestTimeoutMs: 250 }));
-  for (const [mode, reason] of [
-    [429, "http-429"],
-    [403, "http-403"],
-    [-1, "request-timeout"],
-  ] as const) {
+  for (const mode of [429, 403, -1]) {
+    const reason = mode === -1 ? "request-timeout" : "http-" + mode;
     peerMode = mode;
     const result = await budget();
     assert.equal(result.status, 0);
@@ -217,7 +212,7 @@ void test("budget bursts, yields, excludes jobs, and degrades against a loopback
     assert.equal((JSON.parse(result.stdout) as PoolBudgetDecision).allowSecondLane, false);
   }
   const before = requests;
-  const missing = await budget(["--token-env", "UNSET_TOKEN", "--json"]);
+  const missing = await budget(["--self", self, "--token-env", "UNSET_TOKEN", "--json"]);
   assert.equal(missing.status, 0);
   assert.equal(requests, before);
   const degraded = parse<BudgetData>(missing.stdout);

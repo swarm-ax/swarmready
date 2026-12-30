@@ -27,6 +27,11 @@ function usage(message: string): ToolError {
   return new ToolError("RUNNER_POOL_USAGE", message, "action: Run swarmready help runner-pool.");
 }
 
+function optionalEnv(name: string): string | undefined {
+  const value = process.env[name]?.trim();
+  return value === "" ? undefined : value;
+}
+
 function integer(value: string | undefined, flag: string, min: number): number | undefined {
   if (value === undefined) return undefined;
   const number = Number(value);
@@ -85,7 +90,7 @@ export async function runRunnerPool(args: string[]): Promise<ToolResult> {
   }
 
   const path = values["--config"] ?? ".github/runner-pool.json";
-  const repo = values["--self"] ?? process.env.GITHUB_REPOSITORY;
+  const repo = values["--self"] ?? optionalEnv("GITHUB_REPOSITORY");
   if (
     repo !== undefined &&
     (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]+$/u.test(repo) ||
@@ -116,8 +121,8 @@ export async function runRunnerPool(args: string[]): Promise<ToolResult> {
   if (tokenEnv !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(tokenEnv))
     throw usage("Set --token-env to an environment variable name.");
   const token = (tokenEnv === undefined ? tokenNames : [tokenEnv])
-    .map((name) => process.env[name]?.trim())
-    .find((value) => value !== undefined && value !== "");
+    .map(optionalEnv)
+    .find((value) => value !== undefined);
   const number = (flag: string, min: number) => integer(values[flag], flag, min);
   const minShards = number("--min-shards", 1) ?? 1;
   const idealShards = number("--ideal-shards", 1) ?? minShards;
@@ -135,7 +140,7 @@ export async function runRunnerPool(args: string[]): Promise<ToolResult> {
     firstLanePending: Boolean(values["--first-lane-pending"]),
   };
   const excludeRunId = integer(
-    values["--exclude-run-id"] ?? process.env.GITHUB_RUN_ID,
+    values["--exclude-run-id"] ?? optionalEnv("GITHUB_RUN_ID"),
     "--exclude-run-id or GITHUB_RUN_ID",
     1,
   );
