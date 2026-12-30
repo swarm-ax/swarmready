@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { cliPath, first, idleProcessMount, makeFixture } from "../test/retire-e2e-fixture.ts";
+import {
+  cliPath,
+  first,
+  idleProcessMount,
+  makeFixture,
+  makeMergedForge,
+} from "../test/retire-e2e-fixture.ts";
 import { childProcess } from "../test/worktree-process.ts";
+import { reasonExit, rowsError } from "./contract.ts";
 import type { LinuxProcessVisibility } from "./observation.ts";
 import { retire } from "./retire.ts";
 
@@ -97,22 +105,44 @@ void test("WL-process-linux-same-uid-visible requires trusted config and explici
 });
 
 void test(
-  "WL-process-linux-same-uid-visible rejects --mode auto with an actionable usage error",
+  "WL-process-linux-same-uid-visible rejects automatic selectors and previews a branch by path",
   { skip: process.platform !== "linux" },
-  (t) => {
-    const { fx, flags } = fixture(t);
-    const run = childProcess.spawnSync(
-      process.execPath,
-      [cliPath, "worktree", "retire", ...flags, ...scoped, "--mode", "auto", "--json"],
-      {
-        cwd: fx.repo,
-        env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
-        encoding: "utf8",
-      },
+  async (t) => {
+    const { fx, flags, processMount } = fixture(t);
+    const branch = "topic";
+    const { target, head } = fx.addBranch("wt-branch", branch);
+    const { forge } = makeMergedForge("example/project", { [branch]: { head } });
+    const branchFlags = fx.baseFlags(["--branch", branch, ...scoped]);
+    const preview = await retire(
+      branchFlags,
+      true,
+      fx.env,
+      fx.baseOverrides({ processMount, forge }),
     );
-    assert.equal(run.status, 2, run.stdout + run.stderr);
-    assert.match(run.stdout, /"code":"WORKTREE_USAGE"/u);
-    assert.match(run.stdout, /"nextAction":"[^"]*--apply[^"]*--process-visibility strict/u);
+    const row = first(preview.rows);
+    assert.equal(row.reason, "eligible", JSON.stringify(row));
+    assert.ok(row.next.includes("--apply --path " + target));
+    assert.ok(!row.next.includes("--branch " + branch));
+
+    for (const args of [
+      [...flags, ...scoped, "--mode", "auto"],
+      [...branchFlags, "--apply"],
+    ]) {
+      const run = childProcess.spawnSync(
+        process.execPath,
+        [cliPath, "worktree", "retire", ...args, "--json"],
+        {
+          cwd: fx.repo,
+          env: { ...fx.env.env, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+          encoding: "utf8",
+        },
+      );
+      assert.equal(run.status, 2, run.stdout + run.stderr);
+      assert.match(run.stdout, /"code":"WORKTREE_USAGE"/u);
+      assert.match(run.stdout, /"nextAction":"[^"]*--apply[^"]*--process-visibility strict/u);
+    }
+    assert.equal(fx.git(target, "rev-parse", "HEAD"), head);
+    assert.equal(fx.git(target, "status", "--porcelain"), "");
   },
 );
 
@@ -185,3 +215,41 @@ for (const [step, scan] of [
     assert.equal(modes.length, scan);
     assert.ok(existsSync(target));
   });
+
+void test("WL-process-linux-same-uid-visible reports mutation when consent is revoked after discard", async (t) => {
+  const { fx, target, flags, modes, events, processMount } = fixture(t);
+  const file = join(target, "out.log");
+  writeFileSync(file, "confirmed");
+  const digest = createHash("sha256").update("confirmed").digest("hex");
+  events.revokeOnScan = 2;
+  // Treat the directory mtime updated by discard as idle during Step 3.
+  const now = Date.now() + 2 * 60 * 60 * 1000;
+  const result = await retire(
+    [...flags, ...scoped, "--apply", "--discard-evidence", "out.log=" + digest],
+    true,
+    fx.env,
+    fx.baseOverrides({ processMount, now: () => now }),
+  );
+  const row = first(result.rows);
+  assert.equal(row.reason, "unverified-policy", JSON.stringify(row));
+  assert.equal(row.mutated, true);
+  assert.equal(reasonExit(row.reason, row.mutated), 1);
+  assert.equal(rowsError(result.rows)?.code, "WORKTREE_ACTION_REQUIRED");
+  assert.equal(modes.length, 2);
+  assert.ok(!existsSync(file) && existsSync(target));
+});
+
+void test("WL-process-linux-same-uid-visible falls back to strict when a live mount-policy read finds revocation", async (t) => {
+  const { fx, target, consent, flags, modes, processMount } = fixture(t, true);
+  const result = await retire(
+    [...flags, ...scoped, "--apply"],
+    true,
+    fx.env,
+    fx.baseOverrides({ processMount, onAfterRelease: () => consent(false) }),
+  );
+  const row = first(result.rows);
+  assert.equal(row.reason, "unknown-checkout-process", JSON.stringify(row));
+  assert.equal(row.process_evidence, null);
+  assert.deepEqual(modes, ["same-uid-visible", "strict"]);
+  assert.ok(existsSync(target));
+});

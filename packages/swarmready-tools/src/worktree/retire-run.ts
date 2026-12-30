@@ -583,7 +583,7 @@ export function buildBulkApplyCommand(
     "swarmready worktree retire --repo-dir",
     shellQuote(options.repo),
     "--apply",
-    ...(parsed.branch === undefined
+    ...(parsed.branch === undefined || parsed.processVisibility === "same-uid-visible"
       ? eligibleTargets.flatMap((p) => ["--path", shellQuote(p)])
       : ["--branch", shellQuote(parsed.branch)]),
     ...visibilityArgs(parsed),
@@ -710,11 +710,12 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   if (!seams.supported) return seams.result;
   const darwin = env.platform === "darwin";
   const linuxScoped = env.platform === "linux" && parsed.processVisibility === "same-uid-visible";
-  if (linuxScoped && parsed.mode === "auto")
+  const isAutomatic = parsed.mode === "auto" || (parsed.apply && parsed.branch !== undefined);
+  if (linuxScoped && isAutomatic)
     throw new ToolError(
       "WORKTREE_USAGE",
-      "Linux same-uid-visible retirement cannot run with --mode auto.",
-      "Omit --mode auto to preview or use explicit --apply with --path. For --mode auto use --process-visibility strict.",
+      "Linux same-uid-visible retirement cannot run with --mode auto or --apply --branch.",
+      "Preview without --mode auto or --apply, or use explicit --apply with --path. For automatic retirement use --process-visibility strict.",
     );
   const reports: import("./darwin.ts").DarwinReport[] = [];
   const unsupported = (message: string): RetireResult => ({
@@ -794,7 +795,6 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     buildSinglePathRetry(parsed, options, targetPath, parsed.userConfigPath, commitBudgetMs);
 
   // Step 1.2: Automatic trigger switch (non-downgradeable by repo config or env).
-  const isAutomatic = parsed.mode === "auto" || (parsed.apply && parsed.branch !== undefined);
   const isUnfiltered = !parsed.apply && parsed.paths.length === 0 && parsed.branch === undefined;
   const isPreview = !parsed.apply && !isAutomatic;
 
@@ -969,7 +969,10 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
           deadlineMs: scanOptions?.deadlineMs,
           containersConfig: scanOptions?.containersConfig ?? containersConfig,
           containerMountAllowlist: unchanged ? rules : [],
-          processVisibility,
+          processVisibility:
+            live.status === "ok" && live.linuxProcessVisibility === "same-uid-visible"
+              ? processVisibility
+              : "strict",
         };
       }
       const result = await provider.scanBatchWithSnapshot(candidates, allowlist, effectiveScan);
@@ -2367,10 +2370,15 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         ) {
           await admission.release(hold);
           finalRows.push({
+            id: item.id,
             path: item.target,
+            branch: item.entry?.branch ?? null,
+            head: item.entry?.head ?? "",
+            ownership: step3.ownership.mode,
             verdict: "keep",
             reason: "unverified-policy",
             next: linuxScoped ? linuxVisibilityConsentNext : prefCmd,
+            mutated: entry.mutated,
           });
           continue;
         }

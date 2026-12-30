@@ -336,11 +336,11 @@ For each registered gate, let earlier gates pass and return a failure at this ga
 
 ### WL-process-linux-same-uid-visible Linux same-UID process visibility
 
-Linux retirement defaults to `strict`. For a preview or explicit `--apply`, pass `--process-visibility same-uid-visible` and set `"linuxProcessVisibility": "same-uid-visible"` in the trusted user config (`~/.config/swarmready/worktree.json` or `--user-config`). Bulk apply and configured release hooks use the same scope. For `--mode auto`, use `--process-visibility strict`.
+Linux retirement defaults to `strict`. For a preview or explicit `--apply`, pass `--process-visibility same-uid-visible` and set `"linuxProcessVisibility": "same-uid-visible"` in the trusted user config (`~/.config/swarmready/worktree.json` or `--user-config`). Bulk apply and configured release hooks use the same scope. Use `--process-visibility strict` for automatic retirement (`--mode auto` or `--apply --branch`). A scoped branch preview prints explicit `--apply --path` arguments for eligible checkouts.
 
 Expect the scoped flag in generated apply and retry commands. Each scoped row reports `process_visibility`, aggregate `process_evidence` for the checkout (`null` when unavailable), and `exclusions`. The scope excludes other UIDs and pre-pivot inherited FDs in mount-disjoint child PID namespaces. Same-UID host processes, host mounts, NFS/SMB exports, and configured container runtime mounts remain enforced.
 
-An active same-UID process keeps the checkout during eligibility, revalidation, or the final process scan. Removing trusted consent before apply yields a usage error. Removing it during apply keeps the checkout at Step 4.1 or Step 6.1.
+An active same-UID process keeps the checkout during eligibility, revalidation, or the final process scan. Removing trusted consent before apply yields a usage error. Steps 4.1 and 6.1 recheck consent during apply. A scan that rereads mount exceptions uses `strict` when the read no longer confirms consent.
 
 <a name="wl-process-same-user-unreadable"></a>
 
