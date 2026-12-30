@@ -14,7 +14,12 @@ import {
   type GitInspection,
   type PeerGitEntry,
 } from "./git.ts";
-import { lookupIdentities, resolveIdentities, type Identity } from "./identity-batch.ts";
+import {
+  identityBatchCount,
+  lookupIdentities,
+  resolveIdentities,
+  type Identity,
+} from "./identity-batch.ts";
 import { checkIndex, gateVerdicts } from "./inventory.ts";
 import { latin1PathBytes } from "./journal.ts";
 import { defaultWitnessDir } from "./lock-dir.ts";
@@ -34,8 +39,59 @@ import {
   StalledWitnessError,
 } from "./stall-witness.ts";
 
-// Default monotonic local inspection budget for Step 3 (D_pass) and Step 5 (D_final).
+// Default base monotonic local inspection budget for Step 3 (D_pass) and Step 5 (D_final).
 export const defaultPassBudgetMs = 5000;
+
+const maxAdaptiveBudgetMs = 2_147_483_647;
+const gateWaveSize = 5;
+const defaultWalkBudgetMs = 1000;
+const defaultLookupTimeoutMs = 15_000;
+
+function addCapped(base: number, extra: number): number {
+  if (!Number.isFinite(extra) || extra <= 0) return base;
+  const total = base + extra;
+  return total > maxAdaptiveBudgetMs ? maxAdaptiveBudgetMs : total;
+}
+
+export interface AdaptivePassBudgetInput {
+  readonly identityBatches: number;
+  readonly activeCount: number;
+  readonly walkBudgetMs?: number | undefined;
+  readonly proofTimeoutMs?: number | undefined;
+  readonly hasForge: boolean;
+  readonly uniqueAttachedBranches: number;
+  readonly trustedRemoteCount: number;
+  readonly remoteReachability?: Options["remoteReachability"];
+  readonly branchPublication?: Options["branchPublication"];
+  readonly lookupTimeoutMs?: number | undefined;
+}
+
+// Scale the default monotonic pass budget to registration batches, active
+// candidate waves, and configured tree-walk / lookup budgets. Explicit
+// passBudgetMs or deadlineMs overrides bypass this calculation.
+export function adaptivePassBudgetMs(input: AdaptivePassBudgetInput): number {
+  let budget = defaultPassBudgetMs;
+  budget = addCapped(budget, Math.max(0, input.identityBatches) * inspectionTimeout);
+  const active = Math.max(0, input.activeCount);
+  if (active > 0) {
+    const waves = Math.ceil(active / gateWaveSize);
+    budget = addCapped(budget, waves * (2 * inspectionTimeout));
+    const walkMs = input.walkBudgetMs ?? defaultWalkBudgetMs;
+    budget = addCapped(budget, active * walkMs);
+    if (input.proofTimeoutMs !== undefined)
+      budget = addCapped(budget, waves * input.proofTimeoutMs);
+    const lookupMs = input.lookupTimeoutMs ?? defaultLookupTimeoutMs;
+    if (input.hasForge && input.uniqueAttachedBranches > 0)
+      budget = addCapped(budget, Math.ceil(input.uniqueAttachedBranches / gateWaveSize) * lookupMs);
+    if (input.remoteReachability !== "local-tracking") {
+      const remoteLookups =
+        input.trustedRemoteCount +
+        (input.hasForge && input.branchPublication === "remote-reachable" ? 1 : 0);
+      if (remoteLookups > 0) budget = addCapped(budget, remoteLookups * lookupMs);
+    }
+  }
+  return budget;
+}
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -57,9 +113,11 @@ export interface PeerGitBaseline {
 }
 
 export interface EligibilityOptions extends Options {
-  readonly previewFilter?: (context: Context) => boolean;
+  readonly previewFilter?: ((context: Context) => boolean) | undefined;
   readonly selectedTarget?: string | undefined;
+  readonly selectedTargets?: ReadonlySet<string> | undefined;
   readonly selectedRegistration?: string | undefined;
+  readonly selectedRegistrations?: ReadonlySet<string> | undefined;
   readonly passBudgetMs?: number | undefined;
   readonly processMount?: LinuxProcessMountProvider | undefined;
   readonly validationChildren?: ReadonlyMap<string, readonly string[]> | undefined;
@@ -74,6 +132,7 @@ export interface EligibilityResult {
   readonly ownership: Ownership;
   readonly mountTable: Table | undefined;
   readonly processScanObservedAt: number;
+  readonly deadlineMs: number;
   readonly peerGitBaseline?: PeerGitBaseline;
   readonly candidates: readonly CandidateEligibility[];
 }
@@ -146,8 +205,11 @@ function verifyValidationSubtrees(
 export async function evaluateEligibility(options: EligibilityOptions): Promise<EligibilityResult> {
   checkIndex();
   const monotonic = options.monotonic ?? (() => performance.now());
-  const passBudgetMs = options.passBudgetMs ?? defaultPassBudgetMs;
-  const deadlineMs = options.deadlineMs ?? monotonic() + passBudgetMs;
+  const passStart = monotonic();
+  const explicitDeadline =
+    options.deadlineMs ??
+    (options.passBudgetMs !== undefined ? passStart + options.passBudgetMs : undefined);
+  let deadlineMs = explicitDeadline ?? passStart + defaultPassBudgetMs;
   const remainingTimeout = () =>
     Math.min(inspectionTimeout, Math.max(0, Math.floor(deadlineMs - monotonic())));
 
@@ -290,7 +352,28 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     if (program === undefined || !(await validPolicy(effective, git)))
       effective.defaultBranch = undefined;
     const effectiveRetry = policyRetry(effective);
-    const lookup = (data: string[]) => lookupIdentities(data, program ?? null);
+    const identityBatches = identityBatchCount(
+      entries.map((entry) => entry.raw),
+      common,
+    );
+    if (explicitDeadline === undefined) {
+      deadlineMs =
+        passStart +
+        adaptivePassBudgetMs({
+          identityBatches,
+          activeCount: 0,
+          hasForge: false,
+          uniqueAttachedBranches: 0,
+          trustedRemoteCount: 0,
+        });
+      effective.deadlineMs = deadlineMs;
+    }
+    const lookup = (data: string[]) => {
+      const cap = remainingTimeout();
+      if (cap <= 0)
+        throw new InspectionTimeoutError("Eligibility pass exceeded monotonic deadline");
+      return lookupIdentities(data, program ?? null, cap);
+    };
     const { targets, shared, identities } = await resolveIdentities(
       entries,
       common,
@@ -354,8 +437,39 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       activeContexts = activeContexts.filter(options.previewFilter);
     if (options.selectedTarget !== undefined)
       activeContexts = activeContexts.filter((c) => c.target === options.selectedTarget);
+    if (options.selectedTargets !== undefined) {
+      const targetsSet = options.selectedTargets;
+      activeContexts = activeContexts.filter(
+        (c) => c.target !== undefined && targetsSet.has(c.target),
+      );
+    }
     if (options.selectedRegistration !== undefined)
       activeContexts = activeContexts.filter((c) => c.entry.raw === options.selectedRegistration);
+    if (options.selectedRegistrations !== undefined) {
+      const regsSet = options.selectedRegistrations;
+      activeContexts = activeContexts.filter((c) => regsSet.has(c.entry.raw));
+    }
+    if (explicitDeadline === undefined) {
+      const attachedBranches = new Set<string>();
+      for (const context of activeContexts) {
+        if (context.entry.branch !== null) attachedBranches.add(context.entry.branch);
+      }
+      deadlineMs =
+        passStart +
+        adaptivePassBudgetMs({
+          identityBatches,
+          activeCount: activeContexts.length,
+          walkBudgetMs: options.walkBudgetMs,
+          proofTimeoutMs: options.proof?.timeoutMs,
+          hasForge: options.forge !== undefined,
+          uniqueAttachedBranches: attachedBranches.size,
+          trustedRemoteCount: options.trustedRemotes?.size ?? 0,
+          remoteReachability: options.remoteReachability,
+          branchPublication: options.branchPublication,
+          lookupTimeoutMs: options.lookupTimeoutMs,
+        });
+      effective.deadlineMs = deadlineMs;
+    }
     let decisions: Map<Context, EligibilityDecision>;
     if (monotonic() >= deadlineMs) {
       decisions = new Map<Context, EligibilityDecision>();
@@ -478,6 +592,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       ownership,
       mountTable,
       processScanObservedAt,
+      deadlineMs,
       ...(peerGitBaseline === undefined ? {} : { peerGitBaseline }),
       candidates,
     };
