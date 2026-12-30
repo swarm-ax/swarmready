@@ -277,3 +277,51 @@ void test("WL-pr-claim-without-head-sha decodes a 64-character uppercase GitHub 
   assert.equal(batch.complete, true);
   assert.equal(batch.pulls.get(prNumber)?.head, head);
 });
+
+// The compiled form of this path is checked by npm/retire-publication.ts.
+void test("WL-pr-claim-without-head-sha reports an unpublished remote-reachable branch beside claims", async (t) => {
+  const { fx, flags, writeSnapshot } = claimFixture(t);
+  const { target } = fx.addBranch("wt-unpublished", "topic-unpublished");
+  fx.git(
+    target,
+    "-c",
+    "user.name=T",
+    "-c",
+    "user.email=t@localhost",
+    "commit",
+    "-qm",
+    "local",
+    "--allow-empty",
+  );
+  fx.git(fx.repo, "remote", "set-url", "origin", "https://github.com/" + repository);
+  const now = Date.now();
+  writeSnapshot(now);
+  const { forge: branchForge } = makeMergedForge(repository, {}, () => now);
+  const batchForge = github(
+    repository,
+    100,
+    60_000,
+    () => now,
+    async () => pullResponse("topic-elsewhere", unrelatedHead),
+  );
+  const args = flags(
+    "--branch-publication",
+    "remote-reachable",
+    "--remote-reachability",
+    "local-tracking",
+    "--path",
+    target,
+  );
+  const result = await retire(
+    args
+      .toSpliced(args.indexOf("--trusted-remote"), 2)
+      .map((arg, i, all) => (all[i - 1] === "--min-idle-hours" ? "0" : arg)),
+    true,
+    fx.env,
+    fx.baseOverrides({
+      now: () => now,
+      forge: { ...branchForge, lookupPulls: (numbers) => batchForge.lookupPulls(numbers) },
+    }),
+  );
+  assert.equal(first(result.rows).reason, "unpublished-head", JSON.stringify(result.rows));
+});

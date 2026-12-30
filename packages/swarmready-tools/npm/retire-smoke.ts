@@ -14,6 +14,7 @@ import {
 import { basename, isAbsolute, join, resolve } from "node:path";
 
 import { runCommand, runCommandAsync } from "../../../tools/git.ts";
+import { checkUnpublishedHeadPreview } from "./retire-publication.ts";
 
 type Scenario = "preview" | "apply" | "auto" | "active" | "revalidation";
 type Row = { verdict: string; reason: string; path: string; mutated?: boolean };
@@ -221,3 +222,7 @@ for (const scenario of ["preview", "apply", "auto", "active", "revalidation"] as
   for (const binary of binaries)
     assert.equal(await exercise([binary], scenario, strict), expected, binary + " " + scenario);
 }
+// Only a strict run passes the process gate and reaches publication.
+if (strict)
+  for (const command of [[process.execPath, cli], ...binaries.map((binary) => [binary])])
+    checkUnpublishedHeadPreview(command);

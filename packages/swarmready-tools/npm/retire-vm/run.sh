@@ -35,7 +35,7 @@ cp -a "$here/../retirement" "$root/packages/swarmready-tools/npm/"
 cp tools/git.ts "$root/tools/"
 cp package.json "$root/"
 cp -r packages/swarmready-tools/{package.json,dist} "$root/packages/swarmready-tools/"
-cp "$here/../retire-smoke.ts" "$root/packages/swarmready-tools/npm/"
+cp "$here/../retire-smoke.ts" "$here/../retire-publication.ts" "$root/packages/swarmready-tools/npm/"
 cd "$work"
 ln -s usr/bin root/bin
 ln -s usr/lib root/lib

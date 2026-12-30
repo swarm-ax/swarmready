@@ -295,7 +295,9 @@ async function loadOriginPublication(
 async function verifyOriginBranchReachable(
   context: Context,
   pass: Pass,
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly next?: string }> {
+  // One record shape, not an `ok`-discriminated union: scriptc tags a `{ ok: false }`
+  // literal as the shape-identical `{ ok: true }` arm and aborts when it is narrowed.
+): Promise<{ readonly ok: boolean; readonly next?: string }> {
   const {
     entry: { branch, head },
     options: { defaultBranch, remoteLookup },
