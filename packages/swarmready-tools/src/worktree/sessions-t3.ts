@@ -258,11 +258,8 @@ export const t3Sessions: SessionHarnessAdapter = {
         for (const [index, path] of batch.entries())
           if (stats[index]?.status === "missing") missing.add(path);
       }
-      const external: string[] = [];
-      for (const { path, project_id, thread_id } of data.rows)
-        if (sessionText(path) && missing.has(path) && !projects.has(project_id))
-          if (requested.has(thread_id)) external.push(path);
-      const absent = await provenAbsent(external, deadline);
+      // Only a proven absence lets the path be read as text, with resolve().
+      const absent = await provenAbsent([...missing], deadline);
       const active = new Set(data.active.map((row) => row.thread_id));
       const observed = Date.parse(result.observed_at);
       const sessions: SessionRecord[] = [];
@@ -271,7 +268,7 @@ export const t3Sessions: SessionHarnessAdapter = {
         const raw = row.path;
         const absolute = sessionText(raw) && isAbsolute(raw);
         const real = absolute ? canonical.get(raw) : undefined;
-        const path = real ?? (absolute && missing.has(raw) ? resolve(raw) : undefined);
+        const path = real ?? (absolute && absent.has(raw) ? resolve(raw) : undefined);
         const linked = path !== undefined && roots.size > 0 && linkedPath(path, roots);
         const unresolvedLinked =
           real === null && absolute && roots.size > 0 && linkedPath(resolve(raw), roots);

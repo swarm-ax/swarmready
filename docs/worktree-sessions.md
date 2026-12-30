@@ -19,9 +19,9 @@ A session includes its ID, state, and the `settled`, `resumable`, and `retry`
 flags. Linked checkout metadata can include `path` and a full `branch` ref.
 `checkout: "none"` omits both fields, including for the primary checkout.
 A linked worktree that Git still registers counts even when its directory was
-moved or deleted. For a requested thread of another project, a missing path below
-a symlink or an unreadable directory, or with a `.` or `..` segment, is
-unresolved, not `none`.
+moved or deleted. A missing path below a symlink or an unreadable directory, or
+with a `.` or `..` segment, is unresolved: it has no `path`, `branch`, or
+`none`.
 
 Repeat `--thread-id ID` to also report threads from other projects. A requested
 thread with a checkout in this repository has its normal row. A requested thread

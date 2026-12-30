@@ -316,3 +316,27 @@ void test("requested threads outside the repository report no checkout and no pr
     sessionObservation(input),
   );
 });
+
+void test("a missing path is matched as text only without redirection", async (t) => {
+  const { thread, linked, input } = fixture(t);
+  const root = join(input.primaryRoot, "..");
+  mkdirSync(join(root, "other", "sub"), { recursive: true });
+  symlinkSync(join(root, "other", "sub"), join(root, "alias"));
+  rmSync(linked, { recursive: true });
+  thread("direct", { worktreePath: linked, branch: "topic" }, "other");
+  // The filesystem reads this as other/linked, but the text reads as linked.
+  const worktreePath = join(root, "alias") + "/../linked";
+  thread("escaped", { worktreePath, branch: "private-branch" }, "other");
+  thread("owned", { worktreePath, branch: "topic" });
+
+  const done = { state: "completed", settled: true, resumable: false, retry: false };
+  for (const threadIds of [[], ["direct", "escaped"]]) {
+    const result = await t3Sessions.read({ ...input, threadIds });
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.sessions, [
+      { ...done, id: "direct", path: linked, branch: "refs/heads/topic" },
+      { ...done, id: "escaped" },
+      { ...done, id: "owned" },
+    ]);
+  }
+});
