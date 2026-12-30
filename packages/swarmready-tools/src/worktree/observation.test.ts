@@ -85,6 +85,12 @@ function scopedFixture({
   }
   return {
     ...fs,
+    stat: (path: string) =>
+      path === thread + "/cwd" && handle === "cwd"
+        ? { dev: 1n, ino: 3n }
+        : path === "/checkout/file" && handle === "cwd"
+          ? { dev: 1n, ino: 3n }
+          : fs.stat(),
     list: (path: string) => {
       assert.ok(!path.startsWith("/proc/1/") || path === "/proc/1/task");
       return path === base + "/task" && handle !== undefined ? [other, "999"] : fs.list(path);
@@ -106,7 +112,7 @@ function scopedFixture({
         );
       if (path.startsWith(base + "/") && path.endsWith("/mountinfo")) return mountinfo;
       if (path.endsWith("/maps"))
-        return path === thread + "/maps" && handle === "maps"
+        return handle === "maps" && path === base + "/task/" + other + "/maps"
           ? "1-2 r--p 0 0:0 0 /checkout/file\n"
           : "";
       return fs.read(path);
@@ -165,6 +171,24 @@ void test(busy + "unreadable host PID requires the configured allowlist", () => 
   assert.equal(match(checkout, []).linuxProcessEvidence?.sameUidDenied, 1);
 });
 
+void test(busy + "same UID matches any credential in the status line", () => {
+  const fs = scopedFixture({ handle: "maps" });
+  const uid = process.getuid?.() ?? -1;
+  const status = "/proc/" + other + "/status";
+  const view = observation.linuxPaths(
+    {
+      ...fs,
+      read: (path) =>
+        path === status
+          ? "Uid:\t" + (uid + 1) + "\t" + (uid + 1) + "\t" + (uid + 1) + "\t" + uid
+          : fs.read(path),
+    },
+    undefined,
+    scoped,
+  );
+  assert.equal(view.match?.(checkout).active, true);
+});
+
 void test(busy + "same-UID scan retries a recycled PID and rejects an unstable snapshot", () => {
   const fs = scopedFixture({ child: true });
   let reads = 0;
@@ -182,6 +206,30 @@ void test(busy + "same-UID scan retries a recycled PID and rejects an unstable s
   assert.equal(reads, 4);
   assert.equal(view.partial, true);
 });
+
+for (const pid of ["1", other]) {
+  void test(
+    busy + "exited PID during same-UID scan leaves a complete snapshot (" + pid + ")",
+    () => {
+      const fs = scopedFixture({ handle: "outside" });
+      let reads = 0;
+      const view = observation.linuxPaths(
+        {
+          ...fs,
+          read(path) {
+            if (path === "/proc/" + pid + "/stat" && ++reads === 2)
+              throw Object.assign(new Error(), { code: "ENOENT" });
+            return fs.read(path);
+          },
+        },
+        undefined,
+        scoped,
+      );
+      assert.equal(reads, 2);
+      assert.equal(view.partial, false);
+    },
+  );
+}
 
 for (const [name, mountinfo, verified] of [
   ["disjoint", childMount, true],
