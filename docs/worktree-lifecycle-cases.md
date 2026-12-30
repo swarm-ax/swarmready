@@ -336,7 +336,7 @@ For each registered gate, let earlier gates pass and return a failure at this ga
 
 ### WL-process-linux-same-uid-visible Linux same-UID process visibility
 
-Linux retirement defaults to `strict`. For a preview or explicit `--apply`, pass `--process-visibility same-uid-visible` and set `"linuxProcessVisibility": "same-uid-visible"` in the trusted user config (`~/.config/swarmready/worktree.json` or `--user-config`). Bulk apply and configured release hooks use the same scope. Use `--process-visibility strict` for automatic retirement (`--mode auto` or `--apply --branch`). A scoped branch preview prints explicit `--apply --path` arguments for eligible checkouts.
+Linux retirement defaults to `strict`. For a preview, `--apply`, or automatic retirement, pass `--process-visibility same-uid-visible` and set `"linuxProcessVisibility": "same-uid-visible"` in the trusted user config (`~/.config/swarmready/worktree.json` or `--user-config`). Bulk apply and configured release hooks use the same scope. Automatic retirement (`--mode auto` or `--apply --branch`) also requires `"autoRetireEnabled": true` in that config. Without the flag, retirement uses `strict`. A scoped branch preview prints `--apply --branch` with the scoped flag.
 
 Expect the scoped flag in generated apply and retry commands. Each scoped row reports `process_visibility`, aggregate `process_evidence` for the checkout (`null` when unavailable), and `exclusions`. The scope excludes other UIDs and pre-pivot inherited FDs in mount-disjoint child PID namespaces. Same-UID host processes, host mounts, NFS/SMB exports, and configured container runtime mounts remain enforced.
 

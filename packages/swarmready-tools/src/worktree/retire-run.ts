@@ -597,7 +597,7 @@ export function buildBulkApplyCommand(
     "swarmready worktree retire --repo-dir",
     shellQuote(options.repo),
     "--apply",
-    ...(parsed.branch === undefined || parsed.processVisibility === "same-uid-visible"
+    ...(parsed.branch === undefined
       ? eligibleTargets.flatMap((p) => ["--path", shellQuote(p)])
       : ["--branch", shellQuote(parsed.branch)]),
     ...visibilityArgs(parsed),
@@ -725,12 +725,6 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const darwin = env.platform === "darwin";
   const linuxScoped = env.platform === "linux" && parsed.processVisibility === "same-uid-visible";
   const isAutomatic = parsed.mode === "auto" || (parsed.apply && parsed.branch !== undefined);
-  if (linuxScoped && isAutomatic)
-    throw new ToolError(
-      "WORKTREE_USAGE",
-      "Linux same-uid-visible retirement cannot run with --mode auto or --apply --branch.",
-      "Preview without --mode auto or --apply, or use explicit --apply with --path. For automatic retirement use --process-visibility strict.",
-    );
   const reports: import("./darwin.ts").DarwinReport[] = [];
   const unsupported = (message: string): RetireResult => ({
     rows: [
