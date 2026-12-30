@@ -37,8 +37,9 @@ export async function revalidateCandidates(
 ): Promise<EligibilityResult> {
   const now = options.now ?? Date.now;
   const monotonic = options.monotonic ?? (() => performance.now());
-  const passBudgetMs = options.passBudgetMs ?? defaultFinalBudgetMs;
-  const deadlineMs = options.deadlineMs ?? monotonic() + passBudgetMs;
+  const explicitDeadlineMs =
+    options.deadlineMs ??
+    (options.passBudgetMs !== undefined ? monotonic() + options.passBudgetMs : undefined);
   const sealBudgetMs = options.sealBudgetMs ?? defaultSealBudgetMs;
   const commitBudgetMs = options.commitBudgetMs ?? defaultCommitBudgetMs;
   const neededUntil = now() + sealBudgetMs + commitBudgetMs;
@@ -47,9 +48,6 @@ export async function revalidateCandidates(
   const proof =
     options.proof === undefined ? undefined : withNeededUntil(options.proof, neededUntil);
   const evalOptions: EligibilityOptions = {
-    selectedTarget: options.processMount?.readAnchored
-      ? Array.from(options.expectedPinsByTarget.keys())[0]
-      : undefined,
     ignored: options.ignored,
     proof,
     evidenceProofCli: options.evidenceProofCli,
@@ -90,14 +88,22 @@ export async function revalidateCandidates(
     processMount: options.processMount,
     treeLstat: options.treeLstat,
     excludedSubtrees: options.excludedSubtrees,
-    deadlineMs,
+    deadlineMs: explicitDeadlineMs,
     containersConfig: options.containersConfig,
-    passBudgetMs,
+    passBudgetMs: options.passBudgetMs,
     validationChildren: options.validationChildren,
     capturePeerGitBaseline: true,
     runner: options.runner,
+    previewFilter: undefined,
+    selectedTarget: options.processMount?.readAnchored
+      ? Array.from(options.expectedPinsByTarget.keys())[0]
+      : options.selectedTarget,
+    selectedTargets: options.processMount?.readAnchored ? undefined : options.selectedTargets,
+    selectedRegistration: undefined,
+    selectedRegistrations: undefined,
   };
   const eligibility = await evaluateEligibility(evalOptions);
+  const deadlineMs = explicitDeadlineMs ?? eligibility.deadlineMs;
 
   const rawListNext = "git -C " + shellQuote(options.repo) + " worktree list --porcelain";
   const listNext = hasUserinfo(rawListNext) ? "swarmready help worktree" : rawListNext;
@@ -171,6 +177,7 @@ export async function revalidateCandidates(
     ownership: eligibility.ownership,
     mountTable: eligibility.mountTable,
     processScanObservedAt: eligibility.processScanObservedAt,
+    deadlineMs,
     ...(eligibility.peerGitBaseline === undefined
       ? {}
       : { peerGitBaseline: eligibility.peerGitBaseline }),

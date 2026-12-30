@@ -175,6 +175,28 @@ export async function lookupIdentities(
   };
 }
 
+// Count the exact number of lookup batches classifyAll will execute for `raw`.
+export function identityBatchCount(raw: readonly string[], common: string): number {
+  const rootLength = Buffer.from(common).length * 2;
+  let batches = 0;
+  let index = 0;
+  while (index < raw.length) {
+    let used = rootLength + 1;
+    let count = 0;
+    const end = Math.min(raw.length, index + rows);
+    for (let i = index; i < end; i++) {
+      const hexLength = (raw[i] as string).length * 2;
+      used += hexLength + 1;
+      if (used > bytes) break;
+      count++;
+    }
+    if (count === 0) return batches + 1;
+    batches++;
+    index += count;
+  }
+  return batches;
+}
+
 // Classify every registration in listing order, in batches of at most 64
 // paths and 64 KiB of hex data. Stop at the first failure or unknown answer.
 export async function classifyAll(

@@ -16,7 +16,6 @@ import {
 import { publishAdvisoryCache } from "./advisory.ts";
 import { executeManualEvidenceDiscard } from "./discard.ts";
 import {
-  defaultPassBudgetMs,
   evaluateEligibility,
   type CandidateEligibility,
   type EligibilityOptions,
@@ -95,7 +94,6 @@ import { defaultPostBudgetMs, removeCandidate } from "./remove.ts";
 import type { RetireEnvironment, RetireResult } from "./retire.ts";
 import {
   defaultCommitBudgetMs,
-  defaultFinalBudgetMs,
   defaultSealBudgetMs,
   revalidateCandidates,
 } from "./revalidation.ts";
@@ -761,8 +759,8 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const commitBudgetMs = overrides.commitBudgetMs ?? parsed.commitTimeoutMs;
   const postBudgetMs = overrides.postBudgetMs ?? defaultPostBudgetMs;
   const sealBudgetMs = overrides.sealBudgetMs ?? defaultSealBudgetMs;
-  const passBudgetMs = overrides.passBudgetMs ?? defaultPassBudgetMs;
-  const finalBudgetMs = overrides.finalBudgetMs ?? defaultFinalBudgetMs;
+  const passBudgetMs = overrides.passBudgetMs;
+  const finalBudgetMs = overrides.finalBudgetMs;
   const releaseBudgetMs = overrides.releaseBudgetMs ?? defaultReleaseBudgetMs;
   const admitBudgetMs = overrides.admitBudgetMs ?? defaultAdmitBudgetMs;
   options.proof ??= resolveEvidenceProofPolicy(
@@ -1029,8 +1027,8 @@ interface RetireSelectionContext {
   readonly commitBudgetMs: number;
   readonly postBudgetMs: number;
   readonly sealBudgetMs: number;
-  readonly passBudgetMs: number;
-  readonly finalBudgetMs: number;
+  readonly passBudgetMs: number | undefined;
+  readonly finalBudgetMs: number | undefined;
   readonly releaseBudgetMs: number;
   readonly admitBudgetMs: number;
   readonly listCmd: string;
@@ -1231,6 +1229,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     deadlineMs: undefined,
     containersConfig,
     passBudgetMs: finalBudgetMs,
+    selectedTargets:
+      expectedPinsByTarget.size > 0 ? new Set(expectedPinsByTarget.keys()) : undefined,
     validationChildren: undefined,
     runner: overrides.runner,
     releasedAt,
@@ -1240,8 +1240,15 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   });
 
   const buildEvalOptions = (
-    budgetMs: number,
+    budgetMs: number | undefined,
     withValidationChildren: boolean,
+    scope: {
+      readonly previewFilter?: EligibilityOptions["previewFilter"];
+      readonly selectedTarget?: string | undefined;
+      readonly selectedTargets?: ReadonlySet<string> | undefined;
+      readonly selectedRegistration?: string | undefined;
+      readonly selectedRegistrations?: ReadonlySet<string> | undefined;
+    } = {},
   ): EligibilityOptions => ({
     ignored: options.ignored,
     proof: options.proof,
@@ -1289,6 +1296,11 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     validationChildren: withValidationChildren ? overrides.validationChildren : undefined,
     capturePeerGitBaseline: undefined,
     runner: overrides.runner,
+    previewFilter: scope.previewFilter,
+    selectedTarget: scope.selectedTarget,
+    selectedTargets: scope.selectedTargets,
+    selectedRegistration: scope.selectedRegistration,
+    selectedRegistrations: scope.selectedRegistrations,
   });
 
   const publishAdvisoryIfUnfiltered = (eligibleDetachedPaths: readonly Buffer[]) => {
@@ -1416,14 +1428,15 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       parsed.paths.map(async (raw) => ({ raw, canonical: await canonicalPath(raw) })),
     );
     const paths = new Set(requested.flatMap(({ raw, canonical }) => [raw, canonical]));
-    const step3 = await evaluateEligibility({
-      ...buildEvalOptions(passBudgetMs, true),
-      previewFilter: ({ entry, target }) =>
-        paths.size > 0
-          ? (target !== undefined && paths.has(target)) ||
-            (entry.pathValid && paths.has(entry.path))
-          : parsed.branch === undefined || entry.branch === parsed.branch,
-    });
+    const step3 = await evaluateEligibility(
+      buildEvalOptions(passBudgetMs, true, {
+        previewFilter: ({ entry, target }) =>
+          paths.size > 0
+            ? (target !== undefined && paths.has(target)) ||
+              (entry.pathValid && paths.has(entry.path))
+            : parsed.branch === undefined || entry.branch === parsed.branch,
+      }),
+    );
 
     const rows: RetireRow[] = step3.candidates.map((c): RetireRow => {
       if (c.decision.verdict === "pass") {
@@ -1859,10 +1872,21 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   if (firstDirectKeep !== undefined) {
     const scope =
       processMount.readAnchored === undefined ? undefined : entries[firstDirectKeep]?.raw;
-    const directEval = await evaluateEligibility({
-      ...buildEvalOptions(passBudgetMs, true),
-      selectedRegistration: scope,
-    });
+    const selectedRegistrations =
+      scope === undefined
+        ? new Set(
+            directKeepIndices
+              .map((idx) => entries[idx]?.raw)
+              .filter((raw): raw is string => raw !== undefined),
+          )
+        : undefined;
+    const directEval = await evaluateEligibility(
+      buildEvalOptions(
+        passBudgetMs,
+        true,
+        scope === undefined ? { selectedRegistrations } : { selectedRegistration: scope },
+      ),
+    );
     for (const idx of directKeepIndices) {
       const c =
         scope === undefined
@@ -2102,11 +2126,19 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       }
 
       // --- Step 3: Live eligibility via shared gateVerdicts ---
-      const evalOptions = buildEvalOptions(passBudgetMs, true);
+      const selectedTargets = new Set<string>();
+      for (const survivor of liveSurvivors) {
+        selectedTargets.add(survivor.admittedGroup.group.item.target);
+        for (const child of survivor.children) selectedTargets.add(child.target);
+      }
       const step3 = await evaluateEligibility(
-        processMount.readAnchored
-          ? { ...evalOptions, selectedTarget: liveSurvivors[0]?.admittedGroup.group.item.target }
-          : evalOptions,
+        buildEvalOptions(
+          passBudgetMs,
+          true,
+          processMount.readAnchored
+            ? { selectedTarget: liveSurvivors[0]?.admittedGroup.group.item.target }
+            : { selectedTargets },
+        ),
       );
       const byTargetStep3 = new Map<string, CandidateEligibility>();
       for (const c of step3.candidates) {
@@ -2569,7 +2601,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
                   // the parent with ZERO excluded subtrees before releasing parent resources.
                   recheckParentAfterChildren: async () => {
                     const recheck = await evaluateEligibility(
-                      buildEvalOptions(passBudgetMs, false),
+                      buildEvalOptions(passBudgetMs, false, { selectedTarget: item.target }),
                     );
                     const parentCand = recheck.candidates.find((c) => c.target === item.target);
                     if (parentCand === undefined) {
