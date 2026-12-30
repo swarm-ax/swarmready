@@ -158,6 +158,69 @@ function verifyRunnerPool(project: string): void {
   assert.equal(imported.status, 0, imported.stderr);
 }
 
+function verifyDesignCriteria(project: string): void {
+  const root = join(project, "node_modules", "@swarm-ax", "swarmready-tools");
+  assert.ok(existsSync(join(root, "skills/design-criteria/SKILL.md")));
+  assert.match(
+    readFileSync(join(root, "templates/design-criteria.yml"), "utf8"),
+    /design-criteria check/u,
+  );
+  const declarations = readFileSync(join(root, "dist/design-criteria/index.d.ts"), "utf8");
+  assert.doesNotMatch(declarations, /\bimport\b|\bfrom\s+["']|<reference\b/u);
+  writeFileSync(
+    join(project, "design-criteria.mts"),
+    `import {
+  resolveCriteria, loadDesignCriteria, checkDesignMarkdown, renderCriteriaMarkdown,
+  renderScaffold, runDesignCriteriaCli, type CheckResult
+} from "@swarm-ax/swarmready-tools/design-criteria";
+const config = resolveCriteria({ builtinOnly: true });
+const result: CheckResult = checkDesignMarkdown(renderScaffold(config), config);
+if (resolveCriteria !== loadDesignCriteria || result.ok || !renderCriteriaMarkdown(config.criteria))
+  throw new Error("Unexpected design criteria library result");
+const processState = Reflect.get(globalThis, "process") as { exitCode?: number };
+const exitCode = processState.exitCode;
+const hook = runDesignCriteriaCli(["hook", "--advisory", "--no-user-config"]);
+if (hook.exitCode !== 0 || hook.error?.code !== "DESIGN_CRITERIA_INCOMPLETE")
+  throw new Error("Expected an advisory hook finding");
+await new Promise<void>((resolve) => setTimeout(resolve, 0));
+if (processState.exitCode !== exitCode) throw new Error("Library changed process exit code");
+`,
+  );
+  writeFileSync(
+    join(project, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        noEmit: true,
+        strict: true,
+        module: "nodenext",
+        lib: ["es2022", "dom"],
+        types: [],
+      },
+      files: ["design-criteria.mts"],
+    }),
+  );
+  const checked = runCommand(
+    join(repositoryRoot(), "node_modules/.bin/tsrs"),
+    ["-p", "tsconfig.json"],
+    project,
+  );
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+  mkdirSync(join(project, "docs/designs"), { recursive: true });
+  const file = "docs/designs/proposal.md";
+  writeFileSync(join(project, file), "# Proposal\n");
+  const imported = runCommand(
+    process.execPath,
+    ["design-criteria.mts"],
+    project,
+    JSON.stringify({
+      hook_event_name: "PostToolUse",
+      tool_name: "Write",
+      tool_input: { file_path: file },
+    }),
+  );
+  assert.equal(imported.status, 0, imported.stdout + imported.stderr);
+}
+
 void test(
   "packed tools expose schema and evidence alias",
   { skip: process.env.SWARMREADY_PACK_IT !== "1" },
@@ -202,6 +265,7 @@ void test(
         assert.ok(schema.tools.some((tool) => tool.name === "hotspots"));
         assert.ok(schema.tools.some((tool) => tool.name === "token-audit"));
         assert.ok(schema.tools.some((tool) => tool.name === "runner-pool"));
+        assert.ok(schema.tools.some((tool) => tool.name === "design-criteria"));
         for (const tool of schema.tools) assert.ok(Buffer.byteLength(JSON.stringify(tool)) < 1024);
         // The built entry has no gate sources to index. It must not look for them.
         const contract = run(bin, ["worktree", "contract", "--json"], project);
@@ -233,6 +297,7 @@ void test(
         assert.equal(result.envelope.command, "sample evidence schema");
         verifyCiRecovery(project, bin);
         verifyRunnerPool(project);
+        verifyDesignCriteria(project);
         const skill = join(
           project,
           "node_modules",

@@ -180,6 +180,14 @@ Add `@swarm-ax/swarmready-tools` in the same change that upgrades `@swarm-ax/swa
 
 The tools package installs on Linux and macOS. On Windows, stay on `@swarm-ax/swarmready` 0.9.0, the last release that includes the copies. Without a native binary, as on Intel macOS (`darwin-x64`), the CLIs run on Node.js or Bun and each call prints one extra line on stderr.
 
+## Check design acceptance criteria
+
+Run `pnpm exec swarmready design-criteria scaffold` when drafting a design.
+Fill in a status and specific evidence or reason for each criterion, then run
+`pnpm exec swarmready design-criteria check docs/designs/proposal.md`.
+Use the [design criteria guide](design-criteria.md) to configure project criteria,
+check edits from a harness, or set up the packaged GitHub Actions workflow.
+
 ## Find shared edit points
 
 Run `pnpm exec swarmready hotspots` to find files touched by at least four commits within 48 hours across the last 100 first-parent commits of the local default branch. Review shared registries, internal indexes, lists, baselines, and test suites before splitting work by owner. Results are ordered by peak touches, with shared entries and test suites breaking ties. Lockfiles and files marked `linguist-generated` are excluded. The check runs offline and is advisory by default. Use `--help` to see the window, ref, threshold, and blocking options. See [the hotspot check](../rules/process/split-hot-edit-points.md) for how to interpret the results.

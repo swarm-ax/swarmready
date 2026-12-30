@@ -59,11 +59,22 @@ aliases by basename: symlink `swarmready-agent-guard`, `swarmready-ci-classify`,
 `swarmready-token-audit` to the installed `swarmready` binary.
 
 No Node.js runtime is required for `schema`, `help`, `agent-guard`,
-`ci-classify`, `config-ratchet`, `evidence`, `hotspots`, `runner-pool`, `token-audit`,
+`ci-classify`, `config-ratchet`, `design-criteria`, `evidence`, `hotspots`, `runner-pool`, `token-audit`,
 `worktree contract`, `worktree inventory`, or `worktree retire`. The standalone
 binary has no
 `dist/cli.js` fallback. For `worktree setup`, `resource`, and `recover`, install
 the npm package and Node.js 22.17.0 or later.
+
+## Design acceptance criteria
+
+Use `swarmready design-criteria scaffold` to start a matrix and
+`swarmready design-criteria check FILE` to validate it. The package includes the
+`skills/design-criteria/SKILL.md` skill and the `templates/design-criteria.yml`
+GitHub Actions workflow. See the [design criteria guide](https://github.com/swarm-ax/swarmready/blob/main/docs/design-criteria.md)
+for configuration, hook input, and workflow setup.
+
+Import `resolveCriteria` and `checkDesignMarkdown` from
+`@swarm-ax/swarmready-tools/design-criteria` to validate Markdown in process.
 
 ## Shared runner budgets
 
