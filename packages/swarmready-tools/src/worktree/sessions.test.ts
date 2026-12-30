@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -201,6 +202,102 @@ void test("snapshot work stays within its budget with thousands of unrelated pat
   }
   assert.deepEqual(
     await t3Sessions.read({ ...input, lookupTimeoutMs: 1 }),
+    sessionObservation(input),
+  );
+});
+
+void test("requested threads outside the repository report no checkout and no project data", async (t) => {
+  const { writer, thread, linked, input } = fixture(t);
+  const root = join(input.primaryRoot, "..");
+  const other = join(root, "other-project");
+  const locked = join(root, "locked");
+  mkdirSync(other);
+  mkdirSync(join(locked, "inside"), { recursive: true });
+  const alias = join(root, "alias");
+  symlinkSync(linked, alias);
+  const dangling = join(root, "dangling");
+  symlinkSync(join(root, "gone-target"), dangling);
+  const external = (id: string, worktreePath: unknown) =>
+    thread(id, { worktreePath, branch: "topic" }, "other");
+  external("existing", other);
+  external("deleted", join(root, "deleted"));
+  external("nullPath", null);
+  external("alias", alias);
+  external("linked", linked);
+  external("linkedMissing", join(linked, "missing"));
+  external("relative", "relative");
+  external("dangling", dangling);
+  external("denied", join(locked, "inside"));
+  external("parent", other);
+  external("child", linked);
+  external("foreignChild", other);
+  external("live", other);
+  writer.exec(`
+    INSERT INTO ${prefix}subagents VALUES ('parent', 'child', 'app_owned', 'completed', NULL),
+      ('parent', 'foreignChild', 'app_owned', 'completed', NULL);
+    INSERT INTO ${prefix}runtime_requests VALUES ('live', 'pending');
+  `);
+  thread("local");
+
+  const done = { state: "completed", settled: true, resumable: false, retry: false };
+  const at = (id: string, path: string) => ({
+    ...done,
+    id,
+    path,
+    branch: "refs/heads/topic",
+  });
+  const none = (id: string) => ({ ...done, id, checkout: "none" });
+  const read = async (value: Parameters<typeof t3Sessions.read>[0]) => {
+    chmodSync(locked, 0);
+    try {
+      return await t3Sessions.read(value);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  };
+  const unrequested = await read(input);
+  assert.deepEqual(unrequested.sessions, [
+    at("alias", linked),
+    at("child", linked),
+    at("linked", linked),
+    at("linkedMissing", join(linked, "missing")),
+    { ...done, id: "local", path: linked },
+  ]);
+
+  const ids = "existing deleted nullPath alias linked linkedMissing relative dangling denied";
+  const threadIds = [...ids.split(" "), "parent", "live", "nonexistent", "existing"];
+  const result = await read({ ...input, threadIds });
+  assert.equal(result.complete, true);
+  const rows = new Map(result.sessions.map((row) => [row.id, row]));
+  assert.equal(rows.size, result.sessions.length);
+  for (const id of ["existing", "deleted", "nullPath", "parent"])
+    assert.deepEqual(rows.get(id), none(id));
+  for (const id of ["alias", "linked", "child"]) assert.deepEqual(rows.get(id), at(id, linked));
+  assert.deepEqual(rows.get("linkedMissing"), at("linkedMissing", join(linked, "missing")));
+  for (const id of ["relative", "dangling", "denied"])
+    assert.deepEqual(rows.get(id), { ...done, id });
+  assert.deepEqual(rows.get("live"), {
+    id: "live",
+    state: "running",
+    settled: false,
+    resumable: true,
+    retry: false,
+    checkout: "none",
+  });
+  for (const id of ["foreignChild", "nonexistent"]) assert.equal(rows.has(id), false, id);
+
+  const unlinked = await t3Sessions.read({
+    ...input,
+    linkedWorktreeRoots: [],
+    threadIds: ["existing", "deleted", "linked"],
+  });
+  assert.deepEqual(
+    unlinked.sessions.filter((row) => row.id !== "local"),
+    ["deleted", "existing", "linked"].map(none),
+  );
+
+  assert.deepEqual(
+    await t3Sessions.read({ ...input, threadIds, lookupTimeoutMs: 1 }),
     sessionObservation(input),
   );
 });

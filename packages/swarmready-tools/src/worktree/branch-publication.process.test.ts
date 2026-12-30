@@ -992,7 +992,7 @@ void test("branch-publication remote-reachable preserves all independent gates a
 });
 
 void test("branch-publication CLI flags validate values, keep schema under 1024 bytes, and preserve flags in printed next commands", (t) => {
-  assert.ok(schema.flags.includes("--branch-publication exact-pr|remote-reachable"));
+  assert.ok(schema.flags.includes("--branch-publication M"));
   assert.ok(schema.flags.includes("--mode advise|auto"));
   assert.ok(schema.flags.includes("--ownership none|CONFIG"));
   assert.ok(Buffer.byteLength(JSON.stringify(schema), "utf8") < 1024);

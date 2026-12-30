@@ -35,6 +35,8 @@ export interface SessionReadInput {
   /** Canonical paths from Git's worktree registrations. */
   primaryRoot: string;
   linkedWorktreeRoots: readonly string[];
+  /** Also report these sessions when they have no checkout in this repository. */
+  threadIds?: readonly string[];
   state?: string;
   lookupTimeoutMs?: number;
   now?: number;

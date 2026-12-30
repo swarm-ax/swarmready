@@ -41,7 +41,8 @@ export const schema = {
     "--repo-dir D",
     "--harness H",
     "--state P",
-    "--repo ID",
+    "--repo R",
+    "--thread-id ID",
     "--path DIR",
     "--detached",
     "--apply",
@@ -61,7 +62,7 @@ export const schema = {
     ...ignoredFlags,
     ...evidenceProofFlags,
     "--github-repo R",
-    "--branch-publication exact-pr|remote-reachable",
+    "--branch-publication M",
     "--forge-max-age-ms N",
     "--trusted-remote R",
     "--remote-reachability M",
@@ -190,9 +191,15 @@ const sessionFlags = ["--harness", "--repo-dir", "--state", "--repo", "--lookup-
 
 async function runSessions(args: string[]): Promise<ToolResult> {
   const values = new Map<string, string>();
+  const threadIds = new Set<string>();
   for (let i = 0; i < args.length; i += 2) {
     const flag = args[i];
     const value = args[i + 1];
+    if (flag === "--thread-id") {
+      if (!sessionText(value) || value.trim() !== value || value.startsWith("--")) usage();
+      threadIds.add(value);
+      continue;
+    }
     if (
       flag === undefined ||
       !sessionFlags.includes(flag) ||
@@ -255,6 +262,7 @@ async function runSessions(args: string[]): Promise<ToolResult> {
     primaryRoot,
     linkedWorktreeRoots,
     lookupTimeoutMs,
+    threadIds: [...threadIds],
     ...(state === undefined ? {} : { state }),
     onIncomplete: (reason, action) => {
       warnings.push({ code: "WORKTREE_SESSIONS_INCOMPLETE", message: reason + " " + action });

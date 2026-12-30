@@ -200,13 +200,15 @@ export const t3Sessions: SessionHarnessAdapter = {
           projects.add(project_id);
 
       const roots = new Set(input.linkedWorktreeRoots);
+      const requested = new Set<unknown>(input.threadIds);
       const candidates = new Set<string>();
       const relevantPaths = new Set<string>();
-      for (const { path, project_id } of data.rows) {
+      for (const { path, project_id, thread_id } of data.rows) {
         if (!sessionText(path) || !isAbsolute(path)) continue;
-        const owned = projects.has(project_id);
-        if (owned || roots.size > 0) candidates.add(path);
-        if (owned || (roots.size > 0 && linkedPath(resolve(path), roots))) relevantPaths.add(path);
+        const inspected = projects.has(project_id) || requested.has(thread_id);
+        if (inspected || roots.size > 0) candidates.add(path);
+        if (inspected || (roots.size > 0 && linkedPath(resolve(path), roots)))
+          relevantPaths.add(path);
       }
       for (const batch of sessionPathBatches(
         [...candidates].filter((path) => !canonical.has(path)),
@@ -237,7 +239,8 @@ export const t3Sessions: SessionHarnessAdapter = {
         const linked = path !== undefined && roots.size > 0 && linkedPath(path, roots);
         const unresolvedLinked =
           real === null && absolute && roots.size > 0 && linkedPath(resolve(raw), roots);
-        if (!linked && !unresolvedLinked && !projects.has(row.project_id)) continue;
+        const owned = projects.has(row.project_id);
+        if (!linked && !unresolvedLinked && !owned && !requested.has(row.thread_id)) continue;
         const id = row.thread_id;
         if (row.valid !== 1 || !sessionText(id) || ids.has(id))
           throw new SessionStoreError("Invalid session projection.");
@@ -252,9 +255,17 @@ export const t3Sessions: SessionHarnessAdapter = {
         const state = live ? "running" : settled ? terminal : idle;
         const session = { id, state, settled, resumable: !settled, retry } as const;
         const branch = branchRef(row.branch);
-        if (path !== undefined && (linked || (real === null && path !== input.primaryRoot)))
+        // Another project's paths never leave this process, even when they were deleted.
+        if (
+          path !== undefined &&
+          (linked || (owned && real === null && path !== input.primaryRoot))
+        )
           sessions.push({ ...session, path, ...(branch === undefined ? {} : { branch }) });
-        else if (typeof real === "string" || row.location_type === "null")
+        else if (
+          typeof real === "string" ||
+          row.location_type === "null" ||
+          (!owned && absolute && missing.has(raw))
+        )
           sessions.push({ ...session, checkout: "none" });
         else sessions.push({ ...session });
       }

@@ -66,6 +66,28 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
   ]);
   assert.equal(invoke(base).stdout, "sessions=3 complete=true\n");
 
+  const requested = json([
+    ...base,
+    "--thread-id",
+    "elsewhere",
+    "--thread-id",
+    "elsewhere",
+    "--thread-id",
+    "nonexistent",
+  ]);
+  assert.equal(requested.data.complete, true);
+  assert.deepEqual(requested.data.sessions, [
+    {
+      id: "elsewhere",
+      state: "open",
+      settled: false,
+      resumable: true,
+      retry: false,
+      checkout: "none",
+    },
+    ...valid.data.sessions,
+  ]);
+
   const host = "example.com";
   for (const [origin, expected] of [
     [`https://private-credential@${host}/Team/ExampleRepo.git/`, "example.com/team/examplerepo"],
@@ -91,6 +113,12 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
     [...base, "--lookup-timeout-ms", "2147483648"],
     [...base, "--repo"],
     [...base, "--unknown", "value"],
+    [...base, "--thread-id"],
+    [...base, "--thread-id", ""],
+    [...base, "--thread-id", " open"],
+    [...base, "--thread-id", "open "],
+    [...base, "--thread-id", "a\tb"],
+    [...base, "--thread-id", "--help"],
   ]) {
     const { error } = json(args, 2);
     assert.deepEqual(
@@ -109,7 +137,7 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
     [state, /Incompatible session projection/u],
   ] as const) {
     const args = ["--harness", "t3", "--repo-dir", repo, "--state", store];
-    const failed = json(args);
+    const failed = json([...args, "--thread-id", "elsewhere"]);
     assert.equal(failed.ok, true);
     assert.equal(failed.data.complete, false);
     assert.deepEqual(failed.data.sessions, []);

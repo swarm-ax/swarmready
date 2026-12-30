@@ -639,6 +639,16 @@ try {
       [native.stdout.replace(timestamp, ""), native.stderr],
       [node.stdout.replace(timestamp, ""), node.stderr],
     );
+    const requested = [...args];
+    for (const id of ["elsewhere", "elsewhere", "nonexistent"]) requested.push("--thread-id", id);
+    const expected = run(process.execPath, ["src/cli.ts", ...requested]);
+    const actual = run(bin, requested);
+    assert.match(expected.stdout, /"id":"elsewhere".*"checkout":"none"/u);
+    assert.doesNotMatch(expected.stdout, /private-title/u);
+    assert.deepEqual(
+      [actual.stdout.replace(timestamp, ""), actual.stderr],
+      [expected.stdout.replace(timestamp, ""), expected.stderr],
+    );
   } finally {
     sessions.writer.close();
   }
