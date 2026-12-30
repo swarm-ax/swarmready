@@ -12,8 +12,13 @@ type CheckConfig = {
 function matrix(markdown: string, config: CheckConfig) {
   const ids = new Set(config.criteria.map(({ id }) => id));
   for (const { id } of config.disabled) ids.add(id);
-  for (const { order } of builtinCriteria) ids.add(String(order));
-  return parseMatrix(markdown, (id) => ids.has(id));
+  const numbers = new Set(builtinCriteria.map(({ order }) => String(order)));
+  return parseMatrix(markdown, (id, statusCell) => {
+    if (ids.has(id)) return true;
+    if (!numbers.has(id)) return false;
+    const status = unwrapCell(statusCell);
+    return status === "met" || status === "gap" || status === "na";
+  });
 }
 
 function distance(a: string, b: string): number {
@@ -56,22 +61,34 @@ function unknownEdit(id: string, config: CheckConfig): string {
 }
 
 function normalizeDetail(detail: string): string {
-  return unwrapCell(detail.replace(/<!--.*?(?:-->|$)/gu, ""))
+  const visible = detail
     .normalize("NFKC")
-    .toLowerCase()
     .replace(/\p{Cf}/gu, "")
+    .replace(/<!--.*?(?:-->|$)/gu, "");
+  return unwrapCell(visible)
+    .replace(/<[^<>]*>/gu, "")
+    .toLowerCase()
     .replace(/\s+/gu, " ")
     .trim();
 }
 
 function validDetail(normalized: string, minimum: number): boolean {
-  const words = normalized.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-  return (
-    !/^(?:todo|tbd|fixme|wip|pending|none|n\/?a|ok|yes|no|done|met|gap|pass|cumple|sí)$/u.test(
-      words,
-    ) &&
-    !/^<[^>]*>$/u.test(normalized) &&
-    (normalized.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= minimum
+  const significant = /[\p{L}\p{N}]/gu;
+  let count = 0;
+  let start = 0;
+  let end = 0;
+  for (
+    let match = significant.exec(normalized);
+    match !== null;
+    match = significant.exec(normalized)
+  ) {
+    if (count === 0) start = match.index;
+    count++;
+    end = significant.lastIndex;
+  }
+  if (count < minimum) return false;
+  return !/^(?:todo|tbd|fixme|wip|pending|none|n\/?a|ok|yes|no|done|met|gap|pass|cumple|sí)$/u.test(
+    normalized.slice(start, end),
   );
 }
 

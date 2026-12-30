@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { builtinCriteria } from "./builtin.generated.ts";
 import { checkDesignMarkdown, renderCriteriaMarkdown, renderScaffold } from "./check.ts";
-import { matrixMarker } from "./parse.ts";
+import { matrixMarker, unwrapCell } from "./parse.ts";
 
 const criteria = builtinCriteria.slice(0, 3);
 const config = {
@@ -151,4 +151,71 @@ void test("renders criteria, a complete scaffold, and just the absent rows", () 
   );
   assert.equal(renderScaffold(config, "No matrix"), scaffold);
   assert.throws(() => renderScaffold(config, document + "\n" + document), /Ambiguous matrices/u);
+});
+
+void test("unwraps balanced delimiters without merging adjacent spans", () => {
+  for (const value of [
+    "**a** and **b**",
+    "__a__ and __b__",
+    "*a* and *b*",
+    "_a_ and _b_",
+    "`a` and `b`",
+    "``a`",
+  ]) {
+    assert.equal(unwrapCell(value), value);
+  }
+  assert.equal(unwrapCell(" **_`agent-friendly`_** "), "agent-friendly");
+  assert.equal(unwrapCell("``a ` b``"), "a ` b");
+  const unmatched = "`".repeat(5000) + "a";
+  assert.equal(unwrapCell(unmatched), unmatched);
+});
+
+void test("counts significant characters without rescanning long punctuation", () => {
+  const row = "| low-token-cost | na | a" + "!".repeat(50_000) + "b |";
+  assert.equal(check(matrix(a, b, row)).ok, false);
+  const shortReason = { ...config, minReasonLength: 2 };
+  assert.equal(checkDesignMarkdown(matrix(a, b, row), shortReason).ok, true);
+  assert.equal(
+    checkDesignMarkdown(matrix(a, b, "| low-token-cost | na | !todo... |"), shortReason).ok,
+    false,
+  );
+});
+
+void test("ignores invisible formatting, tag attributes and bracketed placeholders", () => {
+  const invalid = [
+    '<a id="padding12345"></a>',
+    '<span aria-hidden="true"></span>',
+    "<placeholder></placeholder>",
+    "*<evidence or reason>*",
+    "_<evidence or reason>_",
+    "<evidence or reason>.",
+    "<<evidence or reason>>",
+    "\u200B**<evidence or reason>**\u200B",
+  ];
+  for (const detail of invalid) {
+    const result = check(matrix(a, b, "| low-token-cost | na | " + detail + " |"));
+    assert.match(result.diagnostics[0]?.action ?? "", /low-token-cost with at least 12/u, detail);
+  }
+  const repeated = matrix(
+    "| agent-friendly | met | \u200B**The checks run locally.**\u200B |",
+    "| no-friction | gap | **The checks run locally.** |",
+    "| low-token-cost | na | The checks run locally. |",
+  );
+  assert.match(check(repeated).diagnostics[0]?.message ?? "", /Repeated evidence/u);
+});
+
+void test("uses statuses to recognize standalone numbers in markerless matrices", () => {
+  const steps =
+    "| Step | Action | Expected |\n| --- | --- | --- |\n| 1 | Start the service | The logs appear |\n";
+  assert.equal(check(steps + "\n" + document).ok, true);
+  const numbered = check(matrix(a.replace("**agent-friendly**", "1")));
+  assert.match(numbered.diagnostics[0]?.action ?? "", /Replace '1' with 'agent-friendly'/u);
+});
+
+void test("scans distinct unmatched backtick runs without swallowing table separators", () => {
+  const runs = Array.from({ length: 150 }, (_, index) => "`".repeat(index + 1)).join(" x ");
+  const result = check(
+    matrix(a, b, "| low-token-cost | na | Evidence remains visible " + runs + " |"),
+  );
+  assert.equal(result.ok, true);
 });

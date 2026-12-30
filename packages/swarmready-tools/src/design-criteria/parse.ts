@@ -9,13 +9,27 @@ type Matrix =
   | { table: Table }
   | { kind: "missing" | "ambiguous"; line: number; problem: string; edit: string };
 
-function codeEnd(line: string, start: number, opening: string): number {
-  const ticks = /`+/gu;
-  ticks.lastIndex = start + opening.length;
-  for (let match = ticks.exec(line); match !== null; match = ticks.exec(line)) {
-    if (match[0].length === opening.length) return ticks.lastIndex;
+// Each cursor visits a run once. An escaped opening backtick can leave a
+// shorter run, while closing backticks inside a code span have no escapes.
+function backtickEnds(line: string) {
+  const runs = new Map<number, { starts: number[]; cursor: number }>();
+  const pattern = /`+/gu;
+  for (let run = pattern.exec(line); run !== null; run = pattern.exec(line)) {
+    const length = run[0].length;
+    const group = runs.get(length) ?? { starts: [], cursor: 0 };
+    group.starts.push(run.index);
+    runs.set(length, group);
   }
-  return start + opening.length;
+  return (openingEnd: number, length: number): number => {
+    const group = runs.get(length);
+    if (group === undefined) return openingEnd;
+    let start = group.starts[group.cursor];
+    while (start !== undefined && start < openingEnd) {
+      group.cursor++;
+      start = group.starts[group.cursor];
+    }
+    return start === undefined ? openingEnd : start + length;
+  };
 }
 
 function source(markdown: string): { lines: string[]; markers: number[] } {
@@ -59,6 +73,7 @@ function source(markdown: string): { lines: string[]; markers: number[] } {
       continue;
     }
     let visible = "";
+    let codeEnd: ReturnType<typeof backtickEnds> | undefined;
     const tokens = /\\.|<!--|`+/gu;
     let cursor = 0;
     while (cursor < line.length) {
@@ -78,7 +93,10 @@ function source(markdown: string): { lines: string[]; markers: number[] } {
       cursor = tokens.lastIndex;
       if (token[0] === "<!--") comment = true;
       else {
-        if (token[0].startsWith("`")) cursor = codeEnd(line, token.index, token[0]);
+        if (token[0].startsWith("`")) {
+          codeEnd ??= backtickEnds(line);
+          cursor = codeEnd(cursor, token[0].length);
+        }
         visible += line.slice(token.index, cursor);
       }
     }
@@ -94,8 +112,12 @@ function cells(line: string): string[] {
   const tokens = /\\.|\||`+/gu;
   let start = 0;
   let hasPipe = false;
+  let codeEnd: ReturnType<typeof backtickEnds> | undefined;
   for (let token = tokens.exec(row); token !== null; token = tokens.exec(row)) {
-    if (token[0].startsWith("`")) tokens.lastIndex = codeEnd(row, token.index, token[0]);
+    if (token[0].startsWith("`")) {
+      codeEnd ??= backtickEnds(row);
+      tokens.lastIndex = codeEnd(tokens.lastIndex, token[0].length);
+    }
     if (token[0] !== "|") continue;
     hasPipe = true;
     if (token.index !== 0) parts.push(row.slice(start, token.index).trim());
@@ -107,17 +129,51 @@ function cells(line: string): string[] {
 }
 
 export function unwrapCell(value: string): string {
-  let cell = value.trim();
-  const wrapper = /^(\*\*|__|`+)(.+)\1$/u;
-  while (wrapper.test(cell)) cell = cell.replace(wrapper, "$2").trim();
-  return cell;
+  let start = 0;
+  let end = value.length;
+  let codeEnd: ReturnType<typeof backtickEnds> | undefined;
+  const emphasis = /\*+|_+/gu;
+  while (start < end) {
+    while (start < end && /\s/u.test(value.charAt(start))) start++;
+    while (end > start && /\s/u.test(value.charAt(end - 1))) end--;
+    const marker = value[start];
+    if (marker !== "`" && marker !== "*" && marker !== "_") break;
+    let inner = start + 1;
+    while (inner < end && value[inner] === marker) inner++;
+    const length = inner - start;
+    const close = end - length;
+    if (inner >= close || value[close - 1] === marker) break;
+    if (marker === "`") {
+      codeEnd ??= backtickEnds(value);
+      if (codeEnd(inner, length) !== end) break;
+    } else {
+      if (length > 3) break;
+      // Each successful layer excludes an interior run of its delimiter.
+      // Only the three emphasis widths can trigger a scan for either marker.
+      emphasis.lastIndex = inner;
+      let run = emphasis.exec(value);
+      while (
+        run !== null &&
+        run.index < close &&
+        (run[0][0] !== marker || run[0].length !== length)
+      )
+        run = emphasis.exec(value);
+      if (run?.index !== close || run[0][0] !== marker || run[0].length !== length) break;
+    }
+    start = inner;
+    end = close;
+  }
+  return value.slice(start, end);
 }
 
 export function rowId(cells: readonly string[], columns: number): string {
   return unwrapCell(cells[columns === 4 ? 1 : 0] ?? "");
 }
 
-export function parseMatrix(markdown: string, isCriterion: (id: string) => boolean): Matrix {
+export function parseMatrix(
+  markdown: string,
+  isCriterion: (id: string, status: string) => boolean,
+): Matrix {
   const { lines, markers } = source(markdown);
   const tables: Table[] = [];
   let anchor = markers[0] ?? 0;
@@ -144,7 +200,12 @@ export function parseMatrix(markdown: string, isCriterion: (id: string) => boole
         table.rows.push({ line: row + 1, cells: parts });
       }
       if (anchor > 0) return { table };
-      if (table.rows.some((row) => isCriterion(rowId(row.cells, columns)))) tables.push(table);
+      if (
+        table.rows.some((row) =>
+          isCriterion(rowId(row.cells, columns), row.cells[columns - 2] ?? ""),
+        )
+      )
+        tables.push(table);
       index += table.rows.length + 1;
     }
     if (anchor > 0) break;
