@@ -5,6 +5,7 @@
   "description": "Emit one snapshot per repository. Use the configured repository ID for repo. Set complete to false on any failed source or invalid claim. Report plan-store and one harness:<adapter> ID per configured harness.",
   "type": "object",
   "required": ["repo", "observed_at", "valid_until", "complete", "sources", "claims"],
+  "additionalProperties": false,
   "properties": {
     "repo": {
       "$ref": "#/$defs/text"
@@ -39,8 +40,51 @@
       "items": {
         "$ref": "#/$defs/claim"
       }
+    },
+    "unclaimed": {
+      "enum": ["clear", "unknown"],
+      "description": "State of a checkout that no claim matches. Defaults to clear. When unknown, a clear claim must select by path or admin_dir."
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "required": ["unclaimed"],
+        "properties": {
+          "unclaimed": {
+            "const": "unknown"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "claims": {
+            "items": {
+              "if": {
+                "properties": {
+                  "state": {
+                    "const": "clear"
+                  }
+                }
+              },
+              "then": {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": ["branch"]
+                    },
+                    {
+                      "required": ["pr"]
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "if": {
     "properties": {
       "complete": {
@@ -81,7 +125,7 @@
     },
     "path": {
       "type": "string",
-      "description": "Existing absolute canonical path on the inspecting host. A path claim covers the checkout root or a path inside it.",
+      "description": "Existing absolute canonical path on the inspecting host. An active or unknown path claim covers the checkout root or a path inside it. A clear path claim covers only the exact checkout root.",
       "pattern": "^/(?:((?!\\.{1,2}(?:/|$))[^/\\u0000]+)(?:/(?!\\.{1,2}(?:/|$))[^/\\u0000]+)*)?$",
       "not": {
         "pattern": "[\\r\\n]"
@@ -115,6 +159,7 @@
         "pr": {
           "type": "object",
           "required": ["forge", "repo", "id"],
+          "additionalProperties": false,
           "properties": {
             "forge": {
               "$ref": "#/$defs/text"

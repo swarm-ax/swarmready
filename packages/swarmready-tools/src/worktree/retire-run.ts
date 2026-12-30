@@ -2496,6 +2496,38 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         }
 
         const project = parsed.project;
+        const releaseCfg = overrides.releaseByTarget?.get(item.target);
+        const needsReleaseOrChildren =
+          entry.children.length > 0 ||
+          releaseCfg?.recordDir !== undefined ||
+          releaseCfg?.plan !== undefined;
+
+        // Step 4.1: the Step 3 snapshot can expire during a long batch. Recheck it
+        // in memory before any release mutates resources.
+        if (project?.config.retire?.releaseHook !== undefined || needsReleaseOrChildren) {
+          const { context } = entry.step3Cand;
+          const own = step3.ownership.inspect({
+            entry: context.entry,
+            target: context.target,
+            admin: context.admin,
+          });
+          if (own.state !== "clear") {
+            await admission.release(hold);
+            finalRows.push({
+              id: item.id,
+              path: item.target,
+              branch: item.entry?.branch ?? null,
+              head: item.entry?.head ?? "",
+              ownership: step3.ownership.mode,
+              verdict: "keep",
+              reason: own.state + "-orchestration-owner",
+              next: safeNext(own.next),
+              mutated: entry.mutated,
+            });
+            continue;
+          }
+        }
+
         if (project?.config.retire?.releaseHook !== undefined) {
           const next = singlePathRetry(item.target);
           const result =
@@ -2565,12 +2597,6 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           step5Candidates.push(entry);
           continue;
         }
-        const releaseCfg = overrides.releaseByTarget?.get(item.target);
-        const needsReleaseOrChildren =
-          entry.children.length > 0 ||
-          releaseCfg?.recordDir !== undefined ||
-          releaseCfg?.plan !== undefined;
-
         if (needsReleaseOrChildren && item.admin !== undefined) {
           // Build validation child retirement plans (Steps 4 -> 5 -> 6 -> 7 per child).
           const childPlans: ValidationChildPlan[] = entry.children.map((child) => ({

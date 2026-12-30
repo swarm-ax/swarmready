@@ -101,7 +101,12 @@ function fixture(t: TestContext, committerDate?: string) {
   const directContext: Context = {
     admin,
     treeConfig: undefined,
-    ownership: { mode: "none", next: "", check: () => "clear" },
+    ownership: {
+      mode: "none",
+      next: "",
+      check: () => "clear",
+      inspect: () => ({ state: "clear", next: "" }),
+    },
     processes: () => Promise.resolve({ paths: [], complete: true, partial: false }),
     entry: {
       id: "topic",
