@@ -285,6 +285,178 @@ for (const exited of [true, false]) {
   });
 }
 
+function childProofFixture() {
+  const fs = scopedFixture({ child: true });
+  const pids = [other, ...["3001", "3002", "3003"].filter((pid) => pid !== self).slice(0, 2)];
+  const tasks = pids.flatMap((pid) =>
+    [pid, pid + "0"].map((tid) => "/proc/" + pid + "/task/" + tid),
+  );
+  const denied = () => Object.assign(new Error(), { code: "EACCES" });
+  return {
+    ...fs,
+    tasks,
+    list(path: string) {
+      if (path === "/proc") return [self, "1", ...pids];
+      const pid = path.split("/")[2];
+      if (pid !== undefined && pids.includes(pid) && path.endsWith("/task"))
+        return [pid, pid + "0"];
+      return fs.list(path);
+    },
+    read(path: string) {
+      const pid = path.split("/")[2];
+      if (pid !== undefined && pids.includes(pid) && path.endsWith("/status"))
+        return fs.read("/proc/" + other + "/status").replace(other, pid);
+      return fs.read(path);
+    },
+    link(path: string) {
+      if (tasks.some((dir) => path === dir + "/ns/mnt")) throw denied();
+      return fs.link(path);
+    },
+    symlink(path: string) {
+      if (path.startsWith("/proc/")) throw denied();
+      return undefined;
+    },
+  };
+}
+
+void test(
+  busy + "identical unreadable tables share their matcher and skip denied root lookups",
+  () => {
+    const fs = childProofFixture();
+    let layerProbes = 0;
+    let deniedLookups = 0;
+    const reads = new Map<string, number>();
+    const view = observation.linuxPaths(
+      {
+        ...fs,
+        read(path) {
+          if (path === "/proc/self/mountinfo")
+            return fs.read(path) + "79 10 0:45 / /fuse rw - fuse /source rw\n";
+          if (!fs.tasks.some((dir) => path === dir + "/mountinfo")) return fs.read(path);
+          reads.set(path, (reads.get(path) ?? 0) + 1);
+          const overlay =
+            "78 77 0:44 / /view rw - overlay overlay rw,lowerdir=/shared/a:/shared/b\n";
+          return (
+            (path.startsWith("/proc/" + other + "/")
+              ? childMount.replace("8:2", "8:3")
+              : childMount) + overlay
+          );
+        },
+        directory(path) {
+          if (path === "/source") layerProbes++;
+          return true;
+        },
+        symlink(path) {
+          if (path.startsWith("/proc/") && !path.endsWith("/root/.")) deniedLookups++;
+          return fs.symlink(path);
+        },
+      },
+      undefined,
+      { ...scoped, containerInspectionComplete: true },
+    );
+    assert.equal(view.partial, false);
+    assert.equal(deniedLookups, 0);
+    assert.equal(layerProbes, 3);
+    assert.equal(reads.size, fs.tasks.length);
+    assert.ok([...reads.values()].every((count) => count === 2));
+    assert.equal(
+      view.match?.(checkout).linuxProcessEvidence?.sameUidContainerVerified,
+      fs.tasks.length / 2,
+    );
+  },
+);
+
+void test(busy + "a readable root still resolves layers from a shared mount table", () => {
+  const fs = childProofFixture();
+  const readable = fs.tasks[0] + "/root";
+  const resolved = new Set<string>();
+  const view = observation.linuxPaths(
+    {
+      ...fs,
+      read: (path) =>
+        fs.tasks.some((dir) => path === dir + "/mountinfo")
+          ? childMount + "78 77 0:44 / /view rw - overlay overlay rw,lowerdir=/alias\n"
+          : fs.read(path),
+      symlink(path) {
+        if (!path.startsWith(readable + "/")) return fs.symlink(path);
+        if (path === readable + "/.") return undefined;
+        resolved.add(path);
+        return path === readable + "/alias" ? "/layer" : undefined;
+      },
+    },
+    undefined,
+    { ...scoped, containerInspectionComplete: true },
+  );
+  assert.equal(view.partial, false);
+  assert.deepEqual(resolved, new Set([readable + "/alias", readable + "/layer"]));
+  assert.equal(
+    view.match?.(checkout).linuxProcessEvidence?.sameUidContainerVerified,
+    fs.tasks.length / 2,
+  );
+});
+
+void test(busy + "a root becoming traversable invalidates a cached denial", () => {
+  const fs = childProofFixture();
+  const changing = fs.tasks[0] + "/root/.";
+  let probes = 0;
+  const view = observation.linuxPaths(
+    {
+      ...fs,
+      read: (path) =>
+        fs.tasks.some((dir) => path === dir + "/mountinfo") ? childMount : fs.read(path),
+      symlink(path) {
+        if (path === changing && ++probes % 2 === 0) return undefined;
+        return fs.symlink(path);
+      },
+    },
+    undefined,
+    { ...scoped, containerInspectionComplete: true },
+  );
+  assert.equal(probes, 4);
+  assert.equal(view.partial, true);
+});
+
+void test(busy + "a readable namespace and a child proof share the same task snapshot", () => {
+  const fs = scopedFixture({ child: true, handle: "foreign" });
+  const leader = "/proc/" + other + "/task/" + other;
+  let reads = 0;
+  const view = observation.linuxPaths(
+    {
+      ...fs,
+      read(path) {
+        if (path === leader + "/mountinfo") reads++;
+        if (path === leader + "/maps") throw Object.assign(new Error(), { code: "EACCES" });
+        return fs.read(path);
+      },
+    },
+    undefined,
+    { ...scoped, containerInspectionComplete: true },
+  );
+  assert.equal(view.partial, false);
+  assert.equal(reads, 2);
+  assert.equal(view.match?.(checkout).linuxProcessEvidence?.sameUidContainerVerified, 1);
+});
+
+void test(busy + "a duplicate thread table changing mid-scan still invalidates the proof", () => {
+  const fs = childProofFixture();
+  const changing = fs.tasks.at(-1) + "/mountinfo";
+  let reads = 0;
+  const view = observation.linuxPaths(
+    {
+      ...fs,
+      read(path) {
+        if (path === changing && ++reads % 2 === 0) return hostRoot;
+        if (fs.tasks.some((dir) => path === dir + "/mountinfo")) return childMount;
+        return fs.read(path);
+      },
+    },
+    undefined,
+    { ...scoped, containerInspectionComplete: true },
+  );
+  assert.equal(reads, 4);
+  assert.equal(view.partial, true);
+});
+
 void test(
   busy + "child PID proof requires a responding container runtime",
   { skip: process.platform !== "linux" },
