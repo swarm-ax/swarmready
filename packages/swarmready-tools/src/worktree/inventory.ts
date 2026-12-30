@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 
-import { shellQuote, ToolError } from "../shared/output.ts";
+import { shellQuote, ToolError, type Warning } from "../shared/output.ts";
 import { actionRequired } from "./contract.ts";
 import {
   createOptions,
@@ -32,6 +32,11 @@ import type { StallWitnessProvider } from "./platform.ts";
 import { displayIdForRecord, scanOrphanJournal } from "./recovery.ts";
 import { isDetachedLinked, registrations, type Registration } from "./registrations.ts";
 import { hasUserinfo } from "./remote-url.ts";
+import {
+  loadRepoWorktreeConfig,
+  mergeRepoWorktreeConfig,
+  repoConfigMissingWarning,
+} from "./repo-config.ts";
 import {
   reconcileProjectResources,
   type ContainerEntry,
@@ -146,6 +151,7 @@ interface DiscoveredRegistration {
 }
 
 interface DetailedInventory {
+  readonly warnings: Warning[];
   readonly rows: Verdict[];
   readonly gitRegistrations: readonly DiscoveredRegistration[];
 }
@@ -314,9 +320,9 @@ export async function inventoryWithResources(
   };
 }
 
-async function runDetailedInventory(
+export async function runDetailedInventory(
   options: Options,
-  runner: GitInspection | undefined,
+  runner?: GitInspection,
 ): Promise<DetailedInventory> {
   const witness = options.stallWitness ?? inventoryStallWitness();
   try {
@@ -434,9 +440,26 @@ async function inspectInventoryBody(
   const selectedTargetHashes = new Set<string>();
   try {
     return await witness.wrapHelper(repoScope, async () => {
+      const repoConfig = await loadRepoWorktreeConfig({
+        repo,
+        git,
+        defaultBranch: options.defaultBranch,
+        trustedRemotes: options.trustedRemotes,
+      });
+      const merged = mergeRepoWorktreeConfig(
+        {
+          ignored: options.ignored,
+          branchPublication: options.branchPublication,
+          remoteReachability: options.remoteReachability,
+          detached: options.detached,
+        },
+        repoConfig.status === "ok" ? repoConfig.config : undefined,
+      );
       if (program === undefined || !(await validPolicy(effective, git)))
         effective.defaultBranch = undefined;
       const effectiveRetry = policyRetry(effective);
+      effective.ignored = merged.ignored;
+      effective.branchPublication = merged.branchPublication;
       const lookup = (data: string[]) => lookupIdentities(data, program ?? null);
       const { targets, shared, identities } = await resolveIdentities(
         entries,
@@ -660,7 +683,18 @@ async function inspectInventoryBody(
           prunable: context.entry.prunable,
         }),
       );
-      return { rows, gitRegistrations };
+      const warnings: Warning[] = merged.warning === undefined ? [] : [merged.warning];
+      if (
+        repoConfig.status !== "ok" &&
+        repoConfig.status !== "invalid" &&
+        rows.some(
+          (row) =>
+            row.reason === "unknown-ignored-limit" ||
+            row.secondary?.reason === "unknown-ignored-limit",
+        )
+      )
+        warnings.push(repoConfigMissingWarning(repoConfig));
+      return { rows, gitRegistrations, warnings };
     });
   } catch (error) {
     if (
@@ -675,6 +709,7 @@ async function inspectInventoryBody(
       );
     if (error instanceof StalledWitnessError)
       return {
+        warnings: [],
         rows: entries
           .filter(
             (entry, index) =>

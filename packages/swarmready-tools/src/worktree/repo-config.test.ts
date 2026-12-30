@@ -152,7 +152,7 @@ void test("reads the commit and blob by OID, ignoring both working trees", async
     commitOid,
     shortSha: commitOid.slice(0, 12),
     blobOid,
-    config: { version: 1 },
+    config: { version: 1, ignored: undefined, branchPublication: undefined },
   };
   assert.deepEqual(await read(), expected);
   const moving: GitInspection = async (cwd, args) => {
@@ -161,6 +161,15 @@ void test("reads the commit and blob by OID, ignoring both working trees", async
   };
   assert.deepEqual(await read("main", undefined, moving), expected);
   assert.equal((await read()).status, "absent");
+});
+
+void test("an invalid remote name cannot hide origin or enable local fallback", async (t) => {
+  const { git, read } = fixture(t);
+  git("config", "remote.file://example.invalid/repo.url", "https://example.invalid/repo");
+  assert.equal((await read()).status, "unresolved");
+  git("remote", "add", "origin", "https://example.invalid/repo");
+  const result = await read();
+  assert.equal(result.status === "missing-ref" && result.ref, "refs/remotes/origin/main");
 });
 
 void test("selects configured remotes and exact ref names", async (t) => {

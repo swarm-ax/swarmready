@@ -13,7 +13,7 @@ import { github } from "../worktree/forge.ts";
 import { emptyOptions, type Options, type ProcessMountSnapshotter } from "../worktree/gate.ts";
 import { discoverGit, outside, protectTransports } from "../worktree/git.ts";
 import { emptyIgnoredPolicy, ignoredFlags, ignoredOption } from "../worktree/ignored-policy.ts";
-import { inventory, checkIndex } from "../worktree/inventory.ts";
+import { runDetailedInventory, checkIndex } from "../worktree/inventory.ts";
 import { recover } from "../worktree/missing-admin-release.ts";
 import { registrations } from "../worktree/registrations.ts";
 import { hasUserinfo } from "../worktree/remote-url.ts";
@@ -389,11 +389,14 @@ export async function run(
   if (process.argv[0] === "scriptc") closeInherited();
   const cleanup = protectTransports();
   try {
-    const rows = await inventory(parseOptions(args));
+    const { rows, warnings } = await runDetailedInventory(parseOptions(args));
     // Inventory exits 1 when a row needs action, such as recovery-required.
     const error = rowsError(rows.map((row): ExitRow => ({ reason: row.reason, next: row.next })));
-    if (json || error !== null) return error === null ? rows : new ToolResult(rows, "", error);
-    return rows.map((row) =>
+    if (json || error !== null)
+      return error === null && warnings.length === 0
+        ? rows
+        : new ToolResult(rows, "", error, warnings);
+    const human = rows.map((row) =>
       [
         row.verdict,
         row.id,
@@ -405,6 +408,7 @@ export async function run(
           : ["secondary=" + row.secondary.reason, row.secondary.next]),
       ].join(" "),
     );
+    return warnings.length === 0 ? human : new ToolResult(rows, human.join("\n"), null, warnings);
   } finally {
     cleanup();
   }

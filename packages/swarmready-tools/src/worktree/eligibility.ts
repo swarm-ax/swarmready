@@ -1,4 +1,4 @@
-import { shellQuote } from "../shared/output.ts";
+import { shellQuote, type Warning } from "../shared/output.ts";
 import { emptyOptions, type Context, type Failure, type Options } from "./gate.ts";
 import { policyRetry, validPolicy } from "./gates/protected-branch.ts";
 import { gitProgram, requireProgram } from "./git-program.ts";
@@ -32,6 +32,14 @@ import {
 } from "./process-mount.ts";
 import { isDetachedLinked, registrations, type Registration } from "./registrations.ts";
 import { hasUserinfo } from "./remote-url.ts";
+import {
+  loadRepoWorktreeConfig,
+  mergeRepoWorktreeConfig,
+  repoConfigFix,
+  repoConfigPin,
+  type RepoConfigPin,
+  type RepoWorktreeConfigResult,
+} from "./repo-config.ts";
 import {
   createLinuxStallWitness,
   discoverWitnessScope,
@@ -113,6 +121,8 @@ export interface PeerGitBaseline {
 }
 
 export interface EligibilityOptions extends Options {
+  readonly expectedRepoConfig?: RepoConfigPin | undefined;
+  readonly onRepoConfigInvalid?: "keep" | undefined;
   readonly previewFilter?: ((context: Context) => boolean) | undefined;
   readonly selectedTarget?: string | undefined;
   readonly selectedTargets?: ReadonlySet<string> | undefined;
@@ -135,6 +145,8 @@ export interface EligibilityResult {
   readonly deadlineMs: number;
   readonly peerGitBaseline?: PeerGitBaseline;
   readonly candidates: readonly CandidateEligibility[];
+  readonly repoConfig: RepoWorktreeConfigResult | undefined;
+  readonly repoConfigWarning: Warning | undefined;
 }
 
 function scopedGit(
@@ -335,10 +347,40 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     effective.excludedSubtrees = options.excludedSubtrees;
     effective.deadlineMs = deadlineMs;
     effective.containersConfig = options.containersConfig;
+    let repoConfig: RepoWorktreeConfigResult | undefined;
+    try {
+      repoConfig = await loadRepoWorktreeConfig(
+        { repo, git, defaultBranch: options.defaultBranch, trustedRemotes: options.trustedRemotes },
+        options.onRepoConfigInvalid,
+      );
+    } catch (error) {
+      if (
+        !(error instanceof InspectionTimeoutError) &&
+        !(options.onRepoConfigInvalid === "keep" && error instanceof StalledWitnessError)
+      )
+        throw error;
+    }
+    const merged = mergeRepoWorktreeConfig(
+      options,
+      repoConfig?.status === "ok" ? repoConfig.config : undefined,
+    );
+    const livePin = repoConfigPin(repoConfig);
+    const expected = options.expectedRepoConfig;
+    const configChanged =
+      expected !== undefined &&
+      (expected.ref !== livePin.ref || expected.blobOid !== livePin.blobOid);
+    const configFix =
+      repoConfig?.status === "invalid" ? repoConfigFix(repoConfig.remote) : undefined;
+    const repoConfigWarning =
+      repoConfig?.status === "invalid"
+        ? { code: "repo-config-invalid", message: repoConfig.detail + ". " + configFix }
+        : merged.warning;
     effectiveOptions = effective;
     if (program === undefined || !(await validPolicy(effective, git)))
       effective.defaultBranch = undefined;
     const effectiveRetry = policyRetry(effective);
+    effective.ignored = merged.ignored;
+    effective.branchPublication = merged.branchPublication;
     const identityBatches = identityBatchCount(
       entries.map((entry) => entry.raw),
       common,
@@ -468,13 +510,22 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
           uniqueAttachedBranches: attachedBranches.size,
           trustedRemoteCount: options.trustedRemotes?.size ?? 0,
           remoteReachability: options.remoteReachability,
-          branchPublication: options.branchPublication,
+          branchPublication: effective.branchPublication,
           lookupTimeoutMs: options.lookupTimeoutMs,
         });
       effective.deadlineMs = deadlineMs;
     }
     let decisions: Map<Context, EligibilityDecision>;
-    if (ownershipTimedOut || monotonic() >= deadlineMs) {
+    if (repoConfig !== undefined && (configFix !== undefined || configChanged)) {
+      decisions = new Map<Context, EligibilityDecision>();
+      for (const context of activeContexts) {
+        decisions.set(context, {
+          verdict: "keep",
+          reason: configFix === undefined ? "checkout-changed" : "unverified-policy",
+          next: configFix ?? gitRepo + " worktree list --porcelain",
+        });
+      }
+    } else if (repoConfig === undefined || ownershipTimedOut || monotonic() >= deadlineMs) {
       decisions = new Map<Context, EligibilityDecision>();
       const timeoutNext = hasUserinfo(effectiveRetry) ? "swarmready help worktree" : effectiveRetry;
       for (const context of activeContexts) {
@@ -603,6 +654,8 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       deadlineMs,
       ...(peerGitBaseline === undefined ? {} : { peerGitBaseline }),
       candidates,
+      repoConfig,
+      repoConfigWarning,
     };
   });
   return result;
