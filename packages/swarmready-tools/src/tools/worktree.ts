@@ -316,7 +316,7 @@ export async function run(
               ? []
               : [
                   "process_visibility=" + row.process_visibility,
-                  "process_evidence=" + JSON.stringify(row.process_evidence),
+                  "process_evidence=" + JSON.stringify(row.process_evidence ?? null),
                   row.exclusions,
                 ]),
             ...(row.diagnostic === undefined ? [] : ["diagnostic=" + row.diagnostic]),

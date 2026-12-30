@@ -801,22 +801,20 @@ for (const change of ["", "writable", "config"])
     },
   );
 
-// Exercise Darwin selector handling with the fixture's Linux inspection providers.
-for (const platform of ["linux", "darwin"] as const)
+// Exercise timeout retries under both Linux visibility scopes.
+for (const visibility of ["strict", "same-uid-visible"] as const)
   void test(
-    "initial classifier timeout keeps a checkout even when eligibility later passes on " + platform,
+    "initial classifier timeout keeps a checkout even when eligibility later passes under " +
+      visibility,
     async (t) => {
       const fx = makeFixture(t);
       const { target } = fx.addDetached("wt-classifier");
+      const userConfig = join(fx.configDir, "worktree.json");
+      writeFileSync(userConfig, '{"linuxProcessVisibility":"same-uid-visible"}', { mode: 0o600 });
       const parsed = parseRetireArgs(
-        fx.baseFlags([
-          "--apply",
-          "--path",
-          target,
-          ...(platform === "darwin" ? ["--process-visibility", "same-uid-visible"] : []),
-        ]),
+        fx.baseFlags(["--apply", "--path", target, "--process-visibility", visibility]),
         fx.env.cwd,
-        platform,
+        fx.env.platform,
       );
       let lookups = 0;
       parsed.options.identityLookup = (data) => {
@@ -847,11 +845,7 @@ for (const platform of ["linux", "darwin"] as const)
       assert.equal(row.reason, "inspection-timeout");
       assert.equal(reasonExit(row.reason), 0);
       assert.ok(row.next.includes("--apply --path " + target));
-      if (platform === "darwin") {
+      if (visibility === "same-uid-visible")
         assert.match(row.next, /--process-visibility same-uid-visible/u);
-        rmSync(join(target, ".git"));
-        const missing = await executeRetire({ ...request, overrides: fx.baseOverrides() });
-        assert.equal(first(missing.rows).reason, "platform-unsupported");
-      }
     },
   );

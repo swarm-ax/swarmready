@@ -143,7 +143,7 @@ void test("retire on Linux Node.js previews read-only by default and keeps with 
     repo,
     "--process-visibility",
     "same-uid-visible",
-    "--config",
+    "--user-config",
     join(root, "missing.json"),
     "--json",
   );

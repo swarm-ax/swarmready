@@ -160,6 +160,7 @@ export async function revalidateCandidates(
     optOutLabels: options.optOutLabels,
     singlePathRetry: options.singlePathRetry,
     mountTable: undefined,
+    // Reuse the retirement provider with its validated process visibility.
     processMount: options.processMount,
     treeLstat: options.treeLstat,
     excludedSubtrees: options.excludedSubtrees,

@@ -332,6 +332,16 @@ For each registered gate, let earlier gates pass and return a failure at this ga
 
 **Keep.** Start another process with a cwd in the candidate's subdirectory, then invoke retirement from the primary checkout. With all processes readable, mount an external directory at an ignored checkout path and expect **Keep** with `nested-mount`, preserving the external file. Repeat with a user FUSE mount, a tmpfs, and a mount inside the worktree-specific Git admin directory. Remove `/proc` and expect **Keep** with the retry command. Restore `/proc`, make mountinfo unavailable and expect **Keep** with the retry command, separately with visible processes and with an unreadable other-user process and private path. A visible other-user process with cwd inside the checkout also gives **Keep**. Apply the process visibility and container mount checks in the [retirement protocol](#retirement-protocol). **Differs.** Agent-orchestration checks its caller's cwd. [Sibling A](#sibling-a) checks known services and listeners.
 
+<a name="wl-process-linux-same-uid-visible"></a>
+
+### WL-process-linux-same-uid-visible Linux same-UID process visibility
+
+Linux retirement defaults to `strict`. For a preview or explicit `--apply`, pass `--process-visibility same-uid-visible` and set `"linuxProcessVisibility": "same-uid-visible"` in the trusted user config (`~/.config/swarmready/worktree.json` or `--user-config`). Bulk apply and configured release hooks use the same scope. For `--mode auto`, use `--process-visibility strict`.
+
+Expect the scoped flag in generated apply and retry commands. Each scoped row reports `process_visibility`, aggregate `process_evidence` for the checkout (`null` when unavailable), and `exclusions`. The scope excludes other UIDs and pre-pivot inherited FDs in mount-disjoint child PID namespaces. Same-UID host processes, host mounts, NFS/SMB exports, and configured container runtime mounts remain enforced.
+
+An active same-UID process keeps the checkout during eligibility, revalidation, or the final process scan. Removing trusted consent before apply yields a usage error. Removing it during apply keeps the checkout at Step 4.1 or Step 6.1.
+
 <a name="wl-process-same-user-unreadable"></a>
 
 ### WL-process-same-user-unreadable Unreadable same-user process
