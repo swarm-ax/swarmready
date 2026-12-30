@@ -17,7 +17,8 @@ import { run } from "../tools/worktree.ts";
 import { adminAdmissionKey, pathAdmissionKey, probeAdmissionHeld } from "./admission.ts";
 import { rowsError } from "./contract.ts";
 import { gate as processGate } from "./gates/checkout-process.ts";
-import type { Verdict } from "./inventory.ts";
+import { InspectionTimeoutError, type GitInspection } from "./git.ts";
+import { runDetailedInventory, type Verdict } from "./inventory.ts";
 import { utf8PathBytes } from "./journal.ts";
 import { retire } from "./retire.ts";
 
@@ -83,6 +84,48 @@ function fixture(t: TestContext) {
   };
   return { fx, flags, setPolicy, writePolicy, advance, add, inspect, retireWith, locksFree };
 }
+
+function policyTimeout(onPolicyRead = 1): GitInspection {
+  let reads = 0;
+  return (cwd, args, ceiling) => {
+    if (args[0] === "config" && args.includes("--name-only") && ++reads === onPolicyRead)
+      throw new InspectionTimeoutError("Repository policy inspection exceeded deadline");
+    return inspectGit(cwd, args, ceiling);
+  };
+}
+
+void test("repo policy timeout keeps inventory rows and requires discovery for an unmatched path", async (t) => {
+  const f = fixture(t);
+  const { target } = f.add("wt-inventory-timeout");
+  const options = {
+    repo: f.fx.repo,
+    cwd: f.fx.repo,
+    defaultBranch: "main",
+    refs: [],
+    patterns: [],
+  };
+  const { rows } = await runDetailedInventory(options, policyTimeout());
+  assert.equal(rows.find(({ path }) => path === target)?.reason, "inspection-timeout");
+  await assert.rejects(
+    runDetailedInventory({ ...options, inventoryPath: target }, policyTimeout()),
+    (error: unknown) => error instanceof ToolError && error.code === "WORKTREE_DISCOVERY",
+  );
+});
+
+void test("pre-admission repo policy timeout preserves existing retire rows", async (t) => {
+  const f = fixture(t);
+  const { target, admin } = f.add("wt-retire-timeout");
+  const result = await f.retireWith(
+    ["--apply", "--path", f.fx.repo, "--path", target],
+    f.fx.baseOverrides({ runner: policyTimeout(2) }),
+  );
+  assert.deepEqual(
+    result.rows.map(({ reason }) => reason),
+    ["primary-checkout", "inspection-timeout"],
+  );
+  assert.ok(existsSync(target));
+  await f.locksFree(target, admin);
+});
 
 void test("WL-repo-worktree-config uses the remote blob despite a conflicting primary checkout", async (t) => {
   const f = fixture(t);

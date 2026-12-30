@@ -17,6 +17,7 @@ import {
   checkoutCeiling,
   discoverGit,
   inspectGit,
+  InspectionTimeoutError,
   outside,
   outsideCanonicalTarget,
   type DiscoveryQuery,
@@ -697,17 +698,15 @@ async function inspectInventoryBody(
       return { rows, gitRegistrations, warnings };
     });
   } catch (error) {
-    if (
-      error instanceof StalledWitnessError &&
-      requestedPath !== undefined &&
-      selectedIndex === undefined
-    )
+    const timedOut =
+      error instanceof InspectionTimeoutError || error instanceof StalledWitnessError;
+    if (timedOut && requestedPath !== undefined && selectedIndex === undefined)
       throw new ToolError(
         "WORKTREE_DISCOVERY",
         "Could not match --path to a Git registration.",
         safeRetry,
       );
-    if (error instanceof StalledWitnessError)
+    if (timedOut)
       return {
         warnings: [],
         rows: entries

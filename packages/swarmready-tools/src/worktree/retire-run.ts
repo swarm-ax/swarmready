@@ -1993,7 +1993,10 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       );
     } catch (error) {
       if (!(error instanceof InspectionTimeoutError)) throw error;
-      return { rows: [{ verdict: "keep", reason: "inspection-timeout", next: listCmd }], warnings };
+      return {
+        rows: [...finalRows, { verdict: "keep", reason: "inspection-timeout", next: listCmd }],
+        warnings,
+      };
     }
     const admission =
       overrides.admission ??
