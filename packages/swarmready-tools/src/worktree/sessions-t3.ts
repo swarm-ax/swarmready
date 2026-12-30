@@ -48,14 +48,21 @@ function checkSchema(db: DatabaseSync): boolean {
   return true;
 }
 
-// ENOENT proves absence only below real directories: a dangling or redirected
-// ancestor can hide a checkout.
+// Every prefix of an absolute path, without trailing slashes. Undefined for "."
+// or "..": after a symlink, they name a different place than the text shows.
+function prefixes(path: string): string[] | undefined {
+  const names = path.split("/").filter((name) => name !== "");
+  if (names.includes(".") || names.includes("..")) return undefined;
+  return names.map((_, index) => "/" + names.slice(0, index + 1).join("/"));
+}
+
+// ENOENT proves absence only through real directories: a dangling or redirected
+// segment can hide a checkout. A trailing slash makes lstat follow the last one.
 async function provenAbsent(paths: string[], deadline: number): Promise<Set<string>> {
-  const parents = new Set<string>();
-  for (const path of paths)
-    for (let next = dirname(path); next !== dirname(next); next = dirname(next)) parents.add(next);
+  const segments = new Set<string>();
+  for (const path of paths) for (const prefix of prefixes(path) ?? []) segments.add(prefix);
   const blocked = new Set<string>();
-  for (const batch of sessionPathBatches(parents)) {
+  for (const batch of sessionPathBatches(segments)) {
     const stats = await outsideLstatBatch(
       batch.map((path) => Buffer.from(path)),
       sessionRemaining(deadline),
@@ -67,11 +74,8 @@ async function provenAbsent(paths: string[], deadline: number): Promise<Set<stri
     }
   }
   const absent = new Set<string>();
-  for (const path of paths) {
-    let next = dirname(path);
-    while (next !== dirname(next) && !blocked.has(next)) next = dirname(next);
-    if (next === dirname(next)) absent.add(path);
-  }
+  for (const path of paths)
+    if (prefixes(path)?.every((prefix) => !blocked.has(prefix)) === true) absent.add(path);
   return absent;
 }
 
