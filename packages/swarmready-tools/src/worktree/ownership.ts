@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 
 import { isTimestamp } from "../shared/files.ts";
 import { shellQuote } from "../shared/output.ts";
+import type { ResolvedPull } from "./forge.ts";
 import type { Options, Context } from "./gate.ts";
 import { requireProgram, resolveProgram } from "./git-program.ts";
 import { adapter, outside } from "./git.ts";
@@ -28,11 +29,12 @@ async function read(path: string): Promise<unknown> {
   return JSON.parse(await outside("record", path)) as unknown;
 }
 interface Claim {
+  owner_ref: string;
   state: "active" | "unknown" | "clear";
   path?: string;
   admin_dir?: string;
   branch?: string;
-  pr?: { repo: string; head_sha: string };
+  pr?: { forge: string; repo: string; id: string | number; head_sha?: string };
 }
 async function validClaim(
   value: unknown,
@@ -74,10 +76,11 @@ async function validClaim(
     text(pr.forge) &&
     text(pr.repo) &&
     (text(pr.id) || positive(pr.id)) &&
-    text(pr.head_sha) &&
-    (length === 40 || length === 64) &&
-    pr.head_sha.length === length &&
-    /^[0-9a-f]+$/iu.test(pr.head_sha)
+    (pr.head_sha === undefined ||
+      (text(pr.head_sha) &&
+        (length === 40 || length === 64) &&
+        pr.head_sha.length === length &&
+        /^[0-9a-f]+$/iu.test(pr.head_sha)))
   );
 }
 
@@ -194,21 +197,92 @@ export async function ownershipPass(
       now - observed <= maxAgeMs &&
       observed >= (options.releasedAt ?? -Infinity);
     if (!fresh(clock())) return unknown();
+    const pending = claims.flatMap(({ pr, owner_ref }) =>
+      pr !== undefined && pr.repo.toLowerCase() === repo.toLowerCase() && pr.head_sha === undefined
+        ? [{ pr, owner_ref, id: Number(pr.id) }]
+        : [],
+    );
+    let resolved: ReadonlyMap<number, ResolvedPull> | undefined;
+    let freshPulls = (_now: number) => true;
+    const first = pending[0];
+    if (first !== undefined) {
+      const { forge } = options;
+      const slug = repo.toLowerCase().replace(/^github\.com\//u, "");
+      const describe = ({ pr, owner_ref }: (typeof pending)[number]) =>
+        "PR #" + shellQuote(String(pr.id)) + " (owner_ref " + shellQuote(owner_ref) + ")";
+      for (const claim of pending) {
+        if (!["github", "github.com"].includes(claim.pr.forge.toLowerCase())) {
+          next =
+            describe(claim) +
+            " could not be resolved. Set its full head_sha in the ownership producer and regenerate the snapshot.";
+          return unknown();
+        }
+        if (!positive(claim.id) || String(claim.id) !== String(claim.pr.id)) {
+          next =
+            describe(claim) +
+            " could not be resolved. Set its positive decimal GitHub PR number in the ownership producer and regenerate the snapshot.";
+          return unknown();
+        }
+      }
+      if (forge?.lookupPulls === undefined || forge.repository.toLowerCase() !== slug) {
+        next =
+          describe(first) +
+          " could not be resolved. Rerun with --github-repo " +
+          shellQuote(slug) +
+          " and a GitHub adapter that supports PR lookup.";
+        return unknown();
+      }
+      const lookupFailure = (affected: typeof pending) =>
+        affected.map(describe).join(", ") +
+        " could not be resolved. Run gh pr view " +
+        (affected[0]?.id ?? first.id) +
+        " --repo " +
+        shellQuote("github.com/" + slug) +
+        " for the first listed PR and repeat for the other listed numbers. Correct any invalid claims in the ownership producer and regenerate the snapshot.";
+      const retry = next;
+      next = lookupFailure([first]);
+      const batch = await forge.lookupPulls([...new Set(pending.map(({ id }) => id))]);
+      const maxPullAge = forge.maxAgeMs;
+      freshPulls = (now) =>
+        batch.observedAt >= (options.releasedAt ?? -Infinity) &&
+        batch.observedAt <= now &&
+        now - batch.observedAt <= maxPullAge &&
+        now < batch.expiresAt;
+      const missing = pending.filter(({ id }) =>
+        batch.complete
+          ? batch.pulls.get(id)?.head.length !== length
+          : batch.failedNumbers?.includes(id) === true,
+      );
+      const checkedAt = clock();
+      if (!batch.complete || missing.length || !fresh(checkedAt) || !freshPulls(checkedAt)) {
+        if (missing.length) next = lookupFailure(missing);
+        return unknown();
+      }
+      resolved = batch.pulls;
+      next = retry;
+    }
     return {
       mode: "snapshot",
       next,
       check({ entry, target, admin }) {
-        if (!fresh(clock())) return "unknown";
+        const checkedAt = clock();
+        if (!fresh(checkedAt) || !freshPulls(checkedAt)) return "unknown";
         let state: Claim["state"] | undefined;
         for (const claim of claims) {
           if (claim.admin_dir !== undefined && admin === undefined) return "unknown";
+          const pr = claim.pr?.repo.toLowerCase() === repo.toLowerCase() ? claim.pr : undefined;
+          const pull =
+            pr !== undefined && pr.head_sha === undefined
+              ? resolved?.get(Number(pr.id))
+              : undefined;
           if (!(
             (target !== undefined &&
               (claim.path === target || claim.path?.startsWith(target + "/") === true)) ||
             (admin !== undefined && claim.admin_dir === admin) ||
             (entry.branch !== null && claim.branch === "refs/heads/" + entry.branch) ||
-            (claim.pr?.repo.toLowerCase() === repo.toLowerCase() &&
-              claim.pr.head_sha.toLowerCase() === entry.head)
+            (pr?.head_sha !== undefined && pr.head_sha.toLowerCase() === entry.head) ||
+            (pull !== undefined &&
+              (pull.head.toLowerCase() === entry.head || pull.branch === entry.branch))
           ))
             continue;
           if (state !== undefined && state !== claim.state) return "unknown";
