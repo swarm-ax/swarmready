@@ -88,7 +88,12 @@ function makeContext(
   return {
     admin: undefined,
     treeConfig: undefined,
-    ownership: { mode: "none", check: () => "clear", next: "swarmready worktree inventory" },
+    ownership: {
+      mode: "none",
+      check: () => "clear",
+      inspect: () => ({ state: "clear", next: "" }),
+      next: "swarmready worktree inventory",
+    },
     processes: () => Promise.resolve({ paths: [], complete: true, partial: false }),
     entry,
     options: emptyOptions(fixture.repo, fixture.repo),
