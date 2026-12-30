@@ -67,10 +67,18 @@ async function runnerPoolSmoke(bin: string) {
     }),
   );
   let mode = "burst";
+  let unexpectedRequest = false;
   const server = createServer((req, res) => {
-    assert.equal(req.headers.authorization, "Bearer fixture-token");
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const isPeer = url.pathname.startsWith("/repos/" + peer + "/");
+    if (
+      req.headers.authorization !== "Bearer fixture-token" ||
+      (!isPeer && !url.pathname.startsWith("/repos/" + self + "/"))
+    ) {
+      unexpectedRequest = true;
+      res.writeHead(400).end();
+      return;
+    }
     if (isPeer && mode === "request-timeout") return;
     if (isPeer && mode === "http-429") {
       res.writeHead(429).end();
@@ -108,8 +116,9 @@ async function runnerPoolSmoke(bin: string) {
         "GITHUB_RUN_ID=",
         "POOL_SMOKE_TOKEN=fixture-token",
       ];
-      async function read(command: string[]) {
-        const result = await runCommandAsync("env", [...env, ...command, ...args], cwd, 10000);
+      async function read(command: string[], at: string) {
+        const result = await runCommandAsync("env", [...env, ...command, ...args], at, 10000);
+        assert.equal(unexpectedRequest, false, "Unexpected runner-pool API request.");
         assert.equal(result.status, 0, result.stdout + result.stderr);
         assert.equal(result.stderr, "");
         const parsed = JSON.parse(result.stdout) as {
@@ -127,8 +136,8 @@ async function runnerPoolSmoke(bin: string) {
         if (parsed.data.snapshot) delete parsed.data.snapshot.elapsedMs;
         return parsed;
       }
-      const expected = await read([process.execPath, "src/cli.ts"]);
-      const actual = await read([bin]);
+      const expected = await read([process.execPath, "src/cli.ts"], cwd);
+      const actual = await read([bin], dir);
       assert.deepEqual(actual, expected);
       return actual;
     }

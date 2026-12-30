@@ -45,7 +45,7 @@ export interface MeasureRunnerPoolOptions {
   now?: () => number;
 }
 
-interface RunnerPoolCliResult {
+export interface RunnerPoolCliResult {
   data: unknown;
   human: string | null;
   error: (Error & { readonly code: string; readonly nextAction: string }) | null;
