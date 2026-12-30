@@ -21,12 +21,12 @@ export function emptyIgnoredPolicy(): IgnoredPolicy {
 }
 
 export const ignoredFlags = [
-  "--ignored-evidence GLOB",
-  "--ignored-disposable GLOB",
-  "--ignored-copied-config GLOB",
+  "--ignored-evidence G",
+  "--ignored-disposable G",
+  "--ignored-copied-config G",
   "--unknown-ignored-bytes N",
-  "--classify-command CMD",
-  "--export-command CMD",
+  "--classify-command C",
+  "--export-command C",
 ];
 
 // A disposable glob needs a literal directory. A root-level literal file is safe.
