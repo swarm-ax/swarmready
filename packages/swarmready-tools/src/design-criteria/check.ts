@@ -60,16 +60,94 @@ function unknownEdit(id: string, config: CheckConfig): string {
     : "Replace '" + id + "' with '" + suggestion + "'.";
 }
 
+function htmlTag(value: string, start: number): { next: number; tag: boolean } {
+  let cursor = start + 1;
+  const closing = value[cursor] === "/";
+  if (closing) cursor++;
+  if (!/[a-z]/iu.test(value.charAt(cursor))) return { next: cursor, tag: false };
+  while (/[a-z0-9-]/iu.test(value.charAt(cursor))) cursor++;
+  const space = () => {
+    while (/[ \t\r\n]/u.test(value.charAt(cursor))) cursor++;
+  };
+  for (;;) {
+    const previous = cursor;
+    space();
+    if (value[cursor] === ">") return { next: cursor + 1, tag: true };
+    if (!closing && value.startsWith("/>", cursor)) return { next: cursor + 2, tag: true };
+    if (closing || cursor === previous || !/[a-z_:]/iu.test(value.charAt(cursor))) break;
+    while (/[a-z0-9_.:-]/iu.test(value.charAt(cursor))) cursor++;
+    const nameEnd = cursor;
+    space();
+    if (value[cursor] !== "=") {
+      cursor = nameEnd;
+      continue;
+    }
+    cursor++;
+    space();
+    const quote = value[cursor];
+    if (quote === '"' || quote === "'") {
+      const end = value.indexOf(quote, cursor + 1);
+      if (end === -1) return { next: value.length, tag: false };
+      cursor = end + 1;
+    } else {
+      const attributeStart = cursor;
+      while (cursor < value.length && !/[ \t\r\n"'\x60=<>]/u.test(value.charAt(cursor))) cursor++;
+      if (cursor === attributeStart) break;
+    }
+  }
+  return { next: cursor, tag: false };
+}
+
+function stripHtmlTags(value: string): string {
+  const chunks: string[] = [];
+  let pending = 0;
+  let cursor = 0;
+  for (;;) {
+    const start = value.indexOf("<", cursor);
+    if (start === -1) break;
+    const parsed = htmlTag(value, start);
+    // Keep malformed candidates verbatim and resume at the first unconsumed
+    // character. Quoted values and malformed prefixes are scanned only once.
+    cursor = parsed.next;
+    if (!parsed.tag) continue;
+    chunks.push(value.slice(pending, start));
+    pending = cursor;
+  }
+  chunks.push(value.slice(pending));
+  return chunks.join("");
+}
+
+function anglePlaceholder(value: string): boolean {
+  let start = 0;
+  let end = value.length;
+  const outer = /[\p{P}\p{S}\s]/u;
+  while (start < end && value[start] !== "<" && outer.test(value.charAt(start))) start++;
+  while (end > start && value[end - 1] !== ">" && outer.test(value.charAt(end - 1))) end--;
+  if (value[start] !== "<" || value[end - 1] !== ">") return false;
+  const cell = value.slice(start, end);
+  const uri = /^<[a-z][a-z0-9+.-]{1,31}:[^<>]*>$/iu;
+  const email =
+    /^<[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*>$/iu;
+  if (email.test(cell)) return false;
+  if (uri.test(cell)) {
+    let index = 0;
+    while (index < cell.length && cell.charCodeAt(index) > 32) index++;
+    if (index === cell.length) return false;
+  }
+  let depth = 0;
+  for (let index = start; index < end; index++) {
+    if (value[index] === "<") depth++;
+    if (value[index] === ">" && --depth === 0) return index === end - 1;
+  }
+  return false;
+}
+
 function normalizeDetail(detail: string): string {
   const visible = detail
     .normalize("NFKC")
     .replace(/\p{Cf}/gu, "")
     .replace(/<!--.*?(?:-->|$)/gu, "");
-  return unwrapCell(visible)
-    .replace(/<[^<>]*>/gu, "")
-    .toLowerCase()
-    .replace(/\s+/gu, " ")
-    .trim();
+  return stripHtmlTags(unwrapCell(visible)).toLowerCase().replace(/\s+/gu, " ").trim();
 }
 
 function validDetail(normalized: string, minimum: number): boolean {
@@ -86,7 +164,7 @@ function validDetail(normalized: string, minimum: number): boolean {
     count++;
     end = significant.lastIndex;
   }
-  if (count < minimum) return false;
+  if (count < minimum || anglePlaceholder(normalized)) return false;
   return !/^(?:todo|tbd|fixme|wip|pending|none|n\/?a|ok|yes|no|done|met|gap|pass|cumple|sí)$/u.test(
     normalized.slice(start, end),
   );

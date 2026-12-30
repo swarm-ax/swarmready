@@ -183,6 +183,9 @@ void test("counts significant characters without rescanning long punctuation", (
 
 void test("ignores invisible formatting, tag attributes and bracketed placeholders", () => {
   const invalid = [
+    '<span data-x="<>" id="padding123456"></span>',
+    '<a title="a<b>padding123456"></a>',
+    "<img title='a<b>padding123456' />",
     '<a id="padding12345"></a>',
     '<span aria-hidden="true"></span>',
     "<placeholder></placeholder>",
@@ -190,6 +193,8 @@ void test("ignores invisible formatting, tag attributes and bracketed placeholde
     "_<evidence or reason>_",
     "<evidence or reason>.",
     "<<evidence or reason>>",
+    "<evidence, or reason>.",
+    "<evidence, <>, or reason>",
     "\u200B**<evidence or reason>**\u200B",
   ];
   for (const detail of invalid) {
@@ -218,4 +223,38 @@ void test("scans distinct unmatched backtick runs without swallowing table separ
     matrix(a, b, "| low-token-cost | na | Evidence remains visible " + runs + " |"),
   );
   assert.equal(result.ok, true);
+});
+
+void test("preserves comparisons, autolinks and generic types as evidence", () => {
+  const threshold = "Keeps RAM < 1 GiB when cores > 4.";
+  const address = ["team", "example.com"].join("@");
+  for (const detail of [
+    threshold,
+    "See <https://example.com/design-doc>",
+    "<https://example.com/design-doc>",
+    "<mailto:" + address + ">",
+    "<" + address + ">",
+    "<repository:design/validation>",
+    "Uses Result<CheckResult, ToolError>",
+  ]) {
+    assert.equal(check(matrix(a, b, "| low-token-cost | na | " + detail + " |")).ok, true, detail);
+  }
+  const row = (id: string, detail: string) => "| " + id + " | met | " + detail + " |";
+  assert.equal(
+    check(
+      matrix(
+        row("agent-friendly", threshold),
+        row("no-friction", "Keeps RAM < 2 GiB when cores > 8."),
+        row("low-token-cost", "Keeps RAM < 3 GiB when cores > 16."),
+      ),
+    ).ok,
+    true,
+  );
+});
+
+void test("keeps long malformed tag sequences as visible text", () => {
+  const malformed = '<tag "aaa '.repeat(5000);
+  assert.equal(check(matrix(a, b, "| low-token-cost | na | " + malformed + " |")).ok, true);
+  const unclosed = '<tag data-value="' + malformed.replaceAll('"', "a");
+  assert.equal(check(matrix(a, b, "| low-token-cost | na | " + unclosed + " |")).ok, true);
 });
