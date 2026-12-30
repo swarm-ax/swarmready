@@ -130,13 +130,27 @@ function gone(error: unknown) {
 function same(a: Identity, b: Identity) {
   return a.dev === b.dev && a.ino === b.ino;
 }
+const deniedRoot = Symbol("denied procfs root");
+type RootPrefix = string | typeof deniedRoot | undefined;
+type CanonicalCache = Map<string, string | typeof deniedRoot | undefined | null>;
+
+function rootIsDenied(fs: Proc, dir: string): boolean {
+  try {
+    fs.symlink?.(dir + "/root/.");
+    return false;
+  } catch (error) {
+    return code(error) === "EACCES" || code(error) === "EPERM";
+  }
+}
+
 // Follow links one component at a time below a namespace root. Opening a path
 // through /proc/PID/root resolves an absolute link against the inspector's root.
 function canonical(
   fs: Proc,
-  cache: Map<string, string | undefined | null>,
-  prefix: string | undefined,
+  cache: CanonicalCache,
+  prefix: RootPrefix,
   path: string,
+  cacheDenial = false,
 ): string | null {
   const read = fs.symlink;
   if (read === undefined || prefix === undefined) return lexical(path);
@@ -150,8 +164,9 @@ function canonical(
       done = done.slice(0, done.lastIndexOf("/"));
       continue;
     }
-    const next = done + "/" + part,
-      key = prefix + next;
+    const next = done + "/" + part;
+    if (prefix === deniedRoot) return lexical([next, ...parts].join("/"));
+    const key = prefix + next;
     let target = cache.get(key);
     if (!cache.has(key))
       try {
@@ -159,8 +174,10 @@ function canonical(
         cache.set(key, target);
       } catch (error) {
         // Without search permission, compare the text as written.
-        if (code(error) === "EACCES" || code(error) === "EPERM")
+        if (code(error) === "EACCES" || code(error) === "EPERM") {
+          if (cacheDenial) cache.set(key, deniedRoot);
           return lexical([next, ...parts].join("/"));
+        }
         if (code(error) === "ENOENT") {
           // The mount may retain the original object even if the name returns.
           try {
@@ -172,6 +189,7 @@ function canonical(
         cache.set(key, null);
         return null;
       }
+    if (target === deniedRoot) return lexical([next, ...parts].join("/"));
     if (target === null) return null;
     if (target === undefined) {
       done = next;
@@ -270,7 +288,10 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   const scoped = options.visibility === "same-uid-visible";
   const unreadable = new Map<string, Map<string, string>>();
   const processStarts = new Map<string, string>();
-  const proofSnapshots = new Map<string, { raw: string; start: string }>();
+  const proofSnapshots = new Map<
+    string,
+    { dir: string; raw: string; start: string; denied: boolean }
+  >();
   let otherUidSkipped = 0;
   function checkStart(dir: string, expected: string): boolean {
     try {
@@ -561,7 +582,9 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       else changed = true;
     }
   }
-  const cache = new Map<string, string | undefined | null>();
+  const cache: CanonicalCache = new Map();
+  const proofTablesByRaw = new Map<string, { table: Table; id: number }>();
+  const proofMatchers = new Map<string, ReturnType<typeof mountMatcher>>();
   function exception(base: string, dirs: Map<string, string>) {
     const liveDirs = Array.from(dirs).filter(([dir, start]) => checkStart(dir, start));
     if (liveDirs.length === 0) return { exited: true };
@@ -572,34 +595,56 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       if (pids.length === 1) return { host: permission(fs, base) };
       if (options.containerInspectionComplete !== true) return {};
       const proofTables = [own];
-      const roots = [""];
+      const roots: RootPrefix[] = [""];
+      const key: [number, string | undefined][] = [];
       const seen = new Set<string>();
       for (const [dir, start] of liveDirs) {
+        const file = dir + "/mountinfo";
         let raw: string;
         try {
-          raw = fs.read(dir + "/mountinfo");
+          raw = snapshots.get(file) ?? fs.read(file);
         } catch (error) {
           if (gone(error) && !checkStart(dir, start)) continue;
           throw error;
         }
-        proofSnapshots.set(dir, { raw, start });
+        // Threads can change namespace or root independently. Recheck every
+        // source even when the first snapshots have identical bytes.
+        const snapshot = { dir, raw, start, denied: false };
+        proofSnapshots.set(file, snapshot);
         if (seen.has(raw)) continue;
         seen.add(raw);
-        const table = parseMounts(raw);
-        if (!table.some((mount) => mount.point === "/")) throw new Error("Missing mount root");
-        proofTables.push(table);
-        roots.push(dir + "/root");
+        let proof = proofTablesByRaw.get(raw);
+        if (proof === undefined) {
+          const table = parseMounts(raw);
+          if (!table.some((mount) => mount.point === "/")) throw new Error("Missing mount root");
+          proof = { table, id: proofTablesByRaw.size };
+          proofTablesByRaw.set(raw, proof);
+        }
+        // Probe traversal through the magic link itself. Denial on this prefix
+        // also blocks each lookup below it, so reuse canonical's lexical fallback.
+        snapshot.denied = fs.symlink !== undefined && rootIsDenied(fs, dir);
+        const root = snapshot.denied || fs.symlink === undefined ? undefined : dir + "/root";
+        roots.push(snapshot.denied ? deniedRoot : root);
+        proofTables.push(proof.table);
+        key.push([proof.id, root]);
       }
       if (proofTables.length === 1) return { exited: true };
-      const mounts = mountMatcher(
-        proofTables,
-        new Set(["/"]),
-        (path, index) => canonical(fs, cache, roots[index], path),
-        {
-          foreignExposureOnly: true,
-          directory: (path, index) => (index === 0 ? (fs.directory?.(path) ?? true) : null),
-        },
-      );
+      // Keep all tables in a process's proof together: stacked mounts can
+      // connect devices across tables. Readable roots require their own resolver.
+      const signature = JSON.stringify(key);
+      let mounts = proofMatchers.get(signature);
+      if (mounts === undefined) {
+        mounts = mountMatcher(
+          proofTables,
+          new Set(["/"]),
+          (path, index) => canonical(fs, cache, roots[index], path, true),
+          {
+            foreignExposureOnly: true,
+            directory: (path, index) => (index === 0 ? (fs.directory?.(path) ?? true) : null),
+          },
+        );
+        proofMatchers.set(signature, mounts);
+      }
       return { mounts };
     } catch (error) {
       if (gone(error) && liveDirs.every(([dir, start]) => !checkStart(dir, start)))
@@ -609,6 +654,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   }
   const exceptions = Array.from(unreadable).map(([base, dirs]) => exception(base, dirs));
   for (const [file, raw] of Array.from(snapshots)) {
+    if (proofSnapshots.has(file)) continue;
     try {
       if (fs.read(file) !== raw) changed = true;
     } catch {
@@ -618,10 +664,12 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   for (const [base, start] of Array.from(processStarts)) {
     checkStart(base, start);
   }
-  for (const [dir, { raw, start }] of Array.from(proofSnapshots)) {
+  for (const [file, { dir, raw, start, denied }] of Array.from(proofSnapshots)) {
     try {
-      if (fs.read(dir + "/mountinfo") !== raw) changed = true;
+      if (fs.read(file) !== raw) changed = true;
+      if (denied && !rootIsDenied(fs, dir) && checkStart(dir, start)) changed = true;
     } catch (error) {
+      if (snapshots.has(file)) changed = true;
       if (!gone(error) || checkStart(dir, start)) complete = false;
     }
   }
@@ -638,7 +686,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   const matchMounts = mountMatcher(
     tables,
     ancestors,
-    (path, table) => canonical(fs, cache, prefixes[table], path),
+    (path, table) => canonical(fs, cache, prefixes[table], path, scoped),
     {
       ...(fs.readTable ? { readTable: fs.readTable } : {}),
       directory(path, index) {
@@ -680,6 +728,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
         otherUidSkipped,
         foreignNamespaces: namespaces.size - 1,
       };
+      const verified = new Map<ReturnType<typeof mountMatcher>, boolean>();
       for (const { host, mounts, exited } of exceptions) {
         if (exited === true) continue;
         if (
@@ -690,14 +739,17 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
         )
           evidence.sameUidAllowlisted++;
         else {
-          const result = mounts?.(path, id, adminPath);
-          if (
-            result &&
-            !result.exposed &&
-            !result.active &&
-            result.uncertain === undefined &&
-            result.nested === undefined
-          )
+          if (mounts !== undefined && !verified.has(mounts)) {
+            const result = mounts(path, id, adminPath);
+            verified.set(
+              mounts,
+              !result.exposed &&
+                !result.active &&
+                result.uncertain === undefined &&
+                result.nested === undefined,
+            );
+          }
+          if (mounts !== undefined && verified.get(mounts) === true)
             evidence.sameUidContainerVerified++;
           else evidence.sameUidDenied++;
         }
