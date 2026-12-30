@@ -2,6 +2,7 @@ import { lstat, readFile, readdir, readlink } from "node:fs/promises";
 import path from "node:path";
 
 import { checkAuditDrift } from "./ci-plan.ts";
+import { checkDesignCriteriaDoc } from "./design-criteria-doc.ts";
 import { parseOptions, printReport, reportCliError, singleLine } from "./diagnostic.ts";
 import { readMarkdown, resolveDocLink } from "./docs/markdown.ts";
 import {
@@ -156,6 +157,10 @@ async function checkDocumentation(root: string, version: string): Promise<string
     catalog?.contents.toString("utf8") ??
     (await readFile(path.join(root, worktreeCaseCatalogPath), "utf8").catch(ignoreMissing));
   const errors = checkDocVersions(files, version);
+  const criteriaSource = path.join(root, "packages/swarmready-tools/src/design-criteria/builtin");
+  if (await lstat(criteriaSource).catch(ignoreMissing)) {
+    errors.push(...(await checkDesignCriteriaDoc(root)));
+  }
   const document = readMarkdown(source ?? "");
   const cases = inspectWorktreeCases(worktreeCaseCatalogPath, source ?? "", document);
   if (cases.anchors.size === 0) {
