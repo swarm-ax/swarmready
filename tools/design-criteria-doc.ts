@@ -1,11 +1,12 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { open, readFile, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { parseOptions, reportCliError } from "./diagnostic.ts";
 import { repositoryRoot } from "./git.ts";
 
 const guide = "docs/design-criteria.md";
-const begin = "<!-- BEGIN GENERATED: design-criteria -->\n";
+const begin = "<!-- BEGIN GENERATED: design-criteria -->";
 const end = "<!-- END GENERATED: design-criteria -->";
 const command = "node tools/design-criteria-doc.ts";
 
@@ -17,14 +18,16 @@ export async function checkDesignCriteriaDoc(root: string, write = false): Promi
   });
   // Latin-1 preserves the surrounding bytes when replacing the generated block.
   const source = bytes.toString("latin1");
-  const [before = "", block = "", ...extra] = source.split(begin);
+  const begins = source.split(begin);
+  const [before = "", block = ""] = begins;
   const [current = "", after = "", ...endExtra] = block.split(end);
   if (
-    !before.endsWith("\n") ||
-    !block.includes(end) ||
-    !after.startsWith("\n") ||
+    begins.length !== 2 ||
+    (before !== "" && !before.endsWith("\n")) ||
     before.includes(end) ||
-    extra.length > 0 ||
+    !block.startsWith("\n") ||
+    !current.endsWith("\n") ||
+    !after.startsWith("\n") ||
     endExtra.length > 0
   ) {
     return [
@@ -37,7 +40,7 @@ export async function checkDesignCriteriaDoc(root: string, write = false): Promi
     await import("../packages/swarmready-tools/src/design-criteria/check.ts");
   const { builtinCriteria } =
     await import("../packages/swarmready-tools/src/design-criteria/builtin.generated.ts");
-  const expected = Buffer.from("\n" + renderCriteriaMarkdown(builtinCriteria) + "\n").toString(
+  const expected = Buffer.from("\n\n" + renderCriteriaMarkdown(builtinCriteria) + "\n").toString(
     "latin1",
   );
   if (current === expected) return [];
@@ -46,7 +49,20 @@ export async function checkDesignCriteriaDoc(root: string, write = false): Promi
       `${guide}:1: swarmready-check(design-criteria-doc): generated criteria are stale. Run ${command} --write.`,
     ];
   }
-  await writeFile(file, Buffer.from(before + begin + expected + end + after, "latin1"));
+  const mode = (await stat(file)).mode & 0o777;
+  const temp = `${file}.${randomUUID()}.tmp`;
+  const handle = await open(temp, "wx", mode);
+  try {
+    try {
+      await handle.writeFile(Buffer.from(before + begin + expected + end + after, "latin1"));
+      await handle.chmod(mode);
+    } finally {
+      await handle.close();
+    }
+    await rename(temp, file);
+  } finally {
+    await rm(temp, { force: true });
+  }
   return [];
 }
 

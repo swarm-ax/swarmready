@@ -93,6 +93,20 @@ void test("idle repositories use two calls each and simultaneous bursts converge
   }
 });
 
+void test("validates only the list for the requested REST phase", async () => {
+  const snapshot = await measureRunnerPool(config, {
+    ...options,
+    fetch: async (url) =>
+      url.includes("/jobs?")
+        ? Response.json({ total_count: 1, jobs: [{ id: 1, status: "queued" }] })
+        : Response.json({ total_count: 1, workflow_runs: [{ id: 1 }] }),
+  });
+  assert.equal(snapshot.ownDemand, 1);
+  assert.equal(snapshot.peerDemand, 1);
+  assert.equal(snapshot.selfFailure, null);
+  assert.deepEqual(snapshot.failedPeers, []);
+});
+
 void test("preserves observed demand on truncated runs and jobs", async () => {
   const snapshot = await measureRunnerPool(
     { ...config, maxRunsPerRepo: 1 },

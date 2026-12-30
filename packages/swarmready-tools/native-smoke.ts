@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import {
   openSync,
   closeSync,
@@ -11,6 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -42,6 +44,135 @@ async function holderPid(path: string, held: Promise<{ stderr: string }>) {
       throw new Error("Lock holder exited before writing a valid PID to " + path + ". " + error);
   }
   throw new Error("Timed out waiting for the lock holder to write a valid PID to " + path + ".");
+}
+
+async function runnerPoolSmoke(bin: string) {
+  const config = join(dir, "runner-pool.json");
+  const self = "example-org/repo-a";
+  const peer = "example-org/repo-b";
+  writeFileSync(
+    config,
+    JSON.stringify({
+      schema: "runner-pool-v1",
+      poolCapacity: 12,
+      burstReserve: 2,
+      maxRunsPerRepo: 4,
+      requestTimeoutMs: 1000,
+      totalTimeoutMs: 5000,
+      maxConcurrency: 1,
+      repos: [
+        { repo: self, weight: 0.5 },
+        { repo: peer, weight: 0.5 },
+      ],
+    }),
+  );
+  let mode = "burst";
+  let unexpectedRequest = false;
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const isPeer = url.pathname.startsWith("/repos/" + peer + "/");
+    if (
+      req.headers.authorization !== "Bearer fixture-token" ||
+      (!isPeer && !url.pathname.startsWith("/repos/" + self + "/"))
+    ) {
+      unexpectedRequest = true;
+      res.writeHead(400).end();
+      return;
+    }
+    if (isPeer && mode === "request-timeout") return;
+    if (isPeer && mode === "http-429") {
+      res.writeHead(429).end();
+      return;
+    }
+    res.setHeader("content-type", "application/json");
+    const active = isPeer && mode === "yield" && url.searchParams.get("status") === "in_progress";
+    const jobs = Array.from({ length: 4 }, (_, i) => ({ id: i + 1, status: "queued" }));
+    res.end(
+      JSON.stringify(
+        url.pathname.endsWith("/jobs")
+          ? { total_count: jobs.length, jobs }
+          : { total_count: Number(active), workflow_runs: active ? [{ id: 1 }] : [] },
+      ),
+    );
+  });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address !== null && typeof address !== "string");
+    async function compare(subcommand: string, flags: string[] = []) {
+      const args = [
+        "runner-pool",
+        subcommand,
+        "--config",
+        config,
+        "--self",
+        self,
+        "--json",
+        ...flags,
+      ];
+      const env = [
+        "AGENT_EVIDENCE_ROOT_WITHIN=" + dir,
+        "GITHUB_RUN_ID=",
+        "POOL_SMOKE_TOKEN=fixture-token",
+      ];
+      async function read(command: string[], at: string) {
+        const result = await runCommandAsync("env", [...env, ...command, ...args], at, 10000);
+        assert.equal(unexpectedRequest, false, "Unexpected runner-pool API request.");
+        assert.equal(result.status, 0, result.stdout + result.stderr);
+        assert.equal(result.stderr, "");
+        const parsed = JSON.parse(result.stdout) as {
+          data: {
+            snapshot?: { elapsedMs?: number };
+            decision?: {
+              targetCap: number;
+              degradedReason: string | null;
+              allowSecondLane: boolean;
+            };
+          };
+          warnings: { code: string }[];
+        };
+        // Wall time varies between processes.
+        if (parsed.data.snapshot) delete parsed.data.snapshot.elapsedMs;
+        return parsed;
+      }
+      const expected = await read([process.execPath, "src/cli.ts"], cwd);
+      const actual = await read([bin], dir);
+      assert.deepEqual(actual, expected);
+      return actual;
+    }
+    await compare("check");
+    for (const [scenario, cap, reason] of [
+      ["burst", 10, null],
+      ["yield", 6, null],
+      ["http-429", 6, "http-429"],
+      ["request-timeout", 6, "request-timeout"],
+    ] as const) {
+      mode = scenario;
+      const { data, warnings } = await compare("budget", [
+        "--api-url",
+        "http://127.0.0.1:" + address.port,
+        "--token-env",
+        "POOL_SMOKE_TOKEN",
+        "--ideal-shards",
+        "4",
+        "--max-two-lane-shards",
+        "4",
+        "--first-lane-pending",
+      ]);
+      assert.ok(data.decision);
+      assert.equal(data.decision.targetCap, cap);
+      assert.equal(data.decision.degradedReason, reason);
+      assert.equal(data.decision.allowSecondLane, scenario === "burst");
+      assert.deepEqual(
+        warnings.map(({ code }) => code),
+        reason ? ["RUNNER_POOL_DEGRADED"] : [],
+      );
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 // Compare native config-ratchet with Node in a repository that has no node_modules,
@@ -415,6 +546,7 @@ try {
     /^Cannot read [^\n]*absent\.json: [^\n]* Usage: swarmready-ci-classify [^\n]*\n$/u,
   );
   configRatchetSmoke(bin);
+  await runnerPoolSmoke(bin);
   assert.equal(
     run(bin, ["worktree", "contract", "--json"]).stdout,
     run(process.execPath, ["src/cli.ts", "worktree", "contract", "--json"]).stdout,

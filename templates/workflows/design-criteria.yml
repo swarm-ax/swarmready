@@ -24,10 +24,22 @@ jobs:
           package-manager-cache: false
       - name: Check changed designs
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
           SWARMREADY_TOOLS_VERSION: ${{ vars.SWARMREADY_TOOLS_VERSION }}
           NPM_CONFIG_IGNORE_SCRIPTS: "true"
         run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) BASE_SHA=$(git rev-parse --verify HEAD^1 2>/dev/null) || BASE_SHA= ;;
+            merge_group) ;;
+            *)
+              echo 'Run the design-criteria workflow on pull_request or merge_group.' >&2
+              exit 2
+              ;;
+          esac
+          if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "${BASE_SHA}^{commit}"; then
+            echo 'Check out the PR merge commit or merge group with its base commit available.' >&2
+            exit 2
+          fi
           if ! [[ "$SWARMREADY_TOOLS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo 'Set the SWARMREADY_TOOLS_VERSION repository variable to an exact stable version with design-criteria.' >&2
             exit 2

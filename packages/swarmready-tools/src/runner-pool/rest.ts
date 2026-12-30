@@ -77,18 +77,19 @@ async function readPage(response: Response, phase: "runs" | "jobs") {
     reader.releaseLock();
   }
   try {
-    const page = JSON.parse(text + decoder.decode()) as {
-      workflow_runs: Row[];
-      jobs: Row[];
-      total_count: number;
-    };
-    const rows: Row[] = phase === "runs" ? page.workflow_runs : page.jobs;
-    const total: number = page.total_count;
+    // Keep JSON.parse untyped so native decoding does not require both page schemas.
+    const payload: unknown = JSON.parse(text + decoder.decode());
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload))
+      return "invalid-json";
+    const page = payload as { workflow_runs?: unknown; jobs?: unknown; total_count?: unknown };
+    const rows = phase === "runs" ? page.workflow_runs : page.jobs;
+    const total = page.total_count;
     if (
       !Array.isArray(rows) ||
+      typeof total !== "number" ||
       !Number.isSafeInteger(total) ||
       total < rows.length ||
-      rows.some(
+      (rows as Row[]).some(
         (row) =>
           !Number.isSafeInteger(row.id) ||
           row.id < 1 ||
@@ -96,7 +97,7 @@ async function readPage(response: Response, phase: "runs" | "jobs") {
       )
     )
       return "invalid-json";
-    return { total, rows };
+    return { total, rows: rows as Row[] };
   } catch (error) {
     if (error instanceof SyntaxError || error instanceof TypeError) return "invalid-json";
     throw error;

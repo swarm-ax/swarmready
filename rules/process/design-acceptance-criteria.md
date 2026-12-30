@@ -14,7 +14,7 @@ An agent hands off a design with acceptance criteria missing, or a reviewer has 
 
 ## Configuration
 
-Opt in using the [adoption guide](../../docs/design-criteria.md). Set `designPaths` to the Markdown designs the repository reviews. Run `swarmready design-criteria check --staged` for staged changes and `swarmready design-criteria check --no-user-config --changed-from "$BASE_SHA"` in CI. The workflow template supplies the event's base SHA.
+Opt in using the [adoption guide](../../docs/design-criteria.md). Set `designPaths` to the Markdown designs the repository reviews. Run `swarmready design-criteria check --staged` for staged changes and `swarmready design-criteria check --no-user-config --changed-from "$BASE_SHA"` in CI. The workflow template resolves the base commit for pull requests and merge groups.
 
 ## Message contract
 

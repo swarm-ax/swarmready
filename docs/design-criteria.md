@@ -46,7 +46,7 @@ Use `override` to update an active criterion or `disable` to remove it from the 
 
 For a harness that supplies `PostToolUse` JSON, invoke `swarmready design-criteria hook --advisory` with the event on stdin after `Write` or `Edit`. Set `hookPaths` to include extra paths, such as an external design directory. Use `swarmready design-criteria check --staged` from a pre-commit hook to check the staged Markdown.
 
-Copy the [GitHub Actions template](../templates/workflows/design-criteria.yml) into `.github/workflows/design-criteria.yml`. Set the repository variable `SWARMREADY_TOOLS_VERSION` to an exact stable release that supports this command. The workflow runs on pull requests and merge groups and compares their checkout against the event base SHA using the built-in and repository config layers.
+Copy the [GitHub Actions template](../templates/workflows/design-criteria.yml) into `.github/workflows/design-criteria.yml`. Set the repository variable `SWARMREADY_TOOLS_VERSION` to an exact stable release that supports this command. On pull requests the check compares the merge commit with its first parent. On merge groups it compares the checkout with the event's base SHA. Both use the built-in and repository config layers.
 
 To call it from an existing workflow for those events, keep only `workflow_call` in the copy's `on` block. In the caller, set `uses: ./.github/workflows/design-criteria.yml` at the job level and grant `contents: read`.
 
