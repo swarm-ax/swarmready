@@ -32,6 +32,7 @@ export const trustedProducerFiles: readonly string[] = [
   ".github/actions/private-terms/action.yml",
   "tools/tools-changed.sh",
   "packages/swarmready-tools/npm/retire-smoke.ts",
+  "packages/swarmready-tools/npm/retire-publication.ts",
   "packages/swarmready-tools/npm/retire-vm/amd64.lock",
   "packages/swarmready-tools/npm/retire-vm/run.sh",
   "packages/swarmready-tools/npm/retire-vm/hosted.sh",
