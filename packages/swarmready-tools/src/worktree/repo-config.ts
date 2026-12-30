@@ -1,4 +1,4 @@
-import { shellQuote, type Warning } from "../shared/output.ts";
+import { shellQuote, ToolError, type Warning } from "../shared/output.ts";
 import type { BranchPublicationMode, Options } from "./gate.ts";
 import { InspectionTimeoutError, type GitInspection } from "./git.ts";
 import { validDisposable, type IgnoredPolicy } from "./ignored-policy.ts";
@@ -15,8 +15,8 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 type RepoIgnored = Pick<IgnoredPolicy, "disposable" | "copiedConfig" | "evidence" | "unknownBytes">;
 export interface RepoWorktreeConfig {
   readonly version: 1;
-  readonly ignored?: RepoIgnored;
-  readonly branchPublication?: BranchPublicationMode;
+  readonly ignored?: RepoIgnored | undefined;
+  readonly branchPublication?: BranchPublicationMode | undefined;
 }
 
 interface ConfigRef {
@@ -33,7 +33,7 @@ export type RepoWorktreeConfigResult =
   | ({ status: "missing-ref" } & ConfigRef)
   | ({ status: "absent" } & ConfigCommit)
   | ({ status: "ok"; blobOid: string; config: RepoWorktreeConfig } & ConfigCommit)
-  | { status: "invalid"; ref?: string; shortSha?: string; detail: string };
+  | { status: "invalid"; ref?: string; shortSha?: string; remote?: string; detail: string };
 
 function validRepoBranchName(name: string): boolean {
   return (
@@ -71,12 +71,12 @@ function validIgnoredPattern(value: string): boolean {
 function patterns(value: unknown, field: string): string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new RepoConfigError("ignored." + field + " must be an array");
-  const valid = field === "disposable" ? validDisposable : validIgnoredPattern;
+  const disposable = field === "disposable";
   const result: string[] = [];
   for (const item of value as unknown[]) {
     if (typeof item === "string") {
       const pattern = String(item);
-      if (valid(pattern)) {
+      if (validIgnoredPattern(pattern) && (!disposable || validDisposable(pattern))) {
         result.push(pattern);
         continue;
       }
@@ -113,44 +113,51 @@ export function parseRepoWorktreeConfig(text: string): RepoWorktreeConfig {
   }
   const root = closedObject(value, "config", ["version", "ignored", "branchPublication"]);
   if (root.version !== 1) throw new RepoConfigError("version must be 1");
-  const publication = parsePublication(root.branchPublication);
-  const config: RepoWorktreeConfig = {
-    version: 1,
-    ...(publication === undefined ? {} : { branchPublication: publication }),
-  };
-  if (!Object.hasOwn(root, "ignored")) return config;
-  const fields = closedObject(root.ignored, "ignored", [
-    "disposable",
-    "copiedConfig",
-    "evidence",
-    "unknownBytes",
-  ]);
-  const ignored: RepoIgnored = {
-    evidence: patterns(fields.evidence, "evidence"),
-    disposable: patterns(fields.disposable, "disposable"),
-    copiedConfig: patterns(fields.copiedConfig, "copiedConfig"),
-    unknownBytes: parseByteLimit(fields.unknownBytes),
-  };
-  return { ...config, ignored };
+  const branchPublication = parsePublication(root.branchPublication);
+  let ignored: RepoIgnored | undefined;
+  if (Object.hasOwn(root, "ignored")) {
+    const fields = closedObject(root.ignored, "ignored", [
+      "disposable",
+      "copiedConfig",
+      "evidence",
+      "unknownBytes",
+    ]);
+    ignored = {
+      evidence: patterns(fields.evidence, "evidence"),
+      disposable: patterns(fields.disposable, "disposable"),
+      copiedConfig: patterns(fields.copiedConfig, "copiedConfig"),
+      unknownBytes: parseByteLimit(fields.unknownBytes),
+    };
+  }
+  return { version: 1, ignored, branchPublication };
 }
 
-function selectRemote(config: string, trustedRemotes?: ReadonlyMap<string, string>) {
+function selectRemote(config: Buffer, trustedRemotes?: ReadonlyMap<string, string>) {
   const remotes = new Set<string>();
-  for (const key of config.split("\0")) {
-    const name = /^remote\.(.+)\.url$/u.exec(key)?.[1];
-    if (name !== undefined && !name.startsWith("-") && validRepoBranchName("remote/" + name))
-      remotes.add(name);
-    else if (key.startsWith("remote.") && key.endsWith(".url"))
-      throw new RepoConfigError("invalid configured remote name");
+  let hasInvalidRemote = false;
+  // Git config subsections are byte strings. Decode only remote names.
+  for (const key of config.toString("latin1").split("\0")) {
+    if (key === "remote.url" || !key.startsWith("remote.") || !key.endsWith(".url")) continue;
+    const raw = key.slice("remote.".length, -".url".length);
+    try {
+      const name = utf8.decode(Buffer.from(raw, "latin1"));
+      if (name !== "" && !name.startsWith("-") && validRepoBranchName("remote/" + name)) {
+        remotes.add(name);
+        continue;
+      }
+    } catch {
+      // A malformed remote name cannot select a ref.
+    }
+    hasInvalidRemote = true;
   }
-  if (remotes.size === 0) return null;
+  if (remotes.size === 0) return hasInvalidRemote ? undefined : null;
   if (remotes.has("origin")) return "origin";
   if (trustedRemotes !== undefined && trustedRemotes.size > 0) {
     if (trustedRemotes.size === 1)
       for (const name of remotes) if (trustedRemotes.has(name)) return name;
     return undefined;
   }
-  return remotes.size === 1 ? [...remotes][0] : undefined;
+  return !hasInvalidRemote && remotes.size === 1 ? [...remotes][0] : undefined;
 }
 
 async function exactRef(
@@ -212,11 +219,12 @@ export async function readRepoWorktreeConfig({
   if (defaultBranch !== undefined && !validRepoBranchName(defaultBranch))
     return { status: "unresolved", detail: "invalid --default-branch" };
   let ref: string | undefined;
+  let selectedRemote: string | undefined;
   let shortSha: string | undefined;
   let failure = "could not read configured remotes";
   try {
     const remote = selectRemote(
-      utf8.decode(await git(repo, ["config", "--null", "--name-only", "--list"])),
+      await git(repo, ["config", "--null", "--name-only", "--list"]),
       trustedRemotes,
     );
     if (remote === undefined)
@@ -224,6 +232,7 @@ export async function readRepoWorktreeConfig({
         status: "unresolved",
         detail: "select a single configured --trusted-remote when origin is absent",
       };
+    selectedRemote = remote ?? undefined;
     const prefix = remote === null ? "refs/heads/" : "refs/remotes/" + remote + "/";
     let branch = defaultBranch;
     if (branch === undefined) {
@@ -248,15 +257,22 @@ export async function readRepoWorktreeConfig({
     if (commitOid !== undefined && oidPattern.test(commitOid)) shortSha = commitOid.slice(0, 12);
     if (symref !== "" || type !== "commit" || commitOid === undefined || shortSha === undefined)
       throw new RepoConfigError("ref must point directly to a commit");
-    const commit = { ...source, commitOid, shortSha };
+    const absent: Extract<RepoWorktreeConfigResult, { status: "absent" }> = {
+      status: "absent",
+      commitOid,
+      shortSha,
+      ref,
+      branch,
+      remote: selectedRemote,
+    };
     failure = "could not inspect .swarmready";
     const dir = await treeEntry(git, repo, commitOid, ".swarmready");
-    if (dir === undefined) return { status: "absent", ...commit };
+    if (dir === undefined) return absent;
     if (dir.mode !== "040000" || dir.type !== "tree")
       throw new RepoConfigError(".swarmready must be a directory");
     failure = "could not inspect " + configPath;
     const blob = await treeEntry(git, repo, dir.oid, "worktree.json");
-    if (blob === undefined) return { status: "absent", ...commit };
+    if (blob === undefined) return absent;
     if ((blob.mode !== "100644" && blob.mode !== "100755") || blob.type !== "blob")
       throw new RepoConfigError(configPath + " must be a regular file");
     const size = Number(blob.size);
@@ -268,7 +284,16 @@ export async function readRepoWorktreeConfig({
       throw new RepoConfigError("policy blob size differs from its tree entry");
     failure = "invalid UTF-8 in " + configPath;
     const config = parseRepoWorktreeConfig(utf8.decode(raw));
-    return { status: "ok", ...commit, blobOid: blob.oid, config };
+    return {
+      status: "ok",
+      blobOid: blob.oid,
+      config,
+      commitOid,
+      shortSha,
+      ref,
+      branch,
+      remote: selectedRemote,
+    };
   } catch (error) {
     if (error instanceof InspectionTimeoutError || error instanceof StalledWitnessError)
       throw error;
@@ -279,9 +304,37 @@ export async function readRepoWorktreeConfig({
       status: "invalid",
       ...(ref === undefined ? {} : { ref }),
       ...(shortSha === undefined ? {} : { shortSha }),
+      ...(selectedRemote === undefined ? {} : { remote: selectedRemote }),
       detail: diagnostic(where + ": " + reason),
     };
   }
+}
+
+export async function loadRepoWorktreeConfig(
+  source: RepoConfigSource,
+  onInvalid?: "keep",
+): Promise<RepoWorktreeConfigResult> {
+  const result = await readRepoWorktreeConfig(source);
+  if (result.status === "invalid" && onInvalid !== "keep")
+    throw new ToolError("WORKTREE_CONFIG", result.detail, repoConfigFix(result.remote));
+  return result;
+}
+
+export function repoConfigFix(remote: string | undefined): string {
+  const fetch = remote === undefined ? "" : " and run git fetch -- " + shellQuote(remote);
+  return "Fix " + configPath + " on the default branch" + fetch + ", then rerun.";
+}
+
+export interface RepoConfigPin {
+  readonly ref: string | undefined;
+  readonly blobOid: string | undefined;
+}
+
+export function repoConfigPin(result: RepoWorktreeConfigResult | undefined): RepoConfigPin {
+  return {
+    ref: result === undefined || result.status === "unresolved" ? undefined : result.ref,
+    blobOid: result?.status === "ok" ? result.blobOid : undefined,
+  };
 }
 
 type PolicyOptions = Pick<

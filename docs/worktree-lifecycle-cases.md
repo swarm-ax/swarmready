@@ -842,3 +842,21 @@ The project supplies repository-relative patterns for evidence, disposable paths
 [Worktree retirement](../rules/process/worktree-retire-command.md) says “evidence globs require export before retirement”. [Owned resources](../rules/process/worktree-owned-resources.md) says “Retire only a worktree that is clean, pushed, not in use, and holds no unexported evidence”. A [manual discard](#wl-evidence-discard) is a separate action before retirement eligibility is evaluated. Only an explicit manual retire invocation may request it under admission. Verify checkout identity and walk the relative path without following links, accepting only a regular file. Move it into quarantine outside the checkout on the same filesystem, hash the quarantined file, and unlink it only if its SHA-256 matches the confirmed digest; restore it on mismatch without overwriting an existing path. Preserve and report a quarantined file for recovery if restoration fails or the operation is interrupted. Never persist or reuse confirmation. Automatic triggers never pass or honor it, and bulk apply never carries discards. Discard grants no export credit and cannot bypass a keep reason.
 
 For each remaining evidence artifact verify a receipt from the configured evidence-store adapter. Bind the receipt to the repository and checkout identity, relative artifact path, SHA-256 digest of the current bytes, and a durable object reference outside the checkout. The adapter verifies that the object is available under its retention policy and has the same digest. Missing, unavailable, mismatched, or expired proof keeps the checkout. Revalidate proof after release, before removal.
+
+<a name="wl-repo-worktree-config"></a>
+
+### WL-repo-worktree-config Repository worktree policy from Git
+
+Commit `.swarmready/worktree.json` with `{"version":1}` and optional `ignored`
+or `branchPublication` fields on the default branch. Inventory and retire read
+the file from the selected remote-tracking ref, or from the named local branch
+in a repository without remotes. Refresh the tracking ref with `git fetch`.
+
+CLI overrides replace individual values. `ignored.evidence` combines both
+sources. Repository `remote-reachable` uses the publication gates and falls
+back to `exact-pr` with a warning under CLI `local-tracking`.
+
+Missing policy emits one warning when a row hits `unknown-ignored-limit`.
+Invalid policy yields `WORKTREE_CONFIG` before admission. During admission it
+keeps the checkout and releases the locks. Step 5 permits the same ref and
+blob at a newer commit and keeps the checkout when either pinned value changes.
