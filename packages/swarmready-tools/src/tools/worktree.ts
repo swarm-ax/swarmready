@@ -22,6 +22,7 @@ import { retire } from "../worktree/retire.ts";
 import { defaultCommitBudgetMs, defaultSealBudgetMs } from "../worktree/revalidation.ts";
 import { t3Sessions } from "../worktree/sessions-t3.ts";
 import {
+  sessionLinkedRoots,
   sessionPathBatches,
   sessionRealPaths,
   sessionRepo,
@@ -41,7 +42,8 @@ export const schema = {
     "--repo-dir D",
     "--harness H",
     "--state P",
-    "--repo ID",
+    "--repo R",
+    "--thread-id ID",
     "--path DIR",
     "--detached",
     "--apply",
@@ -61,7 +63,7 @@ export const schema = {
     ...ignoredFlags,
     ...evidenceProofFlags,
     "--github-repo R",
-    "--branch-publication exact-pr|remote-reachable",
+    "--branch-publication M",
     "--forge-max-age-ms N",
     "--trusted-remote R",
     "--remote-reachability M",
@@ -190,9 +192,15 @@ const sessionFlags = ["--harness", "--repo-dir", "--state", "--repo", "--lookup-
 
 async function runSessions(args: string[]): Promise<ToolResult> {
   const values = new Map<string, string>();
+  const threadIds = new Set<string>();
   for (let i = 0; i < args.length; i += 2) {
     const flag = args[i];
     const value = args[i + 1];
+    if (flag === "--thread-id") {
+      if (!sessionText(value) || value.trim() !== value || value.startsWith("--")) usage();
+      threadIds.add(value);
+      continue;
+    }
     if (
       flag === undefined ||
       !sessionFlags.includes(flag) ||
@@ -224,12 +232,15 @@ async function runSessions(args: string[]): Promise<ToolResult> {
     const paths: (string | null)[] = [];
     for (const batch of sessionPathBatches(listing.map((entry) => entry.path)))
       paths.push(...(await sessionRealPaths(batch, deadline)));
-    const [primary, ...linked] = paths;
+    const [primary] = paths;
     if (primary === null || primary === undefined) usage();
     primaryRoot = primary;
-    linkedWorktreeRoots = linked.filter(
-      (path): path is string => path !== null && path !== primary,
+    const roots = await sessionLinkedRoots(
+      listing.slice(1).map((entry) => entry.path),
+      paths.slice(1),
+      deadline,
     );
+    linkedWorktreeRoots = roots.filter((path) => path !== primary);
     repo =
       override ??
       sessionRepo(
@@ -255,6 +266,7 @@ async function runSessions(args: string[]): Promise<ToolResult> {
     primaryRoot,
     linkedWorktreeRoots,
     lookupTimeoutMs,
+    threadIds: [...threadIds],
     ...(state === undefined ? {} : { state }),
     onIncomplete: (reason, action) => {
       warnings.push({ code: "WORKTREE_SESSIONS_INCOMPLETE", message: reason + " " + action });

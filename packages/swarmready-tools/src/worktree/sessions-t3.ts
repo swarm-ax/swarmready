@@ -48,6 +48,37 @@ function checkSchema(db: DatabaseSync): boolean {
   return true;
 }
 
+// Every prefix of an absolute path, without trailing slashes. Undefined for "."
+// or "..": after a symlink, they name a different place than the text shows.
+function prefixes(path: string): string[] | undefined {
+  const names = path.split("/").filter((name) => name !== "");
+  if (names.includes(".") || names.includes("..")) return undefined;
+  return names.map((_, index) => "/" + names.slice(0, index + 1).join("/"));
+}
+
+// ENOENT proves absence only through real directories: a dangling or redirected
+// segment can hide a checkout. A trailing slash makes lstat follow the last one.
+async function provenAbsent(paths: string[], deadline: number): Promise<Set<string>> {
+  const segments = new Set<string>();
+  for (const path of paths) for (const prefix of prefixes(path) ?? []) segments.add(prefix);
+  const blocked = new Set<string>();
+  for (const batch of sessionPathBatches(segments)) {
+    const stats = await outsideLstatBatch(
+      batch.map((path) => Buffer.from(path)),
+      sessionRemaining(deadline),
+    );
+    for (const [index, path] of batch.entries()) {
+      const stat = stats[index];
+      if (stat?.status !== "missing" && (stat?.status !== "present" || stat.kind !== "dir"))
+        blocked.add(path);
+    }
+  }
+  const absent = new Set<string>();
+  for (const path of paths)
+    if (prefixes(path)?.every((prefix) => !blocked.has(prefix)) === true) absent.add(path);
+  return absent;
+}
+
 function linkedPath(path: string, roots: Set<string>): boolean {
   let directory = path;
   while (!roots.has(directory)) {
@@ -200,13 +231,15 @@ export const t3Sessions: SessionHarnessAdapter = {
           projects.add(project_id);
 
       const roots = new Set(input.linkedWorktreeRoots);
+      const requested = new Set<unknown>(input.threadIds);
       const candidates = new Set<string>();
       const relevantPaths = new Set<string>();
-      for (const { path, project_id } of data.rows) {
+      for (const { path, project_id, thread_id } of data.rows) {
         if (!sessionText(path) || !isAbsolute(path)) continue;
-        const owned = projects.has(project_id);
-        if (owned || roots.size > 0) candidates.add(path);
-        if (owned || (roots.size > 0 && linkedPath(resolve(path), roots))) relevantPaths.add(path);
+        const inspected = projects.has(project_id) || requested.has(thread_id);
+        if (inspected || roots.size > 0) candidates.add(path);
+        if (inspected || (roots.size > 0 && linkedPath(resolve(path), roots)))
+          relevantPaths.add(path);
       }
       for (const batch of sessionPathBatches(
         [...candidates].filter((path) => !canonical.has(path)),
@@ -225,6 +258,8 @@ export const t3Sessions: SessionHarnessAdapter = {
         for (const [index, path] of batch.entries())
           if (stats[index]?.status === "missing") missing.add(path);
       }
+      // Only a proven absence lets the path be read as text, with resolve().
+      const absent = await provenAbsent([...missing], deadline);
       const active = new Set(data.active.map((row) => row.thread_id));
       const observed = Date.parse(result.observed_at);
       const sessions: SessionRecord[] = [];
@@ -233,11 +268,12 @@ export const t3Sessions: SessionHarnessAdapter = {
         const raw = row.path;
         const absolute = sessionText(raw) && isAbsolute(raw);
         const real = absolute ? canonical.get(raw) : undefined;
-        const path = real ?? (absolute && missing.has(raw) ? resolve(raw) : undefined);
+        const path = real ?? (absolute && absent.has(raw) ? resolve(raw) : undefined);
         const linked = path !== undefined && roots.size > 0 && linkedPath(path, roots);
         const unresolvedLinked =
           real === null && absolute && roots.size > 0 && linkedPath(resolve(raw), roots);
-        if (!linked && !unresolvedLinked && !projects.has(row.project_id)) continue;
+        const owned = projects.has(row.project_id);
+        if (!linked && !unresolvedLinked && !owned && !requested.has(row.thread_id)) continue;
         const id = row.thread_id;
         if (row.valid !== 1 || !sessionText(id) || ids.has(id))
           throw new SessionStoreError("Invalid session projection.");
@@ -252,9 +288,17 @@ export const t3Sessions: SessionHarnessAdapter = {
         const state = live ? "running" : settled ? terminal : idle;
         const session = { id, state, settled, resumable: !settled, retry } as const;
         const branch = branchRef(row.branch);
-        if (path !== undefined && (linked || (real === null && path !== input.primaryRoot)))
+        // Another project's paths never leave this process, even when they were deleted.
+        if (
+          path !== undefined &&
+          (linked || (owned && real === null && path !== input.primaryRoot))
+        )
           sessions.push({ ...session, path, ...(branch === undefined ? {} : { branch }) });
-        else if (typeof real === "string" || row.location_type === "null")
+        else if (
+          typeof real === "string" ||
+          row.location_type === "null" ||
+          (!owned && absolute && absent.has(raw))
+        )
           sessions.push({ ...session, checkout: "none" });
         else sessions.push({ ...session });
       }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -66,6 +66,28 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
   ]);
   assert.equal(invoke(base).stdout, "sessions=3 complete=true\n");
 
+  const requested = json([
+    ...base,
+    "--thread-id",
+    "elsewhere",
+    "--thread-id",
+    "elsewhere",
+    "--thread-id",
+    "nonexistent",
+  ]);
+  assert.equal(requested.data.complete, true);
+  assert.deepEqual(requested.data.sessions, [
+    {
+      id: "elsewhere",
+      state: "open",
+      settled: false,
+      resumable: true,
+      retry: false,
+      checkout: "none",
+    },
+    ...valid.data.sessions,
+  ]);
+
   const host = "example.com";
   for (const [origin, expected] of [
     [`https://private-credential@${host}/Team/ExampleRepo.git/`, "example.com/team/examplerepo"],
@@ -91,6 +113,12 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
     [...base, "--lookup-timeout-ms", "2147483648"],
     [...base, "--repo"],
     [...base, "--unknown", "value"],
+    [...base, "--thread-id"],
+    [...base, "--thread-id", ""],
+    [...base, "--thread-id", " open"],
+    [...base, "--thread-id", "open "],
+    [...base, "--thread-id", "a\tb"],
+    [...base, "--thread-id", "--help"],
   ]) {
     const { error } = json(args, 2);
     assert.deepEqual(
@@ -99,6 +127,38 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
     );
   }
   git("-C", repo, "config", "--unset", "remote.origin.url");
+
+  // Git still registers these after one is moved and the other loses its parent.
+  const moved = join(root, "moved");
+  const removed = join(root, "nest", "removed");
+  git("-C", repo, "worktree", "add", "-qb", "moved", moved);
+  git("-C", repo, "worktree", "add", "-qb", "removed", removed);
+  const insert = writer.prepare(
+    "INSERT INTO orchestration_v2_projection_threads VALUES (?, 'other', NULL, NULL, ?, 'private-title')",
+  );
+  for (const [id, worktreePath] of [
+    ["moved", moved],
+    ["removed", removed],
+  ] as const)
+    insert.run(id, JSON.stringify({ worktreePath, branch: id }));
+  renameSync(moved, moved + "-away");
+  rmSync(join(root, "nest"), { recursive: true });
+  const gone = json([...base, "--thread-id", "moved", "--thread-id", "removed"]);
+  assert.deepEqual(
+    gone.data.sessions.filter((row) => row.id === "moved" || row.id === "removed"),
+    [
+      ["moved", moved],
+      ["removed", removed],
+    ].map(([id = "", path = ""]) => ({
+      id,
+      state: "open",
+      settled: false,
+      resumable: true,
+      retry: false,
+      path,
+      branch: "refs/heads/" + id,
+    })),
+  );
 
   const corrupt = join(root, "corrupt.sqlite");
   writeFileSync(corrupt, "private-title".repeat(200));
@@ -109,7 +169,7 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
     [state, /Incompatible session projection/u],
   ] as const) {
     const args = ["--harness", "t3", "--repo-dir", repo, "--state", store];
-    const failed = json(args);
+    const failed = json([...args, "--thread-id", "elsewhere"]);
     assert.equal(failed.ok, true);
     assert.equal(failed.data.complete, false);
     assert.deepEqual(failed.data.sessions, []);

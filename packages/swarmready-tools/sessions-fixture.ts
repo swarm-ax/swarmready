@@ -59,5 +59,8 @@ export function sessionsFixture(root: string): {
       settledAt: "2025-01-01T00:00:00.000Z",
     }),
   );
+  writer
+    .prepare(`INSERT INTO ${prefix}threads VALUES ('elsewhere', 'other', NULL, NULL, ?, 'private')`)
+    .run(JSON.stringify({ worktreePath: root, branch: "private-title" }));
   return { git, repo, linked, state, writer };
 }
