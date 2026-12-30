@@ -81,6 +81,7 @@ export type UserRetireConfigResult =
       readonly retire: "advise" | "auto";
       readonly autoRetireEnabled: boolean | undefined;
       readonly darwinProcessVisibility?: "same-uid-visible";
+      readonly linuxProcessVisibility?: "same-uid-visible";
       readonly optOutLabels: readonly string[];
       readonly containerMountAllowlist?: readonly ContainerMountRule[];
       readonly containers: "default" | "none";
@@ -455,6 +456,17 @@ export function readUserRetireConfig(
     });
   }
 
+  const linuxProcessVisibility = obj.linuxProcessVisibility;
+  if (linuxProcessVisibility !== undefined && linuxProcessVisibility !== "same-uid-visible") {
+    return Promise.resolve({
+      status: "unknown",
+      path,
+      reason: "unknown-retirement-preference",
+      next,
+      detail: 'Set linuxProcessVisibility to "same-uid-visible" or omit it.',
+    });
+  }
+
   const optOutLabels: string[] = [];
   if (obj.optOutLabels !== undefined) {
     if (!Array.isArray(obj.optOutLabels)) {
@@ -508,6 +520,7 @@ export function readUserRetireConfig(
     retire: retireVal,
     autoRetireEnabled,
     ...(darwinProcessVisibility === undefined ? {} : { darwinProcessVisibility }),
+    ...(linuxProcessVisibility === undefined ? {} : { linuxProcessVisibility }),
     optOutLabels,
     ...(rules === undefined ? {} : { containerMountAllowlist: rules }),
     containers,

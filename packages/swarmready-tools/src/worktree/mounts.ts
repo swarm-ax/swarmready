@@ -259,13 +259,35 @@ export function nestedMount(table: Table, target: string, admin?: string): strin
       (adminPath !== undefined && under(m.point, adminPath)),
   )?.point;
 }
+export interface LinuxProcessEvidence {
+  visibility: "same-uid-visible";
+  sameUid: number;
+  sameUidAllowlisted: number;
+  sameUidContainerVerified: number;
+  sameUidDenied: number;
+  otherUidSkipped: number;
+  /** Mount namespaces with a readable link and a parsed table, excluding the scanner's. */
+  foreignNamespaces: number;
+}
 export interface Match {
-  nested?: string;
-  container?: boolean;
-  containerMounts?: import("./containers.ts").ContainerMount[];
+  nested?: string | undefined;
+  container?: boolean | undefined;
+  containerMounts?: import("./containers.ts").ContainerMount[] | undefined;
   active: boolean;
   exposed: boolean;
-  uncertain?: string;
+  uncertain?: string | undefined;
+  linuxProcessEvidence?: LinuxProcessEvidence;
+}
+export function withLinuxProcessEvidence(match: Match, evidence: LinuxProcessEvidence): Match {
+  return {
+    nested: match.nested,
+    container: match.container,
+    containerMounts: match.containerMounts,
+    active: match.active,
+    exposed: match.exposed,
+    uncertain: match.uncertain,
+    linuxProcessEvidence: evidence,
+  };
 }
 const maxStackedHops = 8;
 // Standard non-stacking kernel filesystems whose superblock key=/... options
@@ -334,6 +356,9 @@ export function mountMatcher(
   probes: {
     readTable?: (kind: ExportTable) => string;
     directory?: (path: string, table: number) => boolean | null;
+    // Use local mounts to resolve devices and layers. Report exposure in the
+    // foreign tables, including copies with the same kernel mount ID.
+    foreignExposureOnly?: boolean;
   } = {},
 ) {
   const own = tables[0] ?? [];
@@ -475,10 +500,12 @@ export function mountMatcher(
     function check(m: Mount, prefix: string | undefined, key: Key) {
       if (prefix === undefined) return;
       if (ownSet.has(m) && prefix !== targetPath) localPrefixes.push(prefix);
-      if (!(key.home && self(m))) match.exposed = true;
+      if (probes.foreignExposureOnly === true ? !ownSet.has(m) : !(key.home && self(m)))
+        match.exposed = true;
       if (ancestors.has(prefix)) match.active = true;
     }
     function opaque(m: Mount) {
+      if (probes.foreignExposureOnly === true && ownSet.has(m)) return;
       match.exposed = true;
       if (ancestors.has(m.point)) match.uncertain ??= m.point;
     }

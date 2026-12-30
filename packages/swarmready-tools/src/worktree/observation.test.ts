@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import * as observation from "./observation.ts";
@@ -58,6 +63,266 @@ void test(busy + "Linux complete view includes descriptors", () => {
   assert.ok(result.complete);
   assert.ok(result.paths.includes("/checkout/open"));
 });
+
+const checkout = "/checkout";
+const scoped = { visibility: "same-uid-visible" } as const;
+const childMount = "77 76 8:2 / / rw - ext4 disk rw\n";
+const hostRoot = "10 1 8:1 / / rw - ext4 disk rw\n";
+const relativeOverlay = "77 76 0:44 / / rw - overlay overlay rw,lowerdir=relative\n";
+function scopedFixture({
+  name = "worker",
+  child = false,
+  mountinfo = childMount,
+  handle,
+}: { name?: string; child?: boolean; mountinfo?: string; handle?: string } = {}) {
+  const base = "/proc/" + other;
+  const thread = base + "/task/999";
+  const fs = fixture();
+  const uid = process.getuid?.() ?? -1;
+  function denied(): never {
+    throw Object.assign(new Error(), { code: "EACCES" });
+  }
+  return {
+    ...fs,
+    stat: (path: string) =>
+      path === thread + "/cwd" && handle === "cwd"
+        ? { dev: 1n, ino: 3n }
+        : path === "/checkout/file" && handle === "cwd"
+          ? { dev: 1n, ino: 3n }
+          : fs.stat(),
+    list: (path: string) => {
+      assert.ok(!path.startsWith("/proc/1/") || path === "/proc/1/task");
+      assert.notEqual(path, thread + "/fd");
+      return path === base + "/task" && handle !== undefined ? [other, "999"] : fs.list(path);
+    },
+    read: (path: string) => {
+      if (path === "/proc/1/status") return "Uid:\t" + (uid + 1) + "\t" + (uid + 1);
+      if (path === base + "/status")
+        return (
+          "Uid:\t" +
+          uid +
+          "\t" +
+          uid +
+          "\nName:\t" +
+          name +
+          "\nNSpid:\t" +
+          other +
+          (child ? "\t2" : "") +
+          "\n"
+        );
+      if (path.startsWith(base + "/") && path.endsWith("/mountinfo")) return mountinfo;
+      if (path.endsWith("/maps"))
+        return handle === "maps" && path === base + "/task/" + other + "/maps"
+          ? "1-2 r--p 0 0:0 0 /checkout/file\n"
+          : "";
+      return fs.read(path);
+    },
+    link: (path: string) => {
+      if (
+        path === "/proc/1/task/1/ns/mnt" ||
+        (handle === undefined && path === base + "/task/" + other + "/ns/mnt")
+      )
+        denied();
+      if (path.startsWith("/proc/1/")) assert.fail("Read another user's process links");
+      if (path.endsWith("/ns/mnt") && handle === "foreign")
+        return path.startsWith(base) ? "mnt:[2]" : "mnt:[1]";
+      if (path === thread + "/" + handle) return "/checkout/file";
+      if (handle === "fd/5" && path === base + "/task/" + other + "/fd/5") return "/checkout/file";
+      if (path.endsWith("/exe")) return "/bin/tool";
+      return path.endsWith("/fd/5") ? "socket:[1]" : fs.link(path);
+    },
+  };
+}
+
+void test(busy + "strict still fails closed on another user's mount namespace", () => {
+  const view = observation.linuxPaths(scopedFixture({ handle: "outside" }));
+  assert.equal(view.partial, true);
+  assert.equal(view.match?.(checkout).linuxProcessEvidence, undefined);
+});
+
+for (const handle of ["cwd", "fd/5", "maps", "foreign"]) {
+  void test(busy + "same UID inspects " + handle + " with aggregate evidence", () => {
+    const view = observation.linuxPaths(scopedFixture({ handle }), undefined, scoped);
+    const match = view.match?.(checkout);
+    assert.ok(match);
+    assert.equal(view.partial, false);
+    assert.equal(match.active, handle !== "foreign");
+    assert.deepEqual(match.linuxProcessEvidence, {
+      ...scoped,
+      sameUid: 1,
+      sameUidAllowlisted: 0,
+      sameUidContainerVerified: 0,
+      sameUidDenied: 0,
+      otherUidSkipped: 1,
+      foreignNamespaces: handle === "foreign" ? 1 : 0,
+    });
+  });
+}
+
+void test(busy + "unreadable host PID requires the configured allowlist", () => {
+  const match = observation.linuxPaths(
+    scopedFixture({ name: "ssh-agent" }),
+    undefined,
+    scoped,
+  ).match;
+  assert.ok(match);
+  assert.equal(match(checkout).uncertain, undefined);
+  assert.equal(match(checkout).linuxProcessEvidence?.sameUidAllowlisted, 1);
+  assert.equal(match(checkout, []).uncertain, "unreadable same-UID process");
+  assert.equal(match(checkout, []).linuxProcessEvidence?.sameUidDenied, 1);
+});
+
+void test(busy + "same UID matches any credential in the status line", () => {
+  const fs = scopedFixture({ handle: "maps" });
+  const uid = process.getuid?.() ?? -1;
+  const status = "/proc/" + other + "/status";
+  const view = observation.linuxPaths(
+    {
+      ...fs,
+      read: (path) =>
+        path === status
+          ? "Uid:\t" + (uid + 1) + "\t" + (uid + 1) + "\t" + (uid + 1) + "\t" + uid
+          : fs.read(path),
+    },
+    undefined,
+    scoped,
+  );
+  assert.equal(view.match?.(checkout).active, true);
+});
+
+void test(busy + "same-UID scan retries a recycled PID and rejects an unstable snapshot", () => {
+  const fs = scopedFixture({ child: true });
+  let reads = 0;
+  const view = observation.linuxPaths(
+    {
+      ...fs,
+      read: (path) =>
+        path === "/proc/" + other + "/stat"
+          ? fs.read(path).replace("100", String(++reads))
+          : fs.read(path),
+    },
+    undefined,
+    { ...scoped, containerInspectionComplete: true },
+  );
+  assert.equal(reads, 4);
+  assert.equal(view.partial, true);
+});
+
+for (const pid of ["1", other]) {
+  void test(
+    busy + "exited PID during same-UID scan leaves a complete snapshot (" + pid + ")",
+    () => {
+      const fs = scopedFixture({ handle: "outside" });
+      let reads = 0;
+      const view = observation.linuxPaths(
+        {
+          ...fs,
+          read(path) {
+            if (path === "/proc/" + pid + "/stat" && ++reads === 2)
+              throw Object.assign(new Error(), { code: "ENOENT" });
+            return fs.read(path);
+          },
+        },
+        undefined,
+        scoped,
+      );
+      assert.equal(reads, 2);
+      assert.equal(view.partial, false);
+    },
+  );
+}
+
+for (const [name, mountinfo, verified] of [
+  ["disjoint", childMount, true],
+  ["host mount namespace", hostRoot, false],
+  ["host bind", childMount + "78 77 8:1 /checkout /data rw - ext4 disk rw\n", false],
+  ["relative overlay", relativeOverlay, false],
+  ["invalid table", "invalid", false],
+] as const) {
+  void test(busy + "unreadable child PID with " + name, () => {
+    const fs = scopedFixture({ child: true, mountinfo, name: "ssh-agent" });
+    const match = observation
+      .linuxPaths(fs, undefined, { ...scoped, containerInspectionComplete: true })
+      .match?.(checkout);
+    assert.ok(match?.linuxProcessEvidence);
+    assert.equal(match.uncertain, verified ? undefined : "unreadable same-UID process");
+    assert.equal(match.linuxProcessEvidence.sameUidContainerVerified, Number(verified));
+    assert.equal(match.linuxProcessEvidence.sameUidDenied, Number(!verified));
+  });
+}
+
+for (const exited of [true, false]) {
+  void test(busy + "missing child thread mountinfo with exited=" + String(exited), () => {
+    const fs = scopedFixture({ child: true });
+    const task = "/proc/" + other + "/task";
+    const thread = task + "/999";
+    let missing = false;
+    const view = observation.linuxPaths(
+      {
+        ...fs,
+        list: (path) => (path === task ? [other, "999"] : fs.list(path)),
+        link(path) {
+          if (path === thread + "/ns/mnt") throw Object.assign(new Error(), { code: "EACCES" });
+          return fs.link(path);
+        },
+        read(path) {
+          if (path === thread + "/mountinfo" || (path === thread + "/stat" && missing && exited)) {
+            missing = true;
+            throw Object.assign(new Error(), { code: "ENOENT" });
+          }
+          return fs.read(path);
+        },
+      },
+      undefined,
+      { ...scoped, containerInspectionComplete: true },
+    );
+    assert.ok(missing);
+    assert.equal(view.partial, false);
+    const result = view.match?.(checkout);
+    assert.ok(result?.linuxProcessEvidence);
+    assert.equal(result.linuxProcessEvidence.sameUidContainerVerified, Number(exited));
+    assert.equal(result.linuxProcessEvidence.sameUidDenied, Number(!exited));
+  });
+}
+
+void test(
+  busy + "child PID proof requires a responding container runtime",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "proc-"));
+    const socket = join(root, "docker.sock");
+    let status = 200;
+    const server = createServer((_req, res) => res.writeHead(status).end("[]"));
+    t.after(() => {
+      server.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    server.listen(socket);
+    await once(server, "listening");
+    const fs = scopedFixture({ child: true });
+    for (const sockets of [[], [join(root, "absent.sock")], [socket], [socket]]) {
+      const scan = await observation.scanBatch(
+        [root],
+        undefined,
+        0,
+        [],
+        sockets,
+        (_fs, inspector, options) => observation.linuxPaths(fs, inspector, options),
+        [],
+        "same-uid-visible",
+      );
+      const result = observation
+        .restoreScan([root], JSON.parse(JSON.stringify(scan)) as typeof scan)
+        .match?.(root);
+      const verified = sockets[0] === socket && status === 200;
+      assert.ok(result?.linuxProcessEvidence);
+      assert.equal(result.uncertain === undefined, verified);
+      assert.equal(result.linuxProcessEvidence.sameUidContainerVerified, Number(verified));
+      assert.equal(result.linuxProcessEvidence.sameUidDenied, Number(!verified));
+      if (verified) status = 500;
+    }
+  },
+);
 // Recorded lsof -F0pn field boundaries, with fixture paths.
 const lsof = "p2149\0\nn/\0\nn/checkout/sub\0\nn/checkout/open\0\n";
 for (const missing of [true, false])

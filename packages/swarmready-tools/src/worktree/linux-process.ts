@@ -3,8 +3,16 @@ import { dirname } from "node:path";
 
 import { scanTool } from "./git.ts";
 import { readExportTable } from "./mount-exports.ts";
-import { lexical, parseMounts, mountMatcher, type Match, type Table } from "./mounts.ts";
-import type { View } from "./observation.ts";
+import {
+  lexical,
+  parseMounts,
+  mountMatcher,
+  withLinuxProcessEvidence,
+  type LinuxProcessEvidence,
+  type Match,
+  type Table,
+} from "./mounts.ts";
+import type { LinuxProcessVisibility, View } from "./observation.ts";
 
 interface Identity {
   dev: bigint;
@@ -211,6 +219,11 @@ interface Permission {
   name: string;
   userService: boolean;
 }
+interface ScanOptions {
+  visibility?: LinuxProcessVisibility;
+  containerInspectionComplete?: boolean;
+}
+
 const defaults = ["ssh-agent", "gpg-agent", "sshd-session", "systemd", "(sd-pam)"];
 function permission(fs: Proc, dir: string): Permission {
   const status = fs.read(dir + "/status");
@@ -228,7 +241,7 @@ function permission(fs: Proc, dir: string): Permission {
         .includes("--user"),
   };
 }
-function scan(fs: Proc, inspector?: number) {
+function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   const pids = fs.list("/proc");
   const info = fs.read("/proc/self/mountinfo");
   const own = parseMounts(info);
@@ -254,7 +267,28 @@ function scan(fs: Proc, inspector?: number) {
   const prefixes: (string | undefined)[] = [""];
   let changed = false;
   const snapshots = new Map<string, string>([["/proc/self/mountinfo", info]]);
-  function failure(dir: string, error: unknown, expectedNs: string, expectedStart: string) {
+  const scoped = options.visibility === "same-uid-visible";
+  const unreadable = new Map<string, Map<string, string>>();
+  const processStarts = new Map<string, string>();
+  const proofSnapshots = new Map<string, { raw: string; start: string }>();
+  let otherUidSkipped = 0;
+  function checkStart(dir: string, expected: string): boolean {
+    try {
+      const current = parseStarttime(fs.read(dir + "/stat"));
+      if (current === undefined) complete = false;
+      else if (current !== expected) changed = true;
+    } catch (error) {
+      if (gone(error)) return false;
+      complete = false;
+    }
+    return true;
+  }
+  function failure(
+    dir: string,
+    error: unknown,
+    expectedNs: string | undefined,
+    expectedStart: string,
+  ) {
     if (gone(error)) return;
     if (
       (error as NodeJS.ErrnoException).code !== "EACCES" &&
@@ -264,22 +298,61 @@ function scan(fs: Proc, inspector?: number) {
       return;
     }
     try {
+      if (scoped) {
+        const base = dir.split("/task/")[0] ?? dir;
+        const dirs = unreadable.get(base) ?? new Map<string, string>();
+        dirs.set(dir, expectedStart);
+        unreadable.set(base, dirs);
+        if (
+          checkStart(dir, expectedStart) &&
+          expectedNs !== undefined &&
+          fs.link(dir + "/ns/mnt") !== expectedNs
+        )
+          changed = true;
+        return;
+      }
       if (!denied.has(dir)) denied.set(dir, permission(fs, dir));
-      if (fs.link(dir + "/ns/mnt") !== expectedNs || starttime(fs, dir) !== expectedStart)
+      if (
+        (expectedNs !== undefined && fs.link(dir + "/ns/mnt") !== expectedNs) ||
+        starttime(fs, dir) !== expectedStart
+      )
         complete = false;
-    } catch {
-      complete = false;
+    } catch (error) {
+      if (!scoped || !gone(error)) complete = false;
     }
   }
   for (const pid of pids) {
     const number = Number(pid);
     if (!/^\d+$/u.test(pid) || number === process.pid || number === inspector) continue;
     const base = "/proc/" + pid;
+    if (scoped) {
+      try {
+        const start = parseStarttime(fs.read(base + "/stat"));
+        const status = fs.read(base + "/status");
+        const uids = /^Uid:[ \t]*(\d+(?:[ \t]+\d+)*)[ \t]*$/mu.exec(status)?.[1]?.split(/[ \t]+/u);
+        const selfUid = process.getuid?.();
+        if (uids === undefined || selfUid === undefined || start === undefined) {
+          complete = false;
+          continue;
+        }
+        if (!uids.includes(String(selfUid))) {
+          otherUidSkipped++;
+          checkStart(base, start);
+          continue;
+        }
+        processStarts.set(base, start);
+      } catch (error) {
+        if (!gone(error)) complete = false;
+        continue;
+      }
+    }
     let tids: string[];
     try {
       tids = fs.list(base + "/task");
     } catch (error) {
-      if (!gone(error)) complete = false;
+      const start = processStarts.get(base);
+      if (start !== undefined) failure(base, error, undefined, start);
+      else if (!gone(error)) complete = false;
       continue;
     }
     let live = false;
@@ -292,7 +365,7 @@ function scan(fs: Proc, inspector?: number) {
         start = parseStarttime(fs.read(dir + "/stat"));
       } catch (error) {
         if (gone(error)) {
-          changed = true;
+          if (!scoped) changed = true;
           continue;
         }
         complete = false;
@@ -306,6 +379,10 @@ function scan(fs: Proc, inspector?: number) {
       try {
         ns = fs.link(dir + "/ns/mnt");
       } catch (error) {
+        if (scoped) {
+          failure(dir, error, undefined, start);
+          continue;
+        }
         if (!gone(error)) {
           complete = false;
           break;
@@ -328,6 +405,7 @@ function scan(fs: Proc, inspector?: number) {
         tasks.push(task);
         const previous = readers.get(ns);
         if (!previous || (previous.root !== "/" && root === "/")) readers.set(ns, { dir, root });
+        if (scoped) live = true;
         if (tid !== pid) continue;
         live = true;
         try {
@@ -337,10 +415,10 @@ function scan(fs: Proc, inspector?: number) {
           // Inspection retries the links and records the failure.
         }
       } catch (error) {
-        if (readers.get(ns)?.root !== "/" && !gone(error)) complete = false;
+        if (!scoped && readers.get(ns)?.root !== "/" && !gone(error)) complete = false;
         failure(dir, error, ns, start);
         // Threads share the leader's credentials. The process is already recorded as unreadable.
-        if (tid === pid && (code(error) === "EACCES" || code(error) === "EPERM")) break;
+        if (!scoped && tid === pid && (code(error) === "EACCES" || code(error) === "EPERM")) break;
       }
     }
   }
@@ -456,6 +534,16 @@ function scan(fs: Proc, inspector?: number) {
     }
   }
   for (const { dir, ns, start } of tasks) {
+    if (scoped) {
+      if (checkStart(dir, start)) {
+        try {
+          if (fs.link(dir + "/ns/mnt") !== ns) changed = true;
+        } catch (error) {
+          if (!gone(error)) complete = false;
+        }
+      }
+      continue;
+    }
     try {
       const currentStart = starttime(fs, dir);
       if (currentStart === undefined) {
@@ -473,12 +561,72 @@ function scan(fs: Proc, inspector?: number) {
       else changed = true;
     }
   }
+  const cache = new Map<string, string | undefined | null>();
+  function exception(base: string, dirs: Map<string, string>) {
+    const liveDirs = Array.from(dirs).filter(([dir, start]) => checkStart(dir, start));
+    if (liveDirs.length === 0) return { exited: true };
+    try {
+      const status = fs.read(base + "/status");
+      const pids = /^NSpid:[ \t]+(\d+(?:[ \t]+\d+)*)[ \t]*$/mu.exec(status)?.[1]?.split(/[ \t]+/u);
+      if (pids?.[0] !== base.slice("/proc/".length)) return {};
+      if (pids.length === 1) return { host: permission(fs, base) };
+      if (options.containerInspectionComplete !== true) return {};
+      const proofTables = [own];
+      const roots = [""];
+      const seen = new Set<string>();
+      for (const [dir, start] of liveDirs) {
+        let raw: string;
+        try {
+          raw = fs.read(dir + "/mountinfo");
+        } catch (error) {
+          if (gone(error) && !checkStart(dir, start)) continue;
+          throw error;
+        }
+        proofSnapshots.set(dir, { raw, start });
+        if (seen.has(raw)) continue;
+        seen.add(raw);
+        const table = parseMounts(raw);
+        if (!table.some((mount) => mount.point === "/")) throw new Error("Missing mount root");
+        proofTables.push(table);
+        roots.push(dir + "/root");
+      }
+      if (proofTables.length === 1) return { exited: true };
+      const mounts = mountMatcher(
+        proofTables,
+        new Set(["/"]),
+        (path, index) => canonical(fs, cache, roots[index], path),
+        {
+          foreignExposureOnly: true,
+          directory: (path, index) => (index === 0 ? (fs.directory?.(path) ?? true) : null),
+        },
+      );
+      return { mounts };
+    } catch (error) {
+      if (gone(error) && liveDirs.every(([dir, start]) => !checkStart(dir, start)))
+        return { exited: true };
+      return {};
+    }
+  }
+  const exceptions = Array.from(unreadable).map(([base, dirs]) => exception(base, dirs));
   for (const [file, raw] of Array.from(snapshots)) {
     try {
       if (fs.read(file) !== raw) changed = true;
     } catch {
       changed = true;
     }
+  }
+  for (const [base, start] of Array.from(processStarts)) {
+    checkStart(base, start);
+  }
+  for (const [dir, { raw, start }] of Array.from(proofSnapshots)) {
+    try {
+      if (fs.read(dir + "/mountinfo") !== raw) changed = true;
+    } catch (error) {
+      if (!gone(error) || checkStart(dir, start)) complete = false;
+    }
+  }
+  for (const dirs of unreadable.values()) {
+    for (const [dir, expected] of Array.from(dirs)) checkStart(dir, expected);
   }
   const ancestors = new Set<string>();
   for (const path of paths) {
@@ -487,7 +635,6 @@ function scan(fs: Proc, inspector?: number) {
       if (p === "/") break;
     }
   }
-  const cache = new Map<string, string | undefined | null>();
   const matchMounts = mountMatcher(
     tables,
     ancestors,
@@ -521,11 +668,45 @@ function scan(fs: Proc, inspector?: number) {
     } catch {
       return { active: false, exposed: true, uncertain: target };
     }
-    const verdict = matchMounts(
-      path,
-      id,
-      admin === undefined ? undefined : Buffer.from(admin).toString("latin1"),
-    );
+    const adminPath = admin === undefined ? undefined : Buffer.from(admin).toString("latin1");
+    const verdict = matchMounts(path, id, adminPath);
+    if (scoped) {
+      const evidence: LinuxProcessEvidence = {
+        visibility: "same-uid-visible",
+        sameUid: processStarts.size,
+        sameUidAllowlisted: 0,
+        sameUidContainerVerified: 0,
+        sameUidDenied: 0,
+        otherUidSkipped,
+        foreignNamespaces: namespaces.size - 1,
+      };
+      for (const { host, mounts, exited } of exceptions) {
+        if (exited === true) continue;
+        if (
+          host &&
+          !host.other &&
+          allow.includes(host.name) &&
+          (host.name !== "systemd" || host.userService)
+        )
+          evidence.sameUidAllowlisted++;
+        else {
+          const result = mounts?.(path, id, adminPath);
+          if (
+            result &&
+            !result.exposed &&
+            !result.active &&
+            result.uncertain === undefined &&
+            result.nested === undefined
+          )
+            evidence.sameUidContainerVerified++;
+          else evidence.sameUidDenied++;
+        }
+      }
+      if (evidence.sameUidDenied > 0) verdict.uncertain ??= "unreadable same-UID process";
+      if (unverified || (mismatchedDevices.size > 0 && mismatchedDevices.has(fs.stat(path).dev)))
+        verdict.uncertain ??= target;
+      return withLinuxProcessEvidence(verdict, evidence);
+    }
     if (verdict.active || verdict.uncertain !== undefined) return verdict;
     if (unverified || (mismatchedDevices.size > 0 && mismatchedDevices.has(fs.stat(path).dev)))
       verdict.uncertain = target;
@@ -542,16 +723,16 @@ function scan(fs: Proc, inspector?: number) {
   }
   return {
     paths: [...paths],
-    complete: complete && !changed && denied.size === 0,
+    complete: complete && !changed && denied.size === 0 && unreadable.size === 0,
     changed,
     match,
     partial: !complete || changed,
   };
 }
-export function linuxPaths(fs: Proc = proc, inspector?: number): View {
+export function linuxPaths(fs: Proc = proc, inspector?: number, options: ScanOptions = {}): View {
   try {
-    const view = scan(fs, inspector);
-    const chosen = view.changed ? scan(fs, inspector) : view;
+    const view = scan(fs, inspector, options);
+    const chosen = view.changed ? scan(fs, inspector, options) : view;
     return {
       paths: chosen.paths,
       complete: chosen.complete,

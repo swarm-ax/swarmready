@@ -8,7 +8,7 @@ import {
   type MountDiffMode,
   type Table,
 } from "./mounts.ts";
-import { processObservation, type View } from "./observation.ts";
+import { processObservation, type LinuxProcessVisibility, type View } from "./observation.ts";
 import type { MountDiff, ProcessMountProvider, StallWitnessProvider } from "./platform.ts";
 
 export interface LinuxProcessMountOptions {
@@ -25,6 +25,7 @@ export interface ScanBatchOptions {
   readonly deadlineMs?: number | undefined;
   readonly containerMountAllowlist?: readonly import("./user-config.ts").ContainerMountRule[];
   readonly containersConfig?: "default" | "none";
+  readonly processVisibility?: LinuxProcessVisibility;
 }
 
 export type LinuxProcessMountProvider = SnapshotProvider;
@@ -124,6 +125,7 @@ export function createLinuxProcessMountProvider(
       options.witness,
       effectiveContainers,
       scanOptions?.containerMountAllowlist,
+      scanOptions?.processVisibility,
     );
     const view = await observer(
       candidates.map(
