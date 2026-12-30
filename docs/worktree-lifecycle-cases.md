@@ -302,7 +302,15 @@ Use a temporary repository and a clean linked checkout. Configure a positive idl
 
 ### WL-unknown-orchestration-owner Unknown orchestration ownership
 
-**Keep.** Test a detached checkout whose harness source failed to report its delegate. Return an incomplete envelope with exit 0 and assert `unknown` with the exact ownership query. Repeat with a nonzero exit and an otherwise clear envelope. Parameterize adapter timeout, error, malformed output, missing or invalid timestamps, future observation, elapsed validity, excessive age, wrong repository, and an explicit unknown claim. Include `complete: true` with empty sources, a missing required source, and duplicate source IDs. Include `complete: false` with all required sources `ok`, with and without a matching clear claim. Test a `pr` selector with absent, abbreviated or malformed `head_sha` and assert incomplete coverage even for an unrelated PR. Add an invalid state, missing or multiple selectors, and a noncanonical path in separate claims that do not match the candidate. Assert an unmatched candidate with a fresh, complete snapshot passes without an explicit clear claim. Assert explicit `ownership: none` reports the mode and neither mode bypasses an independent keep.
+**Keep.** Test a detached checkout whose harness source failed to report its delegate. Return an incomplete envelope with exit 0 and assert `unknown` with the exact ownership query. Repeat with a nonzero exit and an otherwise clear envelope. Parameterize adapter timeout, error, malformed output, missing or invalid timestamps, future observation, elapsed validity, excessive age, wrong repository, and an explicit unknown claim. Include `complete: true` with empty sources, a missing required source, and duplicate source IDs. Include `complete: false` with all required sources `ok`, with and without a matching clear claim. Test a `pr` selector with abbreviated or malformed `head_sha` and assert incomplete coverage even for an unrelated PR. Add an invalid state, missing or multiple selectors, and a noncanonical path in separate claims that do not match the candidate. Assert an unmatched candidate with a fresh, complete snapshot passes without an explicit clear claim. Assert explicit `ownership: none` reports the mode and neither mode bypasses an independent keep.
+
+<a name="wl-pr-claim-without-head-sha"></a>
+
+### WL-pr-claim-without-head-sha Resolve active PR claims during retirement
+
+Omit `head_sha` from an active GitHub PR claim and set `--github-repo`. Assert one batch lookup in eligibility. **Keep** a detached checkout at the exact fork PR head and an attached checkout sharing the fork's branch name. **Keep** every candidate in the pass if the lookup fails or the ownership snapshot expires during lookup. Assert `next` names the PR, its `owner_ref`, and the recovery action. **Keep** with `inspection-timeout` if the lookup consumes the eligibility pass budget.
+
+Allow an unrelated checkout through eligibility and refresh the ownership snapshot after release. Assert final revalidation issues a second lookup. **Retire** with a fresh nonmatching PR observation. **Keep** with `unknown-orchestration-owner` if the second lookup returns a pre-release observation within its normal freshness window.
 
 <a name="wl-gate-agreement"></a>
 
@@ -557,7 +565,7 @@ The internal set policy requires one complete, pinned run from this checkout. Re
 
 ### WL-automatic-retirement-opt-out Per-PR or global automatic-retirement opt-out
 
-**Keep.** Apply the configured per-PR opt-out label, then disable automatic retirement globally in a separate run. Repeat with missing, unreadable, incomplete, or stale labels. Assert zero release or removal calls for failed initial checks. Add the opt-out label after release in a separate run and assert no Git removal. Report the exact explicit retire command for the checkout, subject to all retirement checks and preferences. Test both merge and terminal-PR reconciliation triggers.
+**Keep.** Apply the configured per-PR opt-out label, then disable automatic retirement globally in a separate run. Include an unresolved PR ownership claim in the globally disabled run and assert zero forge calls. Repeat with missing, unreadable, incomplete, or stale labels. Assert zero release or removal calls for failed initial checks. Add the opt-out label after release in a separate run and assert no Git removal. Report the exact explicit retire command for the checkout, subject to all retirement checks and preferences. Test both merge and terminal-PR reconciliation triggers.
 
 <a name="wl-checkouts-on-pr-branch"></a>
 

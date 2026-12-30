@@ -109,8 +109,7 @@ function decodeResolvedPull(row: unknown, number: number): ResolvedPull | undefi
     headRefName.trim() === "" ||
     /[\p{Cc}]/u.test(headRefName) ||
     typeof headRefOid !== "string" ||
-    headRefOid.length !== 40 ||
-    !/^[a-f0-9]+$/u.test(headRefOid) ||
+    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(headRefOid) ||
     typeof isCrossRepository !== "boolean" ||
     (state !== "OPEN" && state !== "MERGED" && state !== "CLOSED")
   )

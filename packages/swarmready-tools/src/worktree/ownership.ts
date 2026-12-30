@@ -254,7 +254,14 @@ export async function ownershipPass(
           : batch.failedNumbers?.includes(id) === true,
       );
       const checkedAt = clock();
-      if (!batch.complete || missing.length || !fresh(checkedAt) || !freshPulls(checkedAt)) {
+      if (!fresh(checkedAt)) {
+        next =
+          pending.map(describe).join(", ") +
+          " could not be checked before the ownership snapshot expired. Regenerate the snapshot and rerun. Inspect the ownership source with " +
+          retry;
+        return unknown();
+      }
+      if (!batch.complete || missing.length || !freshPulls(checkedAt)) {
         if (missing.length) next = lookupFailure(missing);
         return unknown();
       }

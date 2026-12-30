@@ -260,19 +260,6 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
   });
 
   const repoScope = repoWitnessScope(common);
-  const ownershipOptions: Options = emptyOptions(options.repo, cwd);
-  ownershipOptions.refs = options.refs;
-  ownershipOptions.patterns = options.patterns;
-  ownershipOptions.ownership = options.ownership;
-  ownershipOptions.now = options.now;
-  ownershipOptions.releasedAt = options.releasedAt;
-  const ownership = await ownershipPass(
-    ownershipOptions,
-    entries.find((entry) => entry.head)?.head.length ?? 0,
-    witness,
-    repoScope,
-  );
-
   let mountTable: Table | undefined = options.mountTable;
   let processScanObservedAt = monotonic();
   let scanPromise: ReturnType<LinuxProcessMountProvider["scanBatchWithSnapshot"]> | undefined;
@@ -396,6 +383,22 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       ...targets.filter((t) => t !== undefined),
     ];
 
+    const ownershipOptions: Options = emptyOptions(options.repo, cwd);
+    ownershipOptions.refs = options.refs;
+    ownershipOptions.patterns = options.patterns;
+    ownershipOptions.ownership = options.ownership;
+    ownershipOptions.now = options.now;
+    ownershipOptions.releasedAt = options.releasedAt;
+    ownershipOptions.forge = options.forge;
+    ownershipOptions.lookupTimeoutMs = options.lookupTimeoutMs;
+    const ownership = await ownershipPass(
+      ownershipOptions,
+      entries.find((entry) => entry.head)?.head.length ?? 0,
+      witness,
+      repoScope,
+    );
+    const ownershipTimedOut = explicitDeadline !== undefined && monotonic() >= explicitDeadline;
+
     const contexts = entries.map((entry, index): Context => {
       return {
         admin: undefined,
@@ -471,7 +474,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       effective.deadlineMs = deadlineMs;
     }
     let decisions: Map<Context, EligibilityDecision>;
-    if (monotonic() >= deadlineMs) {
+    if (ownershipTimedOut || monotonic() >= deadlineMs) {
       decisions = new Map<Context, EligibilityDecision>();
       const timeoutNext = hasUserinfo(effectiveRetry) ? "swarmready help worktree" : effectiveRetry;
       for (const context of activeContexts) {
@@ -502,7 +505,12 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     // On Linux, if checkout-process was bypassed by a test harness preload and
     // no scan ran yet, still read a live mountinfo snapshot so Step 6 has a real
     // baseline (failing closed if /proc/self/mountinfo is unreadable).
-    if (scanPromise === undefined && process.platform === "linux" && mountTable === undefined) {
+    if (
+      !ownershipTimedOut &&
+      scanPromise === undefined &&
+      process.platform === "linux" &&
+      mountTable === undefined
+    ) {
       try {
         mountTable = processMount.readMountSnapshot();
         effective.mountTable = mountTable;
