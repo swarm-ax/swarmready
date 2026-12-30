@@ -4,6 +4,7 @@ import { stripVTControlCharacters } from "node:util";
 
 import { shellQuote } from "../../shared/output.ts";
 import { defaultMinIdleHours, type TreeStat } from "../gate.ts";
+import { headReflogIsIdle } from "../head-reflog.ts";
 import { mountReadOnly } from "../mounts.ts";
 import { hasUserinfo } from "../remote-url.ts";
 import { treeGate } from "../tree.ts";
@@ -56,30 +57,6 @@ function statMtime(path: string, lstat?: (path: string) => TreeStat): TreeStat |
   } catch {
     return undefined;
   }
-}
-
-// Atomic index replacement (index.lock -> index) updates both admin/index and
-// the admin directory mtime. When admin is newer than cutoff because of
-// admin/index while checkout root and HEAD metadata remain aged, attribute the
-// keep directly to admin/index without skipping or discounting it.
-function recentAdminPath(
-  target: string,
-  admin: string,
-  adminIndex: string,
-  cutoff: number,
-  lstat?: (path: string) => TreeStat,
-): string {
-  const indexStat = statMtime(adminIndex, lstat);
-  if (indexStat === undefined || indexStat.isDir || indexStat.mtimeMs <= cutoff) return admin;
-  const targetStat = statMtime(target, lstat);
-  if (targetStat !== undefined && targetStat.mtimeMs > cutoff) return target;
-  const headPath = join(admin, "HEAD");
-  const headStat = statMtime(headPath, lstat);
-  if (headStat !== undefined && headStat.mtimeMs > cutoff) return headPath;
-  const headLogPath = join(admin, "logs", "HEAD");
-  const headLogStat = statMtime(headLogPath, lstat);
-  if (headLogStat !== undefined && headLogStat.mtimeMs > cutoff) return headLogPath;
-  return adminIndex;
 }
 
 export type RemovabilityRootResult =
@@ -178,23 +155,43 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
   const rootCheck = checkRemovabilityRoot(target, admin, mountTable, options.treeLstat);
   if (!rootCheck.ok) return { reason: "unremovable-entry", next: rootCheck.next };
   const stack = [target, admin];
+  const adminLogs = join(admin, "logs");
+  const headLog = join(adminLogs, "HEAD");
+  const adminHead = join(admin, "HEAD");
   const adminIndex = join(admin, "index");
   const recent = (path: string) => ({
     reason: "recent-activity",
     next: recentActivityNext(retry, path, adminIndex),
   });
+  // A reflog rewrite can refresh these three mtimes. Keep walking so every
+  // other visited path must pass its existing mtime check before reading it.
+  let possibleRewrite: string | undefined;
+  const checkMtime = (path: string, stat: TreeStat) => {
+    if (!(stat.mtimeMs > cutoff)) return undefined;
+    if (path === admin) {
+      const targetStat = statMtime(target, options.treeLstat);
+      if (targetStat !== undefined && targetStat.mtimeMs > cutoff) return recent(target);
+    }
+    if (path === admin || path === adminLogs || path === headLog) {
+      if (possibleRewrite === undefined || path === headLog || possibleRewrite === admin)
+        possibleRewrite = path;
+      return undefined;
+    }
+    if (path === adminIndex && possibleRewrite === admin) {
+      const headStat = statMtime(adminHead, options.treeLstat);
+      if (headStat !== undefined && headStat.mtimeMs > cutoff) return recent(adminHead);
+    }
+    return recent(path);
+  };
   while (stack.length) {
     if (clock() >= deadline) return incomplete;
     const path = stack.pop();
     if (path === undefined) return incomplete;
     if (insideExcluded(path, excluded)) continue;
     const stat = readTreeStat(path, options.treeLstat);
-    if (stat.mtimeMs > cutoff)
-      return recent(
-        path === admin
-          ? recentAdminPath(target, admin, adminIndex, cutoff, options.treeLstat)
-          : path,
-      );
+    const rootActivity = checkMtime(path, stat);
+    if (rootActivity !== undefined) return rootActivity;
+    if (path === headLog && stat.isDir && possibleRewrite !== undefined) return recent(headLog);
     if (!stat.isDir) continue;
     if (!(stat.mode & 0o444)) return incomplete;
     if (!ownedWritableDir(stat, euid)) return unremovable;
@@ -219,7 +216,8 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
       if (item.isDirectory()) stack.push(child);
       else {
         const childStat = readTreeStat(child, options.treeLstat);
-        if (childStat.mtimeMs > cutoff) return recent(child);
+        const childActivity = checkMtime(child, childStat);
+        if (childActivity !== undefined) return childActivity;
         if (sticky && euid !== undefined && childStat.uid !== euid) return unremovable;
       }
     }
@@ -231,5 +229,7 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
       return nested;
   }
   if (clock() >= deadline) return incomplete;
+  if (possibleRewrite !== undefined && !headReflogIsIdle(admin, cutoff, () => clock() >= deadline))
+    return recent(possibleRewrite);
   return undefined;
 });

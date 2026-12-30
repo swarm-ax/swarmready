@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -53,6 +54,18 @@ void test("retire --detached previews and automatically retires only eligible li
   const attached = fx.addBranch("wt-attached", "feature");
   fx.git(fx.repo, "switch", "--detach");
   const clean = fx.addDetached("wt-clean");
+  const logs = join(clean.admin, "logs");
+  const headLog = join(logs, "HEAD");
+  const idleSeconds = Math.floor(Date.now() / 1000) - 48 * 3600;
+  const oldLog = readFileSync(headLog, "utf8").replace(
+    / [0-9]+ (?=[+-][0-9]{4}[\t\n])/u,
+    " " + idleSeconds + " ",
+  );
+  writeFileSync(headLog, oldLog);
+  fx.git(clean.target, "reflog", "expire", "--expire=never", "--expire-unreachable=never", "HEAD");
+  const recentMtime = new Date();
+  utimesSync(clean.admin, recentMtime, recentMtime);
+  utimesSync(logs, recentMtime, recentMtime);
   const dirty = fx.addDetached("wt-dirty");
   const unpublished = fx.addDetached("wt-unpublished");
   const recent = fx.addDetached("wt-recent");

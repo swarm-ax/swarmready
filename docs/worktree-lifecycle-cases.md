@@ -280,6 +280,14 @@ Use a temporary repository and a clean linked checkout. Configure a positive idl
 
 **Keep.** After aging the fixture, touch an ignored file or update the worktree `admin/index`, including a real `git add` with aged checkout mtimes. Keep `admin/index` enforced because stateless inspection cannot prove a recent index rewrite was only a stat-cache refresh. Assert `next` preserves the retry command and names the triggering path; when `admin/index` triggered the keep, direct callers to `git --no-optional-locks status` (see [retirement protocol](#retirement-protocol)). **Differs.** The external orchestration check uses tree and Git metadata mtimes. [T3 Code](#t3-code) uses harness activity.
 
+<a name="wl-recent-activity-reflog"></a>
+
+### WL-recent-activity-reflog Git reflog expiry
+
+**Eligible.** Age the checkout and admin tree, then run `git reflog expire` with idle entries retained. Refresh the mtimes of `admin/` and `admin/logs/` as well. Gate 64 clears the three mtime changes only after a bounded read of a stable, regular `admin/logs/HEAD` shows every entry is at or before the idle cutoff.
+
+**Keep.** Give an entry a timestamp after the cutoff or refresh another checkout or admin path. Keep `recent-activity` also when the reflog is unreadable, empty, invalid, replaced during inspection, over 16 MiB, or reached through a symlink.
+
 <a name="wl-unreadable-git-identity"></a>
 
 ### WL-unreadable-git-identity Unreadable or inconsistent Git identity
