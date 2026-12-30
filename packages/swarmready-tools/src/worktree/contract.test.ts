@@ -12,6 +12,11 @@ void test("the contract keeps its version 1 shape", () => {
   assert.equal(data.version, 1);
   assert.deepEqual(data.capabilities, ["inventory", "retire"]);
   assert.equal(data.invalidUtf8, "bytes:<hex>");
+  assert.deepEqual(data.ownership, {
+    schema: 1,
+    unclaimed: ["clear", "unknown"],
+    closedRoot: true,
+  });
   assert.equal(data.retire.enabled, true);
   assert.deepEqual(data.reasons, [...data.reasons].sort());
   assert.deepEqual(data.retire.reasons, [...data.retire.reasons].sort());

@@ -9,6 +9,16 @@ import { adapter, outside } from "./git.ts";
 import type { StallWitnessProvider } from "./platform.ts";
 import { configWitnessScope } from "./stall-witness.ts";
 
+const ROOT_KEYS = [
+  "repo",
+  "observed_at",
+  "valid_until",
+  "complete",
+  "sources",
+  "claims",
+  "unclaimed",
+];
+const PR_KEYS = ["forge", "repo", "id", "head_sha"];
 type RecordValue = Record<string, unknown>;
 function record(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -73,6 +83,7 @@ async function validClaim(
   return (
     key === "pr" &&
     record(pr) &&
+    Object.keys(pr).every((name) => PR_KEYS.includes(name)) &&
     text(pr.forge) &&
     text(pr.repo) &&
     (text(pr.id) || positive(pr.id)) &&
@@ -93,6 +104,8 @@ async function validate(
 ) {
   if (
     !record(data) ||
+    !Object.keys(data).every((key) => ROOT_KEYS.includes(key)) ||
+    (data.unclaimed !== undefined && data.unclaimed !== "clear" && data.unclaimed !== "unknown") ||
     data.repo !== repo ||
     data.complete !== true ||
     !Array.isArray(data.sources) ||
@@ -114,20 +127,37 @@ async function validate(
     ids.add(source.id);
   }
   if (!required.every((id) => ids.has(id))) return;
+  const unclaimed: "clear" | "unknown" = data.unclaimed === "unknown" ? "unknown" : "clear";
   const claims: Claim[] = [];
   for (const claim of data.claims) {
     if (!(await validClaim(claim, length, realPath))) return;
-    claims.push(claim as Claim);
+    const valid = claim as Claim;
+    // Open world: only a physical checkout identity can grant clearance.
+    if (
+      unclaimed === "unknown" &&
+      valid.state === "clear" &&
+      (valid.branch !== undefined || valid.pr !== undefined)
+    )
+      return;
+    claims.push(valid);
   }
-  return { claims, observed: Date.parse(data.observed_at), until: Date.parse(data.valid_until) };
+  return {
+    claims,
+    observed: Date.parse(data.observed_at),
+    until: Date.parse(data.valid_until),
+    unclaimed,
+  };
 }
+
+type OwnershipState = "active" | "unknown" | "clear";
+type Inspected = Pick<Context, "entry" | "target"> & { admin: string | undefined };
 
 export interface Ownership {
   mode: "none" | "snapshot" | "unknown";
   next: string;
-  check(
-    context: Pick<Context, "entry" | "target"> & { admin: string | undefined },
-  ): "active" | "unknown" | "clear";
+  check(context: Inspected): OwnershipState;
+  // One flat shape for every outcome keeps scriptc narrowing safe.
+  inspect(context: Inspected): { readonly state: OwnershipState; readonly next: string };
 }
 
 export async function ownershipPass(
@@ -137,9 +167,20 @@ export async function ownershipPass(
   repoScope?: string,
 ): Promise<Ownership> {
   const { ownership } = options;
-  if (ownership === "none") return { mode: "none", next: "", check: () => "clear" };
+  if (ownership === "none")
+    return {
+      mode: "none",
+      next: "",
+      check: () => "clear",
+      inspect: () => ({ state: "clear", next: "" }),
+    };
   let next = "swarmready help worktree";
-  const unknown = (): Ownership => ({ mode: "unknown", next, check: () => "unknown" });
+  const unknown = (): Ownership => ({
+    mode: "unknown",
+    next,
+    check: () => "unknown",
+    inspect: () => ({ state: "unknown", next }),
+  });
   if (ownership === undefined) return unknown();
   const claimScope = repoScope ?? configWitnessScope(ownership);
   const readConfig = (path: string) =>
@@ -188,7 +229,7 @@ export async function ownershipPass(
     } else return unknown();
     const snapshot = await validate(data, repo, requiredSources, length, resolveClaimPath);
     if (!snapshot) return unknown();
-    const { claims, observed, until } = snapshot;
+    const { claims, observed, until, unclaimed } = snapshot;
     const clock = options.now ?? Date.now;
     // Check again for each checkout because the batch can outlive the observation.
     const fresh = (now: number) =>
@@ -268,35 +309,47 @@ export async function ownershipPass(
       resolved = batch.pulls;
       next = retry;
     }
+    const query = next;
+    const inspect = ({ entry, target, admin }: Inspected) => {
+      const result = (state: OwnershipState) => ({ state, next: query });
+      const checkedAt = clock();
+      if (!fresh(checkedAt) || !freshPulls(checkedAt)) return result("unknown");
+      let state: Claim["state"] | undefined;
+      let conflict = false;
+      for (const claim of claims) {
+        if (claim.admin_dir !== undefined && admin === undefined) return result("unknown");
+        const pr = claim.pr?.repo.toLowerCase() === repo.toLowerCase() ? claim.pr : undefined;
+        const pull =
+          pr !== undefined && pr.head_sha === undefined ? resolved?.get(Number(pr.id)) : undefined;
+        if (!(
+          (target !== undefined &&
+            (claim.path === target ||
+              // A clear claim names one checkout; a nested one never frees its parent.
+              (claim.state !== "clear" && claim.path?.startsWith(target + "/") === true))) ||
+          (admin !== undefined && claim.admin_dir === admin) ||
+          (entry.branch !== null && claim.branch === "refs/heads/" + entry.branch) ||
+          (pr?.head_sha !== undefined && pr.head_sha.toLowerCase() === entry.head) ||
+          (pull !== undefined &&
+            (pull.head.toLowerCase() === entry.head || pull.branch === entry.branch))
+        ))
+          continue;
+        if (state !== undefined && state !== claim.state) conflict = true;
+        state = claim.state;
+      }
+      if (conflict) return result("unknown");
+      if (state !== undefined) return result(state);
+      return unclaimed === "unknown"
+        ? {
+            state: unclaimed,
+            next: query + " # unclaimed=unknown; attribute checkout or wait for idle",
+          }
+        : result("clear");
+    };
     return {
       mode: "snapshot",
-      next,
-      check({ entry, target, admin }) {
-        const checkedAt = clock();
-        if (!fresh(checkedAt) || !freshPulls(checkedAt)) return "unknown";
-        let state: Claim["state"] | undefined;
-        for (const claim of claims) {
-          if (claim.admin_dir !== undefined && admin === undefined) return "unknown";
-          const pr = claim.pr?.repo.toLowerCase() === repo.toLowerCase() ? claim.pr : undefined;
-          const pull =
-            pr !== undefined && pr.head_sha === undefined
-              ? resolved?.get(Number(pr.id))
-              : undefined;
-          if (!(
-            (target !== undefined &&
-              (claim.path === target || claim.path?.startsWith(target + "/") === true)) ||
-            (admin !== undefined && claim.admin_dir === admin) ||
-            (entry.branch !== null && claim.branch === "refs/heads/" + entry.branch) ||
-            (pr?.head_sha !== undefined && pr.head_sha.toLowerCase() === entry.head) ||
-            (pull !== undefined &&
-              (pull.head.toLowerCase() === entry.head || pull.branch === entry.branch))
-          ))
-            continue;
-          if (state !== undefined && state !== claim.state) return "unknown";
-          state = claim.state;
-        }
-        return state ?? "clear";
-      },
+      next: query,
+      check: (context) => inspect(context).state,
+      inspect,
     };
   } catch {
     return unknown();

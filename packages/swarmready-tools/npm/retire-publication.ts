@@ -97,35 +97,22 @@ export function checkUnpublishedHeadPreview(command: readonly string[]): void {
       }),
     );
     const claim = (locator: object) => ({ owner_ref: "task", state: "active", ...locator });
-    const now = Date.now();
-    writeFileSync(
-      snapshot,
-      JSON.stringify({
-        repo: claimRepo,
-        observed_at: new Date(now).toISOString(),
-        valid_until: new Date(now + 600_000).toISOString(),
-        complete: true,
-        sources: [{ id: "plans", status: "ok" }],
-        claims: [
-          claim({ branch: "refs/heads/topic-branch" }),
-          claim({ path: join(root, "claimed-branch") }),
-          claim({
-            pr: { forge: "github.com", repo: claimRepo, id: "8", head_sha: pinned.head },
-          }),
-          // No head_sha: resolved through one GitHub batch lookup.
-          claim({ pr: { forge: "github.com", repo: claimRepo, id: "7" } }),
-        ],
-      }),
-    );
-
-    const expected = [
-      [unpublished.target, "unpublished-head"],
-      [branch.target, "active-orchestration-owner"],
-      [pinned.target, "active-orchestration-owner"],
-      [resolved.target, "active-orchestration-owner"],
-    ];
-    // Both reachability modes reach a different negative publication result.
-    for (const reachability of ["trusted-remote", "local-tracking"]) {
+    function writeSnapshot(claims: object[], unclaimed?: "unknown") {
+      const now = Date.now();
+      writeFileSync(
+        snapshot,
+        JSON.stringify({
+          repo: claimRepo,
+          observed_at: new Date(now).toISOString(),
+          valid_until: new Date(now + 600_000).toISOString(),
+          complete: true,
+          sources: [{ id: "plans", status: "ok" }],
+          claims,
+          unclaimed,
+        }),
+      );
+    }
+    function preview(reachability: string) {
       const result = runCommand(
         "/usr/bin/env",
         [
@@ -158,14 +145,55 @@ export function checkUnpublishedHeadPreview(command: readonly string[]): void {
       );
       const detail = reachability + " " + result.stdout + result.stderr;
       assert.equal(result.status, 0, detail);
-      const rows = (JSON.parse(result.stdout) as { data: { path: string; reason: string }[] }).data;
-      const reasons = new Map(rows.map((row) => [row.path, row.reason]));
+      const data = (
+        JSON.parse(result.stdout) as {
+          data: { path: string; reason: string; next: string; ownership: string }[];
+        }
+      ).data;
+      return { rows: new Map(data.map((row) => [row.path, row])), detail };
+    }
+    writeSnapshot([
+      claim({ branch: "refs/heads/topic-branch" }),
+      claim({ path: join(root, "claimed-branch") }),
+      claim({ pr: { forge: "github.com", repo: claimRepo, id: "8", head_sha: pinned.head } }),
+      // No head_sha: resolved through one GitHub batch lookup.
+      claim({ pr: { forge: "github.com", repo: claimRepo, id: "7" } }),
+    ]);
+
+    const expected = [
+      [unpublished.target, "unpublished-head"],
+      [branch.target, "active-orchestration-owner"],
+      [pinned.target, "active-orchestration-owner"],
+      [resolved.target, "active-orchestration-owner"],
+    ];
+    // Both reachability modes reach a different negative publication result.
+    for (const reachability of ["trusted-remote", "local-tracking"]) {
+      const { rows, detail } = preview(reachability);
       assert.deepEqual(
-        expected.map(([target = ""]) => [target, reasons.get(target)]),
+        expected.map(([target = ""]) => [target, rows.get(target)?.reason]),
         expected,
         detail,
       );
     }
+
+    // Open world: an exact clear claim passes the ownership gate, an unclaimed
+    // checkout and a disagreement are kept.
+    writeSnapshot(
+      [
+        claim({ state: "clear", path: unpublished.target }),
+        claim({ path: branch.target }),
+        claim({ state: "clear", path: branch.target }),
+      ],
+      "unknown",
+    );
+    const { rows, detail } = preview("local-tracking");
+    assert.equal(rows.get(unpublished.target)?.reason, "unpublished-head", detail);
+    for (const target of [branch.target, pinned.target]) {
+      assert.equal(rows.get(target)?.reason, "unknown-orchestration-owner", detail);
+      assert.equal(rows.get(target)?.ownership, "snapshot", detail);
+    }
+    assert.match(rows.get(pinned.target)?.next ?? "", / # unclaimed=unknown; /u, detail);
+    assert.doesNotMatch(rows.get(branch.target)?.next ?? "", / # unclaimed/u, detail);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

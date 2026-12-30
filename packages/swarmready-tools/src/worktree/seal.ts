@@ -857,12 +857,12 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       };
     }
   }
-  const ownState = ctx.ownership.check({ entry, target, admin });
-  if (ownState !== "clear") {
+  const own = ctx.ownership.inspect({ entry, target, admin });
+  if (own.state !== "clear") {
     return {
       ok: false,
-      reason: ownState + "-orchestration-owner",
-      next: ctx.ownership.next,
+      reason: own.state + "-orchestration-owner",
+      next: own.next,
       detail: "ownership no longer clear at 6.1",
     };
   }

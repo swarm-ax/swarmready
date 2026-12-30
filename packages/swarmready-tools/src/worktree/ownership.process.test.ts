@@ -678,6 +678,42 @@ for (const [name, valid, change] of [
   ["missing forge", false, { claims: [{ ...active, pr: { ...pr, forge: undefined } }] }],
   ["newline SHA", false, { claims: [{ ...active, pr: { ...pr, head_sha: head + "\n" } }] }],
   ["unsafe integer", false, { claims: [{ ...active, pr: { ...pr, id: 2 ** 60 } }] }],
+  ["unclaimed clear", true, { unclaimed: "clear" }],
+  ["unclaimed unknown", true, { unclaimed: "unknown" }],
+  ["unclaimed active", false, { unclaimed: "active" }],
+  ["unclaimed null", false, { unclaimed: null }],
+  ["unclaimed empty", false, { unclaimed: "" }],
+  ["unclaimed number", false, { unclaimed: 123 }],
+  ["unknown root key", false, { notes: "x" }],
+  ["root schema key", false, { schema: 1 }],
+  ["unknown PR key", false, { claims: [{ ...active, pr: { ...pr, url: "x" } }] }],
+  ["closed-world clear branch", true, { claims: [{ ...active, state: "clear", branch }] }],
+  [
+    "closed-world clear PR",
+    true,
+    { unclaimed: "clear", claims: [{ ...active, state: "clear", pr }] },
+  ],
+  [
+    "open-world clear path",
+    true,
+    { unclaimed: "unknown", claims: [{ ...active, state: "clear", path: topic }] },
+  ],
+  [
+    "open-world clear admin_dir",
+    true,
+    { unclaimed: "unknown", claims: [{ ...active, state: "clear", admin_dir: admin(topic) }] },
+  ],
+  [
+    "open-world clear branch",
+    false,
+    { unclaimed: "unknown", claims: [{ ...active, state: "clear", branch }] },
+  ],
+  [
+    "open-world clear PR",
+    false,
+    { unclaimed: "unknown", claims: [{ ...active, state: "clear", pr }] },
+  ],
+  ["open-world active branch", true, { unclaimed: "unknown", claims: [{ ...active, branch }] }],
   ...[
     "/bad",
     "bad/",
@@ -712,6 +748,66 @@ for (const [name, valid, change] of [
     assert.equal(row.ownership === "snapshot", valid, "consumer");
   });
 
+const unattributed = query + " # unclaimed=unknown; attribute checkout or wait for idle";
+const clear = { ...active, state: "clear" };
+for (const [name, claims, reason, next] of [
+  ["no claim", [], "unknown-orchestration-owner", unattributed],
+  ["exact clear path", [{ ...clear, path: topic }], "inspection-incomplete", undefined],
+  [
+    "exact clear admin_dir",
+    [{ ...clear, admin_dir: admin(topic) }],
+    "inspection-incomplete",
+    undefined,
+  ],
+  ["nested clear path", [{ ...clear, path: sub }], "unknown-orchestration-owner", unattributed],
+  ["nested active path", [{ ...active, path: sub }], "active-orchestration-owner", query],
+  [
+    "active and clear",
+    [
+      { ...active, path: topic },
+      { ...clear, path: topic },
+    ],
+    "unknown-orchestration-owner",
+    query,
+  ],
+  [
+    "clear, active branch, clear",
+    [
+      { ...clear, path: topic },
+      { ...active, branch },
+      { ...clear, admin_dir: admin(topic) },
+    ],
+    "unknown-orchestration-owner",
+    query,
+  ],
+] as const)
+  void test(unknown + "open world " + name, async () => {
+    const row = candidate(await inspect({ unclaimed: "unknown", claims }));
+    assert.equal(row.reason, reason);
+    assert.equal(row.ownership, "snapshot");
+    if (next !== undefined) assert.equal(row.next, next);
+    assert.doesNotMatch(row.next, /--ownership none/u);
+  });
+void test(unknown + "open world needs admin identity and freshness", async () => {
+  await inspect({
+    unclaimed: "unknown",
+    claims: [
+      { ...clear, path: topic },
+      { ...clear, admin_dir: admin(detached) },
+    ],
+  });
+  let time = now;
+  const pass = await ownershipPass({ ...options, now: () => time }, head.length);
+  const [entry] = registrations(await inspectGit(repo, ["worktree", "list", "--porcelain", "-z"]));
+  assert.ok(entry);
+  assert.equal(pass.check({ entry, target: topic, admin: undefined }), "unknown");
+  assert.equal(pass.check({ entry, target: topic, admin: admin(topic) }), "clear");
+  time = now + 1000;
+  assert.deepEqual(pass.inspect({ entry, target: topic, admin: admin(topic) }), {
+    state: "unknown",
+    next: query,
+  });
+});
 void test(unknown + "invalid policy points to the configuration", async () => {
   assert.equal(candidate(await inspect({}, {}, { maxAgeMs: 0 })).next, "cat " + shellQuote(config));
 });
