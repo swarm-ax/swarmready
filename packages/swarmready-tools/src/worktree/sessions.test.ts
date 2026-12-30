@@ -225,6 +225,13 @@ void test("requested threads outside the repository report no checkout and no pr
   external("alias", alias);
   external("linked", linked);
   external("linkedMissing", join(linked, "missing"));
+  const deep = join(root, "real", "deleted", "checkout");
+  mkdirSync(join(root, "real"));
+  const redirect = join(root, "redirect");
+  symlinkSync(other, redirect);
+  external("deepDeleted", deep);
+  external("underDangling", join(dangling, "checkout"));
+  external("underSymlink", join(redirect, "checkout"));
   external("relative", "relative");
   external("dangling", dangling);
   external("denied", join(locked, "inside"));
@@ -264,17 +271,19 @@ void test("requested threads outside the repository report no checkout and no pr
     { ...done, id: "local", path: linked },
   ]);
 
-  const ids = "existing deleted nullPath alias linked linkedMissing relative dangling denied";
+  const ids =
+    "existing deleted deepDeleted nullPath alias linked linkedMissing " +
+    "relative dangling underDangling underSymlink denied";
   const threadIds = [...ids.split(" "), "parent", "live", "nonexistent", "existing"];
   const result = await read({ ...input, threadIds });
   assert.equal(result.complete, true);
   const rows = new Map(result.sessions.map((row) => [row.id, row]));
   assert.equal(rows.size, result.sessions.length);
-  for (const id of ["existing", "deleted", "nullPath", "parent"])
+  for (const id of ["existing", "deleted", "deepDeleted", "nullPath", "parent"])
     assert.deepEqual(rows.get(id), none(id));
   for (const id of ["alias", "linked", "child"]) assert.deepEqual(rows.get(id), at(id, linked));
   assert.deepEqual(rows.get("linkedMissing"), at("linkedMissing", join(linked, "missing")));
-  for (const id of ["relative", "dangling", "denied"])
+  for (const id of ["relative", "dangling", "underDangling", "underSymlink", "denied"])
     assert.deepEqual(rows.get(id), { ...done, id });
   assert.deepEqual(rows.get("live"), {
     id: "live",

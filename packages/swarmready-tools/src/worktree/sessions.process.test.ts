@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -127,6 +127,38 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
     );
   }
   git("-C", repo, "config", "--unset", "remote.origin.url");
+
+  // Git still registers these after one is moved and the other loses its parent.
+  const moved = join(root, "moved");
+  const removed = join(root, "nest", "removed");
+  git("-C", repo, "worktree", "add", "-qb", "moved", moved);
+  git("-C", repo, "worktree", "add", "-qb", "removed", removed);
+  const insert = writer.prepare(
+    "INSERT INTO orchestration_v2_projection_threads VALUES (?, 'other', NULL, NULL, ?, 'private-title')",
+  );
+  for (const [id, worktreePath] of [
+    ["moved", moved],
+    ["removed", removed],
+  ] as const)
+    insert.run(id, JSON.stringify({ worktreePath, branch: id }));
+  renameSync(moved, moved + "-away");
+  rmSync(join(root, "nest"), { recursive: true });
+  const gone = json([...base, "--thread-id", "moved", "--thread-id", "removed"]);
+  assert.deepEqual(
+    gone.data.sessions.filter((row) => row.id === "moved" || row.id === "removed"),
+    [
+      ["moved", moved],
+      ["removed", removed],
+    ].map(([id = "", path = ""]) => ({
+      id,
+      state: "open",
+      settled: false,
+      resumable: true,
+      retry: false,
+      path,
+      branch: "refs/heads/" + id,
+    })),
+  );
 
   const corrupt = join(root, "corrupt.sqlite");
   writeFileSync(corrupt, "private-title".repeat(200));

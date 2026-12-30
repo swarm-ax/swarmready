@@ -48,6 +48,33 @@ function checkSchema(db: DatabaseSync): boolean {
   return true;
 }
 
+// ENOENT proves absence only below real directories: a dangling or redirected
+// ancestor can hide a checkout.
+async function provenAbsent(paths: string[], deadline: number): Promise<Set<string>> {
+  const parents = new Set<string>();
+  for (const path of paths)
+    for (let next = dirname(path); next !== dirname(next); next = dirname(next)) parents.add(next);
+  const blocked = new Set<string>();
+  for (const batch of sessionPathBatches(parents)) {
+    const stats = await outsideLstatBatch(
+      batch.map((path) => Buffer.from(path)),
+      sessionRemaining(deadline),
+    );
+    for (const [index, path] of batch.entries()) {
+      const stat = stats[index];
+      if (stat?.status !== "missing" && (stat?.status !== "present" || stat.kind !== "dir"))
+        blocked.add(path);
+    }
+  }
+  const absent = new Set<string>();
+  for (const path of paths) {
+    let next = dirname(path);
+    while (next !== dirname(next) && !blocked.has(next)) next = dirname(next);
+    if (next === dirname(next)) absent.add(path);
+  }
+  return absent;
+}
+
 function linkedPath(path: string, roots: Set<string>): boolean {
   let directory = path;
   while (!roots.has(directory)) {
@@ -227,6 +254,11 @@ export const t3Sessions: SessionHarnessAdapter = {
         for (const [index, path] of batch.entries())
           if (stats[index]?.status === "missing") missing.add(path);
       }
+      const external: string[] = [];
+      for (const { path, project_id, thread_id } of data.rows)
+        if (sessionText(path) && missing.has(path) && !projects.has(project_id))
+          if (requested.has(thread_id)) external.push(path);
+      const absent = await provenAbsent(external, deadline);
       const active = new Set(data.active.map((row) => row.thread_id));
       const observed = Date.parse(result.observed_at);
       const sessions: SessionRecord[] = [];
@@ -264,7 +296,7 @@ export const t3Sessions: SessionHarnessAdapter = {
         else if (
           typeof real === "string" ||
           row.location_type === "null" ||
-          (!owned && absolute && missing.has(raw))
+          (!owned && absolute && absent.has(raw))
         )
           sessions.push({ ...session, checkout: "none" });
         else sessions.push({ ...session });

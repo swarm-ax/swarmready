@@ -1,4 +1,4 @@
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import { InspectionTimeoutError, outside } from "./git.ts";
 
@@ -130,4 +130,45 @@ export function sessionPathBatches(paths: Iterable<string>): string[][] {
   }
   if (batch.length > 0) batches.push(batch);
   return batches;
+}
+
+function ancestors(path: string): string[] {
+  const found: string[] = [];
+  for (let next = dirname(path); next !== dirname(next); next = dirname(next)) found.push(next);
+  return found;
+}
+
+/**
+ * Roots for Git's linked registrations. A registration whose directory cannot be
+ * resolved stays a root, so a session that points there is never "none".
+ */
+export async function sessionLinkedRoots(
+  registered: readonly string[],
+  resolved: readonly (string | null)[],
+  deadline: number,
+): Promise<string[]> {
+  const roots: string[] = [];
+  const unresolved: string[] = [];
+  for (const [index, path] of registered.entries()) {
+    const real = resolved[index];
+    if (typeof real === "string") roots.push(real);
+    else unresolved.push(resolve(path));
+  }
+  const parents = new Set<string>();
+  for (const path of unresolved) for (const parent of ancestors(path)) parents.add(parent);
+  const canonical = new Map<string, string | null>();
+  for (const batch of sessionPathBatches(parents)) {
+    const found = await sessionRealPaths(batch, deadline);
+    for (const [index, path] of batch.entries()) canonical.set(path, found[index] ?? null);
+  }
+  for (const path of unresolved) {
+    roots.push(path);
+    for (const parent of ancestors(path)) {
+      const real = canonical.get(parent);
+      if (typeof real !== "string") continue;
+      roots.push(join(real, relative(parent, path)));
+      break;
+    }
+  }
+  return roots;
 }

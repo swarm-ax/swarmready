@@ -22,6 +22,7 @@ import { retire } from "../worktree/retire.ts";
 import { defaultCommitBudgetMs, defaultSealBudgetMs } from "../worktree/revalidation.ts";
 import { t3Sessions } from "../worktree/sessions-t3.ts";
 import {
+  sessionLinkedRoots,
   sessionPathBatches,
   sessionRealPaths,
   sessionRepo,
@@ -231,12 +232,15 @@ async function runSessions(args: string[]): Promise<ToolResult> {
     const paths: (string | null)[] = [];
     for (const batch of sessionPathBatches(listing.map((entry) => entry.path)))
       paths.push(...(await sessionRealPaths(batch, deadline)));
-    const [primary, ...linked] = paths;
+    const [primary] = paths;
     if (primary === null || primary === undefined) usage();
     primaryRoot = primary;
-    linkedWorktreeRoots = linked.filter(
-      (path): path is string => path !== null && path !== primary,
+    const roots = await sessionLinkedRoots(
+      listing.slice(1).map((entry) => entry.path),
+      paths.slice(1),
+      deadline,
     );
+    linkedWorktreeRoots = roots.filter((path) => path !== primary);
     repo =
       override ??
       sessionRepo(
