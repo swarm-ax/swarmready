@@ -173,7 +173,7 @@ export type GitInspection = (
   ceiling?: string,
 ) => Buffer | Promise<Buffer>;
 export type RemoteLookup = (cwd: string, args: string[], timeout: number) => Promise<Buffer>;
-export type DiscoveryQuery = "registrations" | "common-dir";
+export type DiscoveryQuery = "registrations" | "common-dir" | "origin-url";
 
 export const pinnedGitSettings: readonly string[] = [...settings, ...checkoutSettings];
 
@@ -233,21 +233,30 @@ export async function discoverGit(
   const args =
     query === "registrations"
       ? ["worktree", "list", "--porcelain", "-z"]
-      : ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+      : query === "origin-url"
+        ? ["config", "--get", "remote.origin.url"]
+        : ["rev-parse", "--path-format=absolute", "--git-common-dir"];
   if (runner !== undefined) return runner(repo, args);
-  if (program !== undefined) return inspectGit(program, repo, args);
-  // Enumerate registrations with the caller's Git when the selection could
-  // not be confirmed. Start lookup in the caller's cwd, even with --repo-dir.
-  return discoverUnconfirmed(caller, repo, args);
-}
-
-function discoverUnconfirmed(caller: string, repo: string, args: string[]): Promise<Buffer> {
+  if (program !== undefined && query !== "origin-url") return inspectGit(program, repo, args);
   const env = environment(false);
-  if ((env.PATH ?? "") === "")
-    return Promise.reject(new Error("Unconfirmed Git lookup has no absolute PATH entries"));
+  if (program === undefined && (env.PATH ?? "") === "")
+    throw new Error("Unconfirmed Git lookup has no absolute PATH entries");
+  // Resolve unconfirmed Git from the caller's cwd. Git config exits 1 for an absent key.
+  const command =
+    query === "origin-url" ? '"$@"; code=$?; [ "$code" = 1 ] || exit "$code"' : 'exec "$@"';
   return run(
     shellProgram(),
-    ["-c", 'exec git "$@"', "git", ...settings, ...checkoutSettings, "-C", repo, ...args],
+    [
+      "-c",
+      command,
+      "git",
+      program === undefined ? "git" : gitProgramPath(program),
+      ...settings,
+      ...checkoutSettings,
+      "-C",
+      repo,
+      ...args,
+    ],
     inspectionTimeout,
     env,
     caller,

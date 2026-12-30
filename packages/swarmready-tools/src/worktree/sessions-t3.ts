@@ -4,9 +4,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 import { isTimestamp } from "../shared/files.ts";
-import { outside, outsideLstatBatch } from "./git.ts";
+import { InspectionTimeoutError, outsideLstatBatch } from "./git.ts";
 import {
   sessionObservation,
+  sessionPathBatches,
+  sessionRealPaths,
+  sessionRemaining,
   sessionText,
   type SessionHarnessAdapter,
   type SessionRecord,
@@ -26,59 +29,23 @@ const schema = [
   [pendingSettle, "thread_id"],
 ] as const;
 
+class SessionStoreError extends Error {}
+
 function checkSchema(db: DatabaseSync): boolean {
   for (const [table, names] of schema) {
     const entry = db
       .prepare("SELECT type FROM pragma_table_list WHERE schema = 'main' AND name = ?")
       .get(table);
     if (table === pendingSettle && entry === undefined) return false;
-    if (entry?.type !== "table") throw new Error("Incompatible session projection table.");
+    if (entry?.type !== "table")
+      throw new SessionStoreError("Incompatible session projection table.");
     const columns = db
       .prepare("SELECT name FROM pragma_table_xinfo(?) WHERE hidden = 0")
       .all(table);
     if (!names.split(" ").every((name) => columns.some((col) => col.name === name)))
-      throw new Error("Incompatible session projection columns.");
+      throw new SessionStoreError("Incompatible session projection columns.");
   }
   return true;
-}
-
-function remaining(deadline: number): number {
-  const ms = Math.floor(deadline - performance.now());
-  if (ms < 1) throw new Error("Session inspection exceeded its lookup timeout.");
-  return Math.min(ms, 2147483647);
-}
-
-async function realPaths(paths: string[], deadline: number): Promise<(string | null)[]> {
-  const value: unknown = JSON.parse(
-    await outside("paths", JSON.stringify(paths), "", remaining(deadline)),
-  );
-  if (
-    !Array.isArray(value) ||
-    value.length !== paths.length ||
-    !value.every((path: unknown) => path === null || sessionText(path))
-  )
-    throw new Error("Incomplete session path inspection.");
-  return value as (string | null)[];
-}
-
-function pathBatches(paths: Iterable<string>): string[][] {
-  const limit = 64 * 1024;
-  const batches: string[][] = [];
-  let batch: string[] = [];
-  let bytes = 2;
-  for (const path of paths) {
-    const size = Buffer.byteLength(JSON.stringify(path)) + 1;
-    if (size + 2 > limit) throw new Error("Session path exceeds the inspection limit.");
-    if (bytes + size > limit) {
-      batches.push(batch);
-      batch = [];
-      bytes = 2;
-    }
-    batch.push(path);
-    bytes += size;
-  }
-  if (batch.length > 0) batches.push(batch);
-  return batches;
 }
 
 function linkedPath(path: string, roots: Set<string>): boolean {
@@ -96,12 +63,13 @@ export async function openT3State(path: string, timeout: number): Promise<Databa
   const deadline = performance.now() + timeout;
   if (!sessionText(path)) throw new Error("Supply a valid session store path.");
   const { DatabaseSync } = await import("node:sqlite");
-  const [canonical] = await realPaths([resolve(path)], deadline);
-  if (!sessionText(canonical)) throw new Error("Supply an existing session store file.");
+  const [canonical] = await sessionRealPaths([resolve(path)], deadline);
+  if (!sessionText(canonical))
+    throw new SessionStoreError("Supply an existing session store file.");
   const files = [resolve(path), canonical + "-wal", canonical + "-shm", canonical + "-journal"];
   const stats = await outsideLstatBatch(
     files.map((file) => Buffer.from(file)),
-    remaining(deadline),
+    sessionRemaining(deadline),
   );
   if (
     stats[0]?.status !== "present" ||
@@ -109,8 +77,14 @@ export async function openT3State(path: string, timeout: number): Promise<Databa
       (stat) => stat.status !== "missing" && (stat.status !== "present" || stat.kind !== "file"),
     )
   )
-    throw new Error("Supply a regular session store file with regular SQLite sidecars.");
-  const options = { readOnly: true, defensive: true, timeout: Math.min(2000, remaining(deadline)) };
+    throw new SessionStoreError(
+      "Supply a regular session store file with regular SQLite sidecars.",
+    );
+  const options = {
+    readOnly: true,
+    defensive: true,
+    timeout: Math.min(2000, sessionRemaining(deadline)),
+  };
   const db = new DatabaseSync(pathToFileURL(canonical).href + "?mode=ro", options);
   try {
     db.exec("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
@@ -155,7 +129,8 @@ function snapshot(db: DatabaseSync) {
       FROM projection_projects p, json_each(p.tracked_folders_json) f
   `)
     .all();
-  if (projects.some((row) => row.valid !== 1)) throw new Error("Invalid project projection.");
+  if (projects.some((row) => row.valid !== 1))
+    throw new SessionStoreError("Invalid project projection.");
   // Guard scalar extraction so JSON objects and arrays never cross the database boundary.
   const fields = {
     path: "worktreePath",
@@ -179,7 +154,7 @@ function snapshot(db: DatabaseSync) {
   `)
     .all();
   if (db.prepare(`SELECT 1 FROM ${providers} WHERE json_valid(payload_json) = 0 LIMIT 1`).get())
-    throw new Error("Invalid provider projection.");
+    throw new SessionStoreError("Invalid provider projection.");
   return { active, projects, rows };
 }
 
@@ -210,13 +185,13 @@ export const t3Sessions: SessionHarnessAdapter = {
         input.state ??
         join(isAbsolute(dir) ? dir : join(homedir(), ".t3", "userdata"), "statev2.sqlite");
       const deadline = performance.now() + timeout;
-      const data = readAndClose(await openT3State(state, remaining(deadline)));
+      const data = readAndClose(await openT3State(state, sessionRemaining(deadline)));
       const projectPaths = new Set<string>();
       for (const { path } of data.projects)
         if (sessionText(path) && isAbsolute(path)) projectPaths.add(path);
       const canonical = new Map<string, string | null>();
-      for (const batch of pathBatches(projectPaths)) {
-        const resolved = await realPaths(batch, deadline);
+      for (const batch of sessionPathBatches(projectPaths)) {
+        const resolved = await sessionRealPaths(batch, deadline);
         for (const [index, path] of batch.entries()) canonical.set(path, resolved[index] ?? null);
       }
       const projects = new Set<unknown>();
@@ -233,17 +208,19 @@ export const t3Sessions: SessionHarnessAdapter = {
         if (owned || roots.size > 0) candidates.add(path);
         if (owned || (roots.size > 0 && linkedPath(resolve(path), roots))) relevantPaths.add(path);
       }
-      for (const batch of pathBatches([...candidates].filter((path) => !canonical.has(path)))) {
-        const resolved = await realPaths(batch, deadline);
+      for (const batch of sessionPathBatches(
+        [...candidates].filter((path) => !canonical.has(path)),
+      )) {
+        const resolved = await sessionRealPaths(batch, deadline);
         for (const [index, path] of batch.entries()) canonical.set(path, resolved[index] ?? null);
       }
       const missing = new Set<string>();
-      for (const batch of pathBatches(
+      for (const batch of sessionPathBatches(
         [...relevantPaths].filter((path) => canonical.get(path) === null),
       )) {
         const stats = await outsideLstatBatch(
           batch.map((path) => Buffer.from(path)),
-          remaining(deadline),
+          sessionRemaining(deadline),
         );
         for (const [index, path] of batch.entries())
           if (stats[index]?.status === "missing") missing.add(path);
@@ -263,7 +240,7 @@ export const t3Sessions: SessionHarnessAdapter = {
         if (!linked && !unresolvedLinked && !projects.has(row.project_id)) continue;
         const id = row.thread_id;
         if (row.valid !== 1 || !sessionText(id) || ids.has(id))
-          throw new Error("Invalid session projection.");
+          throw new SessionStoreError("Invalid session projection.");
         ids.add(id);
         const closed = row.closed === 1 || row.finished === 1;
         const live = active.has(id);
@@ -279,11 +256,23 @@ export const t3Sessions: SessionHarnessAdapter = {
           sessions.push({ ...session, path, ...(branch === undefined ? {} : { branch }) });
         else if (typeof real === "string" || row.location_type === "null")
           sessions.push({ ...session, checkout: "none" });
-        else sessions.push(session);
+        else sessions.push({ ...session });
       }
-      remaining(deadline);
+      sessionRemaining(deadline);
       return { ...result, complete: true, sessions };
-    } catch {
+    } catch (error) {
+      if (error instanceof InspectionTimeoutError)
+        input.onIncomplete?.(
+          "Session lookup timed out.",
+          "Retry with a higher --lookup-timeout-ms.",
+        );
+      else
+        input.onIncomplete?.(
+          error instanceof SessionStoreError
+            ? error.message
+            : "The SQLite store could not be read. Check for corruption or a lock.",
+          "Retry with --state PATH to a readable T3 statev2.sqlite with a supported schema.",
+        );
       return result;
     }
   },

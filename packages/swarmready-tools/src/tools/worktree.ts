@@ -11,14 +11,23 @@ import {
 } from "../worktree/evidence-proof-cli.ts";
 import { github } from "../worktree/forge.ts";
 import { emptyOptions, type Options, type ProcessMountSnapshotter } from "../worktree/gate.ts";
-import { protectTransports } from "../worktree/git.ts";
+import { discoverGit, outside, protectTransports } from "../worktree/git.ts";
 import { emptyIgnoredPolicy, ignoredFlags, ignoredOption } from "../worktree/ignored-policy.ts";
 import { inventory, checkIndex } from "../worktree/inventory.ts";
 import { recover } from "../worktree/missing-admin-release.ts";
+import { registrations } from "../worktree/registrations.ts";
 import { hasUserinfo } from "../worktree/remote-url.ts";
 import { parseResourceArgs, runWorktreeResource } from "../worktree/resource-cli.ts";
 import { retire } from "../worktree/retire.ts";
 import { defaultCommitBudgetMs, defaultSealBudgetMs } from "../worktree/revalidation.ts";
+import { t3Sessions } from "../worktree/sessions-t3.ts";
+import {
+  sessionPathBatches,
+  sessionRealPaths,
+  sessionRepo,
+  sessionText,
+  type SessionHarnessAdapter,
+} from "../worktree/sessions.ts";
 import { sanitizeDiagnostic } from "../worktree/setup-config.ts";
 import { parseSetupArgs, runWorktreeSetup } from "../worktree/setup.ts";
 import { closeInherited } from "../worktree/supervise-process.ts";
@@ -26,33 +35,36 @@ import { closeInherited } from "../worktree/supervise-process.ts";
 export const schema = {
   name: "worktree",
   description: "--path DIR with inventory or retire",
-  commands: ["inventory", "contract", "retire", "setup", "resource", "recover"],
+  commands: ["inventory", "contract", "retire", "setup", "resource", "recover", "sessions"],
   flags: [
     // --help and --json are listed once in the global schema.
     "--repo-dir D",
+    "--harness H",
+    "--state P",
+    "--repo ID",
     "--path DIR",
     "--detached",
     "--apply",
     "--branch B",
     "--mode advise|auto",
-    "--process-visibility MODE",
-    "--user-config PATH",
-    "--discard-evidence REL=SHA256",
+    "--process-visibility M",
+    "--user-config P",
+    "--discard-evidence E",
     "--commit-timeout-ms N",
     "--ownership none|CONFIG",
-    "--process-allowlist LIST",
+    "--process-allowlist L",
     "--min-idle-hours N",
     "--walk-budget-ms N",
     "--default-branch B",
-    "--protected-ref REF",
-    "--protected-pattern GLOB",
+    "--protected-ref R",
+    "--protected-pattern G",
     ...ignoredFlags,
     ...evidenceProofFlags,
-    "--github-repo REPO",
+    "--github-repo R",
     "--branch-publication exact-pr|remote-reachable",
     "--forge-max-age-ms N",
-    "--trusted-remote NAME=URL",
-    "--remote-reachability MODE",
+    "--trusted-remote R",
+    "--remote-reachability M",
     "--lookup-timeout-ms N",
     "--config F",
     "--target D",
@@ -64,12 +76,8 @@ export const schema = {
   ],
 };
 export const codes: ReadonlyMap<string, string> = new Map<string, string>();
-function usage(): never {
-  throw new ToolError(
-    "WORKTREE_USAGE",
-    "Invalid worktree command or option.",
-    "Run swarmready help worktree.",
-  );
+function usage(message = "Invalid worktree command or option."): never {
+  throw new ToolError("WORKTREE_USAGE", message, "Run swarmready help worktree.");
 }
 export function parseOptions(args: string[]): Options {
   const cwd = process.cwd();
@@ -177,12 +185,100 @@ export function parseOptions(args: string[]): Options {
     options.forge = github(repository, options.lookupTimeoutMs ?? 15000, maxAge);
   return options;
 }
+const sessionAdapters = new Map<string, SessionHarnessAdapter>([[t3Sessions.id, t3Sessions]]);
+const sessionFlags = ["--harness", "--repo-dir", "--state", "--repo", "--lookup-timeout-ms"];
+
+async function runSessions(args: string[]): Promise<ToolResult> {
+  const values = new Map<string, string>();
+  for (let i = 0; i < args.length; i += 2) {
+    const flag = args[i];
+    const value = args[i + 1];
+    if (
+      flag === undefined ||
+      !sessionFlags.includes(flag) ||
+      values.has(flag) ||
+      !sessionText(value) ||
+      value.startsWith("--")
+    )
+      usage();
+    values.set(flag, value);
+  }
+  const adapter = sessionAdapters.get(values.get("--harness") ?? "");
+  const directory = values.get("--repo-dir");
+  const timeout = values.get("--lookup-timeout-ms") ?? "5000";
+  if (adapter === undefined) usage("Pass --harness t3.");
+  if (directory === undefined) usage("Pass --repo-dir DIR.");
+  if (!/^[1-9]\d*$/u.test(timeout) || Number(timeout) > 2147483647)
+    usage("Pass a positive integer to --lookup-timeout-ms.");
+  const lookupTimeoutMs = Number(timeout);
+  const cwd = process.cwd();
+  const repoDir = resolve(cwd, directory);
+  const override = values.get("--repo");
+  let repo: string;
+  let primaryRoot: string;
+  let linkedWorktreeRoots: string[];
+  try {
+    const listing = registrations(await discoverGit(undefined, repoDir, cwd, "registrations"));
+    if (listing.some((entry) => !entry.pathValid || !sessionText(entry.path))) usage();
+    const deadline = performance.now() + 5000;
+    const paths: (string | null)[] = [];
+    for (const batch of sessionPathBatches(listing.map((entry) => entry.path)))
+      paths.push(...(await sessionRealPaths(batch, deadline)));
+    const [primary, ...linked] = paths;
+    if (primary === null || primary === undefined) usage();
+    primaryRoot = primary;
+    linkedWorktreeRoots = linked.filter(
+      (path): path is string => path !== null && path !== primary,
+    );
+    repo =
+      override ??
+      sessionRepo(
+        await outside(
+          "real",
+          (await discoverGit(undefined, repoDir, cwd, "common-dir"))
+            .toString("utf8")
+            .replace(/\n$/u, ""),
+        ),
+        (await discoverGit(undefined, repoDir, cwd, "origin-url"))
+          .toString("utf8")
+          .replace(/\n$/u, ""),
+      );
+  } catch {
+    return usage(
+      "Pass a readable Git repository to --repo-dir and use --repo ID for an unsupported origin.",
+    );
+  }
+  const state = values.get("--state");
+  const warnings: { code: string; message: string }[] = [];
+  const result = await adapter.read({
+    repo,
+    primaryRoot,
+    linkedWorktreeRoots,
+    lookupTimeoutMs,
+    ...(state === undefined ? {} : { state }),
+    onIncomplete: (reason, action) => {
+      warnings.push({ code: "WORKTREE_SESSIONS_INCOMPLETE", message: reason + " " + action });
+    },
+  });
+  return new ToolResult(
+    result,
+    `sessions=${result.sessions.length} complete=${result.complete}`,
+    null,
+    warnings,
+    { silent: !result.complete },
+  );
+}
+
 export async function run(
   [command, ...args]: string[],
   json = true,
   processMount?: ProcessMountSnapshotter,
 ): Promise<unknown> {
   checkIndex();
+  if (command === "sessions") {
+    if (process.argv[0] === "scriptc") closeInherited();
+    return runSessions(args);
+  }
   if (command === "contract" && !args.length) return contract();
   if (command === "retire") {
     if (process.argv[0] === "scriptc") closeInherited();
