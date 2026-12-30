@@ -21,6 +21,7 @@ import { runCommand, runCommandAsync } from "../../tools/git.ts";
 import { evidenceSmoke } from "./evidence-smoke.ts";
 import { nativeSmokeCacheRoot } from "./native-smoke-cache.ts";
 import { inventorySmoke } from "./npm/inventory-smoke.ts";
+import { sessionsFixture } from "./sessions-fixture.ts";
 
 const cwd = import.meta.dirname;
 const dir = mkdtempSync(join(tmpdir(), "native-"));
@@ -615,6 +616,32 @@ try {
     assert.match(result.stderr, /^USAGE [^\r\n]*swarmready worktree inventory[^\r\n]*\n$/u);
   }
   await inventorySmoke(bin, join(cwd, "src", "cli.ts"));
+  const sessions = sessionsFixture(mkdtempSync(join(dir, "sessions-")));
+  try {
+    const args = [
+      "worktree",
+      "sessions",
+      "--harness",
+      "t3",
+      "--repo-dir",
+      sessions.repo,
+      "--state",
+      sessions.state,
+      "--json",
+    ];
+    const node = run(process.execPath, ["src/cli.ts", ...args]);
+    const native = run(bin, args);
+    assert.equal(node.stderr, "");
+    assert.match(node.stdout, /"complete":true.*"id":"settled"/u);
+    const timestamp = /"observed_at":"\d{4}-\d{2}-\d{2}T[\d:.]+Z"/u;
+    assert.match(native.stdout, timestamp);
+    assert.deepEqual(
+      [native.stdout.replace(timestamp, ""), native.stderr],
+      [node.stdout.replace(timestamp, ""), node.stderr],
+    );
+  } finally {
+    sessions.writer.close();
+  }
   if (process.platform === "linux") {
     const repo = join(dir, "repo");
     const topic = join(dir, "topic");

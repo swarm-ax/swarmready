@@ -1,5 +1,7 @@
 import { dirname, isAbsolute } from "node:path";
 
+import { InspectionTimeoutError, outside } from "./git.ts";
+
 type TerminalState = "completed" | "closed" | "cancelled" | "failed" | "rolled_back";
 
 type SessionPull = { forge: string; repo: string; id: number | string; head_sha?: string };
@@ -36,6 +38,7 @@ export interface SessionReadInput {
   state?: string;
   lookupTimeoutMs?: number;
   now?: number;
+  onIncomplete?: (reason: string, action: string) => void;
 }
 
 export interface SessionHarnessAdapter {
@@ -58,7 +61,10 @@ export function sessionRepo(commonDir: string, origin?: string, override?: strin
   if (!sessionText(origin)) throw new Error("Supply a valid Git origin URL.");
   if (/^file:\/\//iu.test(origin) || isAbsolute(origin) || /^\.{1,2}\//u.test(origin))
     return dirname(commonDir);
-  if (!origin.includes(":")) return dirname(commonDir);
+  const colon = origin.indexOf(":");
+  const slash = origin.indexOf("/");
+  // Git treats a slash before the first colon as a local path.
+  if (colon < 0 || (slash >= 0 && slash < colon)) return dirname(commonDir);
   const url = /^(https?|ssh|git):\/\//iu.test(origin) ? URL.parse(origin) : null;
   const scp = origin.includes("://")
     ? null
@@ -80,4 +86,46 @@ export function sessionObservation(input: SessionReadInput): SessionExport {
   const observed_at = new Date(observed).toISOString();
   if (observed_at.length !== 24) throw new Error("Supply a four-digit observation year.");
   return { repo: input.repo, complete: false, observed_at, sessions: [] };
+}
+
+export function sessionRemaining(deadline: number): number {
+  const ms = Math.floor(deadline - performance.now());
+  if (ms < 1) throw new InspectionTimeoutError();
+  return Math.min(ms, 2147483647);
+}
+
+export async function sessionRealPaths(
+  paths: string[],
+  deadline: number,
+): Promise<(string | null)[]> {
+  const value: unknown = JSON.parse(
+    await outside("paths", JSON.stringify(paths), "", sessionRemaining(deadline)),
+  );
+  if (
+    !Array.isArray(value) ||
+    value.length !== paths.length ||
+    !value.every((path: unknown) => path === null || sessionText(path))
+  )
+    throw new Error("Incomplete session path inspection.");
+  return value as (string | null)[];
+}
+
+export function sessionPathBatches(paths: Iterable<string>): string[][] {
+  const limit = 64 * 1024;
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let bytes = 2;
+  for (const path of paths) {
+    const size = Buffer.byteLength(JSON.stringify(path)) + 1;
+    if (size + 2 > limit) throw new Error("Session path exceeds the inspection limit.");
+    if (bytes + size > limit) {
+      batches.push(batch);
+      batch = [];
+      bytes = 2;
+    }
+    batch.push(path);
+    bytes += size;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
 }
