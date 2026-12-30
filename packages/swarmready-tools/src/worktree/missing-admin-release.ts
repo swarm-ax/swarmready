@@ -953,12 +953,13 @@ export async function releaseRegistered(
     reason: string,
     detail: string,
     mutated = false,
+    next = commands.inspectResource,
   ): ExecuteResourceReleaseWithHookResult => ({
     ok: false,
     status: "error",
     reason,
     detail,
-    next: commands.inspectResource,
+    next,
     retainOwnerRecord: true,
     mutated,
     receipts: [],
@@ -1043,6 +1044,7 @@ export async function releaseRegistered(
             return false;
           }
         };
+        const launch = { dispatched: false };
         const result = await executeResourceReleaseWithHook({
           ...options,
           hook,
@@ -1062,7 +1064,7 @@ export async function releaseRegistered(
               beforeSpawn: async () => {
                 const matches = (await list()).filter((row) => row.raw === entry.raw);
                 const current = matches[0];
-                return (
+                const allowed =
                   matches.length === 1 &&
                   current !== undefined &&
                   current.valid &&
@@ -1072,8 +1074,9 @@ export async function releaseRegistered(
                   current.branch === allocation.branch &&
                   (await live()) &&
                   (await ctx.beforeSpawn?.()) === true &&
-                  project.unchanged()
-                );
+                  project.unchanged();
+                launch.dispatched ||= allowed;
+                return allowed;
               },
             }),
         });
@@ -1091,6 +1094,16 @@ export async function releaseRegistered(
               "admission-lost",
               "Reconcile the release receipt and owner before retrying.",
               true,
+            );
+          // With no hook to run, this record change is the release itself, and the
+          // admission checks above can outlive the ownership snapshot.
+          const owned = launch.dispatched ? undefined : options.recheckOwnership?.();
+          if (owned !== undefined && owned.state !== "clear")
+            return fail(
+              owned.state + "-orchestration-owner",
+              "Ownership was not clear before the owner record changed.",
+              false,
+              owned.next,
             );
           if (result.retainOwnerRecord) {
             if (

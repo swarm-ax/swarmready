@@ -230,9 +230,13 @@ void test("configured retire previews without dispatch and commits the admitted 
     assert.match(readFileSync(join(f.journal, receipt), "utf8"), /completed/u);
   }
 });
-void test("configured retire rechecks ownership after the resource pool lock wait", async (t) => {
+void test("configured retire rechecks ownership after release waits", async (t) => {
   // "kept" preserves every step, so only the owner record would change.
-  for (const mode of ["released", "kept"]) {
+  for (const [mode, expiry] of [
+    ["released", "pool lock"],
+    ["kept", "pool lock"],
+    ["kept", "final admission"],
+  ] as const) {
     const f = hookFixture(t, mode);
     const ownership = join(f.root, "ownership.json");
     const snapshot = join(f.root, "snapshot.json");
@@ -275,11 +279,25 @@ void test("configured retire rechecks ownership after the resource pool lock wai
         admission: {
           ...provider,
           acquire: async (keys, lock, deadline) => {
-            if (new Error().stack?.includes("withResourcePoolLock") === true) {
+            if (
+              expiry === "pool lock" &&
+              new Error().stack?.includes("withResourcePoolLock") === true
+            ) {
               waited = true;
               now += 120_000;
             }
             return provider.acquire(keys, lock, deadline);
+          },
+          verifyHeldExclusive: async (hold, keys) => {
+            // The direct caller tells the check before the owner record write
+            // apart from the release library's earlier checks.
+            const caller = new Error().stack?.split("\n")[2] ?? "";
+            const held = await provider.verifyHeldExclusive(hold, keys);
+            if (expiry === "final admission" && caller.includes("missing-admin-release.ts")) {
+              waited = true;
+              now += 120_000;
+            }
+            return held;
           },
         },
       },
@@ -290,10 +308,12 @@ void test("configured retire rechecks ownership after the resource pool lock wai
     assert.notEqual(row.mutated, true);
     assert.ok(existsSync(f.target) && !existsSync(f.request));
     assert.equal(readFileSync(f.owner, "utf8"), owner);
-    assert.deepEqual(
-      readdirSync(f.journal).filter((name) => name.startsWith("release-")),
-      [],
-    );
+    // The preserved-step receipt precedes the final admission check.
+    if (expiry === "pool lock")
+      assert.deepEqual(
+        readdirSync(f.journal).filter((name) => name.startsWith("release-")),
+        [],
+      );
   }
 });
 void test("configured retire keeps checkouts on uncertain release", (t) => {
