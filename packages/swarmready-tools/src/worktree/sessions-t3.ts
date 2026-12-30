@@ -1,10 +1,10 @@
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 import { isTimestamp } from "../shared/files.ts";
-import { outsideBatch, outsideLstatBatch } from "./git.ts";
+import { outside, outsideLstatBatch } from "./git.ts";
 import {
   sessionObservation,
   sessionText,
@@ -42,16 +42,66 @@ function checkSchema(db: DatabaseSync): boolean {
   return true;
 }
 
+function remaining(deadline: number): number {
+  const ms = Math.floor(deadline - performance.now());
+  if (ms < 1) throw new Error("Session inspection exceeded its lookup timeout.");
+  return Math.min(ms, 2147483647);
+}
+
+async function realPaths(paths: string[], deadline: number): Promise<(string | null)[]> {
+  const value: unknown = JSON.parse(
+    await outside("paths", JSON.stringify(paths), "", remaining(deadline)),
+  );
+  if (
+    !Array.isArray(value) ||
+    value.length !== paths.length ||
+    !value.every((path: unknown) => path === null || sessionText(path))
+  )
+    throw new Error("Incomplete session path inspection.");
+  return value as (string | null)[];
+}
+
+function pathBatches(paths: Iterable<string>): string[][] {
+  const limit = 64 * 1024;
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let bytes = 2;
+  for (const path of paths) {
+    const size = Buffer.byteLength(JSON.stringify(path)) + 1;
+    if (size + 2 > limit) throw new Error("Session path exceeds the inspection limit.");
+    if (bytes + size > limit) {
+      batches.push(batch);
+      batch = [];
+      bytes = 2;
+    }
+    batch.push(path);
+    bytes += size;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
+}
+
+function linkedPath(path: string, roots: Set<string>): boolean {
+  let directory = path;
+  while (!roots.has(directory)) {
+    const parent = dirname(directory);
+    if (parent === directory) return false;
+    directory = parent;
+  }
+  return true;
+}
+
 // Open WAL through its original basename so SQLite can see concurrent commits.
 export async function openT3State(path: string, timeout: number): Promise<DatabaseSync> {
+  const deadline = performance.now() + timeout;
   if (!sessionText(path)) throw new Error("Supply a valid session store path.");
   const { DatabaseSync } = await import("node:sqlite");
-  const [canonical] = await outsideBatch("paths", [resolve(path)]);
+  const [canonical] = await realPaths([resolve(path)], deadline);
   if (!sessionText(canonical)) throw new Error("Supply an existing session store file.");
   const files = [resolve(path), canonical + "-wal", canonical + "-shm", canonical + "-journal"];
   const stats = await outsideLstatBatch(
     files.map((file) => Buffer.from(file)),
-    timeout,
+    remaining(deadline),
   );
   if (
     stats[0]?.status !== "present" ||
@@ -60,7 +110,7 @@ export async function openT3State(path: string, timeout: number): Promise<Databa
     )
   )
     throw new Error("Supply a regular session store file with regular SQLite sidecars.");
-  const options = { readOnly: true, defensive: true, timeout: Math.min(2000, timeout) };
+  const options = { readOnly: true, defensive: true, timeout: Math.min(2000, remaining(deadline)) };
   const db = new DatabaseSync(pathToFileURL(canonical).href + "?mode=ro", options);
   try {
     db.exec("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
@@ -92,7 +142,7 @@ function snapshot(db: DatabaseSync) {
     UNION SELECT s.thread_id FROM ${prefix}subagents s LEFT JOIN ${threads} c ON c.thread_id = s.child_thread_id
       WHERE s.status = 'running' OR s.completion_delivery_state IN ('pending','claimed')
         OR (s.status = 'idle' AND (c.thread_id IS NULL OR (c.deleted_at IS NULL AND c.archived_at IS NULL
-          AND (coalesce(json_type(c.payload_json, '$.settledAt'), 'null') = 'null'
+          AND (coalesce(json_type(c.payload_json, '$.settledAt'), '') != 'text'
             OR json_extract(c.payload_json, '$.settledOverride') = 'active'))))
     ${pending ? "UNION SELECT thread_id FROM " + pendingSettle : ""}
   `)
@@ -159,32 +209,45 @@ export const t3Sessions: SessionHarnessAdapter = {
       const state =
         input.state ??
         join(isAbsolute(dir) ? dir : join(homedir(), ".t3", "userdata"), "statev2.sqlite");
-      const data = readAndClose(await openT3State(state, timeout));
-      const candidates = new Set<string>();
-      for (const { path } of [...data.projects, ...data.rows])
-        if (sessionText(path) && isAbsolute(path)) candidates.add(path);
-      const paths = [...candidates];
-      const canonical = new Map<string, string>();
-      const missing = new Set<string>();
-      for (let offset = 0; offset < paths.length; offset += 128) {
-        const batch = paths.slice(offset, offset + 128);
-        const resolved = await outsideBatch("paths", batch);
-        const unresolved = batch.filter((_, index) => resolved[index] === null);
-        const stats = await outsideLstatBatch(
-          unresolved.map((path) => Buffer.from(path)),
-          timeout,
-        );
-        for (const [index, path] of unresolved.entries())
-          if (stats[index]?.status === "missing") missing.add(path);
-        for (const [index, path] of batch.entries()) {
-          const real = resolved[index];
-          if (sessionText(real)) canonical.set(path, real);
-        }
+      const deadline = performance.now() + timeout;
+      const data = readAndClose(await openT3State(state, remaining(deadline)));
+      const projectPaths = new Set<string>();
+      for (const { path } of data.projects)
+        if (sessionText(path) && isAbsolute(path)) projectPaths.add(path);
+      const canonical = new Map<string, string | null>();
+      for (const batch of pathBatches(projectPaths)) {
+        const resolved = await realPaths(batch, deadline);
+        for (const [index, path] of batch.entries()) canonical.set(path, resolved[index] ?? null);
       }
       const projects = new Set<unknown>();
       for (const { path, project_id } of data.projects)
         if (typeof path === "string" && canonical.get(path) === input.primaryRoot)
           projects.add(project_id);
+
+      const roots = new Set(input.linkedWorktreeRoots);
+      const candidates = new Set<string>();
+      const relevantPaths = new Set<string>();
+      for (const { path, project_id } of data.rows) {
+        if (!sessionText(path) || !isAbsolute(path)) continue;
+        const owned = projects.has(project_id);
+        if (owned || roots.size > 0) candidates.add(path);
+        if (owned || (roots.size > 0 && linkedPath(resolve(path), roots))) relevantPaths.add(path);
+      }
+      for (const batch of pathBatches([...candidates].filter((path) => !canonical.has(path)))) {
+        const resolved = await realPaths(batch, deadline);
+        for (const [index, path] of batch.entries()) canonical.set(path, resolved[index] ?? null);
+      }
+      const missing = new Set<string>();
+      for (const batch of pathBatches(
+        [...relevantPaths].filter((path) => canonical.get(path) === null),
+      )) {
+        const stats = await outsideLstatBatch(
+          batch.map((path) => Buffer.from(path)),
+          remaining(deadline),
+        );
+        for (const [index, path] of batch.entries())
+          if (stats[index]?.status === "missing") missing.add(path);
+      }
       const active = new Set(data.active.map((row) => row.thread_id));
       const observed = Date.parse(result.observed_at);
       const sessions: SessionRecord[] = [];
@@ -194,10 +257,10 @@ export const t3Sessions: SessionHarnessAdapter = {
         const absolute = sessionText(raw) && isAbsolute(raw);
         const real = absolute ? canonical.get(raw) : undefined;
         const path = real ?? (absolute && missing.has(raw) ? resolve(raw) : undefined);
-        const linked =
-          path !== undefined &&
-          input.linkedWorktreeRoots.some((root) => path === root || path.startsWith(root + "/"));
-        if (!linked && !projects.has(row.project_id)) continue;
+        const linked = path !== undefined && roots.size > 0 && linkedPath(path, roots);
+        const unresolvedLinked =
+          real === null && absolute && roots.size > 0 && linkedPath(resolve(raw), roots);
+        if (!linked && !unresolvedLinked && !projects.has(row.project_id)) continue;
         const id = row.thread_id;
         if (row.valid !== 1 || !sessionText(id) || ids.has(id))
           throw new Error("Invalid session projection.");
@@ -212,12 +275,13 @@ export const t3Sessions: SessionHarnessAdapter = {
         const state = live ? "running" : settled ? terminal : idle;
         const session = { id, state, settled, resumable: !settled, retry } as const;
         const branch = branchRef(row.branch);
-        if (path !== undefined && (linked || (real === undefined && path !== input.primaryRoot)))
+        if (path !== undefined && (linked || (real === null && path !== input.primaryRoot)))
           sessions.push({ ...session, path, ...(branch === undefined ? {} : { branch }) });
         else if (typeof real === "string" || row.location_type === "null")
           sessions.push({ ...session, checkout: "none" });
         else sessions.push(session);
       }
+      remaining(deadline);
       return { ...result, complete: true, sessions };
     } catch {
       return result;

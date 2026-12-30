@@ -64,7 +64,10 @@ export function sessionRepo(commonDir: string, origin?: string, override?: strin
     ? null
     : /^(?:[^@/:\s]+@)?([\w.-]+|\[[\da-f:]+\]):([^:\s]+)$/iu.exec(origin);
   const host = url?.hostname ?? scp?.[1];
-  const path = (url?.pathname ?? scp?.[2] ?? "").replace(/^\/+|\/+$/gu, "").replace(/\.git$/iu, "");
+  const path = (url?.pathname ?? scp?.[2] ?? "")
+    .replace(/^\/+|\/+$/gu, "")
+    .replace(/\.git$/iu, "")
+    .replace(/\/+$/gu, "");
   if (host !== undefined && host !== "" && path !== "") return (host + "/" + path).toLowerCase();
   throw new Error("Set a repository ID or configure a supported Git origin URL.");
 }

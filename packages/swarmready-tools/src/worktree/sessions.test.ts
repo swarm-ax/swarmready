@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -53,6 +61,8 @@ function fixture(t: TestContext) {
 void test("session identity and observation are canonical", () => {
   for (const origin of [
     "https://forge/Team/Repo.git/",
+    "https://forge/Team/Repo/.git",
+    "https://forge/Team/Repo/.git/",
     "ssh://git@forge/Team/Repo.git",
     "git@forge:Team/Repo.git",
   ])
@@ -70,7 +80,7 @@ void test("WAL sessions combine every live signal and expose only checkout metad
   const { writer, thread, linked, input } = fixture(t);
   const run = writer.prepare(`INSERT INTO ${prefix}runs VALUES (1, ?, 1, ?)`);
   const runs = "queued preparing starting running waiting".split(" ");
-  const running = [...runs, "bg", "request", "settle", "sub", "idleLive", "delivery"];
+  const running = [...runs, "bg", "request", "settle", "sub", "idleLive", "idleFalse", "delivery"];
   for (const id of running) thread(id);
   for (const state of runs) run.run(state, state);
   writer.exec(`
@@ -79,9 +89,23 @@ void test("WAL sessions combine every live signal and expose only checkout metad
     INSERT INTO pending_settle_scripts VALUES ('settle', 'private');
     INSERT INTO ${prefix}subagents VALUES ('sub', NULL, 'provider_native', 'running', NULL),
       ('idleLive', 'open', 'provider_native', 'idle', NULL), ('idleDone', 'expired', 'provider_native', 'idle', NULL),
+      ('idleFalse', 'falseSettled', 'provider_native', 'idle', NULL),
       ('delivery', NULL, 'provider_native', 'completed', 'claimed');
   `);
   thread("idleDone");
+  thread("falseSettled", { settledAt: false });
+  thread("autoResume", { settledAt: null, limitRecovery: { autoResume: 1 } });
+  thread("archived");
+  thread("deleted");
+  writer.exec(`
+    UPDATE ${prefix}threads SET archived_at = 'closed' WHERE thread_id = 'archived';
+    UPDATE ${prefix}threads SET deleted_at = 'closed' WHERE thread_id = 'deleted';
+  `);
+  const missing = join(linked, "missing");
+  const dangling = join(linked, "dangling");
+  symlinkSync(missing, dangling);
+  thread("missing", { worktreePath: missing });
+  thread("dangling", { worktreePath: dangling });
   thread("expired", { limitRecovery: { autoResume: 1, resetAt: old } });
   thread("retry", { limitRecovery: { resetAt: later } });
   thread("snooze", { snoozedUntil: later });
@@ -101,10 +125,15 @@ void test("WAL sessions combine every live signal and expose only checkout metad
   assert.equal(rows.get("retry")?.retry, true);
   assert.equal(rows.get("snooze")?.state, "paused");
   assert.equal(rows.get("open")?.state, "open");
+  assert.equal(rows.get("autoResume")?.state, "paused");
+  assert.equal(rows.get("autoResume")?.retry, true);
+  for (const id of ["archived", "deleted"]) assert.equal(rows.get(id)?.state, "closed");
   const done = { state: "completed", settled: true, resumable: false, retry: false };
   for (const id of ["main", "outside"])
     assert.deepEqual(rows.get(id), { ...done, id, checkout: "none" });
   assert.deepEqual(rows.get("unknown"), { ...done, id: "unknown" });
+  assert.deepEqual(rows.get("dangling"), { ...done, id: "dangling" });
+  assert.deepEqual(rows.get("missing"), { ...done, id: "missing", path: missing });
   assert.deepEqual(rows.get("externalProject"), {
     ...done,
     id: "externalProject",
@@ -129,8 +158,49 @@ void test("incompatible databases fail closed and the connection rejects writes"
   symlinkSync(input.state, link);
   for (const state of [link, input.primaryRoot, input.state + ".missing"])
     assert.equal((await t3Sessions.read({ ...input, state })).complete, false);
+  const sidecar = input.state + ".sidecar";
+  copyFileSync(input.state, sidecar);
+  symlinkSync(input.state + "-wal", sidecar + "-wal");
+  await assert.rejects(openT3State(sidecar, 2000), /sidecars/u);
+  assert.deepEqual(await t3Sessions.read({ ...input, state: sidecar }), sessionObservation(input));
   writer.exec("DROP TABLE pending_settle_scripts");
   assert.equal((await t3Sessions.read(input)).complete, true);
   writer.exec(`ALTER TABLE ${prefix}runs RENAME COLUMN ordinal TO drift`);
   assert.deepEqual(await t3Sessions.read(input), sessionObservation(input));
+});
+
+void test("malformed thread and provider payloads invalidate the snapshot", async (t) => {
+  const { writer, thread, input } = fixture(t);
+  thread("bad");
+  writer.exec(`UPDATE ${prefix}threads SET payload_json = '{'`);
+  assert.deepEqual(await t3Sessions.read(input), sessionObservation(input));
+  writer.exec(
+    `DELETE FROM ${prefix}threads; INSERT INTO ${prefix}provider_threads VALUES ('bad', 'idle', '{')`,
+  );
+  assert.deepEqual(await t3Sessions.read(input), sessionObservation(input));
+});
+
+void test("snapshot work stays within its budget with thousands of unrelated paths", async (t) => {
+  const { writer, thread, input } = fixture(t);
+  writer.exec("BEGIN");
+  thread("local");
+  for (let i = 0; i < 15000; i++)
+    thread(
+      String(i),
+      { worktreePath: join(input.primaryRoot, "missing", String(i % 3000)) },
+      "other",
+    );
+  writer.exec("COMMIT");
+  for (const linkedWorktreeRoots of [[], input.linkedWorktreeRoots]) {
+    const result = await t3Sessions.read({ ...input, linkedWorktreeRoots, lookupTimeoutMs: 2000 });
+    assert.equal(result.complete, true);
+    assert.deepEqual(
+      result.sessions.map((row) => row.id),
+      ["local"],
+    );
+  }
+  assert.deepEqual(
+    await t3Sessions.read({ ...input, lookupTimeoutMs: 1 }),
+    sessionObservation(input),
+  );
 });
