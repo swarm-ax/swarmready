@@ -2502,15 +2502,18 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           releaseCfg?.recordDir !== undefined ||
           releaseCfg?.plan !== undefined;
 
-        // Step 4.1: the Step 3 snapshot can expire during a long batch. Recheck it
-        // in memory before any release mutates resources.
-        if (project?.config.retire?.releaseHook !== undefined || needsReleaseOrChildren) {
-          const { context } = entry.step3Cand;
-          const own = step3.ownership.inspect({
+        // Step 4.1: the Step 3 snapshot can expire during a long batch or a lock
+        // wait. Recheck it in memory here and again right before each mutation.
+        const { context } = entry.step3Cand;
+        let releaseOwnership = step3.ownership;
+        const recheckOwnership = () =>
+          releaseOwnership.inspect({
             entry: context.entry,
             target: context.target,
             admin: context.admin,
           });
+        if (project?.config.retire?.releaseHook !== undefined || needsReleaseOrChildren) {
+          const own = recheckOwnership();
           if (own.state !== "clear") {
             await admission.release(hold);
             finalRows.push({
@@ -2543,6 +2546,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
                     admin: item.admin,
                     admission,
                     hold,
+                    recheckOwnership,
                     cwd: options.repo,
                     automatic: isAutomatic,
                     preferenceCommand: prefCmd,
@@ -2767,6 +2771,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
                   )
                 : admission,
             hold,
+            recheckOwnership,
             ...(options.journalDir === undefined ? {} : { journalDir: options.journalDir }),
             ...(options.journalDirCheck === undefined
               ? {}
@@ -2814,6 +2819,9 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
                         next: parentCand.decision.next,
                       };
                     }
+                    // The children's retirement can outlive Step 3; this
+                    // newer snapshot governs the parent's own release.
+                    releaseOwnership = recheck.ownership;
                     return { ok: true };
                   },
                 }),

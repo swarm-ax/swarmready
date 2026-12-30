@@ -14,9 +14,20 @@ import {
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { ageTree, cliPath, first, makeFixture } from "../test/retire-e2e-fixture.ts";
+import {
+  ageTree,
+  cliPath,
+  first,
+  idleProcessMount,
+  makeFixture,
+} from "../test/retire-e2e-fixture.ts";
 import { childProcess } from "../test/worktree-process.ts";
-import { adminAdmissionKey, admissionLockFilename, pathAdmissionKey } from "./admission.ts";
+import {
+  adminAdmissionKey,
+  admissionLockFilename,
+  createLinuxAdmissionProvider,
+  pathAdmissionKey,
+} from "./admission.ts";
 import { defaultJournalDir } from "./journal.ts";
 import { createDispatchRecord, utf8PathBytes, writeDispatchRecord } from "./journal.ts";
 import { loadRetireProject } from "./missing-admin-release.ts";
@@ -24,6 +35,7 @@ import { ownerReceiptPath } from "./owner-receipt.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { computeClosePlanSha256 } from "./release.ts";
 import { computeCheckoutId, readResourceRecord } from "./resource-registry.ts";
+import { retire } from "./retire.ts";
 
 const { spawnSync } = childProcess;
 
@@ -146,7 +158,8 @@ function hookFixture(t: TestContext, mode: string) {
     head,
     branch: null,
     recordDir: mode === "link" ? "a/records" : "records",
-    volumeStepIds: volume ? ["volume"] : [],
+    // "kept" marks its only step as a volume, so preserving volumes runs nothing.
+    volumeStepIds: mode === "kept" ? ["service"] : volume ? ["volume"] : [],
     planSha256,
   };
   const bindingSha256 = createHash("sha256")
@@ -165,6 +178,8 @@ function hookFixture(t: TestContext, mode: string) {
     return data.data[0];
   }
   return {
+    fx,
+    env,
     head,
     journalRoot,
     owner: owner.path,
@@ -213,6 +228,72 @@ void test("configured retire previews without dispatch and commits the admitted 
     );
     const receipt = first(readdirSync(f.journal).filter((name) => name.startsWith("release-")));
     assert.match(readFileSync(join(f.journal, receipt), "utf8"), /completed/u);
+  }
+});
+void test("configured retire rechecks ownership after the resource pool lock wait", async (t) => {
+  // "kept" preserves every step, so only the owner record would change.
+  for (const mode of ["released", "kept"]) {
+    const f = hookFixture(t, mode);
+    const ownership = join(f.root, "ownership.json");
+    const snapshot = join(f.root, "snapshot.json");
+    writeFileSync(
+      ownership,
+      JSON.stringify({
+        repo: "example/project",
+        requiredSources: ["plans"],
+        maxAgeMs: 60_000,
+        file: snapshot,
+      }),
+    );
+    let now = Date.now();
+    writeFileSync(
+      snapshot,
+      JSON.stringify({
+        repo: "example/project",
+        observed_at: new Date(now).toISOString(),
+        valid_until: new Date(now + 60_000).toISOString(),
+        complete: true,
+        sources: [{ id: "plans", status: "ok" }],
+        claims: [],
+      }),
+    );
+    const provider = createLinuxAdmissionProvider({
+      lockDir: join(f.root, "state/swarmready/worktree-locks"),
+      now: () => now,
+    });
+    let waited = false;
+    const base = f.baseFlags(["--apply", "--path", f.target, "--config", f.config]);
+    if (mode === "kept") base.push("--preserve-volumes");
+    const owner = readFileSync(f.owner, "utf8");
+    const result = await retire(
+      base.toSpliced(base.indexOf("--ownership") + 1, 1, ownership),
+      true,
+      { ...f.fx.env, env: { ...f.env, AGENT_EVIDENCE_ROOT_WITHIN: f.root } },
+      {
+        processMount: idleProcessMount(),
+        now: () => now,
+        admission: {
+          ...provider,
+          acquire: async (keys, lock, deadline) => {
+            if (new Error().stack?.includes("withResourcePoolLock") === true) {
+              waited = true;
+              now += 120_000;
+            }
+            return provider.acquire(keys, lock, deadline);
+          },
+        },
+      },
+    );
+    const row = first(result.rows);
+    assert.ok(waited, JSON.stringify(row));
+    assert.equal(row.reason, "unknown-orchestration-owner", mode + JSON.stringify(row));
+    assert.notEqual(row.mutated, true);
+    assert.ok(existsSync(f.target) && !existsSync(f.request));
+    assert.equal(readFileSync(f.owner, "utf8"), owner);
+    assert.deepEqual(
+      readdirSync(f.journal).filter((name) => name.startsWith("release-")),
+      [],
+    );
   }
 });
 void test("configured retire keeps checkouts on uncertain release", (t) => {

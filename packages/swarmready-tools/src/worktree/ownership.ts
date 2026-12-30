@@ -152,6 +152,12 @@ async function validate(
 type OwnershipState = "active" | "unknown" | "clear";
 type Inspected = Pick<Context, "entry" | "target"> & { admin: string | undefined };
 
+// Synchronous, in-memory recheck for a release that waited since eligibility.
+export type OwnershipRecheck = () => {
+  readonly state: OwnershipState;
+  readonly next: string;
+};
+
 export interface Ownership {
   mode: "none" | "snapshot" | "unknown";
   next: string;

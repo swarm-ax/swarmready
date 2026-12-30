@@ -32,6 +32,7 @@ import {
   withExcludedDirs,
 } from "./journal.ts";
 import { closeOnExec, currentUid, type DirectoryCheckOptions } from "./lock-dir.ts";
+import type { OwnershipRecheck } from "./ownership.ts";
 import type { AdmissionHold } from "./platform.ts";
 import {
   computeClosePlanSha256,
@@ -110,6 +111,8 @@ interface ReleaseReceiptFile {
 }
 
 export interface ExecuteReleaseOptions {
+  // Called after every await, immediately before a plan step mutates.
+  readonly recheckOwnership?: OwnershipRecheck;
   readonly common: string;
   readonly target: string;
   readonly admin: string;
@@ -960,6 +963,17 @@ export async function executeResourceRelease(
           receipts,
         };
       }
+      const owned = options.recheckOwnership?.();
+      if (owned !== undefined && owned.state !== "clear") {
+        return {
+          ok: false,
+          reason: owned.state + "-orchestration-owner",
+          next: owned.next,
+          mutated,
+          receiptPath,
+          receipts,
+        };
+      }
       options.onStepStart?.(step.id);
       const stepCap =
         step.stepTimeoutMs === undefined ? remainingMs : Math.min(step.stepTimeoutMs, remainingMs);
@@ -1018,6 +1032,8 @@ export async function executeResourceRelease(
 }
 
 export interface ExecuteResourceReleaseWithHookOptions {
+  // Called after every await, immediately before the hook or owner record changes.
+  readonly recheckOwnership?: OwnershipRecheck;
   readonly common: string;
   readonly target: string;
   readonly admin: string;
@@ -1531,6 +1547,15 @@ export async function executeResourceReleaseWithHook(
     initialReceiptWritten: false,
     beforeSpawnCalled: false,
     hookLaunched: false,
+    lostState: "",
+    lostNext: "",
+  };
+  const stillOwned = (): boolean => {
+    const owned = options.recheckOwnership?.();
+    if (owned === undefined || owned.state === "clear") return true;
+    launchState.lostState = owned.state;
+    launchState.lostNext = owned.next;
+    return false;
   };
   let launchDeadlineMs = deadlineMs;
 
@@ -1560,6 +1585,7 @@ export async function executeResourceReleaseWithHook(
       launchState.budgetExhaustedBeforeLaunch = true;
       return false;
     }
+    if (!stillOwned()) return false;
     if (!priorExisted && !launchState.initialReceiptWritten) {
       if (
         !writeReceiptAtomic(repoJournalDir.canonical, receiptPath, {
@@ -1632,6 +1658,22 @@ export async function executeResourceReleaseWithHook(
     ...(options.readMountinfo === undefined ? {} : { readMountinfo: options.readMountinfo }),
   });
 
+  // A plan with nothing left to run still changes the owner record.
+  if (!launchState.hookLaunched && hookResult.ok) stillOwned();
+  if (launchState.lostState !== "") {
+    return {
+      ok: false,
+      status: "error",
+      reason: launchState.lostState + "-orchestration-owner",
+      next: launchState.lostNext,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: false,
+      receiptPath,
+      receipts: prior,
+      remainingStepIds: pendingStepIds,
+    };
+  }
   if (launchState.admissionLostBeforeLaunch) {
     return {
       ok: false,

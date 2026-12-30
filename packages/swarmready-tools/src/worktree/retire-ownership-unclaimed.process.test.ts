@@ -5,6 +5,8 @@ import { test, type TestContext } from "node:test";
 
 import { first, makeFixture } from "../test/retire-e2e-fixture.ts";
 import { createLinuxAdmissionProvider } from "./admission.ts";
+import { resolveProgram } from "./git-program.ts";
+import { computeClosePlanSha256 } from "./release-hook.ts";
 import { retire } from "./retire.ts";
 
 const repository = "example/project";
@@ -129,5 +131,52 @@ void test("WL-unknown-orchestration-owner rechecks freshness before resource rel
   assert.equal(row.ownership, "snapshot");
   assert.notEqual(row.mutated, true);
   assert.equal(released, false);
+  assert.ok(existsSync(target));
+});
+
+void test("WL-unknown-orchestration-owner rechecks freshness after a plan step's pool lock wait", async (t) => {
+  const { fx, flags, writeSnapshot } = openWorld(t);
+  const { target } = fx.addDetached("wt-expired-in-pool-wait");
+  let now = Date.now();
+  writeSnapshot(now, "unknown", [target]);
+  const provider = createLinuxAdmissionProvider({ lockDir: fx.lockDir, now: () => now });
+  const program = await resolveProgram("true");
+  assert.ok(program);
+  const plan = {
+    ownerTarget: target,
+    steps: [{ id: "service", ownerTarget: target, poolKey: "services", program }],
+  };
+  let started = false;
+  const result = await retire(
+    flags("--path", target),
+    true,
+    fx.env,
+    fx.baseOverrides({
+      now: () => now,
+      admission: {
+        ...provider,
+        acquire: async (keys, lock, deadline) => {
+          if (new Error().stack?.includes("executeResourceRelease") === true) now += 120_000;
+          return provider.acquire(keys, lock, deadline);
+        },
+      },
+      releaseByTarget: new Map([
+        [
+          target,
+          {
+            plan,
+            expectedPlanSha256: computeClosePlanSha256(plan),
+            onStepStart: () => {
+              started = true;
+            },
+          },
+        ],
+      ]),
+    }),
+  );
+  const row = first(result.rows);
+  assert.equal(row.reason, "unknown-orchestration-owner", JSON.stringify(row));
+  assert.notEqual(row.mutated, true);
+  assert.equal(started, false);
   assert.ok(existsSync(target));
 });

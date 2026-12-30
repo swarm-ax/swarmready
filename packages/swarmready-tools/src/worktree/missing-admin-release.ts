@@ -935,6 +935,7 @@ type RegisteredRelease = Pick<
   | "retryCommand"
   | "recoveryCommand"
   | "preserveVolumes"
+  | "recheckOwnership"
 > & { admitBudgetMs: number; monotonic: () => number; env: NodeJS.ProcessEnv };
 
 // Reuse the allocator's external binding for a live Git registration. Keep the
