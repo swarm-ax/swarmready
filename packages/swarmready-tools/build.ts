@@ -27,6 +27,42 @@ if (process.argv.includes("--clean")) {
       "export declare function createContentionSampler(options?: ContentionSamplerOptions): ContentionSampler;\n" +
       "export declare function sampleContentionWindow(samples: readonly ContentionSample[], startedAt: number, finishedAt: number): ContentionWindow;\n",
   );
+  const runnerPool = await readFile("src/runner-pool/types.ts", "utf8");
+  await writeFile(
+    "dist/runner-pool/index.d.ts",
+    runnerPool +
+      `
+export interface MeasureRunnerPoolOptions {
+  selfRepo: string;
+  token?: string;
+  apiBaseUrl?: string;
+  allowUnauthenticated?: boolean;
+  excludeJobId?: number;
+  excludeJobName?: string;
+  excludeRunId?: number;
+  excludeSelfSlot?: boolean;
+  fetch?: (url: string, init: RequestInit) => Promise<Response>;
+  now?: () => number;
+}
+
+interface RunnerPoolCliResult {
+  data: unknown;
+  human: string | null;
+  error: (Error & { readonly code: string; readonly nextAction: string }) | null;
+  warnings: { code: string; message: string }[];
+  silent: boolean;
+  stderr: readonly string[];
+  exitCode: 0 | 1 | 2 | undefined;
+  rawHumanError: boolean;
+}
+
+export declare function parseRunnerPoolConfig(input: unknown): RunnerPoolConfig;
+export declare function loadRunnerPoolConfig(path?: string): RunnerPoolConfig;
+export declare function measureRunnerPool(input: RunnerPoolConfig, options: MeasureRunnerPoolOptions): Promise<PoolSnapshot>;
+export declare function decidePoolBudget(config: RunnerPoolConfig, snapshot: PoolSnapshot, req: PoolBudgetRequest): PoolBudgetDecision;
+export declare function runRunnerPoolCli(args: string[]): Promise<RunnerPoolCliResult>;
+`,
+  );
   await mkdir(".pack/templates", { recursive: true });
   await writeFile(
     ".pack/package.json",

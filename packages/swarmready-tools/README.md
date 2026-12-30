@@ -59,11 +59,23 @@ aliases by basename: symlink `swarmready-agent-guard`, `swarmready-ci-classify`,
 `swarmready-token-audit` to the installed `swarmready` binary.
 
 No Node.js runtime is required for `schema`, `help`, `agent-guard`,
-`ci-classify`, `config-ratchet`, `evidence`, `hotspots`, `token-audit`,
+`ci-classify`, `config-ratchet`, `evidence`, `hotspots`, `runner-pool`, `token-audit`,
 `worktree contract`, `worktree inventory`, or `worktree retire`. The standalone
 binary has no
 `dist/cli.js` fallback. For `worktree setup`, `resource`, and `recover`, install
 the npm package and Node.js 22.17.0 or later.
+
+## Shared runner budgets
+
+Validate `.github/runner-pool.json` offline with `swarmready runner-pool check`.
+In GitHub Actions, run `swarmready runner-pool budget --github-output "$GITHUB_OUTPUT"`
+to size a matrix and decide whether to start a second lane. Use `--json` to
+inspect the job counts and decision.
+
+Import `loadRunnerPoolConfig`, `measureRunnerPool`, and `decidePoolBudget`
+from `@swarm-ax/swarmready-tools/runner-pool` to calculate the budget in
+process. See the [runner-pool guide](https://github.com/swarm-ax/swarmready/blob/main/docs/runner-pool.md)
+for the configuration, token access, and behavior when a read fails.
 
 ## Durable evidence
 

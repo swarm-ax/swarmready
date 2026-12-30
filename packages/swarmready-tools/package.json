@@ -34,6 +34,7 @@
   "exports": {
     "./ci-recovery": "./dist/ci-recovery/index.js",
     "./evidence": "./dist/evidence/index.js",
+    "./runner-pool": "./dist/runner-pool/index.js",
     "./package.json": "./package.json"
   },
   "publishConfig": {
