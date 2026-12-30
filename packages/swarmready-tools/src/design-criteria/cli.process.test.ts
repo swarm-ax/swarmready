@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -55,6 +55,17 @@ void test("design-criteria CLI validates designs, Git inputs and edit hooks", (t
   const missing = run(["check", "--staged", "--stdin"]);
   assert.equal(missing.status, 2);
   assert.match(missing.stderr, /DESIGN_CRITERIA_USAGE[^\n]*\naction:/u);
+  for (const flags of [
+    ["show", "--id", "agent-friendly", "--id", "no-friction"],
+    ["show", "--config", "one.json", "--config", "two.json"],
+    ["check", "--changed-from", "HEAD", "--changed-from", "HEAD"],
+    ["check", "--stdin", "--stdin"],
+    ["show", "--id", "", "--id", "agent-friendly"],
+  ]) {
+    const result = run(flags, "");
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /DESIGN_CRITERIA_USAGE[^\n]*\naction:/u);
+  }
   const config = run(["show", "--config", "missing.json", "--json"]);
   assert.equal(config.status, 2);
   assert.equal(config.stderr, "");
@@ -78,6 +89,12 @@ void test("design-criteria CLI validates designs, Git inputs and edit hooks", (t
   git("add", "--", file);
   writeFileSync(join(cwd, file), valid);
   assert.equal(run(["check", "--staged"]).status, 1);
+  writeFileSync(join(cwd, file), Buffer.concat([Buffer.from(valid), Buffer.from([0x80, 0xff])]));
+  git("add", "--", file);
+  const badEncoding = run(["check", "--staged"]);
+  assert.equal(badEncoding.status, 2);
+  assert.match(badEncoding.stderr, /DESIGN_CRITERIA_USAGE[^\n]*\naction:/u);
+  writeFileSync(join(cwd, file), valid);
   writeFileSync(join(cwd, "draft.md"), "Incomplete");
   const event = { hook_event_name: "PostToolUse", tool_name: "MultiEdit" };
   assert.deepEqual(run(["hook"], JSON.stringify({ ...event, path: "notes.md" })), quiet);
@@ -93,4 +110,24 @@ void test("design-criteria CLI validates designs, Git inputs and edit hooks", (t
   assert.equal(advisory.status, 0);
   assert.equal(advisory.stderr, "");
   assert.equal(json(advisory.stdout).error.code, "DESIGN_CRITERIA_INCOMPLETE");
+  const externalDir = mkdtempSync(join(tmpdir(), "design-criteria-external-"));
+  t.after(() => rmSync(externalDir, { recursive: true, force: true }));
+  const external = join(externalDir, "draft.md");
+  writeFileSync(external, "Incomplete");
+  const externalEvent = JSON.stringify({ ...event, path: external });
+  const relativeOnly = { schemaVersion: 1, designPaths: ["**/*.md"] };
+  writeFileSync(configPath, JSON.stringify(relativeOnly));
+  assert.deepEqual(run(["hook", "--repo-dir", cwd], externalEvent), quiet);
+  writeFileSync(configPath, JSON.stringify({ ...relativeOnly, hookPaths: [external] }));
+  assert.equal(run(["hook", "--repo-dir", cwd], externalEvent).status, 2);
+
+  for (const target of ["missing.md", "notes.md", null]) {
+    rmSync(configPath, { recursive: true });
+    if (target === null) mkdirSync(configPath);
+    else symlinkSync(join(cwd, target), configPath);
+    const result = run(["init"]);
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /DESIGN_CRITERIA_CONFIG[^\n]*\naction:/u);
+  }
 });

@@ -98,8 +98,10 @@ export function checkHook(
 ): ToolResult {
   const path = resolve(cwd, file);
   const repoPath = relative(root, path);
+  const inside =
+    repoPath !== "" && repoPath !== ".." && !repoPath.startsWith("../") && !isAbsolute(repoPath);
   const matches = [...config.designPaths, ...config.hookPaths].some((pattern) =>
-    matchesGlob(pattern, isAbsolute(pattern) ? path : repoPath),
+    isAbsolute(pattern) ? matchesGlob(pattern, path) : inside && matchesGlob(pattern, repoPath),
   );
   return findings(
     matches ? [checkDesignMarkdown(readDesign(path), checkerConfig(config), { file })] : [],

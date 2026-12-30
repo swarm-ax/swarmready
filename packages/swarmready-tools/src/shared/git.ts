@@ -76,6 +76,10 @@ export function spawnGitSync(
   };
 }
 
+export function readGitBytes(args: readonly string[], cwd: string, maxBuffer: number): Buffer {
+  return execFileSync("git", [...args], { cwd, maxBuffer, stdio: ["ignore", "pipe", "pipe"] });
+}
+
 export function gitContext(cwd: string): {
   topLevel: string;
   commonDir: string;

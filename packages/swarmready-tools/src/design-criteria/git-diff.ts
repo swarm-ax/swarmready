@@ -1,9 +1,9 @@
-import { spawnGitSync } from "../shared/git.ts";
+import { readGitBytes, spawnGitSync } from "../shared/git.ts";
 import { ToolError } from "../shared/output.ts";
 import { matchesGlob } from "./glob.ts";
 
-function git(cwd: string, args: string[], action: string, maxBuffer?: number): string {
-  const result = spawnGitSync(args, { cwd, maxBuffer });
+function git(cwd: string, args: string[], action: string): string {
+  const result = spawnGitSync(args, { cwd });
   const fallback = result.errorMessage ?? "Git could not read the design files.";
   if (result.status !== 0)
     throw new ToolError("DESIGN_CRITERIA_USAGE", result.stderr.trim() || fallback, action);
@@ -33,5 +33,15 @@ export function readStaged(root: string, file: string, limit: number): string {
   const oid = /^100(?:644|755) ([a-f0-9]+) 0\t/u.exec(entry)?.[1];
   if (oid === undefined)
     throw new ToolError("DESIGN_CRITERIA_USAGE", "Invalid staged design: " + file, action);
-  return git(root, ["cat-file", "blob", oid], action, limit);
+  try {
+    const bytes = readGitBytes(["cat-file", "blob", oid], root, limit);
+    if (bytes.length > limit) throw new Error("Staged design exceeds the size limit.");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new ToolError(
+      "DESIGN_CRITERIA_USAGE",
+      "Cannot read staged UTF-8 design: " + file,
+      action,
+    );
+  }
 }

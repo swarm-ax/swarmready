@@ -64,6 +64,7 @@ function parse(command: keyof typeof commandFlags, args: string[]) {
   const parsed = parseArgs({
     args,
     allowPositionals: command === "check",
+    tokens: true,
     options: {
       id: { type: "string" },
       "repo-dir": { type: "string" },
@@ -82,9 +83,14 @@ function parse(command: keyof typeof commandFlags, args: string[]) {
     },
   });
   const flags = command === "init" ? [] : [...common, ...commandFlags[command]];
-  for (const [name, value] of Object.entries(parsed.values)) {
+  const seen = new Set<string>();
+  for (const token of parsed.tokens) {
+    if (token.kind !== "option") continue;
+    const { name, value } = token;
+    if (seen.has(name)) throw usage("Pass --" + name + " only once.");
     if (value === "" || !flags.includes(name))
       throw usage("Invalid --" + name + " for " + command + ".");
+    seen.add(name);
   }
   return parsed;
 }
@@ -95,13 +101,18 @@ function init(): ToolResult {
   try {
     const entry = lstatSync(dir, { throwIfNoEntry: false });
     if (entry !== undefined && !entry.isDirectory()) throw new Error("Expected a real directory.");
+    const target = lstatSync(path, { throwIfNoEntry: false });
+    if (target !== undefined && !target.isFile())
+      throw new Error("Expected a regular file at " + path + ".");
     const created = atomicWrite(path, '{\n  "schemaVersion": 1\n}\n', "create");
+    if (!created && !lstatSync(path).isFile())
+      throw new Error("Expected a regular file at " + path + ".");
     return new ToolResult({ path, created }, (created ? "Created " : "Already exists: ") + path);
   } catch (error) {
     throw new ToolError(
       "DESIGN_CRITERIA_CONFIG",
-      String(error),
-      "Make .swarmready a writable directory and rerun swarmready design-criteria init.",
+      error instanceof Error ? error.message : String(error),
+      "Use a writable .swarmready directory and a regular design-criteria.json file, then rerun swarmready design-criteria init.",
     );
   }
 }
