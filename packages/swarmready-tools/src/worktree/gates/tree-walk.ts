@@ -229,7 +229,11 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
       return nested;
   }
   if (clock() >= deadline) return incomplete;
-  if (possibleRewrite !== undefined && !headReflogIsIdle(admin, cutoff, () => clock() >= deadline))
-    return recent(possibleRewrite);
+  if (possibleRewrite !== undefined) {
+    if (possibleRewrite !== headLog) return recent(possibleRewrite);
+    const idle = headReflogIsIdle(admin, cutoff, () => clock() >= deadline);
+    if (clock() >= deadline) return incomplete;
+    if (!idle) return recent(headLog);
+  }
   return undefined;
 });

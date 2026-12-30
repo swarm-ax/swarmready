@@ -378,6 +378,27 @@ void test("WL-recent-activity-reflog permits a real expiry rewrite with idle ent
   assert.equal((await checkTree({ now: () => now }))?.reason, "recent-activity");
 });
 
+void test("WL-recent-activity-reflog keeps a newer admin directory with an untouched HEAD log", async (t) => {
+  const now = Date.now();
+  const { admin, ageAll, checkTree } = fixture(t, new Date(now - 48 * hour).toISOString());
+  const logs = join(admin, "logs");
+  const head = join(logs, "HEAD");
+  const past = ageAll();
+  const recent = new Date(now);
+  const headMtime = lstatSync(head, { bigint: true }).mtimeNs;
+  for (const path of [admin, logs]) {
+    utimesSync(path, recent, recent);
+    assert.equal(lstatSync(head, { bigint: true }).mtimeNs, headMtime);
+    const result = await checkTree({ now: () => now });
+    assert.equal(result?.reason, "recent-activity");
+    assert.ok(
+      result.next.endsWith(recentActivityNext("", path, join(admin, "index"))),
+      result.next,
+    );
+    utimesSync(path, past, past);
+  }
+});
+
 void test("WL-recent-activity-reflog keeps unreadable or invalid rewritten logs", async (t) => {
   const now = Date.now();
   const { admin, ageAll, checkTree } = fixture(t, new Date(now - 48 * hour).toISOString());
@@ -429,33 +450,50 @@ void test("WL-recent-activity-reflog keeps unreadable or invalid rewritten logs"
   assert.ok(result.next.includes(logs), result.next);
 });
 
-void test("WL-recent-activity-reflog keeps a log replaced during its bounded read", async (t) => {
-  const { admin, ageAll, checkTree } = fixture(t, new Date(Date.now() - 48 * hour).toISOString());
-  const head = join(admin, "logs", "HEAD");
-  const old = readFileSync(head);
-  ageAll();
-  writeFileSync(head, old);
-  const inode = lstatSync(head, { bigint: true }).ino;
-  const read = fs.readSync;
-  let replaced = false;
-  t.mock.method(fs, "readSync", (...args: Parameters<typeof read>) => {
-    const count = read(...args);
-    if (!replaced && fs.fstatSync(args[0], { bigint: true }).ino === inode) {
-      replaced = true;
-      rmSync(head);
+for (const cause of ["replacement", "deadline"] as const) {
+  void test(
+    "WL-recent-activity-reflog fails closed on " + cause + " during the bounded read",
+    async (t) => {
+      const { admin, ageAll, checkTree } = fixture(
+        t,
+        new Date(Date.now() - 48 * hour).toISOString(),
+      );
+      const head = join(admin, "logs", "HEAD");
+      const old = readFileSync(head);
+      ageAll();
       writeFileSync(head, old);
-    }
-    return count;
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+      const inode = lstatSync(head, { bigint: true }).ino;
+      const read = fs.readSync;
+      let readReflog = false;
+      let monotonic = 0;
+      t.mock.method(fs, "readSync", (...args: Parameters<typeof read>) => {
+        const count = read(...args);
+        if (!readReflog && fs.fstatSync(args[0], { bigint: true }).ino === inode) {
+          readReflog = true;
+          if (cause === "replacement") {
+            rmSync(head);
+            writeFileSync(head, old);
+          } else {
+            monotonic = 1000;
+          }
+        }
+        return count;
+      });
+      syncBuiltinESMExports();
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
 
-  assert.equal((await checkTree())?.reason, "recent-activity");
-  assert.ok(replaced);
-});
+      const result = await checkTree({ monotonic: () => monotonic, walkBudgetMs: 1000 });
+      assert.ok(readReflog);
+      assert.equal(
+        result?.reason,
+        cause === "replacement" ? "recent-activity" : "inspection-incomplete",
+      );
+    },
+  );
+}
 
 void test("WL-recent-activity recentActivityNext redacts userinfo, escapes line separators, and stays shell-safe", (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "recent-next-")));

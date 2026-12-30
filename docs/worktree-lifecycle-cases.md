@@ -284,9 +284,9 @@ Use a temporary repository and a clean linked checkout. Configure a positive idl
 
 ### WL-recent-activity-reflog Git reflog expiry
 
-**Eligible.** Age the checkout and admin tree, then run `git reflog expire` with idle entries retained. Refresh the mtimes of `admin/` and `admin/logs/` as well. Gate 64 clears the three mtime changes only after a bounded read of a stable, regular `admin/logs/HEAD` shows every entry is at or before the idle cutoff.
+**Eligible.** Age the checkout and admin tree, then run `git reflog expire` with idle entries retained. Refresh the mtimes of `admin/` and `admin/logs/` as well. Gate 64 requires a fresh HEAD reflog mtime and a bounded read of a stable, regular `admin/logs/HEAD` that shows every entry is at or before the idle cutoff.
 
-**Keep.** Give an entry a timestamp after the cutoff or refresh another checkout or admin path. Keep `recent-activity` also when the reflog is unreadable, empty, invalid, replaced during inspection, over 16 MiB, or reached through a symlink.
+**Keep.** Refresh either admin directory while the HEAD reflog stays aged, give an entry a timestamp after the cutoff, or refresh another checkout or admin path. Keep `recent-activity` also when the reflog is unreadable, empty, invalid, replaced during inspection, over 16 MiB, or reached through a symlink. Expire the walk budget during the reflog read and keep `inspection-incomplete`.
 
 <a name="wl-unreadable-git-identity"></a>
 
