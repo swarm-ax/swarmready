@@ -211,7 +211,6 @@ interface Task extends Reader {
   ns: string;
   start: string;
   files: boolean;
-  sharedDirectories?: boolean;
   cwd: string;
   links?: { cwd: Identity; root: Identity };
 }
@@ -398,20 +397,8 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
           ns === leader.ns &&
           same(fs.stat(dir + "/cwd"), leader.cwd) &&
           same(fs.stat(dir + "/root"), leader.root)
-        ) {
-          // The fs_struct can match even when a thread unshared its descriptor table.
-          if (scoped)
-            tasks.push({
-              dir,
-              ns,
-              start,
-              root: "/",
-              cwd: "/",
-              files: false,
-              sharedDirectories: true,
-            });
+        )
           continue;
-        }
         const root = fs.link(dir + "/root");
         const cwd = fs.link(dir + "/cwd");
         const task: Task = { dir, cwd, root, ns, start, files: tid === pid || !live };
@@ -524,19 +511,16 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       }
     }
   }
-  for (const { dir, root, cwd, ns, start, files, links, sharedDirectories } of tasks) {
-    if (sharedDirectories !== true) {
-      inspect(dir, ns, start, dir + "/root", root, links?.root);
-      inspect(dir, ns, start, dir + "/cwd", cwd, links?.cwd);
-    }
-    if (!scoped && !files) continue;
-    if (files) inspect(dir, ns, start, dir + "/exe");
+  for (const { dir, root, cwd, ns, start, files, links } of tasks) {
+    inspect(dir, ns, start, dir + "/root", root, links?.root);
+    inspect(dir, ns, start, dir + "/cwd", cwd, links?.cwd);
+    if (!files) continue;
+    inspect(dir, ns, start, dir + "/exe");
     try {
       for (const fd of fs.list(dir + "/fd")) inspect(dir, ns, start, dir + "/fd/" + fd);
     } catch (error) {
       failure(dir, error, ns, start);
     }
-    if (!files) continue;
     try {
       for (const line of fs.read(dir + "/maps").split("\n")) {
         const at = line.indexOf(" /");
@@ -591,8 +575,13 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       const roots = [""];
       const seen = new Set<string>();
       for (const [dir, start] of liveDirs) {
-        const file = dir + "/mountinfo";
-        const raw = fs.read(file);
+        let raw: string;
+        try {
+          raw = fs.read(dir + "/mountinfo");
+        } catch (error) {
+          if (gone(error) && !checkStart(dir, start)) continue;
+          throw error;
+        }
         proofSnapshots.set(dir, { raw, start });
         if (seen.has(raw)) continue;
         seen.add(raw);
@@ -601,6 +590,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
         proofTables.push(table);
         roots.push(dir + "/root");
       }
+      if (proofTables.length === 1) return { exited: true };
       const mounts = mountMatcher(
         proofTables,
         new Set(["/"]),

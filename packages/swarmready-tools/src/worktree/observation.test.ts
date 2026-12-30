@@ -76,7 +76,6 @@ function scopedFixture({
   handle,
 }: { name?: string; child?: boolean; mountinfo?: string; handle?: string } = {}) {
   const base = "/proc/" + other;
-  // Include a separate thread whose descriptor table can differ from the leader's.
   const thread = base + "/task/999";
   const fs = fixture();
   const uid = process.getuid?.() ?? -1;
@@ -93,6 +92,7 @@ function scopedFixture({
           : fs.stat(),
     list: (path: string) => {
       assert.ok(!path.startsWith("/proc/1/") || path === "/proc/1/task");
+      assert.notEqual(path, thread + "/fd");
       return path === base + "/task" && handle !== undefined ? [other, "999"] : fs.list(path);
     },
     read: (path: string) => {
@@ -127,6 +127,7 @@ function scopedFixture({
       if (path.endsWith("/ns/mnt") && handle === "foreign")
         return path.startsWith(base) ? "mnt:[2]" : "mnt:[1]";
       if (path === thread + "/" + handle) return "/checkout/file";
+      if (handle === "fd/5" && path === base + "/task/" + other + "/fd/5") return "/checkout/file";
       if (path.endsWith("/exe")) return "/bin/tool";
       return path.endsWith("/fd/5") ? "socket:[1]" : fs.link(path);
     },
@@ -247,6 +248,40 @@ for (const [name, mountinfo, verified] of [
     assert.equal(match.uncertain, verified ? undefined : "unreadable same-UID process");
     assert.equal(match.linuxProcessEvidence.sameUidContainerVerified, Number(verified));
     assert.equal(match.linuxProcessEvidence.sameUidDenied, Number(!verified));
+  });
+}
+
+for (const exited of [true, false]) {
+  void test(busy + "missing child thread mountinfo with exited=" + String(exited), () => {
+    const fs = scopedFixture({ child: true });
+    const task = "/proc/" + other + "/task";
+    const thread = task + "/999";
+    let missing = false;
+    const view = observation.linuxPaths(
+      {
+        ...fs,
+        list: (path) => (path === task ? [other, "999"] : fs.list(path)),
+        link(path) {
+          if (path === thread + "/ns/mnt") throw Object.assign(new Error(), { code: "EACCES" });
+          return fs.link(path);
+        },
+        read(path) {
+          if (path === thread + "/mountinfo" || (path === thread + "/stat" && missing && exited)) {
+            missing = true;
+            throw Object.assign(new Error(), { code: "ENOENT" });
+          }
+          return fs.read(path);
+        },
+      },
+      undefined,
+      { ...scoped, containerInspectionComplete: true },
+    );
+    assert.ok(missing);
+    assert.equal(view.partial, false);
+    const result = view.match?.(checkout);
+    assert.ok(result?.linuxProcessEvidence);
+    assert.equal(result.linuxProcessEvidence.sameUidContainerVerified, Number(exited));
+    assert.equal(result.linuxProcessEvidence.sameUidDenied, Number(!exited));
   });
 }
 
