@@ -19,6 +19,7 @@ import {
   evaluateEligibility,
   type CandidateEligibility,
   type EligibilityOptions,
+  type EligibilityResult,
 } from "./eligibility.ts";
 import {
   evidenceProofRetry,
@@ -39,6 +40,8 @@ import {
 import { gitProgram, requireProgram, withGitSelection } from "./git-program.ts";
 import {
   discoverGit,
+  inspectGit,
+  InspectionTimeoutError,
   inspectionTimeout,
   outside,
   outsideCanonicalTarget,
@@ -93,6 +96,12 @@ import {
 } from "./release.ts";
 import { hasUserinfo } from "./remote-url.ts";
 import { defaultPostBudgetMs, removeCandidate } from "./remove.ts";
+import {
+  loadRepoWorktreeConfig,
+  repoConfigMissingWarning,
+  repoConfigPin,
+  type RepoConfigPin,
+} from "./repo-config.ts";
 import type { RetireEnvironment, RetireResult } from "./retire.ts";
 import {
   defaultCommitBudgetMs,
@@ -105,7 +114,12 @@ import {
   sealCandidate,
   type Step7LaunchPayload,
 } from "./seal.ts";
-import { discoverWitnessScope, pathWitnessScope, StalledWitnessError } from "./stall-witness.ts";
+import {
+  discoverWitnessScope,
+  pathWitnessScope,
+  repoWitnessScope,
+  StalledWitnessError,
+} from "./stall-witness.ts";
 import { defaultUserConfigPath, readUserRetireConfig } from "./user-config.ts";
 import { withoutWitnessContext } from "./witness-context.ts";
 
@@ -1074,6 +1088,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
       });
     }
     if (error instanceof ToolError) {
+      if (error.code === "WORKTREE_CONFIG") throw error;
       return stampProcessVisibility({
         rows: [
           {
@@ -1267,10 +1282,23 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       warnings,
     };
 
+  const recordRepoConfigWarnings = (result: EligibilityResult, unknownIgnored = false) => {
+    const { repoConfig, repoConfigWarning } = result;
+    const warning =
+      unknownIgnored &&
+      repoConfig !== undefined &&
+      repoConfig.status !== "ok" &&
+      repoConfig.status !== "invalid"
+        ? repoConfigMissingWarning(repoConfig)
+        : repoConfigWarning;
+    if (warning !== undefined && !warnings.some(({ code }) => code === warning.code))
+      warnings.push(warning);
+  };
   const commonBytes = utf8PathBytes(common);
   const buildRevalOptions = (
     releasedAt: number,
     expectedPinsByTarget: ReadonlyMap<string, CheckoutPins>,
+    expectedRepoConfig: RepoConfigPin,
   ): Parameters<typeof revalidateCandidates>[0] => ({
     ignored: options.ignored,
     proof: options.proof,
@@ -1319,6 +1347,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     runner: overrides.runner,
     releasedAt,
     expectedPinsByTarget,
+    expectedRepoConfig,
     sealBudgetMs,
     commitBudgetMs,
   });
@@ -1327,6 +1356,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     budgetMs: number | undefined,
     withValidationChildren: boolean,
     scope: {
+      readonly onRepoConfigInvalid?: "keep";
+      readonly expectedRepoConfig?: RepoConfigPin;
       readonly previewFilter?: EligibilityOptions["previewFilter"];
       readonly selectedTarget?: string | undefined;
       readonly selectedTargets?: ReadonlySet<string> | undefined;
@@ -1380,6 +1411,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     validationChildren: withValidationChildren ? overrides.validationChildren : undefined,
     capturePeerGitBaseline: undefined,
     runner: overrides.runner,
+    onRepoConfigInvalid: scope.onRepoConfigInvalid,
+    expectedRepoConfig: scope.expectedRepoConfig,
     previewFilter: scope.previewFilter,
     selectedTarget: scope.selectedTarget,
     selectedTargets: scope.selectedTargets,
@@ -1745,6 +1778,10 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       isUnfiltered && options.detached !== true
         ? rows
         : rows.filter((_, index) => selected.has(index));
+    recordRepoConfigWarnings(
+      step3,
+      selectedRows.some(({ reason }) => reason === "unknown-ignored-limit"),
+    );
     if (!orphanScanHasErrors(orphanScan) && !hasIncompleteRows(selectedRows)) {
       const eligibleDetached = step3.candidates
         .filter(
@@ -1971,6 +2008,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         scope === undefined ? { selectedRegistrations } : { selectedRegistration: scope },
       ),
     );
+    recordRepoConfigWarnings(directEval);
     for (const idx of directKeepIndices) {
       const c =
         scope === undefined
@@ -1997,6 +2035,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           : identities[idx]?.timedOut === true
             ? { reason: "inspection-timeout", next: singlePathRetry(c.target ?? c.entry.path) }
             : { reason: "unreadable-git-identity", next: listCmd };
+      recordRepoConfigWarnings(directEval, decision.reason === "unknown-ignored-limit");
       finalRows.push({
         id: c.entry.id,
         path: c.target ?? c.entry.path,
@@ -2018,6 +2057,31 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   const haltState = { halted: false };
 
   if (admittedItems.length > 0) {
+    const configDeadline = monotonic() + defaultDiscoverBudgetMs;
+    const git: GitInspection =
+      overrides.runner ??
+      ((path, args, ceiling) => {
+        const cap = Math.min(inspectionTimeout, Math.floor(configDeadline - monotonic()));
+        if (cap <= 0)
+          throw new InspectionTimeoutError("Repository policy inspection exceeded deadline");
+        return inspectGit(requireProgram(program), path, args, ceiling, cap);
+      });
+    try {
+      await witness.wrapHelper(repoWitnessScope(common), () =>
+        loadRepoWorktreeConfig({
+          repo: options.repo,
+          git,
+          defaultBranch: options.defaultBranch,
+          trustedRemotes: options.trustedRemotes,
+        }),
+      );
+    } catch (error) {
+      if (!(error instanceof InspectionTimeoutError)) throw error;
+      return {
+        rows: [...finalRows, { verdict: "keep", reason: "inspection-timeout", next: listCmd }],
+        warnings,
+      };
+    }
     const admission =
       overrides.admission ??
       createAdmission({
@@ -2220,10 +2284,15 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           passBudgetMs,
           true,
           processMount.readAnchored
-            ? { selectedTarget: liveSurvivors[0]?.admittedGroup.group.item.target }
-            : { selectedTargets },
+            ? {
+                selectedTarget: liveSurvivors[0]?.admittedGroup.group.item.target,
+                onRepoConfigInvalid: "keep",
+              }
+            : { selectedTargets, onRepoConfigInvalid: "keep" },
         ),
       );
+      recordRepoConfigWarnings(step3);
+      const expectedRepoConfig = repoConfigPin(step3.repoConfig);
       const byTargetStep3 = new Map<string, CandidateEligibility>();
       for (const c of step3.candidates) {
         if (c.target !== undefined && (options.detached !== true || isDetachedLinked(c.entry)))
@@ -2257,6 +2326,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           continue;
         }
         if (cand.decision.verdict !== "pass") {
+          recordRepoConfigWarnings(step3, cand.decision.reason === "unknown-ignored-limit");
           await admission.release(hold);
           finalRows.push({
             id: cand.entry.id,
@@ -2292,6 +2362,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           }
         }
         if (blockingChild !== undefined) {
+          recordRepoConfigWarnings(step3, blockingChild.reason === "unknown-ignored-limit");
           await admission.release(hold);
           finalRows.push({
             id: cand.entry.id,
@@ -2525,9 +2596,14 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
               const childPins = new Map<string, CheckoutPins>();
               if (child.step1Pins !== undefined) childPins.set(child.target, child.step1Pins);
               const childReval = await revalidateCandidates(
-                buildRevalOptions(childReleasedAt, childPins),
+                buildRevalOptions(childReleasedAt, childPins, expectedRepoConfig),
               );
               const childCand = childReval.candidates.find((c) => c.target === child.target);
+              recordRepoConfigWarnings(
+                childReval,
+                childCand?.decision.verdict === "keep" &&
+                  childCand.decision.reason === "unknown-ignored-limit",
+              );
               if (childCand === undefined || childCand.decision.verdict !== "pass") {
                 return {
                   ok: false,
@@ -2696,9 +2772,18 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
                   // the parent with ZERO excluded subtrees before releasing parent resources.
                   recheckParentAfterChildren: async () => {
                     const recheck = await evaluateEligibility(
-                      buildEvalOptions(passBudgetMs, false, { selectedTarget: item.target }),
+                      buildEvalOptions(passBudgetMs, false, {
+                        selectedTarget: item.target,
+                        onRepoConfigInvalid: "keep",
+                        expectedRepoConfig,
+                      }),
                     );
                     const parentCand = recheck.candidates.find((c) => c.target === item.target);
+                    recordRepoConfigWarnings(
+                      recheck,
+                      parentCand?.decision.verdict === "keep" &&
+                        parentCand.decision.reason === "unknown-ignored-limit",
+                    );
                     if (parentCand === undefined) {
                       return { ok: false, reason: "checkout-changed", next: listCmd };
                     }
@@ -2778,7 +2863,10 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         const { item } = entry.admittedGroup.group;
         if (item.step1Pins !== undefined) expectedPinsByTarget.set(item.target, item.step1Pins);
       }
-      const reval = await revalidateCandidates(buildRevalOptions(releasedAt, expectedPinsByTarget));
+      const reval = await revalidateCandidates(
+        buildRevalOptions(releasedAt, expectedPinsByTarget, expectedRepoConfig),
+      );
+      recordRepoConfigWarnings(reval);
       const byTargetStep5 = new Map<string, CandidateEligibility>();
       for (const c of reval.candidates) {
         if (c.target !== undefined && (options.detached !== true || isDetachedLinked(c.entry)))
@@ -2811,6 +2899,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           continue;
         }
         if (cand.decision.verdict !== "pass") {
+          recordRepoConfigWarnings(reval, cand.decision.reason === "unknown-ignored-limit");
           await admission.release(hold);
           finalRows.push({
             id: cand.entry.id,

@@ -123,6 +123,8 @@ export async function revalidateCandidates(
   const proof =
     options.proof === undefined ? undefined : withNeededUntil(options.proof, neededUntil);
   const evalOptions: EligibilityOptions = {
+    expectedRepoConfig: options.expectedRepoConfig,
+    onRepoConfigInvalid: "keep",
     ignored: options.ignored,
     proof,
     evidenceProofCli: options.evidenceProofCli,
@@ -278,16 +280,8 @@ export async function revalidateCandidates(
   }
 
   return {
-    common: eligibility.common,
-    cwd: eligibility.cwd,
-    entries: eligibility.entries,
-    ownership: eligibility.ownership,
-    mountTable: eligibility.mountTable,
-    processScanObservedAt: eligibility.processScanObservedAt,
+    ...eligibility,
     deadlineMs,
-    ...(eligibility.peerGitBaseline === undefined
-      ? {}
-      : { peerGitBaseline: eligibility.peerGitBaseline }),
     candidates: updated,
   };
 }
