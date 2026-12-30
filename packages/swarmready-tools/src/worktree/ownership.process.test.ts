@@ -23,6 +23,7 @@ import {
   inspectGit,
   spawn,
 } from "../test/worktree-process.ts";
+import { github } from "./forge.ts";
 import { gates } from "./gates.generated.ts";
 import { gate as ownerGate } from "./gates/orchestration-owner.ts";
 import { gitProgram, programPath, requireProgram, resolveProgram } from "./git-program.ts";
@@ -237,7 +238,6 @@ for (const [name, change] of Object.entries({
   "missing owner_ref": { claims: [{ state: "active", path: repo }] },
   ...Object.fromEntries(
     Object.entries({
-      absent: undefined,
       abbreviated: head.slice(0, 8),
       malformed: "z".repeat(head.length),
       "wrong object format": "a".repeat(head.length === 40 ? 64 : 40),
@@ -252,6 +252,13 @@ for (const [name, change] of Object.entries({
     assert.equal(row.reason, "unknown-orchestration-owner");
     assert.equal(row.next, query);
   });
+void test(unknown + "missing GitHub lookup for a PR without head_sha names the claim", async () => {
+  const row = candidate(
+    await inspect({ claims: [{ ...active, pr: { ...pr, id: "9", head_sha: undefined } }] }),
+  );
+  assert.equal(row.reason, "unknown-orchestration-owner");
+  assert.match(row.next, /PR #9 \(owner_ref opaque\).*--github-repo org\/project/u);
+});
 for (const [name, settings] of Object.entries({
   "empty required set": { requiredSources: [] },
   "nonpositive maximum age": { maxAgeMs: 0 },
@@ -537,6 +544,108 @@ const schema = JSON.parse(
   readFileSync(join(import.meta.dirname, "ownership.v1.schema.json"), "utf8"),
 ) as object;
 const validateShape = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
+const unresolved = { forge: pr.forge, repo: pr.repo, id: pr.id };
+
+void test("WL-active-orchestration-owner protects a fork by detached HEAD or branch name", async () => {
+  const envelope = { ...snapshot, claims: [{ ...active, pr: unresolved }] };
+  assert.equal(validateShape(envelope), true);
+  writeFileSync(config, JSON.stringify(policy));
+  writeFileSync(file, JSON.stringify(envelope));
+  let time = now;
+  let calls = 0;
+  const forge = github(
+    policy.repo,
+    100,
+    500,
+    () => time,
+    async () => {
+      calls++;
+      return JSON.stringify({
+        data: {
+          repository: {
+            p7: {
+              number: 7,
+              headRefName: "topic",
+              headRefOid: head,
+              isCrossRepository: true,
+              state: "CLOSED",
+            },
+          },
+        },
+      });
+    },
+  );
+  const pass = await ownershipPass({ ...options, forge, now: () => time }, head.length);
+  assert.equal(pass.mode, "snapshot");
+  const [entry] = registrations(await cachedGit(repo, ["worktree", "list", "--porcelain", "-z"]));
+  assert.ok(entry);
+  const check = (branch: string | null, head: string) =>
+    pass.check({ entry: { ...entry, branch, head }, admin: undefined, target: undefined });
+  const differentHead = (head[0] === "a" ? "b" : "a").repeat(head.length);
+  assert.equal(check(null, head), "active");
+  assert.equal(check("topic", differentHead), "active");
+  assert.equal(check("unrelated", differentHead), "clear");
+  time += 500;
+  assert.equal(check("unrelated", differentHead), "unknown");
+  assert.equal(calls, 1);
+  writeFileSync(file, JSON.stringify({ ...envelope, claims: [{ ...active, pr }] }));
+  assert.equal((await ownershipPass({ ...options, forge }, head.length)).mode, "snapshot");
+  assert.equal(calls, 1);
+});
+
+void test(
+  unknown + "an unresolvable PR identifies the affected claim and recovery step",
+  async () => {
+    writeFileSync(config, JSON.stringify(policy));
+    const forge = github(
+      policy.repo,
+      100,
+      500,
+      () => now,
+      async () =>
+        JSON.stringify({
+          data: {
+            repository: {
+              p7: {
+                number: 7,
+                headRefName: "topic",
+                headRefOid: head,
+                isCrossRepository: false,
+                state: "OPEN",
+              },
+              p42: null,
+            },
+          },
+          errors: [{ type: "NOT_FOUND", path: ["repository", "p42"] }],
+        }),
+    );
+    for (const [claimForge, action] of [
+      ["github", /gh pr view 42 --repo .*github\.com\/org\/project/u],
+      ["other-forge", /Set its full head_sha in the ownership producer/u],
+    ] as const) {
+      writeFileSync(
+        file,
+        JSON.stringify({
+          ...snapshot,
+          claims: [
+            { ...active, pr: unresolved },
+            { ...active, owner_ref: "task-42", pr: { ...unresolved, forge: claimForge, id: 42 } },
+          ],
+        }),
+      );
+      const pass = await ownershipPass({ ...options, forge }, head.length);
+      assert.equal(pass.mode, "unknown");
+      assert.match(pass.next, /PR #42 .*owner_ref task-42/u);
+      assert.match(pass.next, action);
+      const [entry] = registrations(
+        await cachedGit(repo, ["worktree", "list", "--porcelain", "-z"]),
+      );
+      assert.ok(entry);
+      assert.equal(pass.check({ entry, admin: undefined, target: undefined }), "unknown");
+    }
+  },
+);
+
 const goodSource = { id: "plan-store", status: "ok" };
 for (const [name, valid, change] of [
   ["valid envelope", true, {}],

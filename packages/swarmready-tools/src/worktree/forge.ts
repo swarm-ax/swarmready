@@ -20,11 +20,26 @@ export interface Observation {
   retained_head_sha?: string;
   next?: string;
 }
+export interface ResolvedPull {
+  number: number;
+  branch: string;
+  head: string;
+  state: "OPEN" | "MERGED" | "CLOSED";
+  isCrossRepository: boolean;
+}
+export interface PullBatchObservation {
+  pulls: ReadonlyMap<number, ResolvedPull>;
+  complete: boolean;
+  observedAt: number;
+  expiresAt: number;
+  failedNumbers?: readonly number[];
+}
 export interface Forge {
   repository: string;
   maxAgeMs: number;
   now(): number;
   lookup(branch: string): Observation | Promise<Observation>;
+  lookupPulls?(numbers: readonly number[]): PullBatchObservation | Promise<PullBatchObservation>;
 }
 
 export function matches(pull: Pull, repository: string, branch: string): boolean {
@@ -82,13 +97,34 @@ function decodePull(row: GithubPull): Pull {
   };
 }
 
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function decodeResolvedPull(row: unknown, number: number): ResolvedPull | undefined {
+  if (!record(row) || row.number !== number) return;
+  const { headRefName, headRefOid, isCrossRepository, state } = row;
+  if (
+    typeof headRefName !== "string" ||
+    headRefName.trim() === "" ||
+    /[\p{Cc}]/u.test(headRefName) ||
+    typeof headRefOid !== "string" ||
+    headRefOid.length !== 40 ||
+    !/^[a-f0-9]+$/u.test(headRefOid) ||
+    typeof isCrossRepository !== "boolean" ||
+    (state !== "OPEN" && state !== "MERGED" && state !== "CLOSED")
+  )
+    return;
+  return { number, branch: headRefName, head: headRefOid, isCrossRepository, state };
+}
+
 export function github(
   repository: string,
   timeout: number,
   maxAgeMs: number,
   now = Date.now,
   lookup?: (args: string[]) => Promise<string>,
-): Forge {
+): Forge & Required<Pick<Forge, "lookupPulls">> {
   const program = lookup === undefined ? resolveProgram("gh").catch(() => undefined) : undefined;
   const gh =
     lookup ?? (async (args) => inspectGithub(requireProgram(await program), args, timeout));
@@ -96,6 +132,76 @@ export function github(
     repository,
     maxAgeMs,
     now,
+    async lookupPulls(numbers) {
+      const observedAt = now();
+      const times = { observedAt, expiresAt: observedAt + maxAgeMs };
+      const failed = (failedNumbers: readonly number[]): PullBatchObservation => ({
+        ...times,
+        pulls: new Map(),
+        complete: false,
+        failedNumbers,
+      });
+      const [owner, name, ...rest] = repository.split("/");
+      if (
+        owner === undefined ||
+        owner === "" ||
+        name === undefined ||
+        name === "" ||
+        rest.length ||
+        numbers.some((id) => !Number.isSafeInteger(id) || id < 1)
+      )
+        return failed(numbers);
+      const sorted = [...new Set(numbers)].sort((a, b) => a - b);
+      const pulls = new Map<number, ResolvedPull>();
+      for (let offset = 0; offset < sorted.length; offset += 50) {
+        const chunk = sorted.slice(offset, offset + 50);
+        const fields = chunk.map(
+          (id) =>
+            "p" +
+            id +
+            ": pullRequest(number: " +
+            id +
+            ") { number headRefName headRefOid isCrossRepository state }",
+        );
+        const query =
+          "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { " +
+          fields.join(" ") +
+          " } }";
+        try {
+          const response: unknown = JSON.parse(
+            await gh([
+              "api",
+              "--hostname",
+              "github.com",
+              "graphql",
+              "-f",
+              "owner=" + owner,
+              "-f",
+              "name=" + name,
+              "-f",
+              "query=" + query,
+            ]),
+          );
+          if (!record(response) || !record(response.data) || !record(response.data.repository))
+            return failed(chunk);
+          const missing: number[] = [];
+          for (const id of chunk) {
+            const pull = decodeResolvedPull(response.data.repository["p" + id], id);
+            if (pull === undefined) missing.push(id);
+            else pulls.set(id, pull);
+          }
+          if (missing.length) return failed(missing);
+          if (
+            response.errors !== undefined &&
+            (!Array.isArray(response.errors) || response.errors.length)
+          )
+            return failed(chunk);
+        } catch {
+          return failed(chunk);
+        }
+      }
+      return { ...times, pulls, complete: true };
+    },
     async lookup(branch) {
       const observedAt = now();
       const result: Observation = {

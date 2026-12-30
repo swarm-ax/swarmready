@@ -114,7 +114,7 @@
         },
         "pr": {
           "type": "object",
-          "required": ["forge", "repo", "id", "head_sha"],
+          "required": ["forge", "repo", "id"],
           "properties": {
             "forge": {
               "$ref": "#/$defs/text"
