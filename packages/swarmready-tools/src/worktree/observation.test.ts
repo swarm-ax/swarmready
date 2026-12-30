@@ -366,6 +366,31 @@ void test(
   },
 );
 
+void test(busy + "scoped canonical lookups cache a denied host path component", () => {
+  const fs = scopedFixture({ child: true });
+  let probes = 0;
+  const view = observation.linuxPaths(
+    {
+      ...fs,
+      read: (path) =>
+        path === "/proc/self/mountinfo"
+          ? fs.read(path) +
+            "78 10 0:44 / /view rw - overlay overlay rw,lowerdir=/denied/a:/denied/b\n"
+          : fs.read(path),
+      symlink(path) {
+        if (path !== "/denied") return undefined;
+        probes++;
+        throw Object.assign(new Error(), { code: "EACCES" });
+      },
+    },
+    undefined,
+    { ...scoped, containerInspectionComplete: true },
+  );
+  assert.equal(view.partial, false);
+  assert.equal(view.match?.(checkout).linuxProcessEvidence?.sameUidContainerVerified, 1);
+  assert.equal(probes, 1);
+});
+
 void test(busy + "a readable root still resolves layers from a shared mount table", () => {
   const fs = childProofFixture();
   const readable = fs.tasks[0] + "/root";

@@ -132,6 +132,7 @@ function same(a: Identity, b: Identity) {
 }
 const deniedRoot = Symbol("denied procfs root");
 type RootPrefix = string | typeof deniedRoot | undefined;
+type CanonicalCache = Map<string, string | typeof deniedRoot | undefined | null>;
 
 function rootIsDenied(fs: Proc, dir: string): boolean {
   try {
@@ -146,9 +147,10 @@ function rootIsDenied(fs: Proc, dir: string): boolean {
 // through /proc/PID/root resolves an absolute link against the inspector's root.
 function canonical(
   fs: Proc,
-  cache: Map<string, string | undefined | null>,
+  cache: CanonicalCache,
   prefix: RootPrefix,
   path: string,
+  cacheDenial = false,
 ): string | null {
   const read = fs.symlink;
   if (read === undefined || prefix === undefined) return lexical(path);
@@ -172,8 +174,10 @@ function canonical(
         cache.set(key, target);
       } catch (error) {
         // Without search permission, compare the text as written.
-        if (code(error) === "EACCES" || code(error) === "EPERM")
+        if (code(error) === "EACCES" || code(error) === "EPERM") {
+          if (cacheDenial) cache.set(key, deniedRoot);
           return lexical([next, ...parts].join("/"));
+        }
         if (code(error) === "ENOENT") {
           // The mount may retain the original object even if the name returns.
           try {
@@ -185,6 +189,7 @@ function canonical(
         cache.set(key, null);
         return null;
       }
+    if (target === deniedRoot) return lexical([next, ...parts].join("/"));
     if (target === null) return null;
     if (target === undefined) {
       done = next;
@@ -577,7 +582,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       else changed = true;
     }
   }
-  const cache = new Map<string, string | undefined | null>();
+  const cache: CanonicalCache = new Map();
   const proofTablesByRaw = new Map<string, { table: Table; id: number }>();
   const proofMatchers = new Map<string, ReturnType<typeof mountMatcher>>();
   function exception(base: string, dirs: Map<string, string>) {
@@ -632,7 +637,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
         mounts = mountMatcher(
           proofTables,
           new Set(["/"]),
-          (path, index) => canonical(fs, cache, roots[index], path),
+          (path, index) => canonical(fs, cache, roots[index], path, true),
           {
             foreignExposureOnly: true,
             directory: (path, index) => (index === 0 ? (fs.directory?.(path) ?? true) : null),
@@ -681,7 +686,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   const matchMounts = mountMatcher(
     tables,
     ancestors,
-    (path, table) => canonical(fs, cache, prefixes[table], path),
+    (path, table) => canonical(fs, cache, prefixes[table], path, scoped),
     {
       ...(fs.readTable ? { readTable: fs.readTable } : {}),
       directory(path, index) {
