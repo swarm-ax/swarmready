@@ -52,6 +52,7 @@ import {
 } from "./journal.ts";
 import { closeOnExec, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { nestedMountNext, type Table } from "./mounts.ts";
+import type { LinuxProcessVisibility } from "./observation.ts";
 import type { AdmissionHold } from "./platform.ts";
 import type { LinuxProcessMountProvider } from "./process-mount.ts";
 import {
@@ -78,6 +79,9 @@ export interface Step7LaunchPayload {
   readonly attemptId: string;
 }
 
+export const linuxVisibilityConsentNext =
+  'Set linuxProcessVisibility to "same-uid-visible" in trusted user configuration or use --process-visibility strict.';
+
 export interface SealCandidateOptions {
   readonly candidateIndex: number;
   readonly repo: string;
@@ -93,6 +97,7 @@ export interface SealCandidateOptions {
   readonly admission: LinuxAdmissionLockProvider;
   readonly hold: AdmissionHold;
   readonly processMount: LinuxProcessMountProvider;
+  readonly processVisibility?: LinuxProcessVisibility;
   readonly processAllowlist?: string[];
   readonly step5IndexDigest?: string;
   readonly journalDir?: string;
@@ -718,7 +723,12 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     const scan = await options.processMount.scanBatchWithSnapshot(
       [{ target, admin }],
       options.processAllowlist,
-      { deadlineMs },
+      {
+        deadlineMs,
+        ...(options.processVisibility === undefined
+          ? {}
+          : { processVisibility: options.processVisibility }),
+      },
     );
     if (scan.mountTable === undefined || scan.view.failure !== undefined) {
       return {
@@ -799,7 +809,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     ...(options.preferenceCommand === undefined
       ? {}
       : { preferenceCommand: options.preferenceCommand }),
-    excludedRoots: [target, admin, options.common],
+    excludedRoots: [options.repo, target, admin, options.common],
   });
   if (pref.status === "disabled") {
     return {
@@ -812,6 +822,16 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   if (pref.status === "unknown") {
     return { ok: false, reason: pref.reason, next: pref.next, detail: pref.detail };
   }
+  if (
+    options.processVisibility === "same-uid-visible" &&
+    pref.linuxProcessVisibility !== "same-uid-visible"
+  )
+    return {
+      ok: false,
+      reason: "unverified-policy",
+      next: linuxVisibilityConsentNext,
+      detail: "Missing Linux same-UID process inspection consent at Step 6.1.",
+    };
   if (options.processMount.readAnchored && pref.darwinProcessVisibility !== "same-uid-visible")
     return {
       ok: false,

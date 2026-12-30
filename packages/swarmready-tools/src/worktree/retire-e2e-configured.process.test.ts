@@ -186,6 +186,11 @@ void test("configured retire previews without dispatch and commits the admitted 
   for (const mode of ["flag", "default"]) {
     const f = hookFixture(t, mode);
     const flags = mode === "flag" ? ["--preserve-volumes"] : [];
+    if (mode === "flag") {
+      const userConfig = join(f.root, "retire-user.json");
+      writeFileSync(userConfig, '{"linuxProcessVisibility":"same-uid-visible"}', { mode: 0o600 });
+      flags.push("--user-config", userConfig, "--process-visibility", "same-uid-visible");
+    }
     const preview = f.check(flags);
     assert.equal(preview.reason, "eligible", JSON.stringify(preview));
     assert.match(preview.next, /--config/u);

@@ -67,6 +67,8 @@ import {
 } from "./lock-dir.ts";
 import { loadRetireProject, releaseRegistered } from "./missing-admin-release.ts";
 import { recoveryHint, removeSealedCandidate } from "./missing-admin-retire.ts";
+import type { LinuxProcessEvidence } from "./mounts.ts";
+import type { LinuxProcessVisibility } from "./observation.ts";
 import {
   missingSeam,
   platformSeams,
@@ -106,7 +108,12 @@ import {
   defaultSealBudgetMs,
   revalidateCandidates,
 } from "./revalidation.ts";
-import { hashIndexSnapshot, sealCandidate, type Step7LaunchPayload } from "./seal.ts";
+import {
+  hashIndexSnapshot,
+  linuxVisibilityConsentNext,
+  sealCandidate,
+  type Step7LaunchPayload,
+} from "./seal.ts";
 import {
   discoverWitnessScope,
   pathWitnessScope,
@@ -157,7 +164,10 @@ export interface RetireRow {
   readonly mutated?: boolean;
   readonly container_inspection?: "skipped-by-config";
   readonly process_visibility?: "same-uid-visible";
-  readonly process_evidence?: readonly import("./darwin.ts").DarwinReport[];
+  readonly process_evidence?:
+    | readonly import("./darwin.ts").DarwinReport[]
+    | LinuxProcessEvidence
+    | null;
   readonly exclusions?: string;
 }
 
@@ -174,7 +184,7 @@ export interface ParsedRetireArgs {
   readonly preserveVolumes?: boolean;
   readonly branch: string | undefined;
   readonly mode: "advise" | "auto";
-  readonly processVisibility: "strict" | "same-uid-visible";
+  readonly processVisibility: LinuxProcessVisibility;
   readonly userConfigPath: string | undefined;
   readonly discardEvidence: readonly DiscardConfirmation[];
   readonly commitTimeoutMs: number;
@@ -320,14 +330,14 @@ export function parseRetireArgs(
         throw new ToolError(
           "WORKTREE_USAGE",
           "Invalid or repeated --process-visibility option.",
-          platform === "darwin"
+          platform === "darwin" || platform === "linux"
             ? "Pass --process-visibility same-uid-visible or --process-visibility strict once."
             : "Pass --process-visibility strict once or omit it.",
         );
-      if (value === "same-uid-visible" && platform !== "darwin")
+      if (value === "same-uid-visible" && platform !== "darwin" && platform !== "linux")
         throw new ToolError(
           "WORKTREE_USAGE",
-          "--process-visibility same-uid-visible is reserved for macOS.",
+          "--process-visibility same-uid-visible requires Linux or macOS.",
           "Use --process-visibility strict.",
         );
       processVisibility = value;
@@ -587,7 +597,7 @@ export function buildBulkApplyCommand(
     "swarmready worktree retire --repo-dir",
     shellQuote(options.repo),
     "--apply",
-    ...(parsed.branch === undefined
+    ...(parsed.branch === undefined || parsed.processVisibility === "same-uid-visible"
       ? eligibleTargets.flatMap((p) => ["--path", shellQuote(p)])
       : ["--branch", shellQuote(parsed.branch)]),
     ...visibilityArgs(parsed),
@@ -713,6 +723,14 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   const seams = selectRetireSeams(env.platform, parsed.options.repo, overrides.seams);
   if (!seams.supported) return seams.result;
   const darwin = env.platform === "darwin";
+  const linuxScoped = env.platform === "linux" && parsed.processVisibility === "same-uid-visible";
+  const isAutomatic = parsed.mode === "auto" || (parsed.apply && parsed.branch !== undefined);
+  if (linuxScoped && isAutomatic)
+    throw new ToolError(
+      "WORKTREE_USAGE",
+      "Linux same-uid-visible retirement cannot run with --mode auto or --apply --branch.",
+      "Preview without --mode auto or --apply, or use explicit --apply with --path. For automatic retirement use --process-visibility strict.",
+    );
   const reports: import("./darwin.ts").DarwinReport[] = [];
   const unsupported = (message: string): RetireResult => ({
     rows: [
@@ -791,7 +809,6 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     buildSinglePathRetry(parsed, options, targetPath, parsed.userConfigPath, commitBudgetMs);
 
   // Step 1.2: Automatic trigger switch (non-downgradeable by repo config or env).
-  const isAutomatic = parsed.mode === "auto" || (parsed.apply && parsed.branch !== undefined);
   const isUnfiltered = !parsed.apply && parsed.paths.length === 0 && parsed.branch === undefined;
   const isPreview = !parsed.apply && !isAutomatic;
 
@@ -824,7 +841,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
       excludedRoots,
     });
 
-  const initialPref = await readPref([options.repo]);
+  const initialPref = await readPref([options.repo, ...(linuxScoped ? parsed.paths : [])]);
   if (initialPref.status === "disabled") {
     return {
       rows: [
@@ -856,6 +873,12 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     return unsupported(
       'Set darwinProcessVisibility to "same-uid-visible" in the trusted owner configuration.',
     );
+  if (linuxScoped && initialPref.linuxProcessVisibility !== "same-uid-visible")
+    throw new ToolError(
+      "WORKTREE_USAGE",
+      "Linux same-uid-visible retirement requires consent in trusted user configuration.",
+      linuxVisibilityConsentNext,
+    );
   const effectiveAutoEnabled = overrides.autoRetireEnabled ?? initialPref.autoRetireEnabled;
   const effectiveOptOutLabels = overrides.optOutLabels ?? initialPref.optOutLabels;
   const containersConfig = initialPref.containers;
@@ -879,6 +902,42 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
       containersConfig,
     });
 
+  const linuxEvidenceByTarget = new Map<string, LinuxProcessEvidence>();
+  const stampProcessVisibility = (result: RetireResult): RetireResult => {
+    if (!linuxScoped && !darwin) return result;
+    return {
+      ...(!linuxScoped || result.configuredPreview === undefined
+        ? {}
+        : { configuredPreview: result.configuredPreview }),
+      rows: result.rows.map((row): RetireRow => ({
+        ...(row.id === undefined ? {} : { id: row.id }),
+        ...(row.path === undefined ? {} : { path: row.path }),
+        ...(row.branch === undefined ? {} : { branch: row.branch }),
+        ...(row.head === undefined ? {} : { head: row.head }),
+        ...(row.ownership === undefined ? {} : { ownership: row.ownership }),
+        verdict: row.verdict,
+        reason: row.reason,
+        ...(row.message === undefined ? {} : { message: row.message }),
+        next: row.next,
+        ...(row.diagnostic === undefined ? {} : { diagnostic: row.diagnostic }),
+        ...(row.mutated === undefined ? {} : { mutated: row.mutated }),
+        ...(row.container_inspection === undefined
+          ? {}
+          : { container_inspection: row.container_inspection }),
+        process_visibility: "same-uid-visible",
+        process_evidence: darwin
+          ? reports
+          : row.path === undefined
+            ? null
+            : (linuxEvidenceByTarget.get(row.path) ?? null),
+        exclusions: darwin
+          ? "SIP/TCC may hide identities and FD paths. Excludes other UIDs, denied identities and FD paths, mmap-only use, thread cwd and Mach fileports."
+          : "Linux same-uid-visible excludes other-UID processes (including root and other local users) and pre-pivot inherited FDs in mount-disjoint child PID namespaces. Same-UID host processes, host mounts, NFS/SMB exports, and configured container runtime mounts remain enforced.",
+      })),
+      warnings: result.warnings,
+    };
+  };
+
   const createProcessMount = (common: string): SnapshotProvider => ({
     diffDetailed: (before, after, targets, mode) =>
       provider.diffDetailed(before, after, targets, mode),
@@ -897,7 +956,18 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
       // Never expand permissions mid-run. Re-read the trusted file for each
       // supervised pass, including seal, discard and missing-admin verification.
       const rules = initialPref.containerMountAllowlist;
-      let effectiveScan = scanOptions;
+      // Bind the validated visibility to this provider for every retirement pass.
+      const processVisibility: LinuxProcessVisibility = linuxScoped ? "same-uid-visible" : "strict";
+      let effectiveScan = linuxScoped
+        ? {
+            deadlineMs: scanOptions?.deadlineMs,
+            containersConfig: scanOptions?.containersConfig ?? containersConfig,
+            ...(scanOptions?.containerMountAllowlist === undefined
+              ? {}
+              : { containerMountAllowlist: scanOptions.containerMountAllowlist }),
+            processVisibility,
+          }
+        : scanOptions;
       if (rules !== undefined && rules.length > 0 && containersConfig !== "none") {
         const live = await readPref([
           options.repo,
@@ -913,6 +983,10 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
           deadlineMs: scanOptions?.deadlineMs,
           containersConfig: scanOptions?.containersConfig ?? containersConfig,
           containerMountAllowlist: unchanged ? rules : [],
+          processVisibility:
+            live.status === "ok" && live.linuxProcessVisibility === "same-uid-visible"
+              ? processVisibility
+              : "strict",
         };
       }
       const result = await provider.scanBatchWithSnapshot(candidates, allowlist, effectiveScan);
@@ -924,7 +998,29 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
         !warnings.some((warning) => warning.code === code)
       )
         warnings.push({ code, message });
-      return result;
+      if (!linuxScoped) return result;
+      for (const { target } of candidates) {
+        if (target !== undefined) linuxEvidenceByTarget.delete(target);
+      }
+      const match = result.view.match;
+      if (match === undefined) return result;
+      return {
+        observedAt: result.observedAt,
+        mountTable: result.mountTable,
+        view: {
+          paths: result.view.paths,
+          complete: result.view.complete,
+          ...(result.view.partial === undefined ? {} : { partial: result.view.partial }),
+          ...(result.view.failure === undefined ? {} : { failure: result.view.failure }),
+          ...(message === undefined ? {} : { containerWarning: message }),
+          match(target, allow, admin) {
+            const verdict = match(target, allow, admin);
+            if (verdict.linuxProcessEvidence !== undefined)
+              linuxEvidenceByTarget.set(target, verdict.linuxProcessEvidence);
+            return verdict;
+          },
+        },
+      };
     },
   });
 
@@ -956,6 +1052,8 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     effectiveAutoEnabled,
     effectiveOptOutLabels,
     containersConfig,
+    darwin,
+    linuxScoped,
     witness,
     admissionProbe,
     createAdmission: seams.admission.create,
@@ -968,31 +1066,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
     await witness.wrapHelper<void>(pathWitnessScope(processEnv.PATH ?? ""), async () => {
       result = await withGitSelection<RetireResult>(() => retireInsideSelection(selectionContext));
     });
-    if (darwin)
-      return {
-        rows: result.rows.map((row): RetireRow => ({
-          ...(row.id === undefined ? {} : { id: row.id }),
-          ...(row.path === undefined ? {} : { path: row.path }),
-          ...(row.branch === undefined ? {} : { branch: row.branch }),
-          ...(row.head === undefined ? {} : { head: row.head }),
-          ...(row.ownership === undefined ? {} : { ownership: row.ownership }),
-          verdict: row.verdict,
-          reason: row.reason,
-          ...(row.message === undefined ? {} : { message: row.message }),
-          next: row.next,
-          ...(row.diagnostic === undefined ? {} : { diagnostic: row.diagnostic }),
-          ...(row.mutated === undefined ? {} : { mutated: row.mutated }),
-          ...(row.container_inspection === undefined
-            ? {}
-            : { container_inspection: row.container_inspection }),
-          process_visibility: "same-uid-visible",
-          process_evidence: reports,
-          exclusions:
-            "SIP/TCC may hide identities and FD paths. Excludes other UIDs, denied identities and FD paths, mmap-only use, thread cwd and Mach fileports.",
-        })),
-        warnings: result.warnings,
-      };
-    return result;
+    return stampProcessVisibility(result);
   } catch (error) {
     if (error instanceof StalledWitnessError) {
       const reason =
@@ -1003,19 +1077,19 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
           ? error.message
           : error.message + " " + diagnostic;
       if (diagnostic === "") {
-        return {
+        return stampProcessVisibility({
           rows: [{ verdict: "keep", reason, message, next: listCmd }],
           warnings,
-        };
+        });
       }
-      return {
+      return stampProcessVisibility({
         rows: [{ verdict: "keep", reason, message, next: listCmd, diagnostic }],
         warnings,
-      };
+      });
     }
     if (error instanceof ToolError) {
       if (error.code === "WORKTREE_CONFIG") throw error;
-      return {
+      return stampProcessVisibility({
         rows: [
           {
             verdict: "keep",
@@ -1025,7 +1099,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
           },
         ],
         warnings,
-      };
+      });
     }
     throw error;
   }
@@ -1059,6 +1133,8 @@ interface RetireSelectionContext {
   readonly effectiveAutoEnabled: boolean | undefined;
   readonly effectiveOptOutLabels: readonly string[];
   readonly containersConfig: "default" | "none";
+  readonly darwin: boolean;
+  readonly linuxScoped: boolean;
   readonly witness: StallWitnessProvider;
   readonly admissionProbe: AdmissionProbeFn;
   readonly createAdmission: CreateAdmission;
@@ -1098,6 +1174,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     effectiveAutoEnabled,
     effectiveOptOutLabels,
     containersConfig,
+    darwin,
+    linuxScoped,
     witness,
     admissionProbe,
     createAdmission,
@@ -1197,6 +1275,12 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       warnings,
     };
   }
+
+  if (linuxScoped && commonPref.linuxProcessVisibility !== "same-uid-visible")
+    return {
+      rows: [{ verdict: "keep", reason: "unverified-policy", next: linuxVisibilityConsentNext }],
+      warnings,
+    };
 
   const recordRepoConfigWarnings = (result: EligibilityResult, unknownIgnored = false) => {
     const { repoConfig, repoConfigWarning } = result;
@@ -1736,7 +1820,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       );
       // Native macOS has no missing-admin cleanup or orphan reconciliation.
       if (
-        parsed.processVisibility === "same-uid-visible" &&
+        darwin &&
         (idx < 0 ||
           (entries[idx]?.primary !== true &&
             identities[idx]?.timedOut !== true &&
@@ -2330,7 +2414,12 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         }
 
         // Step 4.1: Re-read live user preference & verifyHeld (F9, F12).
-        const step4Pref = await readPref([options.repo, common, item.target]);
+        const step4Pref = await readPref([
+          options.repo,
+          common,
+          item.target,
+          ...(item.admin === undefined ? [] : [item.admin]),
+        ]);
         if (step4Pref.status !== "ok") {
           await admission.release(hold);
           finalRows.push({
@@ -2347,15 +2436,20 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           continue;
         }
         if (
-          process.platform === "darwin" &&
-          step4Pref.darwinProcessVisibility !== "same-uid-visible"
+          (darwin && step4Pref.darwinProcessVisibility !== "same-uid-visible") ||
+          (linuxScoped && step4Pref.linuxProcessVisibility !== "same-uid-visible")
         ) {
           await admission.release(hold);
           finalRows.push({
+            id: item.id,
             path: item.target,
+            branch: item.entry?.branch ?? null,
+            head: item.entry?.head ?? "",
+            ownership: step3.ownership.mode,
             verdict: "keep",
             reason: "unverified-policy",
-            next: prefCmd,
+            next: linuxScoped ? linuxVisibilityConsentNext : prefCmd,
+            mutated: entry.mutated,
           });
           continue;
         }
@@ -2547,6 +2641,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
                 admission: childView,
                 hold,
                 processMount,
+                processVisibility: linuxScoped ? "same-uid-visible" : "strict",
                 ...(options.processAllowlist === undefined
                   ? {}
                   : { processAllowlist: options.processAllowlist }),
@@ -2914,6 +3009,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           admission: memberAdmission,
           hold,
           processMount,
+          processVisibility: linuxScoped ? "same-uid-visible" : "strict",
           ...(options.processAllowlist === undefined
             ? {}
             : { processAllowlist: options.processAllowlist }),
