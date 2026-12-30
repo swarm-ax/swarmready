@@ -111,6 +111,53 @@ function verifyCiRecovery(project: string, bin: string): void {
   assert.deepEqual(JSON.parse(imported.stdout), expected);
 }
 
+function verifyRunnerPool(project: string): void {
+  const subpath = "@swarm-ax/swarmready-tools/runner-pool";
+  const declarations = readFileSync(
+    join(
+      project,
+      "node_modules",
+      "@swarm-ax",
+      "swarmready-tools",
+      "dist",
+      "runner-pool",
+      "index.d.ts",
+    ),
+    "utf8",
+  );
+  assert.doesNotMatch(declarations, /\bimport\b|\bfrom\s+["']|<reference\b/u);
+  assert.match(declarations, /export interface MeasureRunnerPoolOptions \{/u);
+  assert.match(declarations, /export interface RunnerPoolConfig \{/u);
+  const names = [
+    "parseRunnerPoolConfig",
+    "loadRunnerPoolConfig",
+    "measureRunnerPool",
+    "decidePoolBudget",
+    "runRunnerPoolCli",
+  ];
+  writeFileSync(
+    join(project, "runner-pool.mts"),
+    `import { ${names.join(", ")} } from "${subpath}";\nexport { ${names.join(", ")} };\n`,
+  );
+  const checked = runCommand(
+    join(repositoryRoot(), "node_modules", ".bin", "tsrs"),
+    ["--noEmit", "--strict", "--module", "nodenext", "--lib", "es2022,dom", "runner-pool.mts"],
+    project,
+  );
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+  const imported = runCommand(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `import { ${names.join(", ")} } from "${subpath}";
+` + `if (![${names.join(", ")}].every((entry) => typeof entry === "function")) process.exit(1);`,
+    ],
+    project,
+  );
+  assert.equal(imported.status, 0, imported.stderr);
+}
+
 void test(
   "packed tools expose schema and evidence alias",
   { skip: process.env.SWARMREADY_PACK_IT !== "1" },
@@ -154,6 +201,7 @@ void test(
         assert.ok(schema.tools.some((tool) => tool.name === "config-ratchet"));
         assert.ok(schema.tools.some((tool) => tool.name === "hotspots"));
         assert.ok(schema.tools.some((tool) => tool.name === "token-audit"));
+        assert.ok(schema.tools.some((tool) => tool.name === "runner-pool"));
         for (const tool of schema.tools) assert.ok(Buffer.byteLength(JSON.stringify(tool)) < 1024);
         // The built entry has no gate sources to index. It must not look for them.
         const contract = run(bin, ["worktree", "contract", "--json"], project);
@@ -184,6 +232,7 @@ void test(
         assert.equal(result.exitCode, 0);
         assert.equal(result.envelope.command, "sample evidence schema");
         verifyCiRecovery(project, bin);
+        verifyRunnerPool(project);
         const skill = join(
           project,
           "node_modules",
