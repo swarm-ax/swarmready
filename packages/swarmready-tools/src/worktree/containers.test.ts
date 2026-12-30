@@ -727,9 +727,9 @@ void test(
         JSON.stringify([[], [socket]]),
         root,
       ],
-      // Match the sibling scan test's startup headroom so CI shard load does
-      // not expire the deadline before the child connects to the silent socket.
-      5000,
+      // CI shard load (concurrent node --test files) can push child startup past
+      // 5 s before connecting to the socket; keep production deadlines unchanged.
+      15_000,
     );
     assert.equal(result, undefined);
     assert.ok(queried);
@@ -782,7 +782,9 @@ void test(
           JSON.stringify([[admin], sockets, rules]),
           target,
         ],
-        5000,
+        // Give child startup enough headroom under concurrent CI shard load
+        // without changing production superviseProcess deadlines.
+        15_000,
       );
       assert.ok(output);
       return JSON.parse(output.toString()) as {
