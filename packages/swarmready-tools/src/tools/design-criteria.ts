@@ -19,7 +19,7 @@ import {
   usage,
 } from "../design-criteria/hook.ts";
 import { atomicWrite, recordBytes } from "../shared/files.ts";
-import { ToolError, ToolResult } from "../shared/output.ts";
+import { exitStatus, ToolError, ToolResult } from "../shared/output.ts";
 
 export const schema = {
   name: "design-criteria",
@@ -182,18 +182,10 @@ function execute(args: string[]): ToolResult {
   return findings(files, limit);
 }
 
-export function run(args: string[], json: boolean): ToolResult {
+export function runDesignCriteriaCli(args: string[]): ToolResult {
   try {
     const result = execute(args);
-    // The shared JSON renderer applies the code's default status. Hooks also
-    // need their event-specific exit status after the envelope has been emitted.
-    if (json && args[0] === "hook" && result.error !== null) {
-      const status = result.exitCode;
-      if (status !== undefined)
-        setImmediate(() => {
-          process.exitCode = status;
-        });
-    }
+    result.exitCode ??= 0;
     return result;
   } catch (error) {
     const failure =
@@ -203,6 +195,19 @@ export function run(args: string[], json: boolean): ToolResult {
     const action = "action: " + failure.nextAction.replace(/^action: /u, "");
     return new ToolResult(null, null, failure, [], {
       stderr: [failure.code + " " + failure.message, action],
+      exitCode: exitStatus(failure.code),
     });
   }
+}
+
+export function run(args: string[], json: boolean): ToolResult {
+  const result = runDesignCriteriaCli(args);
+  // Apply the hook's event-specific status after emitting the JSON envelope.
+  if (json && args[0] === "hook" && result.error !== null) {
+    const status = result.exitCode;
+    setImmediate(() => {
+      process.exitCode = status;
+    });
+  }
+  return result;
 }

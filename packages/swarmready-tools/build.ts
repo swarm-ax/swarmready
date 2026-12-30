@@ -27,6 +27,52 @@ if (process.argv.includes("--clean")) {
       "export declare function createContentionSampler(options?: ContentionSamplerOptions): ContentionSampler;\n" +
       "export declare function sampleContentionWindow(samples: readonly ContentionSample[], startedAt: number, finishedAt: number): ContentionWindow;\n",
   );
+  const designCriteria = await readFile("src/design-criteria/types.ts", "utf8");
+  await writeFile(
+    "dist/design-criteria/index.d.ts",
+    designCriteria +
+      `
+export interface DesignCriteriaOptions {
+  repoDir?: string;
+  config?: string;
+  noUserConfig?: boolean;
+  noRepoConfig?: boolean;
+  builtinOnly?: boolean;
+  environment?: Record<string, string | undefined>;
+}
+
+type CheckConfig = {
+  criteria: readonly BuiltinCriterion[];
+  disabled: readonly { id: string; source: string }[];
+  minReasonLength: number;
+};
+
+export interface DesignCriteriaConfig extends CheckConfig {
+  repoRoot: string | undefined;
+  disabled: readonly { id: string; reason: string; source: string }[];
+  designPaths: readonly string[];
+  hookPaths: readonly string[];
+}
+
+export interface DesignCriteriaCliResult {
+  data: unknown;
+  human: string | null;
+  error: (Error & { readonly code: string; readonly nextAction: string }) | null;
+  warnings: { code: string; message: string }[];
+  silent: boolean;
+  stderr: readonly string[];
+  exitCode: 0 | 1 | 2 | undefined;
+  rawHumanError: boolean;
+}
+
+export declare function loadDesignCriteria(options?: DesignCriteriaOptions): DesignCriteriaConfig;
+export { loadDesignCriteria as resolveCriteria };
+export declare function checkDesignMarkdown(markdown: string, config: CheckConfig, options?: { file?: string; failOnGap?: boolean }): CheckResult;
+export declare function renderCriteriaMarkdown(criteria: readonly BuiltinCriterion[]): string;
+export declare function renderScaffold(config: CheckConfig, markdown?: string): string;
+export declare function runDesignCriteriaCli(args: string[]): DesignCriteriaCliResult;
+`,
+  );
   const runnerPool = await readFile("src/runner-pool/types.ts", "utf8");
   await writeFile(
     "dist/runner-pool/index.d.ts",
@@ -71,6 +117,7 @@ export declare function runRunnerPoolCli(args: string[]): Promise<RunnerPoolCliR
   await cp("dist", ".pack/dist", { recursive: true });
   await cp("skills", ".pack/skills", { recursive: true });
   await cp("../../templates/workflows/ci-recovery.yml", ".pack/templates/ci-recovery.yml");
+  await cp("../../templates/workflows/design-criteria.yml", ".pack/templates/design-criteria.yml");
   await cp("../../LICENSE", ".pack/LICENSE");
   await cp("README.md", ".pack/README.md");
 }

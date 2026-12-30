@@ -410,6 +410,7 @@ await test("tools path detection compares the event base to HEAD, including rena
     "tools/git.ts",
     "tools/package-assets.ts",
     "templates/workflows/ci-recovery.yml",
+    "templates/workflows/design-criteria.yml",
   ]);
   assert.match(step.run, /bash -e tools\/tools-changed\.sh\n/u);
   assert.equal(

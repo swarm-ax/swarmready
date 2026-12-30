@@ -6,6 +6,7 @@ paths=(
   .github/workflows/tools-build.yml .github/workflows/tools-matrix.yml
   .github/workflows/tools-main.yml tools/tools-changed.sh tools/tools-matrix.ts
   tools/tools-reuse.ts tools/git.ts tools/package-assets.ts templates/workflows/ci-recovery.yml
+  templates/workflows/design-criteria.yml
 )
 
 if [[ ${1:-} == --list ]]; then

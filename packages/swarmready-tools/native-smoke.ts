@@ -46,6 +46,62 @@ async function holderPid(path: string, held: Promise<{ stderr: string }>) {
   throw new Error("Timed out waiting for the lock holder to write a valid PID to " + path + ".");
 }
 
+function designCriteriaSmoke(bin: string, emptyPath: string) {
+  const repo = mkdtempSync(join(dir, "design-criteria-"));
+  try {
+    const file = "docs/designs/proposal.md";
+    mkdirSync(join(repo, "docs/designs"), { recursive: true });
+    mkdirSync(join(repo, ".swarmready"));
+    writeFileSync(
+      join(repo, ".swarmready/design-criteria.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        criteria: [
+          {
+            id: "offline-first",
+            action: "add",
+            category: "architecture",
+            title: "Offline first",
+            statement: "Core commands run without network access.",
+          },
+        ],
+      }),
+    );
+
+    function compare(args: string[], status: number, input?: string) {
+      const flags = ["design-criteria", ...args, "--no-user-config"];
+      const node = run(process.execPath, [join(cwd, "src/cli.ts"), ...flags], status, repo, input);
+      const native = run("env", ["PATH=" + emptyPath, bin, ...flags], status, repo, input);
+      assert.deepEqual(native, node, flags.join(" "));
+      return native.stdout;
+    }
+
+    assert.match(compare(["show", "--id", "offline-first"], 0), /Core commands run/u);
+    const scaffold = compare(["scaffold"], 0);
+    const complete = scaffold.replaceAll(
+      /^(\| `([^\n]*?)` \|) <met, gap, or na> \| <evidence or reason> \|$/gmu,
+      "$1 met | Verified the $2 requirement locally. |",
+    );
+    const proposal = join(repo, file);
+    writeFileSync(proposal, complete);
+    assert.equal(compare(["check", file], 0), "");
+    writeFileSync(proposal, complete.replace(/^\| `offline-first`.*\n/gmu, ""));
+    compare(["check", file, "--json"], 1);
+    assert.match(compare(["scaffold", "--missing", file], 0), /^\| `offline-first`/u);
+
+    const event = JSON.stringify({
+      hook_event_name: "PostToolUse",
+      tool_name: "Edit",
+      tool_input: { file_path: file },
+    });
+    compare(["hook"], 2, event);
+    compare(["hook", "--json"], 2, event);
+    compare(["hook", "--advisory", "--json"], 0, event);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
 async function runnerPoolSmoke(bin: string) {
   const config = join(dir, "runner-pool.json");
   const self = "example-org/repo-a";
@@ -547,6 +603,7 @@ try {
   );
   configRatchetSmoke(bin);
   await runnerPoolSmoke(bin);
+  designCriteriaSmoke(bin, emptyPath);
   assert.equal(
     run(bin, ["worktree", "contract", "--json"]).stdout,
     run(process.execPath, ["src/cli.ts", "worktree", "contract", "--json"]).stdout,

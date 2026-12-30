@@ -46,6 +46,8 @@ class ToolsNpm(NpmCommand):
                 (source / "templates").mkdir()
                 shutil.copy2(root.parents[2] / "templates/workflows/ci-recovery.yml",
                              source / "templates/ci-recovery.yml")
+                shutil.copy2(root.parents[2] / "templates/workflows/design-criteria.yml",
+                             source / "templates/design-criteria.yml")
             shutil.copy2(root.parents[2] / "LICENSE", source)
             manifest.write_text(json.dumps(data))
         return super().command(*args)

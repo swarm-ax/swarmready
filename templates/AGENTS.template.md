@@ -14,9 +14,10 @@
 
 ## Task references
 
-| Task              | Read                                    |
-| ----------------- | --------------------------------------- |
-| `<task category>` | `<link to the owning document section>` |
+| Task                     | Read                                                                                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<task category>`        | `<link to the owning document section>`                                                                                                     |
+| Draft or review a design | Run `swarmready design-criteria show` and use the [matrix guide](https://github.com/swarm-ax/swarmready/blob/main/docs/design-criteria.md). |
 
 Keep repository-wide invariants here and task-specific procedures in their owning documents.
 
