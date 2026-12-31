@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { irEntries, nativeEntries, scriptcProblems } from "./check-native.ts";
-import { checkMapIteration, mapLoops } from "./native/map-iteration.ts";
+import { checkNativeIr, parseIr } from "./native/check-ir.ts";
+import { mapLoops } from "./native/map-iteration.ts";
 
 function temporary(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "check-native-"));
@@ -110,7 +111,7 @@ void test("scriptc#5798 flags direct Map entries but permits copies and single i
 }`,
   );
   write(join(dir, "main.ts"), 'import { total } from "./total.ts"; console.log(total(2));');
-  const problems = await checkMapIteration(compiler, dir, "main.ts", ["--node-islands", "off"]);
+  const problems = await checkNativeIr(compiler, dir, "main.ts", ["--node-islands", "off"]);
   assert.deepEqual(
     problems.map((line) => line.split(": ").at(0)),
     ["total.ts:5:5", "total.ts:6:5", "total.ts:7:5"],
@@ -119,6 +120,7 @@ void test("scriptc#5798 flags direct Map entries but permits copies and single i
 });
 
 void test("IR requires intact locations and distinguishes user methods from helpers", () => {
+  const loops = (json: string) => mapLoops(parseIr(json).functions);
   const loc = { file: "loop.ts", start: 10, end: 80 };
   const key = { kind: "mapIntrinsic", method: "iterKey", loc };
   const value = { ...key, method: "iterValue" };
@@ -131,20 +133,20 @@ void test("IR requires intact locations and distinguishes user methods from help
   ]) {
     const helper = { ...coll, params: [{ name, type: { kind } }] };
     assert.deepEqual(
-      mapLoops(JSON.stringify({ irVersion: 17, functions: [helper] })),
+      loops(JSON.stringify({ irVersion: 17, functions: [helper] })),
       name === "coll" ? [] : [loc],
     );
   }
   function ir(body: unknown[], irVersion = 17) {
     return JSON.stringify({ irVersion, functions: [{ ...fn, body }] });
   }
-  assert.deepEqual(mapLoops(ir([value, key, key])), [loc]);
+  assert.deepEqual(loops(ir([value, key, key])), [loc]);
   for (const change of [{ file: "other.ts" }, { start: 11 }, { end: 81 }])
-    assert.deepEqual(mapLoops(ir([key, { ...value, loc: { ...loc, ...change } }])), []);
-  assert.throws(() => mapLoops(ir([{ ...value, loc: undefined }])), /location/u);
-  assert.throws(() => mapLoops(ir([], 18)), /version/u);
-  assert.throws(() => mapLoops('{"irVersion":17,"functions":[]}'), /functions/u);
-  assert.throws(() => mapLoops('{"irVersion":17,"functions":[{}]}'), /body/u);
+    assert.deepEqual(loops(ir([key, { ...value, loc: { ...loc, ...change } }])), []);
+  assert.throws(() => loops(ir([{ ...value, loc: undefined }])), /location/u);
+  assert.throws(() => loops(ir([], 18)), /version/u);
+  assert.throws(() => loops('{"irVersion":17,"functions":[]}'), /functions/u);
+  assert.throws(() => loops('{"irVersion":17,"functions":[{}]}'), /body/u);
 });
 
 void test("only unchanged aliases share the audited CLI's IR", (t) => {
@@ -167,7 +169,7 @@ void test("only unchanged aliases share the audited CLI's IR", (t) => {
 void test("scriptc omits uncalled exports and generates safe Iterable copy helpers", async (t) => {
   const dir = temporary(t);
   const { compiler } = scriptcProblems(import.meta.dirname);
-  const check = () => checkMapIteration(compiler, dir, "entry.ts", ["--node-islands", "off"]);
+  const check = () => checkNativeIr(compiler, dir, "entry.ts", ["--node-islands", "off"]);
   const source = `export function total(m: Map<string, number>) {
     for (const [, w] of m) console.log(w / 2);
   }`;
@@ -192,7 +194,7 @@ void test("IR failures report stdout and a bounded compiler timeout", async (t) 
   const dir = temporary(t);
   const compiler = join(dir, "compiler");
   write(compiler, "#!/bin/sh\necho SC1234\nexit 1\n", 0o755);
-  const check = () => checkMapIteration(compiler, dir, "entry.ts", [], new Map(), 500);
+  const check = () => checkNativeIr(compiler, dir, "entry.ts", [], new Map(), 500);
   assert.match((await check()).join(""), /SC1234.*scriptc build entry.ts --emit ir/u);
   write(compiler, "#!/bin/sh\nsleep 20 & wait\n", 0o755);
   assert.match((await check()).join(""), /exceeded 500 ms.*retry pnpm check:native/u);
@@ -219,7 +221,7 @@ echo '${ir}' > "$output"
   );
   write(join(dir, "a b.ts"), "a\n😀b");
   const sources = new Map<string, string>();
-  const result = await checkMapIteration(compiler, dir, "entry.ts", [], sources);
+  const result = await checkNativeIr(compiler, dir, "entry.ts", [], sources);
   assert.deepEqual(
     result.map((line) => line.split(": ")[0]),
     ["a b.ts:1:1", "a b.ts:2:3"],
@@ -227,7 +229,51 @@ echo '${ir}' > "$output"
   assert.equal(sources.size, 1);
   write(compiler, "#!/bin/sh\nexit 0\n", 0o755);
   assert.match(
-    (await checkMapIteration(compiler, dir, "entry.ts", [])).join(""),
+    (await checkNativeIr(compiler, dir, "entry.ts", [])).join(""),
     /Verify the pinned compiler IR.*scriptc build entry.ts/u,
   );
+});
+
+void test("unionRetype rejects the pre-#859 publication return", async (t) => {
+  const dir = temporary(t);
+  const { compiler } = scriptcProblems(import.meta.dirname);
+  write(
+    join(dir, "entry.ts"),
+    `type Result = { ok: true } | { ok: false; next?: string };
+async function verifyOriginBranchReachable(cond: boolean, retry: string): Promise<Result> {
+  return cond ? { ok: false, next: retry } : { ok: false };
+}
+console.log((await verifyOriginBranchReachable(process.argv.length > 2, "retry")).ok);`,
+  );
+  assert.deepEqual(await checkNativeIr(compiler, dir, "entry.ts", ["--node-islands", "off"]), [
+    "entry.ts:3:10: scriptc unionRetype can select the wrong discriminated union arm. Collapse the result to a single record shape.",
+  ]);
+});
+
+void test("unionRetype accepts disjoint record shapes", async (t) => {
+  const dir = temporary(t);
+  const { compiler } = scriptcProblems(import.meta.dirname);
+  write(
+    join(dir, "entry.ts"),
+    `type Result = { ok: true; count: number } | { ok: false; reason: string; detail?: string };
+async function check(cond: boolean, reason: string, detail: string | undefined): Promise<Result> {
+  return cond ? { ok: false, reason, detail } : { ok: false, reason };
+}
+console.log((await check(process.argv.length > 2, "reason", undefined)).ok);`,
+  );
+  assert.deepEqual(await checkNativeIr(compiler, dir, "entry.ts", ["--node-islands", "off"]), []);
+});
+
+void test("unionRetype accepts a sibling that would drop a required field", async (t) => {
+  const dir = temporary(t);
+  const { compiler } = scriptcProblems(import.meta.dirname);
+  write(
+    join(dir, "entry.ts"),
+    `type Result = { ok: true } | { ok: false; reason: string; detail?: string };
+async function check(cond: boolean, reason: string, detail: string | undefined): Promise<Result> {
+  return cond ? { ok: false, reason, detail } : { ok: false, reason };
+}
+console.log((await check(process.argv.length > 2, "reason", undefined)).ok);`,
+  );
+  assert.deepEqual(await checkNativeIr(compiler, dir, "entry.ts", ["--node-islands", "off"]), []);
 });
