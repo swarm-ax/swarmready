@@ -16,7 +16,12 @@ import { test, type TestContext } from "node:test";
 
 import { ageTree, cliPath, first, makeFixture } from "../test/retire-e2e-fixture.ts";
 import { childProcess } from "../test/worktree-process.ts";
-import { adminAdmissionKey, admissionLockFilename, pathAdmissionKey } from "./admission.ts";
+import {
+  adminAdmissionKey,
+  admissionLockFilename,
+  createLinuxAdmissionProvider,
+  pathAdmissionKey,
+} from "./admission.ts";
 import { defaultJournalDir } from "./journal.ts";
 import { createDispatchRecord, utf8PathBytes, writeDispatchRecord } from "./journal.ts";
 import { loadRetireProject } from "./missing-admin-release.ts";
@@ -24,6 +29,7 @@ import { ownerReceiptPath } from "./owner-receipt.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { computeClosePlanSha256 } from "./release.ts";
 import { computeCheckoutId, readResourceRecord } from "./resource-registry.ts";
+import { retire } from "./retire.ts";
 
 const { spawnSync } = childProcess;
 
@@ -53,7 +59,7 @@ function hookFixture(t: TestContext, mode: string) {
     else {
       const blocked=mode==="retry";
       const preserve=["flag","default","unexpected"].includes(mode);
-      const volume=preserve||mode==="completed";
+      const volume=preserve||mode==="completed"||mode==="released";
 
       console.log(JSON.stringify({schema:1,planSha256:mode==="digest"?"0".repeat(64):req.planSha256,
         status:blocked?"retryable-failure":preserve?"preserved-by-policy":"released",remainingStepIds:blocked?["service"]:[],
@@ -146,7 +152,7 @@ function hookFixture(t: TestContext, mode: string) {
     head,
     branch: null,
     recordDir: mode === "link" ? "a/records" : "records",
-    volumeStepIds: volume ? ["volume"] : [],
+    volumeStepIds: mode === "kept" ? ["service"] : volume ? ["volume"] : [],
     planSha256,
   };
   const bindingSha256 = createHash("sha256")
@@ -165,6 +171,8 @@ function hookFixture(t: TestContext, mode: string) {
     return data.data[0];
   }
   return {
+    fx,
+    env,
     head,
     journalRoot,
     owner: owner.path,
@@ -215,6 +223,96 @@ void test("configured retire previews without dispatch and commits the admitted 
     assert.match(readFileSync(join(f.journal, receipt), "utf8"), /completed/u);
   }
 });
+for (const [mode, expiry] of [
+  ["released", "pool lock"],
+  ["kept", "zero-step admission"],
+  ["released", "owner record admission"],
+  ["flag", "owner record admission"],
+] as const) {
+  void test(`configured release rechecks ownership after ${expiry} (${mode})`, async (t) => {
+    const f = hookFixture(t, mode);
+    const ownership = join(f.root, "ownership.json");
+    const snapshot = join(f.root, "snapshot.json");
+    writeFileSync(
+      ownership,
+      JSON.stringify({
+        repo: "example/project",
+        requiredSources: ["plans"],
+        maxAgeMs: 60_000,
+        file: snapshot,
+      }),
+    );
+    let now = Date.now();
+    writeFileSync(
+      snapshot,
+      JSON.stringify({
+        repo: "example/project",
+        observed_at: new Date(now).toISOString(),
+        valid_until: new Date(now + 60_000).toISOString(),
+        complete: true,
+        sources: [{ id: "plans", status: "ok" }],
+        claims: [],
+      }),
+    );
+    const provider = createLinuxAdmissionProvider({
+      lockDir: join(f.root, "state/swarmready/worktree-locks"),
+      now: () => now,
+    });
+    let expired = false;
+    let checks = 0;
+    const expire = () => {
+      expired = true;
+      now += 120_000;
+    };
+    const base = f.baseFlags(["--apply", "--path", f.target, "--config", f.config]);
+    if (mode === "kept" || mode === "flag") base.push("--preserve-volumes");
+    const owner = readFileSync(f.owner, "utf8");
+    const result = await retire(
+      base.toSpliced(base.indexOf("--ownership") + 1, 1, ownership),
+      true,
+      { ...f.fx.env, env: { ...f.env, AGENT_EVIDENCE_ROOT_WITHIN: f.root } },
+      f.fx.baseOverrides({
+        now: () => now,
+        admission: {
+          ...provider,
+          acquire: async (keys, lock, deadline) => {
+            const hold = await provider.acquire(keys, lock, deadline);
+            if (expiry === "pool lock" && keys.some((key) => key.rank === 2)) expire();
+            return hold;
+          },
+          verifyHeldExclusive: async (hold, keys) => {
+            const caller = new Error().stack?.split("\n")[2] ?? "";
+            const held = await provider.verifyHeldExclusive(hold, keys);
+            checks++;
+            // Without pending steps the third check precedes the first receipt.
+            if (expiry === "zero-step admission" && checks === 3) expire();
+            if (expiry === "owner record admission" && caller.includes("missing-admin-release.ts"))
+              expire();
+            return held;
+          },
+        },
+        // The configured resource binding points at the journal from setup.
+        journalDir: f.journalRoot,
+      }),
+    );
+    const row = first(result.rows);
+    const dispatched = expiry === "owner record admission";
+    assert.ok(expired, JSON.stringify(row));
+    assert.equal(existsSync(f.request), dispatched);
+    assert.equal(readFileSync(f.owner, "utf8"), owner);
+    assert.equal(row.reason, "unknown-orchestration-owner", JSON.stringify(row));
+    assert.equal(row.mutated, dispatched);
+    assert.ok(existsSync(f.target));
+    const receipts = readdirSync(f.journal).filter((name) => name.startsWith("release-"));
+    if (dispatched) {
+      assert.equal(receipts.length, 1);
+      assert.match(readFileSync(join(f.journal, first(receipts)), "utf8"), /"status":"completed"/u);
+    } else {
+      assert.deepEqual(receipts, []);
+    }
+  });
+}
+
 void test("configured retire keeps checkouts on uncertain release", (t) => {
   for (const mode of ["missing", "retry", "digest", "invalid", "timeout", "swap"]) {
     const f = hookFixture(t, mode);

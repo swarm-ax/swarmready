@@ -32,6 +32,7 @@ import {
   withExcludedDirs,
 } from "./journal.ts";
 import { closeOnExec, currentUid, type DirectoryCheckOptions } from "./lock-dir.ts";
+import type { Ownership } from "./ownership.ts";
 import type { AdmissionHold } from "./platform.ts";
 import {
   computeClosePlanSha256,
@@ -58,6 +59,7 @@ import {
   type ResourceOwnerRecord,
 } from "./resource-registry.ts";
 import type { ReleaseHookConfig, SetupCommands } from "./setup-config.ts";
+import { superviseProcess } from "./supervise-process.ts";
 import { readUserRetireConfig } from "./user-config.ts";
 
 export {
@@ -110,6 +112,8 @@ interface ReleaseReceiptFile {
 }
 
 export interface ExecuteReleaseOptions {
+  // Synchronous check of the current in-memory orchestration snapshot.
+  readonly recheckOwnership?: () => ReturnType<Ownership["inspect"]>;
   readonly common: string;
   readonly target: string;
   readonly admin: string;
@@ -548,6 +552,19 @@ export async function executeResourceRelease(
   let mutated = false;
   const receipts: StepReceipt[] = [];
 
+  const ownershipFailure = (receiptPath?: string): ExecuteReleaseResult | undefined => {
+    const owned = options.recheckOwnership?.();
+    if (owned === undefined || owned.state === "clear") return undefined;
+    return {
+      ok: false,
+      reason: owned.state + "-orchestration-owner",
+      next: owned.next,
+      mutated,
+      ...(receiptPath === undefined ? {} : { receiptPath }),
+      receipts,
+    };
+  };
+
   // Step 4.1: Pre-release rechecks (F9 user pref + global auto switch, F12 verifyHeld).
   const pref = await readUserRetireConfig({
     ...(options.userConfigPath === undefined ? {} : { configPath: options.userConfigPath }),
@@ -722,6 +739,8 @@ export async function executeResourceRelease(
     };
   }
   const dirCheck = withExcludedDirs(options.journalDirCheck, [options.target, options.admin]);
+  const beforeJournal = ownershipFailure();
+  if (beforeJournal !== undefined) return beforeJournal;
   const repoJournalDir = ensureRepoJournalDirectory(journalBase, commonBytes, dirCheck);
   if (!repoJournalDir.ok) {
     return {
@@ -770,6 +789,8 @@ export async function executeResourceRelease(
     });
   };
 
+  const beforeReceipt = ownershipFailure(receiptPath);
+  if (beforeReceipt !== undefined) return beforeReceipt;
   if (
     !writeReceiptAtomic(repoJournalDir.canonical, receiptPath, {
       schema: 1,
@@ -806,6 +827,8 @@ export async function executeResourceRelease(
           receipts,
         };
       }
+      const blocked = ownershipFailure(receiptPath);
+      if (blocked !== undefined) return blocked;
       const childRes = await child.retireChild();
       if (childRes.ok) {
         mutated = true;
@@ -836,6 +859,8 @@ export async function executeResourceRelease(
     }
   }
 
+  const beforePlan = ownershipFailure(receiptPath);
+  if (beforePlan !== undefined) return beforePlan;
   if (options.plan === undefined) {
     return { ok: true, releasedAt: now(), mutated, receiptPath, receipts };
   }
@@ -867,6 +892,8 @@ export async function executeResourceRelease(
     }
     const remainingMs = Math.floor(deadlineMs - monotonic());
     if (remainingMs <= 0) {
+      const blocked = ownershipFailure(receiptPath);
+      if (blocked !== undefined) return blocked;
       upsertReceipt({
         id: step.id,
         status: "blocked",
@@ -884,6 +911,8 @@ export async function executeResourceRelease(
     }
 
     if (step.preserveByPolicy === true) {
+      const blocked = ownershipFailure(receiptPath);
+      if (blocked !== undefined) return blocked;
       if (
         !upsertReceipt({
           id: step.id,
@@ -960,10 +989,16 @@ export async function executeResourceRelease(
           receipts,
         };
       }
-      options.onStepStart?.(step.id);
       const stepCap =
         step.stepTimeoutMs === undefined ? remainingMs : Math.min(step.stepTimeoutMs, remainingMs);
       const lockFds = options.admission.mutatorFds(options.hold);
+      const blocked = ownershipFailure(receiptPath);
+      if (blocked !== undefined) return blocked;
+      if (options.onStepStart !== undefined) {
+        options.onStepStart(step.id);
+        const afterNotification = ownershipFailure(receiptPath);
+        if (afterNotification !== undefined) return afterNotification;
+      }
       mutated = true;
       const result = await superviseMutator(program, [...(step.args ?? [])], {
         cwd: step.cwd ?? options.common,
@@ -972,6 +1007,8 @@ export async function executeResourceRelease(
         timeoutMs: Math.max(1, stepCap),
         ...(options.groupAlive === undefined ? {} : { groupAlive: options.groupAlive }),
       });
+      // Record the outcome of the launched step even if ownership has expired.
+      const afterStep = ownershipFailure(receiptPath);
       if (!result.ok) {
         upsertReceipt({
           id: step.id,
@@ -981,6 +1018,7 @@ export async function executeResourceRelease(
             ? "step timed out"
             : "exit=" + String(result.exitCode) + " signal=" + String(result.signal),
         });
+        if (afterStep !== undefined && !result.groupSurvived) return afterStep;
         return {
           ok: false,
           reason: "release-failed",
@@ -1009,6 +1047,7 @@ export async function executeResourceRelease(
           receipts,
         };
       }
+      if (afterStep !== undefined) return afterStep;
     } finally {
       if (poolHold !== undefined) await options.admission.release(poolHold);
     }
@@ -1018,6 +1057,8 @@ export async function executeResourceRelease(
 }
 
 export interface ExecuteResourceReleaseWithHookOptions {
+  // Synchronous check of the current in-memory orchestration snapshot.
+  readonly recheckOwnership?: () => ReturnType<Ownership["inspect"]>;
   readonly common: string;
   readonly target: string;
   readonly admin: string;
@@ -1412,6 +1453,21 @@ export async function executeResourceReleaseWithHook(
     };
   }
 
+  const beforeJournal = options.recheckOwnership?.();
+  if (beforeJournal !== undefined && beforeJournal.state !== "clear") {
+    return {
+      ok: false,
+      status: "error",
+      reason: beforeJournal.state + "-orchestration-owner",
+      next: beforeJournal.next,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated: false,
+      receipts: [],
+      remainingStepIds: [],
+    };
+  }
+
   // Validate durable journal directory and strictly load prior persisted receipts for this attempt.
   const journalBase = options.journalDir ?? defaultJournalDir(options.env);
   if (journalBase === undefined) {
@@ -1493,6 +1549,27 @@ export async function executeResourceReleaseWithHook(
     pendingStepIds.push(step.id);
   }
 
+  const ownershipFailure = (
+    mutated: boolean,
+    receipts: readonly StepReceipt[],
+    remainingStepIds: readonly string[],
+  ): ExecuteResourceReleaseWithHookResult | undefined => {
+    const owned = options.recheckOwnership?.();
+    if (owned === undefined || owned.state === "clear") return undefined;
+    return {
+      ok: false,
+      status: "error",
+      reason: owned.state + "-orchestration-owner",
+      next: owned.next,
+      planSha256: actualPlanSha,
+      retainOwnerRecord: true,
+      mutated,
+      receiptPath,
+      receipts,
+      remainingStepIds,
+    };
+  };
+
   // Recheck held admission and remaining D_release budget before entering ownership check / hook execution.
   if (!(await verifyAdmission())) {
     return {
@@ -1532,6 +1609,7 @@ export async function executeResourceReleaseWithHook(
     beforeSpawnCalled: false,
     hookLaunched: false,
   };
+  let blockedLaunch: ExecuteResourceReleaseWithHookResult | undefined;
   let launchDeadlineMs = deadlineMs;
 
   const wrappedHasLiveOwnership =
@@ -1560,6 +1638,14 @@ export async function executeResourceReleaseWithHook(
       launchState.budgetExhaustedBeforeLaunch = true;
       return false;
     }
+    return true;
+  };
+
+  // The runner awaits beforeSpawn. Gate both the receipt and actual dispatch
+  // synchronously in the supervisor callback, after that await.
+  const supervise: typeof superviseProcess = (...args) => {
+    blockedLaunch = ownershipFailure(false, prior, pendingStepIds);
+    if (blockedLaunch !== undefined) return Promise.resolve(undefined);
     if (!priorExisted && !launchState.initialReceiptWritten) {
       if (
         !writeReceiptAtomic(repoJournalDir.canonical, receiptPath, {
@@ -1571,12 +1657,14 @@ export async function executeResourceReleaseWithHook(
         })
       ) {
         launchState.initialRecordFailed = true;
-        return false;
+        return Promise.resolve(undefined);
       }
       launchState.initialReceiptWritten = true;
+      blockedLaunch = ownershipFailure(false, prior, pendingStepIds);
+      if (blockedLaunch !== undefined) return Promise.resolve(undefined);
     }
     launchState.hookLaunched = true;
-    return true;
+    return superviseProcess(...args);
   };
 
   const baseRunCommand = options.runCommand ?? defaultRunReleaseHookCommand;
@@ -1597,10 +1685,13 @@ export async function executeResourceReleaseWithHook(
     }
     const launchTimeoutMs = Math.min(ctx.timeoutMs, Math.max(1, Math.floor(remainingBeforeLaunch)));
     launchDeadlineMs = Math.min(deadlineMs, launchStart + launchTimeoutMs);
+    blockedLaunch = ownershipFailure(false, prior, pendingStepIds);
+    if (blockedLaunch !== undefined) return { ok: false, detail: "ownership is not clear" };
     const result = await baseRunCommand({
       ...ctx,
       timeoutMs: launchTimeoutMs,
       deadlineMs,
+      supervise,
     });
     if (!launchState.beforeSpawnCalled && result.ok) {
       launchState.hookLaunched = true;
@@ -1632,6 +1723,7 @@ export async function executeResourceReleaseWithHook(
     ...(options.readMountinfo === undefined ? {} : { readMountinfo: options.readMountinfo }),
   });
 
+  if (blockedLaunch !== undefined) return blockedLaunch;
   if (launchState.admissionLostBeforeLaunch) {
     return {
       ok: false,
@@ -1718,6 +1810,11 @@ export async function executeResourceReleaseWithHook(
   const shouldPersist =
     hookResult.ok || (launchState.hookLaunched && hookResult.status === "retryable-failure");
   if (shouldPersist) {
+    // Receipts for dispatched effects remain durable even when ownership expires.
+    // A zero-step completion has no such effect to record.
+    const blocked = ownershipFailure(hookResult.mutated, prior, pendingStepIds);
+    if (blocked !== undefined && !launchState.hookLaunched) return blocked;
+
     if (
       !writeReceiptAtomic(repoJournalDir.canonical, receiptPath, {
         schema: 1,
@@ -1759,6 +1856,13 @@ export async function executeResourceReleaseWithHook(
       remainingStepIds: [],
     };
   }
+
+  const beforeOwnerChange = ownershipFailure(
+    hookResult.mutated,
+    persistedReceipts,
+    hookResult.remainingStepIds,
+  );
+  if (beforeOwnerChange !== undefined) return beforeOwnerChange;
 
   if (hookResult.ok) {
     if (hookResult.status === "released") {

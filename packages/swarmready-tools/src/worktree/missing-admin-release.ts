@@ -638,8 +638,8 @@ export async function recover(
             if (primary.head && primary.head.length !== head.length)
               return inspect("Verify the repository object format against the allocation.");
             const ownership = await ownershipPass(options, head.length);
-            const clear = () =>
-              ownership.check({
+            const recheckOwnership = () =>
+              ownership.inspect({
                 entry: {
                   raw: Buffer.from(target).toString("latin1"),
                   path: target,
@@ -654,8 +654,17 @@ export async function recover(
                 },
                 target,
                 admin,
-              }) === "clear";
-            if (!clear()) return inspect("Verify that orchestration ownership is clear.");
+              });
+            const ownershipFailure = (): Keep | undefined => {
+              const owned = recheckOwnership();
+              if (owned.state === "clear") return undefined;
+              return keep(
+                "recovery-required",
+                "Verify that orchestration ownership is clear before releasing resources.",
+              );
+            };
+            const beforeScan = ownershipFailure();
+            if (beforeScan !== undefined) return beforeScan;
             const { view, mountTable } = await processMount.scanBatchWithSnapshot(
               [{ target, admin }],
               options.processAllowlist,
@@ -699,6 +708,7 @@ export async function recover(
               admission,
               hold,
               recordDir,
+              recheckOwnership,
               ...(input.userConfigPath !== undefined
                 ? { userConfigPath: input.userConfigPath }
                 : {}),
@@ -727,12 +737,47 @@ export async function recover(
               }
             }
             if (!(await list())) return intact();
-            if (!clear()) return inspect("Checkout ownership changed during recovery.");
             if (!(await live()))
               return keep("admission-lost", "Recheck the locks, checkout pins and allocation.");
             if (performance.now() >= deadline)
               return keep("release-failed", "The release budget expired before dispatch.");
-            if (step === undefined) break;
+            if (step === undefined) {
+              if (steps.some((s) => s.status === "preserved by policy")) {
+                const blocked = ownershipFailure();
+                if (blocked !== undefined) return blocked;
+                const update = writeResourceRecord({
+                  record: {
+                    ...record,
+                    status: "preserved-by-policy",
+                    updatedAt: new Date().toISOString(),
+                  },
+                  dirCheck: { excluded },
+                });
+                if (!update.ok)
+                  return keep("record-failed", "Verify the preserved resource owner record.");
+              } else {
+                const ownerFd = openSync(resourceDir, directoryFlags);
+                try {
+                  if (!(await live()) || !sameDirectory(ownerFd, resourceDir, resourcePin))
+                    return keep(
+                      "admission-lost",
+                      "Verify the resource directory and ownership before retrying.",
+                    );
+                  const blocked = ownershipFailure();
+                  if (blocked !== undefined) return blocked;
+                  unlinkSync(anchored(ownerFd, checkoutId + ".json"));
+                  mutated = true;
+                  syncDirectory(ownerFd);
+                } finally {
+                  closeSync(ownerFd);
+                }
+              }
+              mutated = true;
+              return keep(
+                "recovery-required",
+                "Resource release recorded. Inspect the checkout before repair.",
+              );
+            }
             let status: StepReceipt["status"] = "preserved by policy";
             if (!(preserve && allocation.volumeStepIds.includes(step.id))) {
               const launch = {
@@ -740,6 +785,7 @@ export async function recover(
                 prepared: false,
                 previous: undefined as string | undefined,
               };
+              let blockedLaunch: Keep | undefined;
               const result = await executeReleaseHook({
                 hook,
                 deadlineMs: deadline,
@@ -753,13 +799,15 @@ export async function recover(
                 priorReceipts: steps.slice(0, i),
                 outstandingStepIds: [step.id],
                 cwd: repo,
-                hasLiveOwnership: async () => clear() && (await live()),
+                hasLiveOwnership: async () => {
+                  if (!(await live())) return false;
+                  blockedLaunch = ownershipFailure();
+                  return blockedLaunch === undefined;
+                },
                 beforeSpawn: async () => {
-                  if (!clear() || !(await live())) return false;
-                  launch.previous = readPinned(progress);
-                  launch.prepared = true;
-                  save(step.id);
-                  return true;
+                  if (!(await live())) return false;
+                  blockedLaunch = ownershipFailure();
+                  return blockedLaunch === undefined;
                 },
                 // The runner can still time out after beforeSpawn. Once the
                 // supervisor takes over, a crash requires reconciliation.
@@ -768,6 +816,13 @@ export async function recover(
                     {
                       ...ctx,
                       supervise: (...args) => {
+                        blockedLaunch = ownershipFailure();
+                        if (blockedLaunch !== undefined) return Promise.resolve(undefined);
+                        launch.previous = readPinned(progress);
+                        launch.prepared = true;
+                        save(step.id);
+                        blockedLaunch = ownershipFailure();
+                        if (blockedLaunch !== undefined) return Promise.resolve(undefined);
                         launch.dispatched = true;
                         mutated = true;
                         return superviseProcess(...args);
@@ -785,6 +840,7 @@ export async function recover(
                     syncDirectory(fd);
                   } else writeProgress(fd, progress, launch.previous);
                 }
+                if (blockedLaunch !== undefined) return blockedLaunch;
                 return keep(
                   result.ok ? "release-plan-invalid" : result.reason,
                   "Release hook launch failed before dispatch. Verify ownership and the hook command.",
@@ -818,49 +874,23 @@ export async function recover(
             }
             if (!(await live()))
               return keep("admission-lost", "Recheck admission and reconcile any pending hook.");
+            const afterStep = ownershipFailure();
+            if (afterStep !== undefined && status === "preserved by policy") return afterStep;
+            // Persist evidence of a dispatched hook even when ownership expires.
             steps[i] = { id: step.id, status, updatedAt: new Date().toISOString() };
             try {
               save();
             } catch {
               return keep("record-failed", "Reconcile the release result before retrying.");
             }
+            if (afterStep !== undefined) return { ...afterStep, steps };
             if (status === "blocked")
               return keep(
                 "release-failed",
                 "The hook reported a blocked step. Inspect the resource before retrying.",
               );
           }
-          if (steps.some((s) => s.status === "preserved by policy")) {
-            const update = writeResourceRecord({
-              record: {
-                ...record,
-                status: "preserved-by-policy",
-                updatedAt: new Date().toISOString(),
-              },
-              dirCheck: { excluded },
-            });
-            if (!update.ok)
-              return keep("record-failed", "Verify the preserved resource owner record.");
-          } else {
-            const ownerFd = openSync(resourceDir, directoryFlags);
-            try {
-              if (!(await live()) || !sameDirectory(ownerFd, resourceDir, resourcePin))
-                return keep(
-                  "admission-lost",
-                  "Verify the resource directory and ownership before retrying.",
-                );
-              unlinkSync(anchored(ownerFd, checkoutId + ".json"));
-              mutated = true;
-              syncDirectory(ownerFd);
-            } finally {
-              closeSync(ownerFd);
-            }
-          }
-          mutated = true;
-          return keep(
-            "recovery-required",
-            "Resource release recorded. Inspect the checkout before repair.",
-          );
+          return inspect("Verify the recorded release plan.");
         },
       );
       return pool.ok ? pool.value : keep("admission-timeout", pool.diagnostic);
@@ -935,6 +965,7 @@ type RegisteredRelease = Pick<
   | "retryCommand"
   | "recoveryCommand"
   | "preserveVolumes"
+  | "recheckOwnership"
 > & { admitBudgetMs: number; monotonic: () => number; env: NodeJS.ProcessEnv };
 
 // Reuse the allocator's external binding for a live Git registration. Keep the
@@ -952,12 +983,13 @@ export async function releaseRegistered(
     reason: string,
     detail: string,
     mutated = false,
+    next = commands.inspectResource,
   ): ExecuteResourceReleaseWithHookResult => ({
     ok: false,
     status: "error",
     reason,
     detail,
-    next: commands.inspectResource,
+    next,
     retainOwnerRecord: true,
     mutated,
     receipts: [],
@@ -1091,7 +1123,24 @@ export async function releaseRegistered(
               "Reconcile the release receipt and owner before retrying.",
               true,
             );
+          const ownershipFailure = () => {
+            const owned = options.recheckOwnership?.();
+            if (owned === undefined || owned.state === "clear") return undefined;
+            return {
+              ...fail(
+                owned.state + "-orchestration-owner",
+                "Refresh orchestration ownership before changing the owner record.",
+                result.mutated,
+                owned.next,
+              ),
+              planSha256: result.planSha256,
+              receiptPath: result.receiptPath,
+              receipts: result.receipts,
+            };
+          };
           if (result.retainOwnerRecord) {
+            const blocked = ownershipFailure();
+            if (blocked !== undefined) return blocked;
             if (
               !writeResourceRecord({
                 record: {
@@ -1108,6 +1157,8 @@ export async function releaseRegistered(
             const fd = openSync(resourceDir, directoryFlags);
             try {
               if (!sameDirectory(fd, resourceDir, resourcePin)) throw Error();
+              const blocked = ownershipFailure();
+              if (blocked !== undefined) return blocked;
               unlinkSync(anchored(fd, checkoutId + ".json"));
               syncDirectory(fd);
             } finally {
