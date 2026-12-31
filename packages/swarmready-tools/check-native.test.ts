@@ -277,3 +277,50 @@ console.log((await check(process.argv.length > 2, "reason", undefined)).ok);`,
   );
   assert.deepEqual(await checkNativeIr(compiler, dir, "entry.ts", ["--node-islands", "off"]), []);
 });
+
+for (const [name, result, expression] of [
+  [
+    "path",
+    "{ ok: true } | { ok: false; path?: string }",
+    "{ ok: false, path: retry } : { ok: false }",
+  ],
+  [
+    "detail",
+    "{ ok: true } | { ok: false; detail?: string }",
+    "{ ok: false, detail: retry } : { ok: false }",
+  ],
+  [
+    "three arms",
+    '{ kind: "a" } | { kind: "b"; next?: string } | { kind: "c"; n?: string }',
+    '{ kind: "b", next: retry } : { kind: "b" }',
+  ],
+  [
+    "multi-literal",
+    '{ k: "a" | "z" } | { k: "b"; next?: string }',
+    '{ k: "b", next: retry } : { k: "b" }',
+  ],
+  [
+    "nested records",
+    "{ ok: true; d: { a: string } } | { ok: false; d: { a: string; b?: string } }",
+    "{ ok: false, d: { a: retry, b: retry } } : { ok: false, d: { a: retry } }",
+  ],
+]) {
+  void test("unionRetype rejects a collision with " + name, async (t) => {
+    const dir = temporary(t);
+    const { compiler } = scriptcProblems(import.meta.dirname);
+    write(
+      join(dir, "entry.ts"),
+      `type Result = ${result};
+async function check(cond: boolean, retry: string): Promise<Result> {
+  return cond ? ${expression};
+}
+console.log(await check(process.argv.length > 2, "retry"));`,
+    );
+    const problems = await checkNativeIr(compiler, dir, "entry.ts", ["--node-islands", "off"]);
+    assert.equal(problems.length, 1);
+    assert.match(
+      problems[0] ?? "",
+      /^entry\.ts:3:10: .*Collapse the result to a single record shape\.$/u,
+    );
+  });
+}
