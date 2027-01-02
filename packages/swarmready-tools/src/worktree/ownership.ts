@@ -6,6 +6,7 @@ import type { ResolvedPull } from "./forge.ts";
 import type { Options, Context } from "./gate.ts";
 import { requireProgram, resolveProgram } from "./git-program.ts";
 import { adapter, outside } from "./git.ts";
+import type { CheckoutPins, InodePin } from "./journal.ts";
 import type { StallWitnessProvider } from "./platform.ts";
 import { configWitnessScope } from "./stall-witness.ts";
 
@@ -17,8 +18,13 @@ const ROOT_KEYS = [
   "sources",
   "claims",
   "unclaimed",
+  "require_clear_pin",
 ];
 const PR_KEYS = ["forge", "repo", "id", "head_sha"];
+const PIN_KEYS = ["target", "git_file", "admin"];
+const INODE_PIN_KEYS = ["dev", "ino", "birthtime_ns"];
+const NON_NEG_INT = /^(?:0|[1-9][0-9]*)$/u;
+const POS_INT = /^[1-9][0-9]*$/u;
 type RecordValue = Record<string, unknown>;
 function record(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -38,6 +44,16 @@ function positive(value: unknown): value is number {
 async function read(path: string): Promise<unknown> {
   return JSON.parse(await outside("record", path)) as unknown;
 }
+interface PinSpec {
+  dev: string;
+  ino: string;
+  birthtime_ns: string;
+}
+interface CheckoutPinSpec {
+  target?: PinSpec;
+  git_file?: PinSpec;
+  admin?: PinSpec;
+}
 interface Claim {
   owner_ref: string;
   state: "active" | "unknown" | "clear";
@@ -45,6 +61,66 @@ interface Claim {
   admin_dir?: string;
   branch?: string;
   pr?: { forge: string; repo: string; id: string | number; head_sha?: string };
+  checkout_pin?: CheckoutPinSpec;
+}
+function validInodePin(value: unknown): value is PinSpec {
+  if (!record(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== INODE_PIN_KEYS.length || !keys.every((key) => INODE_PIN_KEYS.includes(key)))
+    return false;
+  return (
+    typeof value.dev === "string" &&
+    NON_NEG_INT.test(value.dev) &&
+    typeof value.ino === "string" &&
+    NON_NEG_INT.test(value.ino) &&
+    typeof value.birthtime_ns === "string" &&
+    POS_INT.test(value.birthtime_ns)
+  );
+}
+function validCheckoutPin(value: unknown, selector: string): value is CheckoutPinSpec {
+  if (!record(value) || !Object.keys(value).every((key) => PIN_KEYS.includes(key))) return false;
+  if (value.target !== undefined && !validInodePin(value.target)) return false;
+  if (value.git_file !== undefined && !validInodePin(value.git_file)) return false;
+  if (value.admin !== undefined && !validInodePin(value.admin)) return false;
+  if (selector === "path") return value.target !== undefined && value.git_file !== undefined;
+  if (selector === "admin_dir") return value.admin !== undefined;
+  return false;
+}
+function matchPin(expected: PinSpec, live: InodePin | undefined): "match" | "mismatch" | "missing" {
+  if (live === undefined || live.birthtimeNs === "0" || !POS_INT.test(live.birthtimeNs))
+    return "missing";
+  return expected.dev === live.dev &&
+    expected.ino === live.ino &&
+    expected.birthtime_ns === live.birthtimeNs
+    ? "match"
+    : "mismatch";
+}
+function matchCheckoutPin(
+  expected: CheckoutPinSpec,
+  pins: CheckoutPins | undefined,
+  targetPin: InodePin | undefined,
+  gitFilePin: InodePin | undefined,
+): "match" | "mismatch" | "missing" {
+  const liveTarget = pins !== undefined ? pins.target : targetPin;
+  const liveGitFile = pins !== undefined ? pins.gitFile : gitFilePin;
+  const liveAdmin = pins !== undefined ? pins.admin : undefined;
+  let mismatch = false;
+  if (expected.target !== undefined) {
+    const res = matchPin(expected.target, liveTarget);
+    if (res === "missing") return "missing";
+    if (res === "mismatch") mismatch = true;
+  }
+  if (expected.git_file !== undefined) {
+    const res = matchPin(expected.git_file, liveGitFile);
+    if (res === "missing") return "missing";
+    if (res === "mismatch") mismatch = true;
+  }
+  if (expected.admin !== undefined) {
+    const res = matchPin(expected.admin, liveAdmin);
+    if (res === "missing") return "missing";
+    if (res === "mismatch") mismatch = true;
+  }
+  return mismatch ? "mismatch" : "match";
 }
 async function validClaim(
   value: unknown,
@@ -57,9 +133,13 @@ async function validClaim(
     !["active", "unknown", "clear"].some((state) => state === value.state)
   )
     return false;
-  const keys = Object.keys(value).filter((key) => key !== "state" && key !== "owner_ref");
+  const keys = Object.keys(value).filter(
+    (key) => key !== "state" && key !== "owner_ref" && key !== "checkout_pin",
+  );
   if (keys.length !== 1) return false;
   const [key] = keys;
+  if (key === undefined) return false;
+  if (value.checkout_pin !== undefined && !validCheckoutPin(value.checkout_pin, key)) return false;
   if (key === "path" || key === "admin_dir") {
     const path = value[key];
     return text(path) && (await realPath(path)) === path;
@@ -106,6 +186,7 @@ async function validate(
     !record(data) ||
     !Object.keys(data).every((key) => ROOT_KEYS.includes(key)) ||
     (data.unclaimed !== undefined && data.unclaimed !== "clear" && data.unclaimed !== "unknown") ||
+    (data.require_clear_pin !== undefined && typeof data.require_clear_pin !== "boolean") ||
     data.repo !== repo ||
     data.complete !== true ||
     !Array.isArray(data.sources) ||
@@ -128,6 +209,7 @@ async function validate(
   }
   if (!required.every((id) => ids.has(id))) return;
   const unclaimed: "clear" | "unknown" = data.unclaimed === "unknown" ? "unknown" : "clear";
+  const requireClearPin = data.require_clear_pin === true;
   const claims: Claim[] = [];
   for (const claim of data.claims) {
     if (!(await validClaim(claim, length, realPath))) return;
@@ -139,6 +221,7 @@ async function validate(
       (valid.branch !== undefined || valid.pr !== undefined)
     )
       return;
+    if (requireClearPin && valid.state === "clear" && valid.checkout_pin === undefined) return;
     claims.push(valid);
   }
   return {
@@ -150,7 +233,12 @@ async function validate(
 }
 
 type OwnershipState = "active" | "unknown" | "clear";
-type Inspected = Pick<Context, "entry" | "target"> & { admin: string | undefined };
+type Inspected = Pick<Context, "entry" | "target"> & {
+  admin: string | undefined;
+  pins?: CheckoutPins | undefined;
+  targetPin?: InodePin | undefined;
+  gitFilePin?: InodePin | undefined;
+};
 
 export interface Ownership {
   mode: "none" | "snapshot" | "unknown";
@@ -310,12 +398,26 @@ export async function ownershipPass(
       next = retry;
     }
     const query = next;
-    const inspect = ({ entry, target, admin }: Inspected) => {
+    const mismatchClearNext =
+      query + " # checkout_pin mismatch; attribute live checkout generation";
+    const mismatchOtherNext = query + " # checkout_pin mismatch; verify checkout generation";
+    const inspect = ({
+      entry,
+      target,
+      admin,
+      pins,
+      targetPin,
+      gitFilePin,
+    }: Inspected): { readonly state: OwnershipState; readonly next: string } => {
       const result = (state: OwnershipState) => ({ state, next: query });
       const checkedAt = clock();
       if (!fresh(checkedAt) || !freshPulls(checkedAt)) return result("unknown");
       let state: Claim["state"] | undefined;
       let conflict = false;
+      let pinnedClearMatched = false;
+      let unpinnedClearMatched = false;
+      let mismatchedClear = false;
+      let mismatchedOther = false;
       for (const claim of claims) {
         if (claim.admin_dir !== undefined && admin === undefined) return result("unknown");
         const pr = claim.pr?.repo.toLowerCase() === repo.toLowerCase() ? claim.pr : undefined;
@@ -325,7 +427,10 @@ export async function ownershipPass(
           (target !== undefined &&
             (claim.path === target ||
               // A clear claim names one checkout; a nested one never frees its parent.
-              (claim.state !== "clear" && claim.path?.startsWith(target + "/") === true))) ||
+              // A pinned path claim matches only the exact checkout root.
+              (claim.state !== "clear" &&
+                claim.checkout_pin === undefined &&
+                claim.path?.startsWith(target + "/") === true))) ||
           (admin !== undefined && claim.admin_dir === admin) ||
           (entry.branch !== null && claim.branch === "refs/heads/" + entry.branch) ||
           (pr?.head_sha !== undefined && pr.head_sha.toLowerCase() === entry.head) ||
@@ -333,10 +438,25 @@ export async function ownershipPass(
             (pull.head.toLowerCase() === entry.head || pull.branch === entry.branch))
         ))
           continue;
+        if (claim.checkout_pin !== undefined) {
+          const pinOutcome = matchCheckoutPin(claim.checkout_pin, pins, targetPin, gitFilePin);
+          if (pinOutcome === "missing") return result("unknown");
+          if (pinOutcome === "mismatch") {
+            if (claim.state === "clear") mismatchedClear = true;
+            else mismatchedOther = true;
+            continue;
+          }
+          if (claim.state === "clear") pinnedClearMatched = true;
+        } else if (claim.state === "clear") {
+          unpinnedClearMatched = true;
+        }
         if (state !== undefined && state !== claim.state) conflict = true;
         state = claim.state;
       }
+      if (mismatchedOther) return { state: "unknown", next: mismatchOtherNext };
       if (conflict) return result("unknown");
+      if (mismatchedClear && !(pinnedClearMatched && !unpinnedClearMatched && state === "clear"))
+        return { state: "unknown", next: mismatchClearNext };
       if (state !== undefined) return result(state);
       return unclaimed === "unknown"
         ? {

@@ -216,6 +216,7 @@ export interface PrunedDisposableSummary {
 }
 export interface Context {
   admin?: string | undefined;
+  pins?: import("./journal.ts").CheckoutPins | undefined;
   treeConfig?: import("./tree-config.ts").TreeConfig | undefined;
   ownership: import("./ownership.ts").Ownership;
   processes: ReturnType<typeof import("./observation.ts").processObservation>;

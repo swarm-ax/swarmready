@@ -16,6 +16,7 @@ void test("the contract keeps its version 1 shape", () => {
     schema: 1,
     unclaimed: ["clear", "unknown"],
     closedRoot: true,
+    checkoutPin: true,
   });
   assert.equal(data.retire.enabled, true);
   assert.deepEqual(data.reasons, [...data.reasons].sort());

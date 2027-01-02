@@ -44,6 +44,10 @@
     "unclaimed": {
       "enum": ["clear", "unknown"],
       "description": "State of a checkout that no claim matches. Defaults to clear. When unknown, a clear claim must select by path or admin_dir."
+    },
+    "require_clear_pin": {
+      "type": "boolean",
+      "description": "When true, every clear claim must include checkout_pin. Defaults to false."
     }
   },
   "allOf": [
@@ -78,6 +82,34 @@
                     }
                   ]
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["require_clear_pin"],
+        "properties": {
+          "require_clear_pin": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "claims": {
+            "items": {
+              "if": {
+                "properties": {
+                  "state": {
+                    "const": "clear"
+                  }
+                }
+              },
+              "then": {
+                "required": ["checkout_pin"]
               }
             }
           }
@@ -131,6 +163,40 @@
         "pattern": "[\\r\\n]"
       }
     },
+    "inode_pin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dev", "ino", "birthtime_ns"],
+      "properties": {
+        "dev": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]*)$"
+        },
+        "ino": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]*)$"
+        },
+        "birthtime_ns": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        }
+      }
+    },
+    "checkout_pin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/inode_pin"
+        },
+        "git_file": {
+          "$ref": "#/$defs/inode_pin"
+        },
+        "admin": {
+          "$ref": "#/$defs/inode_pin"
+        }
+      }
+    },
     "claim": {
       "type": "object",
       "additionalProperties": false,
@@ -147,6 +213,9 @@
         },
         "admin_dir": {
           "$ref": "#/$defs/path"
+        },
+        "checkout_pin": {
+          "$ref": "#/$defs/checkout_pin"
         },
         "branch": {
           "type": "string",
@@ -203,6 +272,49 @@
         },
         {
           "required": ["pr"]
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": ["checkout_pin"]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": ["branch"]
+                },
+                {
+                  "required": ["pr"]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["path", "checkout_pin"]
+          },
+          "then": {
+            "properties": {
+              "checkout_pin": {
+                "required": ["target", "git_file"]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["admin_dir", "checkout_pin"]
+          },
+          "then": {
+            "properties": {
+              "checkout_pin": {
+                "required": ["admin"]
+              }
+            }
+          }
         }
       ]
     }

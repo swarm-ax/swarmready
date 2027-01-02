@@ -124,7 +124,7 @@ export interface Contract {
   version: 1;
   capabilities: string[];
   reasons: string[];
-  ownership: { schema: 1; unclaimed: string[]; closedRoot: true };
+  ownership: { schema: 1; unclaimed: string[]; closedRoot: true; checkoutPin: true };
   invalidUtf8: string;
   warnings: string[];
   retire: { enabled: boolean; reasons: string[] };
@@ -161,7 +161,7 @@ export function contract(): Contract {
     version: 1,
     capabilities: ["inventory", "retire"],
     reasons,
-    ownership: { schema: 1, unclaimed: ["clear", "unknown"], closedRoot: true },
+    ownership: { schema: 1, unclaimed: ["clear", "unknown"], closedRoot: true, checkoutPin: true },
     invalidUtf8: "bytes:<hex>",
     // Warnings never change a verdict or the exit code.
     warnings: ["advisory-unavailable"],

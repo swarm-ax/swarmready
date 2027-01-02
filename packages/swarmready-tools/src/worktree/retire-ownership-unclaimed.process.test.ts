@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -25,7 +25,13 @@ function openWorld(t: TestContext) {
       file: snapshot,
     }),
   );
-  function writeSnapshot(observedAt: number, unclaimed: string, cleared: string[]) {
+  function writeSnapshot(
+    observedAt: number,
+    unclaimed: string,
+    cleared: string[],
+    extraClaims: object[] = [],
+    requireClearPin?: boolean,
+  ) {
     writeFileSync(
       snapshot,
       JSON.stringify({
@@ -34,8 +40,12 @@ function openWorld(t: TestContext) {
         valid_until: new Date(observedAt + 60_000).toISOString(),
         complete: true,
         unclaimed,
+        ...(requireClearPin === undefined ? {} : { require_clear_pin: requireClearPin }),
         sources: [{ id: source, status: "ok" }],
-        claims: cleared.map((path) => ({ state: "clear", owner_ref: "task", path })),
+        claims: [
+          ...cleared.map((path) => ({ state: "clear", owner_ref: "task", path })),
+          ...extraClaims,
+        ],
       }),
     );
   }
@@ -191,3 +201,145 @@ for (const expiry of [
     assert.equal(row.mutated, afterChild || expiry === "between steps");
   });
 }
+
+function pinFor(path: string) {
+  const st = lstatSync(path, { bigint: true });
+  return {
+    dev: String(st.dev),
+    ino: String(st.ino),
+    birthtime_ns: String(st.birthtimeNs),
+  };
+}
+
+void test("WL-unknown-orchestration-owner checkout_pin blocks recreated checkout and empty-dir reuse", async (t) => {
+  const { fx, flags, writeSnapshot } = openWorld(t);
+  const matching = fx.addDetached("wt-pin-match");
+  const recreated = fx.addDetached("wt-pin-recreated");
+  const emptyReuse = fx.addDetached("wt-pin-empty-reuse");
+
+  const matchPin = {
+    target: pinFor(matching.target),
+    git_file: pinFor(join(matching.target, ".git")),
+  };
+  const oldRecreatedPin = {
+    target: pinFor(recreated.target),
+    git_file: pinFor(join(recreated.target, ".git")),
+  };
+  const oldEmptyPin = {
+    target: pinFor(emptyReuse.target),
+    git_file: pinFor(join(emptyReuse.target, ".git")),
+  };
+
+  // Vector 1: full remove and re-add at the exact same path (G1 -> G2).
+  fx.git(fx.repo, "worktree", "remove", "--force", recreated.target);
+  fx.git(fx.repo, "worktree", "add", "-q", "--detach", recreated.target, "HEAD");
+  ageTree(
+    recreated.target,
+    realpathSync(fx.git(recreated.target, "rev-parse", "--absolute-git-dir")),
+  );
+
+  // Vector 2: keep empty target directory (same target inode) and re-add (new .git file).
+  const savedTargetIno = pinFor(emptyReuse.target).ino;
+  for (const name of readdirSync(emptyReuse.target))
+    rmSync(join(emptyReuse.target, name), { recursive: true, force: true });
+  fx.git(fx.repo, "worktree", "prune");
+  fx.git(fx.repo, "worktree", "add", "-q", "--detach", emptyReuse.target, "HEAD");
+  ageTree(
+    emptyReuse.target,
+    realpathSync(fx.git(emptyReuse.target, "rev-parse", "--absolute-git-dir")),
+  );
+  assert.equal(pinFor(emptyReuse.target).ino, savedTargetIno);
+
+  const now = Date.now();
+  writeSnapshot(
+    now,
+    "unknown",
+    [],
+    [
+      { state: "clear", owner_ref: "task", path: matching.target, checkout_pin: matchPin },
+      { state: "clear", owner_ref: "task", path: recreated.target, checkout_pin: oldRecreatedPin },
+      { state: "clear", owner_ref: "task", path: emptyReuse.target, checkout_pin: oldEmptyPin },
+    ],
+    true,
+  );
+  const result = await retire(
+    flags("--path", matching.target, "--path", recreated.target, "--path", emptyReuse.target),
+    true,
+    fx.env,
+    fx.baseOverrides({ now: () => now }),
+  );
+  const rows = new Map(result.rows.map((row) => [row.path, row]));
+  assert.equal(rows.get(matching.target)?.reason, "retired", JSON.stringify(result.rows));
+  assert.equal(existsSync(matching.target), false);
+  for (const retained of [recreated.target, emptyReuse.target]) {
+    const row = rows.get(retained);
+    assert.equal(row?.reason, "unknown-orchestration-owner", JSON.stringify(row));
+    assert.match(row.next, / # checkout_pin mismatch; attribute live checkout generation/u);
+    assert.ok(existsSync(retained));
+  }
+});
+
+void test("WL-unknown-orchestration-owner checkout_pin apply refreshes via command producer across Step 5", async (t) => {
+  const { fx, flags } = openWorld(t);
+  const matching = fx.addDetached("wt-pin-cmd-match");
+  const recreated = fx.addDetached("wt-pin-cmd-recreated");
+  const matchPin = {
+    target: pinFor(matching.target),
+    git_file: pinFor(join(matching.target, ".git")),
+  };
+  const oldRecreatedPin = {
+    target: pinFor(recreated.target),
+    git_file: pinFor(join(recreated.target, ".git")),
+  };
+  fx.git(fx.repo, "worktree", "remove", "--force", recreated.target);
+  fx.git(fx.repo, "worktree", "add", "-q", "--detach", recreated.target, "HEAD");
+  ageTree(
+    recreated.target,
+    realpathSync(fx.git(recreated.target, "rev-parse", "--absolute-git-dir")),
+  );
+  const claimsFile = join(fx.root, "claims-apply.json");
+  const cmdConfig = join(fx.root, "ownership-apply.json");
+  writeFileSync(
+    claimsFile,
+    JSON.stringify([
+      { state: "clear", owner_ref: "task", path: matching.target, checkout_pin: matchPin },
+      {
+        state: "clear",
+        owner_ref: "task",
+        path: recreated.target,
+        checkout_pin: oldRecreatedPin,
+      },
+    ]),
+  );
+  writeFileSync(
+    cmdConfig,
+    JSON.stringify({
+      repo: repository,
+      requiredSources: [source],
+      maxAgeMs: 60_000,
+      timeoutMs: 5_000,
+      command: [
+        process.execPath,
+        "-e",
+        "const now=Date.now(),claims=JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8'));process.stdout.write(JSON.stringify({repo:process.argv[2],observed_at:new Date(now).toISOString(),valid_until:new Date(now+60000).toISOString(),complete:true,sources:[{id:process.argv[3],status:'ok'}],unclaimed:'unknown',require_clear_pin:true,claims}))",
+        claimsFile,
+        repository,
+        source,
+      ],
+    }),
+  );
+  const cmdFlags = flags("--path", matching.target, "--path", recreated.target).map((v, i, all) =>
+    all[i - 1] === "--ownership" ? cmdConfig : v,
+  );
+  // Real advancing wall clock (no frozen now override), matching retire-publication.ts.
+  const result = await retire(cmdFlags, true, fx.env, fx.baseOverrides());
+  const rows = new Map(result.rows.map((row) => [row.path, row]));
+  assert.equal(rows.get(matching.target)?.ownership, "snapshot", JSON.stringify(result.rows));
+  assert.equal(rows.get(matching.target)?.reason, "retired", JSON.stringify(result.rows));
+  assert.equal(existsSync(matching.target), false);
+  const kept = rows.get(recreated.target);
+  assert.equal(kept?.ownership, "snapshot", JSON.stringify(kept));
+  assert.equal(kept.reason, "unknown-orchestration-owner", JSON.stringify(kept));
+  assert.match(kept.next, / # checkout_pin mismatch; attribute live checkout generation/u);
+  assert.ok(existsSync(recreated.target));
+});

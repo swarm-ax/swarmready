@@ -654,6 +654,8 @@ export async function recover(
                 },
                 target,
                 admin,
+                targetPin: receipt.targetPin,
+                gitFilePin: receipt.gitFilePin,
               });
             const ownershipFailure = (): Keep | undefined => {
               const owned = recheckOwnership();

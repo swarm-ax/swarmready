@@ -2511,6 +2511,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
             entry: releaseContext.entry,
             target: releaseContext.target,
             admin: releaseContext.admin,
+            pins: releaseContext.pins,
           });
         if (project?.config.retire?.releaseHook !== undefined || needsReleaseOrChildren) {
           const own = recheckOwnership();

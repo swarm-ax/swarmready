@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 import { runCommand } from "../../../tools/git.ts";
@@ -194,6 +203,108 @@ export function checkUnpublishedHeadPreview(command: readonly string[]): void {
     }
     assert.match(rows.get(pinned.target)?.next ?? "", / # unclaimed=unknown; /u, detail);
     assert.doesNotMatch(rows.get(branch.target)?.next ?? "", / # unclaimed/u, detail);
+
+    // Generation pins: retire a checkout with a matching pinned clear claim and
+    // retain a checkout recreated at the same path against a stale generation pin.
+    const statPin = (targetPath: string) => {
+      const st = lstatSync(targetPath, { bigint: true });
+      return {
+        dev: String(st.dev),
+        ino: String(st.ino),
+        birthtime_ns: String(st.birthtimeNs),
+      };
+    };
+    const checkoutPin = (targetPath: string) => ({
+      target: statPin(targetPath),
+      git_file: statPin(join(targetPath, ".git")),
+    });
+    const pinMatched = join(root, "pin-matched");
+    const pinRecreated = join(root, "pin-recreated");
+    run(["worktree", "add", "-q", "--detach", pinMatched, "HEAD"]);
+    run(["worktree", "add", "-q", "--detach", pinRecreated, "HEAD"]);
+    const matchedPin = checkoutPin(pinMatched);
+    const stalePin = checkoutPin(pinRecreated);
+    run(["worktree", "remove", "--force", pinRecreated]);
+    run(["worktree", "add", "-q", "--detach", pinRecreated, "HEAD"]);
+    const applyOwnership = join(root, "ownership-apply.json");
+    const applyClaims = join(root, "claims-apply.json");
+    writeFileSync(
+      applyClaims,
+      JSON.stringify([
+        claim({ state: "clear", path: pinMatched, checkout_pin: matchedPin }),
+        claim({ state: "clear", path: pinRecreated, checkout_pin: stalePin }),
+      ]),
+    );
+    writeFileSync(
+      applyOwnership,
+      JSON.stringify({
+        repo: claimRepo,
+        requiredSources: ["plans"],
+        maxAgeMs: 600_000,
+        timeoutMs: 5_000,
+        // Step 5 revalidation requires observed_at >= releasedAt; emit a fresh
+        // observation on each pass (Step 3 and Step 5), matching a real producer.
+        command: [
+          process.execPath,
+          "-e",
+          "const now=Date.now(),claims=JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8'));process.stdout.write(JSON.stringify({repo:process.argv[2],observed_at:new Date(now).toISOString(),valid_until:new Date(now+600000).toISOString(),complete:true,sources:[{id:'plans',status:'ok'}],unclaimed:'unknown',require_clear_pin:true,claims}))",
+          applyClaims,
+          claimRepo,
+        ],
+      }),
+    );
+    const applyResult = runCommand(
+      "/usr/bin/env",
+      [
+        ...env,
+        ...command,
+        "worktree",
+        "retire",
+        "--repo-dir",
+        repo,
+        "--default-branch",
+        "main",
+        "--ownership",
+        applyOwnership,
+        "--github-repo",
+        slug,
+        "--branch-publication",
+        "remote-reachable",
+        "--remote-reachability",
+        "local-tracking",
+        "--min-idle-hours",
+        "0",
+        "--user-config",
+        preferences,
+        "--apply",
+        "--path",
+        pinMatched,
+        "--path",
+        pinRecreated,
+        "--json",
+      ],
+      root,
+    );
+    const applyDetail = "checkout_pin " + applyResult.stdout + applyResult.stderr;
+    assert.equal(applyResult.status, 0, applyDetail);
+    const applyRows = new Map(
+      (
+        JSON.parse(applyResult.stdout) as {
+          data: { path: string; reason: string; next: string; ownership: string }[];
+        }
+      ).data.map((row) => [row.path, row]),
+    );
+    assert.equal(applyRows.get(pinMatched)?.ownership, "snapshot", applyDetail);
+    assert.equal(applyRows.get(pinMatched)?.reason, "retired", applyDetail);
+    assert.equal(existsSync(pinMatched), false, applyDetail);
+    assert.equal(applyRows.get(pinRecreated)?.ownership, "snapshot", applyDetail);
+    assert.equal(applyRows.get(pinRecreated)?.reason, "unknown-orchestration-owner", applyDetail);
+    assert.match(
+      applyRows.get(pinRecreated)?.next ?? "",
+      / # checkout_pin mismatch; attribute live checkout generation/u,
+      applyDetail,
+    );
+    assert.ok(existsSync(pinRecreated), applyDetail);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

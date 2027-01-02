@@ -684,6 +684,252 @@ for (const [name, valid, change] of [
   ["unclaimed null", false, { unclaimed: null }],
   ["unclaimed empty", false, { unclaimed: "" }],
   ["unclaimed number", false, { unclaimed: 123 }],
+  [
+    "require_clear_pin true with pinned clear",
+    true,
+    {
+      require_clear_pin: true,
+      claims: [
+        {
+          ...active,
+          state: "clear",
+          path: topic,
+          checkout_pin: {
+            target: { dev: "1", ino: "2", birthtime_ns: "3" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "require_clear_pin false with unpinned clear",
+    true,
+    {
+      require_clear_pin: false,
+      claims: [{ ...active, state: "clear", path: topic }],
+    },
+  ],
+  [
+    "require_clear_pin true with unpinned clear",
+    false,
+    {
+      require_clear_pin: true,
+      claims: [{ ...active, state: "clear", path: topic }],
+    },
+  ],
+  [
+    "require_clear_pin true with active branch",
+    true,
+    {
+      require_clear_pin: true,
+      claims: [{ ...active, branch }],
+    },
+  ],
+  ["require_clear_pin string", false, { require_clear_pin: "true" }],
+  ["require_clear_pin null", false, { require_clear_pin: null }],
+  [
+    "checkout_pin path with target and git_file",
+    true,
+    {
+      claims: [
+        {
+          ...active,
+          path: topic,
+          checkout_pin: {
+            target: { dev: "0", ino: "0", birthtime_ns: "1" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin path with optional admin",
+    true,
+    {
+      claims: [
+        {
+          ...active,
+          path: topic,
+          checkout_pin: {
+            target: { dev: "1", ino: "2", birthtime_ns: "3" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+            admin: { dev: "1", ino: "6", birthtime_ns: "7" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin path missing git_file",
+    false,
+    {
+      claims: [
+        {
+          ...active,
+          path: topic,
+          checkout_pin: { target: { dev: "1", ino: "2", birthtime_ns: "3" } },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin path missing target",
+    false,
+    {
+      claims: [
+        {
+          ...active,
+          path: topic,
+          checkout_pin: { git_file: { dev: "1", ino: "4", birthtime_ns: "5" } },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin admin_dir with admin",
+    true,
+    {
+      claims: [
+        {
+          ...active,
+          admin_dir: admin(topic),
+          checkout_pin: { admin: { dev: "1", ino: "6", birthtime_ns: "7" } },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin admin_dir with optional target and git_file",
+    true,
+    {
+      claims: [
+        {
+          ...active,
+          admin_dir: admin(topic),
+          checkout_pin: {
+            admin: { dev: "1", ino: "6", birthtime_ns: "7" },
+            target: { dev: "1", ino: "2", birthtime_ns: "3" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin admin_dir missing admin",
+    false,
+    {
+      claims: [
+        {
+          ...active,
+          admin_dir: admin(topic),
+          checkout_pin: {
+            target: { dev: "1", ino: "2", birthtime_ns: "3" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin rejected on branch",
+    false,
+    {
+      claims: [
+        {
+          ...active,
+          branch,
+          checkout_pin: {
+            target: { dev: "1", ino: "2", birthtime_ns: "3" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin rejected on pr",
+    false,
+    {
+      claims: [
+        {
+          ...active,
+          pr,
+          checkout_pin: {
+            target: { dev: "1", ino: "2", birthtime_ns: "3" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin rejects zero birthtime_ns",
+    false,
+    {
+      claims: [
+        {
+          ...active,
+          path: topic,
+          checkout_pin: {
+            target: { dev: "1", ino: "2", birthtime_ns: "0" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin rejects extra checkout_pin key",
+    false,
+    {
+      claims: [
+        {
+          ...active,
+          path: topic,
+          checkout_pin: {
+            target: { dev: "1", ino: "2", birthtime_ns: "3" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+            extra: { dev: "1", ino: "6", birthtime_ns: "7" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin rejects extra inode_pin key",
+    false,
+    {
+      claims: [
+        {
+          ...active,
+          path: topic,
+          checkout_pin: {
+            target: { dev: "1", ino: "2", birthtime_ns: "3", extra: "4" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+          },
+        },
+      ],
+    },
+  ],
+  [
+    "checkout_pin rejects leading zero dev",
+    false,
+    {
+      claims: [
+        {
+          ...active,
+          path: topic,
+          checkout_pin: {
+            target: { dev: "01", ino: "2", birthtime_ns: "3" },
+            git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+          },
+        },
+      ],
+    },
+  ],
   ["unknown root key", false, { notes: "x" }],
   ["root schema key", false, { schema: 1 }],
   ["unknown PR key", false, { claims: [{ ...active, pr: { ...pr, url: "x" } }] }],
@@ -817,6 +1063,170 @@ void test(unknown + "admin claim without verified admin identity", async () => {
   const [entry] = registrations(await inspectGit(repo, ["worktree", "list", "--porcelain", "-z"]));
   assert.ok(entry);
   assert.equal(pass.check({ entry, target: topic, admin: undefined }), "unknown");
+});
+
+void test(unknown + "checkout_pin bidirectional truth table and fail-closed pins", async () => {
+  const g1 = {
+    target: { dev: "10", ino: "100", birthtimeNs: "1000" },
+    gitFile: { dev: "10", ino: "101", birthtimeNs: "1001" },
+    admin: { dev: "10", ino: "102", birthtimeNs: "1002" },
+  };
+  const g2 = {
+    target: { dev: "10", ino: "200", birthtimeNs: "2000" },
+    gitFile: { dev: "10", ino: "201", birthtimeNs: "2001" },
+    admin: { dev: "10", ino: "202", birthtimeNs: "2002" },
+  };
+  const emptyDirReuse = {
+    target: g1.target,
+    gitFile: g2.gitFile,
+    admin: g2.admin,
+  };
+  const pinJson = (p: typeof g1) => ({
+    target: { dev: p.target.dev, ino: p.target.ino, birthtime_ns: p.target.birthtimeNs },
+    git_file: { dev: p.gitFile.dev, ino: p.gitFile.ino, birthtime_ns: p.gitFile.birthtimeNs },
+  });
+  const adminPinJson = (p: typeof g1) => ({
+    admin: { dev: p.admin.dev, ino: p.admin.ino, birthtime_ns: p.admin.birthtimeNs },
+  });
+  const [entry] = registrations(await inspectGit(repo, ["worktree", "list", "--porcelain", "-z"]));
+  assert.ok(entry);
+  const runCase = async (
+    unclaimed: "clear" | "unknown",
+    claims: object[],
+    pins?: {
+      target: { dev: string; ino: string; birthtimeNs: string };
+      gitFile: { dev: string; ino: string; birthtimeNs: string };
+      admin: { dev: string; ino: string; birthtimeNs: string };
+    },
+    recoverPins?: {
+      targetPin: { dev: string; ino: string; birthtimeNs: string };
+      gitFilePin?: { dev: string; ino: string; birthtimeNs: string } | undefined;
+    },
+  ) => {
+    writeFileSync(config, JSON.stringify(policy));
+    writeFileSync(file, JSON.stringify({ ...snapshot, unclaimed, claims }));
+    const pass = await ownershipPass(options, head.length);
+    assert.equal(pass.mode, "snapshot");
+    return pass.inspect({ entry, target: topic, admin: admin(topic), pins, ...recoverPins });
+  };
+  const mismatchClear = query + " # checkout_pin mismatch; attribute live checkout generation";
+  const mismatchOther = query + " # checkout_pin mismatch; verify checkout generation";
+
+  // Matching pinned clear passes.
+  assert.deepEqual(
+    await runCase("unknown", [{ ...clear, path: topic, checkout_pin: pinJson(g2) }], g2),
+    { state: "clear", next: query },
+  );
+  // G1 clear vs live G2 fails closed under both unclaimed=unknown and unclaimed=clear.
+  for (const unclaimed of ["unknown", "clear"] as const) {
+    assert.deepEqual(
+      await runCase(unclaimed, [{ ...clear, path: topic, checkout_pin: pinJson(g1) }], g2),
+      { state: "unknown", next: mismatchClear },
+    );
+    // Reverse direction: G2 clear vs restored live G1.
+    assert.deepEqual(
+      await runCase(unclaimed, [{ ...clear, path: topic, checkout_pin: pinJson(g2) }], g1),
+      { state: "unknown", next: mismatchClear },
+    );
+  }
+  // Empty directory reuse (same target inode, renewed .git file).
+  assert.deepEqual(
+    await runCase("unknown", [{ ...clear, path: topic, checkout_pin: pinJson(g1) }], emptyDirReuse),
+    { state: "unknown", next: mismatchClear },
+  );
+  // Stale clear(G1) + matching clear(G2) clears G2.
+  assert.deepEqual(
+    await runCase(
+      "unknown",
+      [
+        { ...clear, path: topic, checkout_pin: pinJson(g1) },
+        { ...clear, owner_ref: "new", path: topic, checkout_pin: pinJson(g2) },
+      ],
+      g2,
+    ),
+    { state: "clear", next: query },
+  );
+  // Stale clear(G1) + unpinned clear stays unknown.
+  assert.deepEqual(
+    await runCase(
+      "unknown",
+      [
+        { ...clear, path: topic, checkout_pin: pinJson(g1) },
+        { ...clear, owner_ref: "legacy", path: topic },
+      ],
+      g2,
+    ),
+    { state: "unknown", next: mismatchClear },
+  );
+  // Stale clear(G1) + matching clear(G2) + unpinned clear stays unknown.
+  assert.deepEqual(
+    await runCase(
+      "unknown",
+      [
+        { ...clear, path: topic, checkout_pin: pinJson(g1) },
+        { ...clear, owner_ref: "new", path: topic, checkout_pin: pinJson(g2) },
+        { ...clear, owner_ref: "legacy", path: topic },
+      ],
+      g2,
+    ),
+    { state: "unknown", next: mismatchClear },
+  );
+  // Mismatched active or unknown pin always yields unknown.
+  for (const st of ["active", "unknown"] as const) {
+    assert.deepEqual(
+      await runCase(
+        "unknown",
+        [
+          { ...active, state: st, path: topic, checkout_pin: pinJson(g1) },
+          { ...clear, owner_ref: "new", path: topic, checkout_pin: pinJson(g2) },
+        ],
+        g2,
+      ),
+      { state: "unknown", next: mismatchOther },
+    );
+    assert.deepEqual(
+      await runCase(
+        "clear",
+        [{ ...active, state: st, path: topic, checkout_pin: pinJson(g1) }],
+        g2,
+      ),
+      { state: "unknown", next: mismatchOther },
+    );
+  }
+  // Pinned path claim matches exact root only, never a descendant.
+  assert.deepEqual(
+    await runCase("unknown", [{ ...active, path: sub, checkout_pin: pinJson(g1) }], g2),
+    { state: "unknown", next: unattributed },
+  );
+  // Missing live pins or zero birthtimeNs fails closed.
+  assert.deepEqual(
+    await runCase("unknown", [{ ...clear, path: topic, checkout_pin: pinJson(g1) }], undefined),
+    { state: "unknown", next: query },
+  );
+  assert.deepEqual(
+    await runCase("unknown", [{ ...clear, path: topic, checkout_pin: pinJson(g1) }], {
+      ...g1,
+      gitFile: { ...g1.gitFile, birthtimeNs: "0" },
+    }),
+    { state: "unknown", next: query },
+  );
+  // Recover mode: path pin passes without admin; admin pin fails closed without admin.
+  assert.deepEqual(
+    await runCase("unknown", [{ ...clear, path: topic, checkout_pin: pinJson(g1) }], undefined, {
+      targetPin: g1.target,
+      gitFilePin: g1.gitFile,
+    }),
+    { state: "clear", next: query },
+  );
+  assert.deepEqual(
+    await runCase(
+      "unknown",
+      [{ ...clear, admin_dir: admin(topic), checkout_pin: adminPinJson(g1) }],
+      undefined,
+      { targetPin: g1.target, gitFilePin: g1.gitFile },
+    ),
+    { state: "unknown", next: query },
+  );
 });
 void test(unknown + "producer ignores inherited Git environment", async () => {
   const previous = process.env.GIT_DIR;
