@@ -51,7 +51,12 @@ import {
 } from "./git.ts";
 import { lookupIdentities, resolveIdentities, type Identity } from "./identity-batch.ts";
 import { emptyIgnoredPolicy, ignoredOption, ignoredRetry } from "./ignored-policy.ts";
-import { checkIndex } from "./inventory.ts";
+import {
+  checkIndex,
+  formatTimeoutComment,
+  formatTimeoutDiagnostic,
+  type TimeoutStage,
+} from "./inventory.ts";
 import {
   builtInRecoveryCommand,
   defaultJournalDir,
@@ -171,6 +176,103 @@ export interface RetireRow {
   readonly exclusions?: string;
 }
 
+export function formatRetireRowHuman(row: RetireRow): string {
+  const timeoutComment = formatTimeoutComment(row.reason, row.diagnostic);
+  return [
+    row.verdict,
+    ...(row.id === undefined ? [] : [row.id]),
+    row.reason,
+    ...(row.ownership === undefined ? [] : ["ownership=" + row.ownership]),
+    ...(row.container_inspection === undefined
+      ? []
+      : ["container_inspection=" + row.container_inspection]),
+    ...(row.message === undefined || row.message === "" ? [] : [row.message]),
+    ...(row.process_visibility === undefined
+      ? []
+      : [
+          "process_visibility=" + row.process_visibility,
+          "process_evidence=" + JSON.stringify(row.process_evidence ?? null),
+          row.exclusions,
+        ]),
+    ...(row.diagnostic === undefined || timeoutComment !== undefined
+      ? []
+      : ["diagnostic=" + row.diagnostic]),
+    row.next,
+    ...(timeoutComment === undefined ? [] : [timeoutComment]),
+  ].join(" ");
+}
+
+function buildKeepRow(
+  id: string,
+  path: string,
+  branch: string | null,
+  head: string,
+  ownership: Context["ownership"]["mode"],
+  reason: string,
+  next: string,
+  diagnostic: string | undefined,
+  mutated: boolean | undefined,
+  containerInspection: "skipped-by-config" | undefined,
+): RetireRow {
+  if (mutated === undefined) {
+    if (diagnostic !== undefined) {
+      return {
+        id,
+        path,
+        branch,
+        head,
+        ownership,
+        verdict: "keep",
+        reason,
+        next,
+        diagnostic,
+        mutated: false,
+      };
+    }
+    return containerInspection === undefined
+      ? { id, path, branch, head, ownership, verdict: "keep", reason, next }
+      : {
+          id,
+          path,
+          branch,
+          head,
+          ownership,
+          verdict: "keep",
+          reason,
+          next,
+          container_inspection: containerInspection,
+        };
+  }
+  if (diagnostic !== undefined) {
+    return {
+      id,
+      path,
+      branch,
+      head,
+      ownership,
+      verdict: "keep",
+      reason,
+      next,
+      diagnostic,
+      mutated,
+    };
+  }
+  return containerInspection === undefined
+    ? { id, path, branch, head, ownership, verdict: "keep", reason, next, mutated }
+    : {
+        id,
+        path,
+        branch,
+        head,
+        ownership,
+        verdict: "keep",
+        reason,
+        next,
+        mutated,
+        container_inspection: containerInspection,
+      };
+}
+
 export interface DiscardConfirmation {
   readonly relPath: string;
   readonly sha256: string;
@@ -208,6 +310,7 @@ export interface RetireRuntimeOverrides {
   readonly admission?: RetireAdmissionProvider;
   readonly stallWitness?: StallWitnessProvider;
   readonly runner?: GitInspection;
+  readonly onOutside?: Options["onOutside"];
   readonly now?: () => number;
   readonly monotonic?: () => number;
   readonly admitBudgetMs?: number;
@@ -765,6 +868,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   if (overrides.forge !== undefined) options.forge = overrides.forge;
   if (overrides.remoteLookup !== undefined) options.remoteLookup = overrides.remoteLookup;
   if (overrides.processes !== undefined) options.processes = overrides.processes;
+  if (overrides.onOutside !== undefined) options.onOutside = overrides.onOutside;
   const resolvedJournalDir = overrides.journalDir ?? defaultJournalDir(processEnv);
   if (resolvedJournalDir !== undefined) options.journalDir = resolvedJournalDir;
   if (overrides.journalDirCheck !== undefined) options.journalDirCheck = overrides.journalDirCheck;
@@ -1334,6 +1438,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     excludedSubtrees: options.excludedSubtrees,
     deadlineMs: undefined,
     containersConfig,
+    onOutside: options.onOutside,
     passBudgetMs: finalBudgetMs,
     selectedTargets:
       expectedPinsByTarget.size > 0 ? new Set(expectedPinsByTarget.keys()) : undefined,
@@ -1403,6 +1508,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     excludedSubtrees: options.excludedSubtrees,
     deadlineMs: undefined,
     containersConfig,
+    onOutside: options.onOutside,
     passBudgetMs: budgetMs,
     validationChildren: withValidationChildren ? overrides.validationChildren : undefined,
     capturePeerGitBaseline: undefined,
@@ -1600,19 +1706,18 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
             : { container_inspection: c.context.containerInspection }),
         };
       }
-      return {
-        id: c.entry.id,
-        path: c.target ?? c.entry.path,
-        branch: c.entry.branch,
-        head: c.entry.head,
-        ownership: step3.ownership.mode,
-        verdict: "keep",
-        reason: c.decision.reason,
-        next: safeNext(c.decision.next),
-        ...(c.context.containerInspection === undefined
-          ? {}
-          : { container_inspection: c.context.containerInspection }),
-      };
+      return buildKeepRow(
+        c.entry.id,
+        c.target ?? c.entry.path,
+        c.entry.branch,
+        c.entry.head,
+        step3.ownership.mode,
+        c.decision.reason,
+        safeNext(c.decision.next),
+        c.decision.diagnostic,
+        undefined,
+        c.context.containerInspection,
+      );
     });
 
     // Surface any B12 unresolved remove-dispatched orphan records BEFORE computing applyCmd.
@@ -2069,22 +2174,27 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         c.decision.verdict === "keep"
           ? c.decision
           : identities[idx]?.timedOut === true
-            ? { reason: "inspection-timeout", next: singlePathRetry(c.target ?? c.entry.path) }
-            : { reason: "unreadable-git-identity", next: listCmd };
+            ? {
+                reason: "inspection-timeout",
+                next: singlePathRetry(c.target ?? c.entry.path),
+                diagnostic: formatTimeoutDiagnostic("identity-batch", 0, inspectionTimeout),
+              }
+            : { reason: "unreadable-git-identity", next: listCmd, diagnostic: undefined };
       recordRepoConfigWarnings(directEval, decision.reason === "unknown-ignored-limit");
-      finalRows.push({
-        id: c.entry.id,
-        path: c.target ?? c.entry.path,
-        branch: c.entry.branch,
-        head: c.entry.head,
-        ownership: directEval.ownership.mode,
-        verdict: "keep",
-        reason: decision.reason,
-        next: safeNext(decision.next),
-        ...(c.context.containerInspection === undefined
-          ? {}
-          : { container_inspection: c.context.containerInspection }),
-      });
+      finalRows.push(
+        buildKeepRow(
+          c.entry.id,
+          c.target ?? c.entry.path,
+          c.entry.branch,
+          c.entry.head,
+          directEval.ownership.mode,
+          decision.reason,
+          safeNext(decision.next),
+          decision.diagnostic,
+          undefined,
+          c.context.containerInspection,
+        ),
+      );
     }
   }
 
@@ -2093,7 +2203,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   const haltState = { halted: false };
 
   if (admittedItems.length > 0) {
-    const configDeadline = monotonic() + defaultDiscoverBudgetMs;
+    const configStart = monotonic();
+    const configDeadline = configStart + defaultDiscoverBudgetMs;
     const git: GitInspection =
       overrides.runner ??
       ((path, args, ceiling) => {
@@ -2114,7 +2225,20 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     } catch (error) {
       if (!(error instanceof InspectionTimeoutError)) throw error;
       return {
-        rows: [...finalRows, { verdict: "keep", reason: "inspection-timeout", next: listCmd }],
+        rows: [
+          ...finalRows,
+          {
+            verdict: "keep",
+            reason: "inspection-timeout",
+            message: "Repository policy inspection exceeded deadline.",
+            next: listCmd,
+            diagnostic: formatTimeoutDiagnostic(
+              "repo-config",
+              monotonic() - configStart,
+              defaultDiscoverBudgetMs,
+            ),
+          },
+        ],
         warnings,
       };
     }
@@ -2364,25 +2488,25 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         if (cand.decision.verdict !== "pass") {
           recordRepoConfigWarnings(step3, cand.decision.reason === "unknown-ignored-limit");
           await admission.release(hold);
-          finalRows.push({
-            id: cand.entry.id,
-            path: cand.target ?? cand.entry.path,
-            branch: cand.entry.branch,
-            head: cand.entry.head,
-            ownership: step3.ownership.mode,
-            verdict: "keep",
-            reason: cand.decision.reason,
-            next: safeNext(cand.decision.next),
-            mutated: survivor.mutated,
-            ...(cand.context.containerInspection === undefined
-              ? {}
-              : { container_inspection: cand.context.containerInspection }),
-          });
+          finalRows.push(
+            buildKeepRow(
+              cand.entry.id,
+              cand.target ?? cand.entry.path,
+              cand.entry.branch,
+              cand.entry.head,
+              step3.ownership.mode,
+              cand.decision.reason,
+              safeNext(cand.decision.next),
+              cand.decision.diagnostic,
+              survivor.mutated,
+              cand.context.containerInspection,
+            ),
+          );
           continue;
         }
 
         // If parent has validation children, EVERY child must also pass Step 3!
-        let blockingChild: { reason: string; next: string } | undefined;
+        let blockingChild: { reason: string; next: string; diagnostic?: string } | undefined;
         for (const child of survivor.children) {
           const childCand = byTargetStep3.get(child.target);
           if (childCand === undefined) {
@@ -2390,27 +2514,35 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
             break;
           }
           if (childCand.decision.verdict !== "pass") {
-            blockingChild = {
-              reason: childCand.decision.reason,
-              next: childCand.decision.next,
-            };
+            const childDiag = childCand.decision.diagnostic;
+            blockingChild =
+              childDiag === undefined
+                ? { reason: childCand.decision.reason, next: childCand.decision.next }
+                : {
+                    reason: childCand.decision.reason,
+                    next: childCand.decision.next,
+                    diagnostic: childDiag,
+                  };
             break;
           }
         }
         if (blockingChild !== undefined) {
           recordRepoConfigWarnings(step3, blockingChild.reason === "unknown-ignored-limit");
           await admission.release(hold);
-          finalRows.push({
-            id: cand.entry.id,
-            path: cand.target ?? cand.entry.path,
-            branch: cand.entry.branch,
-            head: cand.entry.head,
-            ownership: step3.ownership.mode,
-            verdict: "keep",
-            reason: blockingChild.reason,
-            next: safeNext(blockingChild.next),
-            mutated: survivor.mutated,
-          });
+          finalRows.push(
+            buildKeepRow(
+              cand.entry.id,
+              cand.target ?? cand.entry.path,
+              cand.entry.branch,
+              cand.entry.head,
+              step3.ownership.mode,
+              blockingChild.reason,
+              safeNext(blockingChild.next),
+              blockingChild.diagnostic,
+              survivor.mutated,
+              undefined,
+            ),
+          );
           continue;
         }
 
@@ -2633,10 +2765,10 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
               ownership: step3.ownership.mode,
               verdict: "keep",
               reason: result.reason,
-              next: safeNext(result.next),
-              mutated: entry.mutated,
               ...(result.detail !== undefined ? { message: result.detail } : {}),
+              next: safeNext(result.next),
               ...(result.diagnostic !== undefined ? { diagnostic: result.diagnostic } : {}),
+              mutated: entry.mutated,
             });
             if ("batchHalted" in result && result.batchHalted) haltState.halted = true;
             continue;
@@ -2973,20 +3105,20 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         if (cand.decision.verdict !== "pass") {
           recordRepoConfigWarnings(reval, cand.decision.reason === "unknown-ignored-limit");
           await admission.release(hold);
-          finalRows.push({
-            id: cand.entry.id,
-            path: cand.target ?? cand.entry.path,
-            branch: cand.entry.branch,
-            head: cand.entry.head,
-            ownership: reval.ownership.mode,
-            verdict: "keep",
-            reason: cand.decision.reason,
-            next: safeNext(cand.decision.next),
-            mutated: entry.mutated,
-            ...(cand.context.containerInspection === undefined
-              ? {}
-              : { container_inspection: cand.context.containerInspection }),
-          });
+          finalRows.push(
+            buildKeepRow(
+              cand.entry.id,
+              cand.target ?? cand.entry.path,
+              cand.entry.branch,
+              cand.entry.head,
+              reval.ownership.mode,
+              cand.decision.reason,
+              safeNext(cand.decision.next),
+              cand.decision.diagnostic,
+              entry.mutated,
+              cand.context.containerInspection,
+            ),
+          );
           continue;
         }
         step6Candidates.push({
@@ -3069,6 +3201,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
             : { configuredH: options.recoveryCommand }),
         });
 
+        const sealStart = monotonic();
+        let sealStage: TimeoutStage = "step6.0-seal";
         const sealRes = await sealCandidate({
           candidateIndex: i,
           repo: options.repo,
@@ -3103,23 +3237,50 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           retryCommand: singlePathRetry(item.target),
           recoveryCommand: recoveryCmd,
           exportCommand: exportCmd,
-          ...(overrides.onSealEvent === undefined ? {} : { onEvent: overrides.onSealEvent }),
+          onEvent: (event) => {
+            if (event.startsWith("helper:6.3-")) sealStage = "step6.3-peer-drift";
+            overrides.onSealEvent?.(event);
+          },
         });
 
         if (!sealRes.ok) {
           await admission.release(hold);
-          finalRows.push({
-            id: cand.entry.id,
-            path: item.target,
-            branch: cand.entry.branch,
-            head: cand.entry.head,
-            ownership: reval.ownership.mode,
-            verdict: "keep",
-            reason: sealRes.reason,
-            message: sealRes.detail,
-            next: safeNext(sealRes.next),
-            mutated: entry.mutated,
-          });
+          const sealDiagnostic =
+            sealRes.reason === "inspection-timeout"
+              ? formatTimeoutDiagnostic(
+                  sealRes.detail.includes("6.3") ? "step6.3-peer-drift" : sealStage,
+                  monotonic() - sealStart,
+                  sealBudgetMs,
+                )
+              : undefined;
+          if (sealDiagnostic !== undefined) {
+            finalRows.push({
+              id: cand.entry.id,
+              path: item.target,
+              branch: cand.entry.branch,
+              head: cand.entry.head,
+              ownership: reval.ownership.mode,
+              verdict: "keep",
+              reason: sealRes.reason,
+              message: sealRes.detail,
+              next: safeNext(sealRes.next),
+              diagnostic: sealDiagnostic,
+              mutated: entry.mutated,
+            });
+          } else {
+            finalRows.push({
+              id: cand.entry.id,
+              path: item.target,
+              branch: cand.entry.branch,
+              head: cand.entry.head,
+              ownership: reval.ownership.mode,
+              verdict: "keep",
+              reason: sealRes.reason,
+              message: sealRes.detail,
+              next: safeNext(sealRes.next),
+              mutated: entry.mutated,
+            });
+          }
           if (sealRes.batchHalted === true) haltState.halted = true;
           continue;
         }

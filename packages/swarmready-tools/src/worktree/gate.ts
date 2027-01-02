@@ -111,6 +111,7 @@ export interface Options {
   excludedSubtrees?: ReadonlyMap<string, readonly string[]> | undefined;
   deadlineMs?: number | undefined;
   containersConfig?: "default" | "none" | undefined;
+  onOutside?: ((op: string, count: number) => void) | undefined;
 }
 
 export function emptyOptions(repo: string, cwd: string): Options {
@@ -158,6 +159,7 @@ export function emptyOptions(repo: string, cwd: string): Options {
     excludedSubtrees: undefined,
     deadlineMs: undefined,
     containersConfig: undefined,
+    onOutside: undefined,
   };
 }
 
@@ -206,6 +208,7 @@ export function createOptions(base: Options): Options {
     excludedSubtrees: base.excludedSubtrees,
     deadlineMs: base.deadlineMs,
     containersConfig: base.containersConfig,
+    onOutside: base.onOutside,
   };
 }
 export interface EvidenceFileSummary {

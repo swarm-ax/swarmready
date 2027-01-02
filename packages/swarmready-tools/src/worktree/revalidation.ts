@@ -168,6 +168,7 @@ export async function revalidateCandidates(
     excludedSubtrees: options.excludedSubtrees,
     deadlineMs: explicitDeadlineMs,
     containersConfig: options.containersConfig,
+    onOutside: options.onOutside,
     passBudgetMs: options.passBudgetMs,
     validationChildren: options.validationChildren,
     capturePeerGitBaseline: true,

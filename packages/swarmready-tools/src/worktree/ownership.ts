@@ -42,7 +42,11 @@ function text(value: unknown): value is string {
 function positive(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
-async function read(path: string): Promise<unknown> {
+async function read(
+  path: string,
+  onOutside?: (op: string, count: number) => void,
+): Promise<unknown> {
+  if (onOutside !== undefined) onOutside("record", 1);
   return JSON.parse(await outside("record", path)) as unknown;
 }
 interface PinSpec {
@@ -273,12 +277,26 @@ type Inspected = Pick<Context, "entry" | "target"> & {
   gitFilePin?: InodePin | undefined;
 };
 
+export type OwnershipTimeoutStage =
+  | "ownership-adapter"
+  | "ownership-realpath"
+  | "ownership-pr-lookup";
+
+export interface OwnershipBudgetInfo {
+  readonly mode: "none" | "file" | "command" | "unknown";
+  readonly timeoutMs?: number;
+  readonly hasPendingPrs?: boolean;
+  readonly lastStage?: OwnershipTimeoutStage;
+  readonly timedOutStage?: OwnershipTimeoutStage;
+}
+
 export interface Ownership {
   mode: "none" | "snapshot" | "unknown";
   next: string;
   check(context: Inspected): OwnershipState;
   // One flat shape for every outcome keeps scriptc narrowing safe.
   inspect(context: Inspected): { readonly state: OwnershipState; readonly next: string };
+  budget?: OwnershipBudgetInfo;
 }
 
 export async function ownershipPass(
@@ -287,31 +305,58 @@ export async function ownershipPass(
   witness?: StallWitnessProvider,
   repoScope?: string,
 ): Promise<Ownership> {
-  const { ownership } = options;
+  const { ownership, onOutside } = options;
   if (ownership === "none")
     return {
       mode: "none",
       next: "",
       check: () => "clear",
       inspect: () => ({ state: "clear", next: "" }),
+      budget: { mode: "none" },
     };
+  const clockMono = options.monotonic;
+  const deadline = options.deadlineMs;
+  let sourceMode: "file" | "command" | "unknown" = "unknown";
+  let sourceTimeoutMs: number | undefined;
+  let hasPendingPrs = false;
+  let lastStage: OwnershipTimeoutStage = "ownership-adapter";
+  let timedOutStage: OwnershipTimeoutStage | undefined;
+  const noteDeadline = (stage: OwnershipTimeoutStage) => {
+    if (
+      timedOutStage === undefined &&
+      clockMono !== undefined &&
+      deadline !== undefined &&
+      clockMono() >= deadline
+    )
+      timedOutStage = stage;
+  };
+  const buildBudget = (): OwnershipBudgetInfo => ({
+    mode: sourceMode,
+    ...(sourceTimeoutMs === undefined ? {} : { timeoutMs: sourceTimeoutMs }),
+    ...(hasPendingPrs ? { hasPendingPrs: true } : {}),
+    lastStage,
+    ...(timedOutStage === undefined ? {} : { timedOutStage }),
+  });
   let next = "swarmready help worktree";
   const unknown = (): Ownership => ({
     mode: "unknown",
     next,
     check: () => "unknown",
     inspect: () => ({ state: "unknown", next }),
+    budget: buildBudget(),
   });
   if (ownership === undefined) return unknown();
   const claimScope = repoScope ?? configWitnessScope(ownership);
   const readConfig = (path: string) =>
     witness === undefined
-      ? read(path)
-      : witness.wrapHelper(configWitnessScope(path), () => read(path));
-  const resolveClaimPaths = (paths: string[]) =>
-    witness === undefined
+      ? read(path, onOutside)
+      : witness.wrapHelper(configWitnessScope(path), () => read(path, onOutside));
+  const resolveClaimPaths = (paths: string[]) => {
+    if (onOutside !== undefined) onOutside("paths", paths.length);
+    return witness === undefined
       ? outsideBatch("paths", paths)
       : witness.wrapHelper(claimScope, () => outsideBatch("paths", paths));
+  };
   const resolveAdapter = (commandName: string) => {
     const scope = commandName.includes("/") ? configWitnessScope(commandName) : claimScope;
     return witness === undefined
@@ -320,7 +365,9 @@ export async function ownershipPass(
   };
   try {
     next = "cat " + shellQuote(ownership);
+    lastStage = "ownership-adapter";
     const config = await readConfig(ownership);
+    noteDeadline("ownership-adapter");
     if (!record(config)) return unknown();
     const { repo, requiredSources, maxAgeMs, command, file, timeoutMs } = config;
     if (
@@ -333,9 +380,12 @@ export async function ownershipPass(
       return unknown();
     let data: unknown;
     if (text(file) && command === undefined) {
+      sourceMode = "file";
       const path = resolve(file);
       next = "cat " + shellQuote(path);
+      lastStage = "ownership-adapter";
       data = await readConfig(path);
+      noteDeadline("ownership-adapter");
     } else if (
       file === undefined &&
       Array.isArray(command) &&
@@ -343,12 +393,18 @@ export async function ownershipPass(
       command.every(text) &&
       positive(timeoutMs)
     ) {
+      sourceMode = "command";
+      sourceTimeoutMs = timeoutMs;
       const argv = command.map((arg) => (arg === "{repo-dir}" ? options.repo : arg));
       next = argv.map(shellQuote).join(" ");
+      lastStage = "ownership-adapter";
       const program = requireProgram(await resolveAdapter(argv[0] ?? ""));
       data = await adapter(program, argv.slice(1), timeoutMs);
+      noteDeadline("ownership-adapter");
     } else return unknown();
+    lastStage = "ownership-realpath";
     const snapshot = await validate(data, repo, requiredSources, length, resolveClaimPaths);
+    noteDeadline("ownership-realpath");
     if (!snapshot) return unknown();
     const { claims, observed, until, unclaimed } = snapshot;
     const clock = options.now ?? Date.now;
@@ -368,6 +424,7 @@ export async function ownershipPass(
     let freshPulls = (_now: number) => true;
     const first = pending[0];
     if (first !== undefined) {
+      hasPendingPrs = true;
       const { forge } = options;
       const slug = repo.toLowerCase().replace(/^github\.com\//u, "");
       const describe = ({ pr, owner_ref }: (typeof pending)[number]) =>
@@ -403,7 +460,9 @@ export async function ownershipPass(
         " for the first listed PR and repeat for the other listed numbers. Correct any invalid claims in the ownership producer and regenerate the snapshot.";
       const retry = next;
       next = lookupFailure([first]);
+      lastStage = "ownership-pr-lookup";
       const batch = await forge.lookupPulls([...new Set(pending.map(({ id }) => id))]);
+      noteDeadline("ownership-pr-lookup");
       const maxPullAge = forge.maxAgeMs;
       freshPulls = (now) =>
         batch.observedAt >= (options.releasedAt ?? -Infinity) &&
@@ -548,8 +607,10 @@ export async function ownershipPass(
       next: query,
       check: (context) => inspect(context).state,
       inspect,
+      budget: buildBudget(),
     };
   } catch {
+    noteDeadline(lastStage);
     return unknown();
   }
 }

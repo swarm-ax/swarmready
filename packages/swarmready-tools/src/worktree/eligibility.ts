@@ -1,5 +1,5 @@
 import { shellQuote, type Warning } from "../shared/output.ts";
-import { emptyOptions, type Context, type Failure, type Options } from "./gate.ts";
+import { emptyOptions, type Context, type Options } from "./gate.ts";
 import { policyRetry, validPolicy } from "./gates/protected-branch.ts";
 import { gitProgram, requireProgram } from "./git-program.ts";
 import {
@@ -20,7 +20,13 @@ import {
   resolveIdentities,
   type Identity,
 } from "./identity-batch.ts";
-import { checkIndex, gateVerdicts } from "./inventory.ts";
+import {
+  checkIndex,
+  formatTimeoutDiagnostic,
+  gateVerdicts,
+  gateWaveSize,
+  type TimeoutStage,
+} from "./inventory.ts";
 import { latin1PathBytes } from "./journal.ts";
 import { defaultWitnessDir } from "./lock-dir.ts";
 import type { Table } from "./mounts.ts";
@@ -49,11 +55,16 @@ import {
 
 // Default base monotonic local inspection budget for Step 3 (D_pass) and Step 5 (D_final).
 export const defaultPassBudgetMs = 5000;
+export const defaultProcessScanBudgetMs = 4000;
 
 const maxAdaptiveBudgetMs = 2_147_483_647;
-const gateWaveSize = 5;
+const forgeBatchSize = 25;
 const defaultWalkBudgetMs = 1000;
 const defaultLookupTimeoutMs = 15_000;
+const defaultIdentityWorkerMs = 1500;
+const defaultIdentityHeadroomMs = 500;
+const perEntryIdentityBudgetMs = 500;
+const maxIdentityWorkerMs = 30_000;
 
 function addCapped(base: number, extra: number): number {
   if (!Number.isFinite(extra) || extra <= 0) return base;
@@ -63,6 +74,13 @@ function addCapped(base: number, extra: number): number {
 
 export interface AdaptivePassBudgetInput {
   readonly identityBatches: number;
+  readonly identityEntries?: number | undefined;
+  readonly identityBatchTimeoutMs?: number | undefined;
+  readonly identityConcurrency?: number | undefined;
+  readonly ownershipMode?: "none" | "file" | "command" | undefined;
+  readonly ownershipTimeoutMs?: number | undefined;
+  readonly ownershipHasPendingPrs?: boolean | undefined;
+  readonly processScanBudgetMs?: number | undefined;
   readonly activeCount: number;
   readonly walkBudgetMs?: number | undefined;
   readonly proofTimeoutMs?: number | undefined;
@@ -74,26 +92,62 @@ export interface AdaptivePassBudgetInput {
   readonly lookupTimeoutMs?: number | undefined;
 }
 
-// Scale the default monotonic pass budget to registration batches, active
-// candidate waves, and configured tree-walk / lookup budgets. Explicit
+// Scale the default monotonic pass budget explicitly across each inspection
+// stage (base, identity batches, ownership adapter + PR lookups, process scan,
+// gate waves, GraphQL forge batches, and remote lookups). Explicit
 // passBudgetMs or deadlineMs overrides bypass this calculation.
 export function adaptivePassBudgetMs(input: AdaptivePassBudgetInput): number {
   let budget = defaultPassBudgetMs;
-  budget = addCapped(budget, Math.max(0, input.identityBatches) * inspectionTimeout);
+  const batches = Math.max(0, input.identityBatches);
+  if (batches > 0) {
+    const concurrency =
+      input.identityConcurrency !== undefined && input.identityConcurrency > 0
+        ? Math.floor(input.identityConcurrency)
+        : 1;
+    let batchTimeoutMs: number;
+    if (input.identityBatchTimeoutMs !== undefined) {
+      batchTimeoutMs = Math.max(0, input.identityBatchTimeoutMs);
+    } else if (input.identityEntries !== undefined && input.identityEntries > 0) {
+      const entriesPerBatch = Math.ceil(input.identityEntries / batches);
+      const workerMs =
+        entriesPerBatch <= 3
+          ? defaultIdentityWorkerMs
+          : Math.min(
+              maxIdentityWorkerMs,
+              Math.max(defaultIdentityWorkerMs, entriesPerBatch * perEntryIdentityBudgetMs),
+            );
+      batchTimeoutMs = workerMs + defaultIdentityHeadroomMs;
+    } else {
+      batchTimeoutMs = inspectionTimeout;
+    }
+    budget = addCapped(budget, Math.ceil(batches / concurrency) * batchTimeoutMs);
+  }
+  const lookupMs = input.lookupTimeoutMs ?? defaultLookupTimeoutMs;
+  if (input.ownershipMode === "command") {
+    budget = addCapped(budget, Math.max(0, input.ownershipTimeoutMs ?? inspectionTimeout));
+  } else if (input.ownershipMode === "file") {
+    budget = addCapped(budget, inspectionTimeout);
+  } else if (input.ownershipTimeoutMs !== undefined) {
+    budget = addCapped(budget, Math.max(0, input.ownershipTimeoutMs));
+  }
+  if (input.ownershipHasPendingPrs === true) budget = addCapped(budget, lookupMs);
   const active = Math.max(0, input.activeCount);
   if (active > 0) {
+    const processScanMs = input.processScanBudgetMs ?? defaultProcessScanBudgetMs;
+    budget = addCapped(budget, Math.max(0, processScanMs));
     const waves = Math.ceil(active / gateWaveSize);
-    budget = addCapped(budget, waves * (2 * inspectionTimeout));
     const walkMs = input.walkBudgetMs ?? defaultWalkBudgetMs;
-    budget = addCapped(budget, active * walkMs);
+    budget = addCapped(budget, waves * (2 * inspectionTimeout + walkMs));
     if (input.proofTimeoutMs !== undefined)
       budget = addCapped(budget, waves * input.proofTimeoutMs);
-    const lookupMs = input.lookupTimeoutMs ?? defaultLookupTimeoutMs;
     if (input.hasForge && input.uniqueAttachedBranches > 0)
-      budget = addCapped(budget, Math.ceil(input.uniqueAttachedBranches / gateWaveSize) * lookupMs);
+      budget = addCapped(
+        budget,
+        Math.ceil(input.uniqueAttachedBranches / forgeBatchSize) * lookupMs,
+      );
     if (input.remoteReachability !== "local-tracking") {
       const remoteLookups =
-        input.trustedRemoteCount +
+        Math.max(0, input.trustedRemoteCount) +
         (input.hasForge && input.branchPublication === "remote-reachable" ? 1 : 0);
       if (remoteLookups > 0) budget = addCapped(budget, remoteLookups * lookupMs);
     }
@@ -105,7 +159,12 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export type EligibilityDecision =
   | { readonly verdict: "pass" }
-  | ({ readonly verdict: "keep" } & Failure);
+  | {
+      readonly verdict: "keep";
+      readonly reason: string;
+      readonly next: string;
+      readonly diagnostic?: string;
+    };
 
 export interface CandidateEligibility {
   readonly entry: Registration;
@@ -393,6 +452,12 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     effective.excludedSubtrees = options.excludedSubtrees;
     effective.deadlineMs = deadlineMs;
     effective.containersConfig = options.containersConfig;
+    effective.onOutside = options.onOutside;
+    const elapsedMs = () => Math.max(0, monotonic() - passStart);
+    const budgetMs = () => Math.max(0, deadlineMs - passStart);
+    let timeoutStage: TimeoutStage | undefined;
+    let repoConfigTimedOutAt: number | undefined;
+    let repoConfigBudget: number | undefined;
     let repoConfig: RepoWorktreeConfigResult | undefined;
     try {
       repoConfig = await loadRepoWorktreeConfig(
@@ -405,6 +470,9 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         !(options.onRepoConfigInvalid === "keep" && error instanceof StalledWitnessError)
       )
         throw error;
+      timeoutStage = "repo-config";
+      repoConfigTimedOutAt = elapsedMs();
+      repoConfigBudget = budgetMs();
     }
     const merged = mergeRepoWorktreeConfig(
       options,
@@ -436,6 +504,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         passStart +
         adaptivePassBudgetMs({
           identityBatches,
+          identityEntries: entries.length,
           activeCount: 0,
           hasForge: false,
           uniqueAttachedBranches: 0,
@@ -450,6 +519,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       return lookupIdentities(data, program ?? null, cap);
     };
     const selectedIdentityIndices = selectIdentityIndices(entries, options);
+    const identityBudgetSnapshot = budgetMs();
     const { targets, shared, identities, peerGitEntries, adminFingerprints } =
       await resolveIdentities(
         entries,
@@ -465,6 +535,15 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
               ...(options.capturePeerGitBaseline === true ? { capturePeerGit: true } : {}),
             },
       );
+    const identityDiagnostic = identities.some((id) => id.timedOut === true)
+      ? formatTimeoutDiagnostic("identity-batch", elapsedMs(), identityBudgetSnapshot)
+      : undefined;
+    if (
+      timeoutStage === undefined &&
+      explicitDeadline !== undefined &&
+      monotonic() >= explicitDeadline
+    )
+      timeoutStage = "identity-batch";
 
     const verifiedExcluded = verifyValidationSubtrees(
       options.validationChildren,
@@ -489,6 +568,9 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     ownershipOptions.releasedAt = options.releasedAt;
     ownershipOptions.forge = options.forge;
     ownershipOptions.lookupTimeoutMs = options.lookupTimeoutMs;
+    ownershipOptions.monotonic = monotonic;
+    ownershipOptions.deadlineMs = explicitDeadline;
+    ownershipOptions.onOutside = options.onOutside;
     const ownership = await ownershipPass(
       ownershipOptions,
       entries.find((entry) => entry.head)?.head.length ?? 0,
@@ -496,6 +578,10 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       repoScope,
     );
     const ownershipTimedOut = explicitDeadline !== undefined && monotonic() >= explicitDeadline;
+    if (ownershipTimedOut && timeoutStage === undefined) {
+      timeoutStage =
+        ownership.budget?.timedOutStage ?? ownership.budget?.lastStage ?? "ownership-adapter";
+    }
 
     const contexts = entries.map((entry, index): Context => {
       return {
@@ -555,10 +641,19 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       for (const context of activeContexts) {
         if (context.entry.branch !== null) attachedBranches.add(context.entry.branch);
       }
+      const ownBudget = ownership.budget;
+      const ownershipMode =
+        ownBudget?.mode === "command" || ownBudget?.mode === "file" || ownBudget?.mode === "none"
+          ? ownBudget.mode
+          : undefined;
       deadlineMs =
         passStart +
         adaptivePassBudgetMs({
           identityBatches,
+          identityEntries: entries.length,
+          ownershipMode,
+          ownershipTimeoutMs: ownBudget?.timeoutMs,
+          ownershipHasPendingPrs: ownBudget?.hasPendingPrs,
           activeCount: activeContexts.length,
           walkBudgetMs: options.walkBudgetMs,
           proofTimeoutMs: options.proof?.timeoutMs,
@@ -571,6 +666,9 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         });
       effective.deadlineMs = deadlineMs;
     }
+    let gateExpiredStage: TimeoutStage | undefined;
+    let gateExpiredElapsed: number | undefined;
+    let gateExpiredBudget: number | undefined;
     let decisions: Map<Context, EligibilityDecision>;
     if (repoConfig !== undefined && (configFix !== undefined || configChanged)) {
       decisions = new Map<Context, EligibilityDecision>();
@@ -584,26 +682,60 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     } else if (repoConfig === undefined || ownershipTimedOut || monotonic() >= deadlineMs) {
       decisions = new Map<Context, EligibilityDecision>();
       const timeoutNext = hasUserinfo(effectiveRetry) ? "swarmready help worktree" : effectiveRetry;
+      const stage: TimeoutStage =
+        repoConfig === undefined
+          ? "repo-config"
+          : (timeoutStage ??
+            ownership.budget?.timedOutStage ??
+            ownership.budget?.lastStage ??
+            "identity-batch");
+      const diagnostic =
+        repoConfig === undefined &&
+        repoConfigTimedOutAt !== undefined &&
+        repoConfigBudget !== undefined
+          ? formatTimeoutDiagnostic("repo-config", repoConfigTimedOutAt, repoConfigBudget)
+          : formatTimeoutDiagnostic(stage, elapsedMs(), budgetMs());
       for (const context of activeContexts) {
         decisions.set(context, {
           verdict: "keep",
           reason: "inspection-timeout",
           next: timeoutNext,
+          diagnostic,
         });
       }
     } else {
       try {
-        decisions = await gateVerdicts(activeContexts);
+        decisions = await gateVerdicts(activeContexts, {
+          passStart,
+          deadlineMs,
+          monotonic,
+          identityDiagnostic,
+          onDeadlineExceeded: (stage, elapsed, budget) => {
+            if (gateExpiredStage === undefined) {
+              gateExpiredStage = stage;
+              gateExpiredElapsed = elapsed;
+              gateExpiredBudget = budget;
+            }
+          },
+        });
       } catch (error) {
-        const reason =
-          error instanceof StalledWitnessError ? "inspection-timeout" : "inspection-incomplete";
+        const timedOut = error instanceof StalledWitnessError;
+        const reason = timedOut ? "inspection-timeout" : "inspection-incomplete";
         const errNext = hasUserinfo(effectiveRetry) ? "swarmready help worktree" : effectiveRetry;
+        const diagnostic = timedOut
+          ? formatTimeoutDiagnostic(
+              gateExpiredStage ?? "gate-40-git-identity",
+              elapsedMs(),
+              budgetMs(),
+            )
+          : undefined;
         decisions = new Map<Context, EligibilityDecision>();
         for (const context of activeContexts) {
           decisions.set(context, {
             verdict: "keep",
             reason,
             next: errNext,
+            ...(diagnostic === undefined ? {} : { diagnostic }),
           });
         }
       }
@@ -644,6 +776,11 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     // If local monotonic deadline expired during gate evaluation, downgrade any
     // pass to inspection-timeout -> R.
     if (monotonic() >= deadlineMs) {
+      const downgradeDiag = formatTimeoutDiagnostic(
+        gateExpiredStage ?? "gate-40-git-identity",
+        gateExpiredElapsed ?? elapsedMs(),
+        gateExpiredBudget ?? budgetMs(),
+      );
       for (const context of activeContexts) {
         if (decisions.get(context)?.verdict === "pass") {
           const retryNext = options.singlePathRetry?.(context) ?? context.retry;
@@ -651,6 +788,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
             verdict: "keep",
             reason: "inspection-timeout",
             next: hasUserinfo(retryNext) ? "swarmready help worktree" : retryNext,
+            diagnostic: downgradeDiag,
           });
         }
       }
@@ -663,6 +801,11 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     ) {
       const cap = remainingTimeout();
       if (cap <= 0) {
+        const peerDiag = formatTimeoutDiagnostic(
+          "step5-peer-git-snapshot",
+          elapsedMs(),
+          budgetMs(),
+        );
         for (const context of activeContexts) {
           if (decisions.get(context)?.verdict === "pass") {
             const retryNext = options.singlePathRetry?.(context) ?? context.retry;
@@ -670,6 +813,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
               verdict: "keep",
               reason: "inspection-timeout",
               next: hasUserinfo(retryNext) ? "swarmready help worktree" : retryNext,
+              diagnostic: peerDiag,
             });
           }
         }
