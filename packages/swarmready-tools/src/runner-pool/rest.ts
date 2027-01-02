@@ -104,6 +104,95 @@ async function readPage(response: Response, phase: "runs" | "jobs") {
   }
 }
 
+function isAsciiSpace(ch: string): boolean {
+  return ch === " " || ch === "\t";
+}
+
+function isTokenChar(ch: string): boolean {
+  if (ch.length !== 1) return false;
+  const code = ch.charCodeAt(0);
+  if (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a)
+  )
+    return true;
+  return "!#$%&'*+-.^_`|~".includes(ch);
+}
+
+// RFC 8288 Link parser for rel="next". Fails closed (returns true) on malformed headers.
+function hasNextLink(header: string | null): boolean {
+  if (header === null) return false;
+  const len = header.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && (isAsciiSpace(header.charAt(i)) || header.charAt(i) === ",")) i++;
+    if (i >= len) return false;
+    if (header.charAt(i) !== "<") return true;
+    const close = header.indexOf(">", i + 1);
+    if (close === -1) return true;
+    if (header.slice(i + 1, close).includes("<")) return true;
+    i = close + 1;
+    while (i < len) {
+      while (i < len && isAsciiSpace(header.charAt(i))) i++;
+      if (i >= len) return false;
+      const sep = header.charAt(i);
+      if (sep === ",") {
+        i++;
+        break;
+      }
+      if (sep !== ";") return true;
+      i++;
+      while (i < len && isAsciiSpace(header.charAt(i))) i++;
+      const nameStart = i;
+      while (i < len && isTokenChar(header.charAt(i))) i++;
+      if (i === nameStart) return true;
+      const name = header.slice(nameStart, i).toLowerCase();
+      while (i < len && isAsciiSpace(header.charAt(i))) i++;
+      if (i >= len || header.charAt(i) === ";" || header.charAt(i) === ",") {
+        if (name === "rel") return true;
+        continue;
+      }
+      if (header.charAt(i) !== "=") return true;
+      i++;
+      while (i < len && isAsciiSpace(header.charAt(i))) i++;
+      if (i >= len || header.charAt(i) === ";" || header.charAt(i) === ",") return true;
+      let value = "";
+      if (header.charAt(i) === '"') {
+        i++;
+        while (i < len && header.charAt(i) !== '"') {
+          if (header.charAt(i) === "\\") {
+            i++;
+            if (i >= len) return true;
+          }
+          value += header.charAt(i);
+          i++;
+        }
+        if (i >= len) return true;
+        i++;
+        while (i < len && isAsciiSpace(header.charAt(i))) i++;
+        if (i < len && header.charAt(i) !== ";" && header.charAt(i) !== ",") return true;
+      } else {
+        const valueStart = i;
+        while (i < len && isTokenChar(header.charAt(i))) i++;
+        if (i === valueStart) return true;
+        value = header.slice(valueStart, i);
+        while (i < len && isAsciiSpace(header.charAt(i))) i++;
+        if (i < len && header.charAt(i) !== ";" && header.charAt(i) !== ",") return true;
+      }
+      if (name === "rel") {
+        const trimmed = value.trim();
+        if (trimmed === "") return true;
+        for (const token of trimmed.split(/\s+/u)) {
+          const rel = token.toLowerCase();
+          if (rel === "next" || !/^[a-z][a-z0-9.-]*$/u.test(rel)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function exclude(job: Row, run: number, options: MeasureRunnerPoolOptions) {
   if (options.excludeJobId !== undefined) return job.id === options.excludeJobId;
   if (run !== options.excludeRunId) return false;
@@ -129,6 +218,7 @@ export async function measureRunnerPool(
   };
   if (token) headers.Authorization = "Bearer " + token;
   const selfKey = options.selfRepo.toLowerCase();
+  const runsPerPage = Math.max(30, config.maxRunsPerRepo);
   let restCalls = 0;
   const tasks: (() => Promise<void>)[] = [];
   const repos = config.repos.map(({ repo }) => {
@@ -178,7 +268,10 @@ export async function measureRunnerPool(
           if (controller.signal.aborted || now() >= requested + timeout) return fail(timeoutReason);
           if (typeof page === "string") return fail(page);
           if (run === undefined) {
-            unseenRuns += page.total - page.rows.length;
+            // GitHub's total_count can transiently overcount on a short final page.
+            const nextPage = hasNextLink(response.headers.get("link"));
+            if (nextPage) unseenRuns += Math.max(1, page.total - page.rows.length);
+            else if (page.rows.length >= runsPerPage) unseenRuns += page.total - page.rows.length;
             for (const row of page.rows) ids.add(row.id);
             if (--pending === 0) {
               const sampled = Array.from(ids)
@@ -210,7 +303,7 @@ export async function measureRunnerPool(
       });
     }
     for (const status of ["in_progress", "queued"])
-      enqueue("?status=" + status + "&per_page=" + Math.max(30, config.maxRunsPerRepo));
+      enqueue("?status=" + status + "&per_page=" + runsPerPage);
     return stats;
   });
   const self = repos.find((entry) => entry.repo.toLowerCase() === selfKey);
