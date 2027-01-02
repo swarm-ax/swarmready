@@ -79,14 +79,100 @@ async function provenAbsent(paths: string[], deadline: number): Promise<Set<stri
   return absent;
 }
 
-function linkedPath(path: string, roots: Set<string>): boolean {
+function linkedRoot(path: string, roots: Set<string>): string | undefined {
   let directory = path;
   while (!roots.has(directory)) {
     const parent = dirname(directory);
-    if (parent === directory) return false;
+    if (parent === directory) return undefined;
     directory = parent;
   }
-  return true;
+  return directory;
+}
+
+function linkedPath(path: string, roots: Set<string>): boolean {
+  return linkedRoot(path, roots) !== undefined;
+}
+
+function generationPairBatches(roots: Iterable<string>): { roots: string[]; buffers: Buffer[] }[] {
+  const limit = 64 * 1024;
+  const batches: { roots: string[]; buffers: Buffer[] }[] = [];
+  let batchRoots: string[] = [];
+  let batchBuffers: Buffer[] = [];
+  let batchBytes = 2;
+  for (const root of roots) {
+    const targetBuf = Buffer.from(root);
+    const gitBuf = Buffer.from(join(root, ".git"));
+    // Each entry is hex-encoded inside a JSON array: `,"<hex>"`.
+    const pairBytes = targetBuf.length * 2 + gitBuf.length * 2 + 6;
+    if (pairBytes + 2 > limit)
+      throw new SessionStoreError("Session path exceeds the inspection limit.");
+    if (batchRoots.length > 0 && batchBytes + pairBytes > limit) {
+      batches.push({ roots: batchRoots, buffers: batchBuffers });
+      batchRoots = [];
+      batchBuffers = [];
+      batchBytes = 2;
+    }
+    batchRoots.push(root);
+    batchBuffers.push(targetBuf, gitBuf);
+    batchBytes += pairBytes;
+  }
+  if (batchRoots.length > 0) batches.push({ roots: batchRoots, buffers: batchBuffers });
+  return batches;
+}
+
+// Return the millisecond floor from max(target.birthtimeNs, .git.birthtimeNs).
+// Missing or non-regular entries leave no floor; stat errors fail closed.
+async function checkoutBirthFloors(
+  roots: Iterable<string>,
+  deadline: number,
+): Promise<Map<string, number>> {
+  const floors = new Map<string, number>();
+  for (const batch of generationPairBatches(roots)) {
+    const stats = await outsideLstatBatch(batch.buffers, sessionRemaining(deadline));
+    for (let index = 0; index < batch.roots.length; index += 1) {
+      const root = batch.roots[index];
+      const targetStat = stats[index * 2];
+      const gitStat = stats[index * 2 + 1];
+      if (
+        root === undefined ||
+        targetStat === undefined ||
+        gitStat === undefined ||
+        targetStat.status === "error" ||
+        (targetStat.status === "present" && targetStat.kind === "dir" && gitStat.status === "error")
+      )
+        throw new SessionStoreError("Could not inspect linked checkout generation.");
+      if (
+        targetStat.status === "present" &&
+        targetStat.kind === "dir" &&
+        gitStat.status === "present" &&
+        gitStat.kind === "file" &&
+        targetStat.birthtimeNs !== "0" &&
+        gitStat.birthtimeNs !== "0"
+      ) {
+        const targetBirth = BigInt(targetStat.birthtimeNs);
+        const gitBirth = BigInt(gitStat.birthtimeNs);
+        const newest = targetBirth > gitBirth ? targetBirth : gitBirth;
+        floors.set(root, Number(newest / 1_000_000n));
+      }
+    }
+  }
+  return floors;
+}
+
+function effectiveClosedMs(row: Record<string, unknown>): number | undefined {
+  let min: number | undefined;
+  for (const value of [
+    row.settled_at,
+    row.archived_at,
+    row.deleted_at,
+    row.archived_json,
+    row.deleted_json,
+  ]) {
+    if (!isTimestamp(value)) continue;
+    const ms = Date.parse(value);
+    if (min === undefined || ms < min) min = ms;
+  }
+  return min;
 }
 
 // Open WAL through its original basename so SQLite can see concurrent commits.
@@ -139,17 +225,30 @@ function readAndClose(db: DatabaseSync) {
 function snapshot(db: DatabaseSync) {
   db.exec("BEGIN");
   const pending = checkSchema(db);
-  const active = db
+  const directActive = db
     .prepare(`
     SELECT thread_id FROM ${prefix}runs WHERE status IN ('queued','preparing','starting','running','waiting')
     UNION SELECT thread_id FROM ${providers} WHERE json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
     UNION SELECT thread_id FROM ${prefix}runtime_requests WHERE status = 'pending'
-    UNION SELECT s.thread_id FROM ${prefix}subagents s LEFT JOIN ${threads} c ON c.thread_id = s.child_thread_id
-      WHERE s.status = 'running' OR s.completion_delivery_state IN ('pending','claimed')
-        OR (s.status = 'idle' AND (c.thread_id IS NULL OR (c.deleted_at IS NULL AND c.archived_at IS NULL
-          AND (coalesce(json_type(c.payload_json, '$.settledAt'), '') != 'text'
-            OR json_extract(c.payload_json, '$.settledOverride') = 'active'))))
     ${pending ? "UNION SELECT thread_id FROM " + pendingSettle : ""}
+  `)
+    .all();
+  const subagents = db
+    .prepare(`
+    SELECT s.thread_id, s.child_thread_id, s.status, s.completion_delivery_state,
+      c.thread_id IS NOT NULL AS has_child,
+      (c.deleted_at IS NOT NULL OR c.archived_at IS NOT NULL
+        OR coalesce(json_type(c.payload_json, '$.deletedAt'), '') = 'text'
+        OR coalesce(json_type(c.payload_json, '$.archivedAt'), '') = 'text') AS child_closed,
+      (coalesce(json_type(c.payload_json, '$.settledAt'), '') != 'text'
+        OR json_extract(c.payload_json, '$.settledOverride') = 'active') AS child_unsettled
+    FROM ${prefix}subagents s
+    JOIN ${threads} p ON p.thread_id = s.thread_id
+    LEFT JOIN ${threads} c ON c.thread_id = s.child_thread_id
+    WHERE p.deleted_at IS NULL AND p.archived_at IS NULL
+      AND coalesce(json_type(p.payload_json, '$.deletedAt'), '') != 'text'
+      AND coalesce(json_type(p.payload_json, '$.archivedAt'), '') != 'text'
+      AND (s.status IN ('running', 'idle') OR s.completion_delivery_state IN ('pending', 'claimed'))
   `)
     .all();
   const projects = db
@@ -168,6 +267,9 @@ function snapshot(db: DatabaseSync) {
     branch: "branch",
     snooze: "snoozedUntil",
     reset: "limitRecovery.resetAt",
+    settled_at: "settledAt",
+    archived_json: "archivedAt",
+    deleted_json: "deletedAt",
   };
   const columns = Object.entries(fields).map(
     ([name, field]) =>
@@ -176,7 +278,10 @@ function snapshot(db: DatabaseSync) {
   );
   const rows = db
     .prepare(`
-    SELECT thread_id, project_id, archived_at IS NOT NULL OR deleted_at IS NOT NULL AS closed,
+    SELECT thread_id, project_id, archived_at, deleted_at,
+      archived_at IS NOT NULL OR deleted_at IS NOT NULL
+        OR coalesce(json_type(payload_json, '$.archivedAt'), '') = 'text'
+        OR coalesce(json_type(payload_json, '$.deletedAt'), '') = 'text' AS closed,
       json_valid(payload_json) AS valid, json_type(payload_json, '$.worktreePath') AS location_type,
       json_type(payload_json, '$.settledAt') = 'text'
         AND json_extract(payload_json, '$.settledOverride') IS NOT 'active' AS finished,
@@ -186,7 +291,7 @@ function snapshot(db: DatabaseSync) {
     .all();
   if (db.prepare(`SELECT 1 FROM ${providers} WHERE json_valid(payload_json) = 0 LIMIT 1`).get())
     throw new SessionStoreError("Invalid provider projection.");
-  return { active, projects, rows };
+  return { directActive, subagents, projects, rows };
 }
 
 function future(value: unknown, observed: number): boolean {
@@ -260,16 +365,60 @@ export const t3Sessions: SessionHarnessAdapter = {
       }
       // Only a proven absence lets the path be read as text, with resolve().
       const absent = await provenAbsent([...missing], deadline);
-      const active = new Set(data.active.map((row) => row.thread_id));
+      const direct = new Set<string>();
+      for (const row of data.directActive)
+        if (typeof row.thread_id === "string") direct.add(row.thread_id);
+      const active = new Set<string>(direct);
+      for (const row of data.subagents) {
+        const delivery = row.completion_delivery_state;
+        const childLive =
+          row.has_child === 1 &&
+          typeof row.child_thread_id === "string" &&
+          direct.has(row.child_thread_id);
+        const childActive = row.has_child !== 1 || row.child_closed !== 1 || childLive;
+        if (
+          typeof row.thread_id === "string" &&
+          (delivery === "pending" ||
+            delivery === "claimed" ||
+            (row.status === "running" && childActive) ||
+            (row.status === "idle" &&
+              (row.has_child !== 1 ||
+                childLive ||
+                (row.child_closed !== 1 && row.child_unsettled === 1))))
+        )
+          active.add(row.thread_id);
+      }
       const observed = Date.parse(result.observed_at);
-      const sessions: SessionRecord[] = [];
       const ids = new Set<string>();
+      const birthCheckRoots = new Set<string>();
+      const matched: {
+        row: (typeof data.rows)[number];
+        rawAbsent: boolean;
+        real: string | null | undefined;
+        path: string | undefined;
+        matchedRoot: string | undefined;
+        linked: boolean;
+        owned: boolean;
+        settled: boolean;
+        closedMs: number | undefined;
+        session: {
+          id: string;
+          state: SessionRecord["state"];
+          settled: boolean;
+          resumable: boolean;
+          retry: boolean;
+        };
+        branch: string | undefined;
+      }[] = [];
       for (const row of data.rows) {
         const raw = row.path;
         const absolute = sessionText(raw) && isAbsolute(raw);
+        const rawAbsent = absolute && absent.has(raw);
         const real = absolute ? canonical.get(raw) : undefined;
-        const path = real ?? (absolute && absent.has(raw) ? resolve(raw) : undefined);
-        const linked = path !== undefined && roots.size > 0 && linkedPath(path, roots);
+        const path = real ?? (rawAbsent ? resolve(raw) : undefined);
+        const matchedRoot =
+          path !== undefined && roots.size > 0 ? linkedRoot(path, roots) : undefined;
+        const linked = matchedRoot !== undefined;
         const unresolvedLinked =
           real === null && absolute && roots.size > 0 && linkedPath(resolve(raw), roots);
         const owned = projects.has(row.project_id);
@@ -278,29 +427,66 @@ export const t3Sessions: SessionHarnessAdapter = {
         if (row.valid !== 1 || !sessionText(id) || ids.has(id))
           throw new SessionStoreError("Invalid session projection.");
         ids.add(id);
-        const closed = row.closed === 1 || row.finished === 1;
+        const archived = row.closed === 1;
+        const closed = archived || row.finished === 1;
         const live = active.has(id);
-        const snooze = future(row.snooze, observed);
-        const retry = future(row.reset, observed) || (!closed && row.auto_resume === 1);
+        const snooze = !archived && future(row.snooze, observed);
+        const retry =
+          !archived && (future(row.reset, observed) || (!closed && row.auto_resume === 1));
         const settled = closed && !live && !snooze && !retry;
-        const terminal = row.closed === 1 ? "closed" : "completed";
+        const terminal = archived ? "closed" : "completed";
         const idle = snooze || retry ? "paused" : "open";
         const state = live ? "running" : settled ? terminal : idle;
         const session = { id, state, settled, resumable: !settled, retry } as const;
-        const branch = branchRef(row.branch);
-        // Another project's paths never leave this process, even when they were deleted.
-        if (
-          path !== undefined &&
-          (linked || (owned && real === null && path !== input.primaryRoot))
-        )
-          sessions.push({ ...session, path, ...(branch === undefined ? {} : { branch }) });
+        const closedMs = settled ? effectiveClosedMs(row) : undefined;
+        if (settled && typeof real === "string" && matchedRoot !== undefined)
+          birthCheckRoots.add(matchedRoot);
+        matched.push({
+          row,
+          rawAbsent,
+          real,
+          path,
+          matchedRoot,
+          linked,
+          owned,
+          settled,
+          closedMs,
+          session,
+          branch: branchRef(row.branch),
+        });
+      }
+      const birthFloors = await checkoutBirthFloors(birthCheckRoots, deadline);
+      const sessions: SessionRecord[] = [];
+      for (const item of matched) {
+        const floorMs =
+          item.matchedRoot !== undefined ? birthFloors.get(item.matchedRoot) : undefined;
+        const stale =
+          item.settled &&
+          typeof item.real === "string" &&
+          floorMs !== undefined &&
+          item.closedMs !== undefined &&
+          item.closedMs < floorMs;
+        const deletedUnregistered =
+          item.settled && !item.linked && item.real === null && item.rawAbsent;
+        // Never emit a dead path for a settled unregistered checkout or stale generation,
+        // and never expose another project's paths even when they were deleted.
+        if (stale || deletedUnregistered) sessions.push({ ...item.session, checkout: "none" });
         else if (
-          typeof real === "string" ||
-          row.location_type === "null" ||
-          (!owned && absolute && absent.has(raw))
+          item.path !== undefined &&
+          (item.linked || (item.owned && item.real === null && item.path !== input.primaryRoot))
         )
-          sessions.push({ ...session, checkout: "none" });
-        else sessions.push({ ...session });
+          sessions.push({
+            ...item.session,
+            path: item.path,
+            ...(item.branch === undefined ? {} : { branch: item.branch }),
+          });
+        else if (
+          typeof item.real === "string" ||
+          item.row.location_type === "null" ||
+          (!item.owned && item.rawAbsent)
+        )
+          sessions.push({ ...item.session, checkout: "none" });
+        else sessions.push({ ...item.session });
       }
       sessionRemaining(deadline);
       return { ...result, complete: true, sessions };

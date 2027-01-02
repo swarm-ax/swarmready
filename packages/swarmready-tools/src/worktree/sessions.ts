@@ -6,6 +6,14 @@ type TerminalState = "completed" | "closed" | "cancelled" | "failed" | "rolled_b
 
 type SessionPull = { forge: string; repo: string; id: number | string; head_sha?: string };
 
+type SessionInodePin = { dev: string; ino: string; birthtime_ns: string };
+
+export type SessionCheckoutPin = {
+  target?: SessionInodePin;
+  git_file?: SessionInodePin;
+  admin?: SessionInodePin;
+};
+
 export type SessionRecord = {
   id: string;
   state: "running" | "open" | "paused" | TerminalState;
@@ -13,13 +21,21 @@ export type SessionRecord = {
   resumable: boolean;
   retry: boolean;
 } & (
-  | { checkout: "none"; path?: never; admin_dir?: never; branch?: never; pr?: never }
+  | {
+      checkout: "none";
+      path?: never;
+      admin_dir?: never;
+      branch?: never;
+      pr?: never;
+      checkout_pin?: never;
+    }
   | {
       checkout?: never;
       path?: string;
       admin_dir?: string;
       branch?: string;
       pr?: SessionPull;
+      checkout_pin?: SessionCheckoutPin;
     }
 );
 
