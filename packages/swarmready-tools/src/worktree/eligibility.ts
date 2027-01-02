@@ -56,6 +56,7 @@ export const defaultProcessScanBudgetMs = 4000;
 
 const maxAdaptiveBudgetMs = 2_147_483_647;
 const forgeBatchSize = 25;
+const forgeFallbackWaveSize = 5;
 const prLookupBatchSize = 50;
 const defaultWalkBudgetMs = 1000;
 const defaultLookupTimeoutMs = 15_000;
@@ -82,6 +83,7 @@ export interface AdaptivePassBudgetInput {
   readonly walkBudgetMs?: number | undefined;
   readonly proofTimeoutMs?: number | undefined;
   readonly hasForge: boolean;
+  readonly forgeHasBatchLookup?: boolean | undefined;
   readonly uniqueAttachedBranches: number;
   readonly trustedRemoteCount: number;
   readonly remoteReachability?: Options["remoteReachability"];
@@ -139,18 +141,22 @@ export function adaptivePassBudgetMs(input: AdaptivePassBudgetInput): number {
     const processScanMs = input.processScanBudgetMs ?? defaultProcessScanBudgetMs;
     budget = addCapped(budget, Math.max(0, processScanMs));
     const waves = Math.ceil(active / gateWaveSize);
+    budget = addCapped(budget, waves * (2 * inspectionTimeout));
     const walkMs =
       input.walkBudgetMs === undefined || Number.isNaN(input.walkBudgetMs)
         ? defaultWalkBudgetMs
         : Math.max(0, input.walkBudgetMs);
-    budget = addCapped(budget, waves * (2 * inspectionTimeout + walkMs));
+    budget = addCapped(budget, active * walkMs);
     if (input.proofTimeoutMs !== undefined)
       budget = addCapped(budget, waves * input.proofTimeoutMs);
-    if (input.hasForge && input.uniqueAttachedBranches > 0)
+    if (input.hasForge && input.uniqueAttachedBranches > 0) {
+      const forgeGroupSize =
+        input.forgeHasBatchLookup === true ? forgeBatchSize : forgeFallbackWaveSize;
       budget = addCapped(
         budget,
-        Math.ceil(input.uniqueAttachedBranches / forgeBatchSize) * lookupMs,
+        Math.ceil(input.uniqueAttachedBranches / forgeGroupSize) * lookupMs,
       );
+    }
     if (input.remoteReachability !== "local-tracking") {
       const remoteLookups =
         Math.max(0, input.trustedRemoteCount) +
@@ -635,6 +641,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
           walkBudgetMs: options.walkBudgetMs,
           proofTimeoutMs: options.proof?.timeoutMs,
           hasForge: options.forge !== undefined,
+          forgeHasBatchLookup: options.forge?.lookupBranches !== undefined,
           uniqueAttachedBranches: attachedBranches.size,
           trustedRemoteCount: options.trustedRemotes?.size ?? 0,
           remoteReachability: options.remoteReachability,

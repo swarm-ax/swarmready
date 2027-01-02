@@ -11,7 +11,7 @@ import {
   defaultProcessScanBudgetMs,
   evaluateEligibility,
 } from "./eligibility.ts";
-import type { Forge, ResolvedPull } from "./forge.ts";
+import type { Forge, Observation, ResolvedPull } from "./forge.ts";
 import { emptyOptions } from "./gate.ts";
 import { withGitSelection } from "./git-program.ts";
 import { inspectionTimeout, type GitInspection } from "./git.ts";
@@ -201,6 +201,7 @@ void test("F2: adaptivePassBudgetMs scales 50-PR batches and stage budgets expli
     activeCount: 40,
     walkBudgetMs: 1_000,
     hasForge: true,
+    forgeHasBatchLookup: true,
     uniqueAttachedBranches: 40,
     trustedRemoteCount: 1,
     remoteReachability: "trusted-remote",
@@ -214,10 +215,241 @@ void test("F2: adaptivePassBudgetMs scales 50-PR batches and stage budgets expli
       60_000 +
       2 * 15_000 +
       defaultProcessScanBudgetMs +
-      Math.ceil(40 / gateWaveSize) * (2 * inspectionTimeout + 1_000) +
+      Math.ceil(40 / gateWaveSize) * (2 * inspectionTimeout) +
+      40 * 1_000 +
       Math.ceil(40 / 25) * 15_000 +
       2 * 15_000,
   );
+});
+
+void test("R1 F1: adaptivePassBudgetMs budgets synchronous tree walks sequentially (active * walkBudgetMs)", () => {
+  // 12 active candidates fit in 1 async gate wave (gateWaveSize = 12), but tree walks run
+  // sequentially on the main thread: 12 * 60_000 ms = 720_000 ms (not 1 * 60_000 ms).
+  const twelveWalks = adaptivePassBudgetMs({
+    identityBatches: 1,
+    activeCount: 12,
+    walkBudgetMs: 60_000,
+    hasForge: false,
+    uniqueAttachedBranches: 0,
+    trustedRemoteCount: 0,
+  });
+  assert.equal(
+    twelveWalks,
+    defaultPassBudgetMs +
+      inspectionTimeout +
+      defaultProcessScanBudgetMs +
+      Math.ceil(12 / gateWaveSize) * (2 * inspectionTimeout) +
+      12 * 60_000,
+  );
+  assert.ok(twelveWalks >= 720_000, "12 x 60 s sequential tree walks must not be clipped");
+
+  // 3 sequential 50 s walks also scale by active * walkBudgetMs while async waves stay 1.
+  const threeWalks = adaptivePassBudgetMs({
+    identityBatches: 1,
+    activeCount: 3,
+    walkBudgetMs: 50_000,
+    hasForge: false,
+    uniqueAttachedBranches: 0,
+    trustedRemoteCount: 0,
+  });
+  assert.equal(
+    threeWalks,
+    defaultPassBudgetMs +
+      inspectionTimeout +
+      defaultProcessScanBudgetMs +
+      2 * inspectionTimeout +
+      3 * 50_000,
+  );
+  assert.ok(threeWalks >= 150_000, "3 x 50 s sequential tree walks must fit cleanly");
+
+  // 13 active candidates => 2 async gate waves + 13 sequential walks.
+  const thirteenWalks = adaptivePassBudgetMs({
+    identityBatches: 1,
+    activeCount: 13,
+    walkBudgetMs: 60_000,
+    hasForge: false,
+    uniqueAttachedBranches: 0,
+    trustedRemoteCount: 0,
+  });
+  assert.equal(
+    thirteenWalks,
+    defaultPassBudgetMs +
+      inspectionTimeout +
+      defaultProcessScanBudgetMs +
+      2 * (2 * inspectionTimeout) +
+      13 * 60_000,
+  );
+});
+
+void test("R1 F2: adaptivePassBudgetMs scales forge lookups by 25 when lookupBranches exists and 5 when absent", async (t) => {
+  const noBranches = adaptivePassBudgetMs({
+    identityBatches: 1,
+    activeCount: 12,
+    walkBudgetMs: 1_000,
+    hasForge: true,
+    forgeHasBatchLookup: false,
+    uniqueAttachedBranches: 0,
+    trustedRemoteCount: 0,
+    remoteReachability: "local-tracking",
+    lookupTimeoutMs: 15_000,
+  });
+  const batched12 = adaptivePassBudgetMs({
+    identityBatches: 1,
+    activeCount: 12,
+    walkBudgetMs: 1_000,
+    hasForge: true,
+    forgeHasBatchLookup: true,
+    uniqueAttachedBranches: 12,
+    trustedRemoteCount: 0,
+    remoteReachability: "local-tracking",
+    lookupTimeoutMs: 15_000,
+  });
+  const batched26 = adaptivePassBudgetMs({
+    identityBatches: 1,
+    activeCount: 26,
+    walkBudgetMs: 1_000,
+    hasForge: true,
+    forgeHasBatchLookup: true,
+    uniqueAttachedBranches: 26,
+    trustedRemoteCount: 0,
+    remoteReachability: "local-tracking",
+    lookupTimeoutMs: 15_000,
+  });
+  const batched26Base = adaptivePassBudgetMs({
+    identityBatches: 1,
+    activeCount: 26,
+    walkBudgetMs: 1_000,
+    hasForge: true,
+    forgeHasBatchLookup: true,
+    uniqueAttachedBranches: 0,
+    trustedRemoteCount: 0,
+    remoteReachability: "local-tracking",
+    lookupTimeoutMs: 15_000,
+  });
+  const fallback12 = adaptivePassBudgetMs({
+    identityBatches: 1,
+    activeCount: 12,
+    walkBudgetMs: 1_000,
+    hasForge: true,
+    forgeHasBatchLookup: false,
+    uniqueAttachedBranches: 12,
+    trustedRemoteCount: 0,
+    remoteReachability: "local-tracking",
+    lookupTimeoutMs: 15_000,
+  });
+  assert.equal(batched12 - noBranches, 15_000, "12 branches with lookupBranches = 1 batch of 25");
+  assert.equal(
+    batched26 - batched26Base,
+    30_000,
+    "26 branches with lookupBranches = 2 batches of 25",
+  );
+  assert.equal(
+    fallback12 - noBranches,
+    45_000,
+    "12 branches without lookupBranches = 3 concurrency-5 rounds",
+  );
+
+  // Verify evaluateEligibility wires forgeHasBatchLookup from options.forge?.lookupBranches.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "sr-p6a-forge-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  const common = join(repo, ".git");
+  const headSha = "c".repeat(40);
+  mkdirSync(common, { recursive: true });
+  const wts = Array.from({ length: 12 }, (_, i) => {
+    const wt = join(root, `wt-${String(i).padStart(2, "0")}`);
+    const admin = join(common, "worktrees", `wt-${String(i).padStart(2, "0")}`);
+    mkdirSync(wt, { recursive: true });
+    mkdirSync(admin, { recursive: true });
+    return { wt, admin, branch: `topic-${String(i).padStart(2, "0")}` };
+  });
+  const porcelain =
+    `worktree ${repo}\0HEAD ${headSha}\0branch refs/heads/main\0\0` +
+    wts
+      .map(({ wt, branch }) => `worktree ${wt}\0HEAD ${headSha}\0branch refs/heads/${branch}\0\0`)
+      .join("");
+  const mockRunner: GitInspection = (_cwd, args) => {
+    if (args.includes("worktree") && args.includes("list"))
+      return Promise.resolve(Buffer.from(porcelain, "latin1"));
+    if (args.includes("--git-common-dir"))
+      return Promise.resolve(Buffer.from(common + "\n", "utf8"));
+    if (args.includes("show-ref") || args.includes("rev-parse"))
+      return Promise.resolve(Buffer.from(headSha + "\n", "utf8"));
+    return Promise.resolve(Buffer.alloc(0));
+  };
+  const mockIdentityLookup: Lookup = (data) => {
+    const headerCount = data[1] === "peer-git" ? 2 : 1;
+    const entries = data.slice(headerCount);
+    const lines: string[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const token = entries[i] as string;
+      const hex = token.startsWith("p:") ? token.slice(2) : token;
+      const adminPath = i === 0 ? common : (wts[i - 1]?.admin ?? common);
+      const adminHex = Buffer.from(adminPath).toString("hex");
+      lines.push(`SR1 BEGIN ${i}`);
+      lines.push(`SR1 FOUND ${i} ${hex} ${adminHex} 1 ${200 + i}`);
+    }
+    lines.push(`SR1 END ${entries.length}`);
+    return {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: Buffer.from(lines.join("\n") + "\n", "latin1"),
+      stderr: Buffer.alloc(0),
+    };
+  };
+  const singleForge: Forge = {
+    repository: "org/p6a-forge",
+    maxAgeMs: 60_000,
+    now: () => 1_700_000_000_000,
+    lookup: () => ({
+      pulls: [],
+      complete: true,
+      observedAt: 1_700_000_000_000,
+      expiresAt: 1_700_000_060_000,
+      upstream: "present",
+    }),
+  };
+  const batchForge: Forge = {
+    ...singleForge,
+    lookupBranches: (branches) => {
+      const map = new Map<string, Observation>();
+      for (const b of branches) {
+        map.set(b, {
+          pulls: [],
+          complete: true,
+          observedAt: 1_700_000_000_000,
+          expiresAt: 1_700_000_060_000,
+          upstream: "present",
+        });
+      }
+      return map;
+    },
+  };
+  const selectedTargets = new Set(wts.map((w) => w.wt));
+  await withGitSelection(async () => {
+    const commonOpts = {
+      ...emptyOptions(repo, repo),
+      defaultBranch: "main",
+      ownership: "none",
+      lookupTimeoutMs: 15_000,
+      minIdleHours: 1,
+      remoteReachability: "local-tracking" as const,
+      monotonic: () => 1_000,
+      stallWitness: noopWitness,
+      processMount: idleMountProvider,
+      runner: mockRunner,
+      identityLookup: mockIdentityLookup,
+      selectedTargets,
+    };
+    const batchedRes = await evaluateEligibility({ ...commonOpts, forge: batchForge });
+    const fallbackRes = await evaluateEligibility({ ...commonOpts, forge: singleForge });
+    assert.equal(
+      fallbackRes.deadlineMs - batchedRes.deadlineMs,
+      30_000,
+      "12 attached branches: 3 concurrency-5 rounds (45 s) vs 1 25-branch batch (15 s)",
+    );
+  });
 });
 
 void test("F2: ownershipPass exposes deduplicated unique pendingPrCount on OwnershipBudgetInfo", async (t) => {

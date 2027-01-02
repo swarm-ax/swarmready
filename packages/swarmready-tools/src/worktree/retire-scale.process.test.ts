@@ -72,10 +72,10 @@ void test("identityBatchCount and adaptivePassBudgetMs scale with registrations,
 
   const capped = adaptivePassBudgetMs({
     identityBatches: 100,
-    activeCount: 100_000,
+    activeCount: 10_000,
     walkBudgetMs: 540_000,
     hasForge: true,
-    uniqueAttachedBranches: 100_000,
+    uniqueAttachedBranches: 10_000,
     trustedRemoteCount: 10,
     lookupTimeoutMs: 60_000,
   });
