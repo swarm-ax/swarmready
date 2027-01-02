@@ -1300,3 +1300,272 @@ void test("Step 6.4 falls back to git for-each-ref when <common>/packed-refs exi
     }),
   );
 });
+
+void test("R1: real git worktree add --relative-paths peer retires cleanly (zero drift and with drift) and catches tampered relative gitdir", async (t) => {
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+
+  await t.test(
+    "zero drift with --relative-paths peer retires with 0 Step 6.3 rev-parse calls",
+    async (st) => {
+      const fx = makeFixture(st);
+      const { target: cand } = fx.addDetached("wt-cand");
+      const relPeer = join(fx.root, "wt-rel-peer");
+      runGit(fx.repo, "worktree", "add", "-q", "--relative-paths", "--detach", relPeer);
+      const relAdmin = join(fx.common, "worktrees", "wt-rel-peer");
+      const peerDot = readFileSync(join(relPeer, ".git"), "utf8").trim();
+      const adminBack = readFileSync(join(relAdmin, "gitdir"), "utf8").trim();
+      assert.ok(
+        peerDot.startsWith("gitdir: .."),
+        "expected relative .git pointer, got: " + peerDot,
+      );
+      assert.ok(
+        !adminBack.startsWith("/"),
+        "expected relative admin/gitdir back-pointer, got: " + adminBack,
+      );
+
+      const logPath = join(fx.root, "rel-zero-drift.log");
+      const { binDir, readLog } = makeGitCounterBin(fx.root, realGit, logPath);
+      const flags = fx.baseFlags([
+        "--apply",
+        "--path",
+        cand,
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+
+      await withPathPrefix(binDir, async () => {
+        const res = await retire(
+          flags,
+          true,
+          fx.env,
+          fx.baseOverrides({
+            onBeforeSeal: () => {
+              rmSync(logPath, { force: true });
+            },
+          }),
+        );
+        assert.equal(res.rows.length, 1);
+        assert.equal(
+          first(res.rows).verdict,
+          "retired",
+          first(res.rows).reason + ": " + (first(res.rows).message ?? ""),
+        );
+        assert.equal(existsSync(cand), false);
+        const revParses = readLog().filter((line) => line.includes("rev-parse --absolute-git-dir"));
+        assert.equal(
+          revParses.length,
+          0,
+          "unchanged --relative-paths peer must not trigger Step 6.3 peerDrift rev-parse",
+        );
+      });
+    },
+  );
+
+  await t.test(
+    "concurrent peer drift alongside --relative-paths peer still retires cleanly",
+    async (st) => {
+      const fx = makeFixture(st);
+      const { target: cand } = fx.addDetached("wt-cand");
+      const relPeer = join(fx.root, "wt-rel-peer");
+      runGit(fx.repo, "worktree", "add", "-q", "--relative-paths", "--detach", relPeer);
+      const newPeer = join(fx.root, "wt-drift-peer");
+      const flags = fx.baseFlags([
+        "--apply",
+        "--path",
+        cand,
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+
+      const res = await retire(
+        flags,
+        true,
+        fx.env,
+        fx.baseOverrides({
+          onBeforeSeal: () => {
+            runGit(fx.repo, "worktree", "add", "-q", "--detach", newPeer);
+          },
+        }),
+      );
+      assert.equal(res.rows.length, 1);
+      assert.equal(
+        first(res.rows).verdict,
+        "retired",
+        first(res.rows).reason + ": " + (first(res.rows).message ?? ""),
+      );
+      assert.equal(existsSync(cand), false);
+    },
+  );
+
+  await t.test(
+    "tampered relative admin/gitdir back-pointer between Step 5 and Step 6.3 fails closed",
+    async (st) => {
+      const fx = makeFixture(st);
+      const { target: cand } = fx.addDetached("wt-cand");
+      fx.addDetached("wt-other");
+      const relPeer = join(fx.root, "wt-rel-peer");
+      runGit(fx.repo, "worktree", "add", "-q", "--relative-paths", "--detach", relPeer);
+      const relAdmin = join(fx.common, "worktrees", "wt-rel-peer");
+      const flags = fx.baseFlags([
+        "--apply",
+        "--path",
+        cand,
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+
+      const res = await retire(
+        flags,
+        true,
+        fx.env,
+        fx.baseOverrides({
+          onBeforeSeal: () => {
+            writeFileSync(join(relAdmin, "gitdir"), "../../../../wt-other/.git\n");
+          },
+        }),
+      );
+      assert.equal(res.rows.length, 1);
+      assert.equal(first(res.rows).verdict, "keep");
+      assert.equal(first(res.rows).reason, "unreadable-git-identity");
+      assert.equal(existsSync(cand), true);
+    },
+  );
+});
+
+void test("R2: healthy non-standard peers (config.worktree, fix#12, Unicode branch) skip Step 6.3 git rev-parse when unchanged and fail closed when mutated", async (t) => {
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+
+  await t.test(
+    "unchanged config.worktree, fix#12, and Unicode branch peers trigger 0 Step 6.3 rev-parse calls",
+    async (st) => {
+      const fx = makeFixture(st);
+      runGit(fx.repo, "config", "extensions.worktreeConfig", "true");
+      const { target: cand } = fx.addDetached("wt-cand");
+      for (let i = 0; i < 4; i++) {
+        const { admin } = fx.addDetached("wt-cfg-" + i);
+        writeFileSync(join(admin, "config.worktree"), "[core]\n\tbare = false\n");
+      }
+      const hashPeer = join(fx.root, "wt-hash-branch");
+      runGit(fx.repo, "worktree", "add", "-q", "-b", "fix#12", hashPeer);
+      const unicodePeer = join(fx.root, "wt-unicode-branch");
+      runGit(fx.repo, "worktree", "add", "-q", "-b", "feat/café", unicodePeer);
+
+      const logPath = join(fx.root, "r2-zero-drift.log");
+      const { binDir, readLog } = makeGitCounterBin(fx.root, realGit, logPath);
+      const flags = fx.baseFlags([
+        "--apply",
+        "--path",
+        cand,
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+
+      await withPathPrefix(binDir, async () => {
+        const res = await retire(
+          flags,
+          true,
+          fx.env,
+          fx.baseOverrides({
+            onBeforeSeal: () => {
+              rmSync(logPath, { force: true });
+            },
+          }),
+        );
+        assert.equal(res.rows.length, 1);
+        assert.equal(
+          first(res.rows).verdict,
+          "retired",
+          first(res.rows).reason + ": " + (first(res.rows).message ?? ""),
+        );
+        assert.equal(existsSync(cand), false);
+        const revParses = readLog().filter((line) => line.includes("rev-parse --absolute-git-dir"));
+        assert.equal(
+          revParses.length,
+          0,
+          "unchanged config.worktree / fix#12 / Unicode peers must not spawn Step 6.3 rev-parse: " +
+            revParses.join("; "),
+        );
+      });
+    },
+  );
+
+  await t.test(
+    "corrupting peer config.worktree between Step 5 and Step 6.3 fails closed",
+    async (st) => {
+      const fx = makeFixture(st);
+      runGit(fx.repo, "config", "extensions.worktreeConfig", "true");
+      const { target: cand } = fx.addDetached("wt-cand");
+      const { admin: cfgAdmin } = fx.addDetached("wt-cfg-0");
+      writeFileSync(join(cfgAdmin, "config.worktree"), "[core]\n\tbare = false\n");
+
+      const flags = fx.baseFlags([
+        "--apply",
+        "--path",
+        cand,
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+
+      const res = await retire(
+        flags,
+        true,
+        fx.env,
+        fx.baseOverrides({
+          onBeforeSeal: () => {
+            writeFileSync(join(cfgAdmin, "config.worktree"), "[broken\n");
+          },
+        }),
+      );
+      assert.equal(res.rows.length, 1);
+      assert.equal(first(res.rows).verdict, "keep");
+      assert.equal(first(res.rows).reason, "unreadable-git-identity");
+      assert.equal(existsSync(cand), true);
+    },
+  );
+
+  await t.test(
+    "corrupting fix#12 peer HEAD between Step 5 and Step 6.3 fails closed",
+    async (st) => {
+      const fx = makeFixture(st);
+      const { target: cand } = fx.addDetached("wt-cand");
+      const hashPeer = join(fx.root, "wt-hash-branch");
+      runGit(fx.repo, "worktree", "add", "-q", "-b", "fix#12", hashPeer);
+      const hashAdmin = join(fx.common, "worktrees", "wt-hash-branch");
+
+      const flags = fx.baseFlags([
+        "--apply",
+        "--path",
+        cand,
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+
+      const res = await retire(
+        flags,
+        true,
+        fx.env,
+        fx.baseOverrides({
+          onBeforeSeal: () => {
+            writeFileSync(join(hashAdmin, "HEAD"), "not-a-valid-head\n");
+          },
+        }),
+      );
+      assert.equal(res.rows.length, 1);
+      assert.equal(first(res.rows).verdict, "keep");
+      assert.equal(first(res.rows).reason, "unreadable-git-identity");
+      assert.equal(existsSync(cand), true);
+    },
+  );
+});

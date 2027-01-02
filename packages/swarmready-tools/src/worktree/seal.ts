@@ -36,7 +36,11 @@ import {
   pinnedGitSettings,
   type PeerGitEntry,
 } from "./git.ts";
-import { lookupIdentities, resolveIdentities } from "./identity-batch.ts";
+import {
+  capturePeerAdminFingerprint,
+  lookupIdentities,
+  resolveIdentities,
+} from "./identity-batch.ts";
 import {
   commitTerminalRecord,
   defaultJournalDir,
@@ -416,25 +420,6 @@ function peerPointsToAdmin(entry: PeerGitEntry, peerRaw: Buffer, candidateAdmin:
   return resolved === candidateAdmin || resolved.startsWith(candidateAdmin + "/");
 }
 
-function parseCanonicalLinkedGitdir(contentHex: string, common: string): string | undefined {
-  const data = Buffer.from(contentHex, "hex");
-  if (data.includes(0) || data.includes(13)) return undefined;
-  let text: string;
-  try {
-    text = utf8.decode(data);
-  } catch {
-    return undefined;
-  }
-  const line = text.endsWith("\n") ? text.slice(0, -1) : text;
-  if (line.includes("\n") || !line.startsWith("gitdir: ")) return undefined;
-  const dest = line.slice(8);
-  const prefix = common + "/worktrees/";
-  if (!dest.startsWith(prefix)) return undefined;
-  const name = dest.slice(prefix.length);
-  if (name === "" || name === "." || name === ".." || name.includes("/")) return undefined;
-  return dest;
-}
-
 function isEnoent(path: string): boolean {
   try {
     lstatSync(path, { bigint: true });
@@ -478,6 +463,13 @@ function isValidFastHeadRef(data: Buffer, oidLen: number): boolean {
   return true;
 }
 
+function resolvesToPeerGit(peerAdmin: string, rawGitdir: string, peerTarget: string): boolean {
+  const expected = join(peerTarget, ".git");
+  if (rawGitdir === expected) return true;
+  const resolved = isAbsolute(rawGitdir) ? rawGitdir : join(peerAdmin, rawGitdir);
+  return resolved === expected;
+}
+
 function isUnchangedLinkedPeerAdminHealthy(
   common: string,
   peerTarget: string,
@@ -517,7 +509,8 @@ function isUnchangedLinkedPeerAdminHealthy(
     );
     if (!gitdirRead.ok || gitdirRead.data.length === 0) return false;
     const rawGitdir = strictSingleLineSeal(gitdirRead.data);
-    if (rawGitdir === undefined || rawGitdir !== join(peerTarget, ".git")) return false;
+    if (rawGitdir === undefined || !resolvesToPeerGit(peerAdmin, rawGitdir, peerTarget))
+      return false;
     if (!isEnoent(join(peerAdmin, "config.worktree"))) return false;
     if (!isEnoent(join(peerAdmin, "reftable"))) return false;
     return true;
@@ -1705,11 +1698,18 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       detail: "non-UTF-8 registration detected at 6.3 (F5)",
     };
   }
-  const baselineByHex = new Map<string, PeerGitEntry>();
+  const baselineByHex = new Map<
+    string,
+    { readonly entry: PeerGitEntry; readonly adminFingerprint: string | undefined }
+  >();
   for (let i = 0; i < options.peerGitBaseline.rawPaths.length; i++) {
     const rawP = options.peerGitBaseline.rawPaths[i];
     const ent = options.peerGitBaseline.entries[i];
-    if (rawP !== undefined && ent !== undefined) baselineByHex.set(rawP.toString("hex"), ent);
+    if (rawP !== undefined && ent !== undefined)
+      baselineByHex.set(rawP.toString("hex"), {
+        entry: ent,
+        adminFingerprint: options.peerGitBaseline.adminFingerprints?.[i],
+      });
   }
   const selfIdx = currentEntries.findIndex((e) => e.raw === entry.raw);
   const peerOidLen = entry.head.length === 64 ? 64 : 40;
@@ -1717,6 +1717,9 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   const extraCheckIndices: number[] = [];
   const unchangedAdmins = new Set<string>();
   const unchangedPaths = new Set<string>();
+  const currentAdminFingerprints: (string | undefined)[] = currentEntries.map(
+    (): string | undefined => undefined,
+  );
   let peerDrift = false;
   for (let i = 0; i < currentEntries.length; i++) {
     if (i === selfIdx) continue;
@@ -1731,10 +1734,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         detail: "incomplete peer .git snapshot at 6.3 (F5)",
       };
     }
-    const basePeer = baselineByHex.get(rawP.toString("hex"));
+    const baseRecord = baselineByHex.get(rawP.toString("hex"));
     if (
-      basePeer === undefined ||
-      !peerEntryEquals(basePeer, peerStat) ||
+      baseRecord === undefined ||
+      !peerEntryEquals(baseRecord.entry, peerStat) ||
       peerPointsToAdmin(peerStat, rawP, admin)
     ) {
       peerDrift = true;
@@ -1748,63 +1751,78 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       if (
         currentItem.primary &&
         !unchangedAdmins.has(options.common) &&
-        !unchangedPaths.has(currentItem.path) &&
-        isUnchangedPrimaryHealthy(options.common, peerOidLen, monotonic, deadlineMs)
+        !unchangedPaths.has(currentItem.path)
       ) {
-        unchangedPaths.add(currentItem.path);
-        unchangedAdmins.add(options.common);
-      } else {
-        peerDrift = true;
-        deltaIndices.push(i);
-      }
-    } else if (peerStat.status === "file") {
-      const peerAdmin = parseCanonicalLinkedGitdir(peerStat.contentHex, options.common);
-      if (peerAdmin !== undefined) {
-        if (
-          !unchangedAdmins.has(peerAdmin) &&
-          !unchangedPaths.has(currentItem.path) &&
-          isUnchangedLinkedPeerAdminHealthy(
-            options.common,
-            currentItem.path,
-            peerAdmin,
-            peerOidLen,
-            monotonic,
-            deadlineMs,
-          )
-        ) {
+        const fp = capturePeerAdminFingerprint(
+          options.common,
+          options.common,
+          monotonic,
+          deadlineMs,
+        );
+        const primaryOk =
+          baseRecord.adminFingerprint !== undefined
+            ? fp !== undefined && fp === baseRecord.adminFingerprint
+            : isUnchangedPrimaryHealthy(options.common, peerOidLen, monotonic, deadlineMs);
+        if (primaryOk) {
           unchangedPaths.add(currentItem.path);
-          unchangedAdmins.add(peerAdmin);
+          unchangedAdmins.add(options.common);
+          currentAdminFingerprints[i] = fp;
         } else {
           peerDrift = true;
           deltaIndices.push(i);
         }
       } else {
-        // Non-canonical (e.g. relative) gitdir: never add to unchangedPaths/unchangedAdmins
-        // so it will not self-collide if included in deltaEntries, and still escalate
-        // immediately if its resolved <peerAdmin> metadata is corrupted.
-        extraCheckIndices.push(i);
-        const relAdmin = parseLinkedGitdirRelative(
-          peerStat.contentHex,
-          currentItem.path,
-          options.common,
-        );
-        if (
-          relAdmin !== undefined &&
-          !isUnchangedLinkedPeerAdminHealthy(
-            options.common,
-            currentItem.path,
-            relAdmin,
-            peerOidLen,
-            monotonic,
-            deadlineMs,
-          )
-        ) {
+        peerDrift = true;
+        deltaIndices.push(i);
+      }
+    } else if (peerStat.status === "file") {
+      const peerAdmin = parseLinkedGitdirRelative(
+        peerStat.contentHex,
+        currentItem.path,
+        options.common,
+      );
+      if (peerAdmin !== undefined) {
+        if (unchangedAdmins.has(peerAdmin) || unchangedPaths.has(currentItem.path)) {
           peerDrift = true;
+          deltaIndices.push(i);
+        } else {
+          const fp = capturePeerAdminFingerprint(peerAdmin, options.common, monotonic, deadlineMs);
+          const linkedOk =
+            baseRecord.adminFingerprint !== undefined
+              ? fp !== undefined && fp === baseRecord.adminFingerprint
+              : isUnchangedLinkedPeerAdminHealthy(
+                  options.common,
+                  currentItem.path,
+                  peerAdmin,
+                  peerOidLen,
+                  monotonic,
+                  deadlineMs,
+                );
+          if (linkedOk) {
+            unchangedPaths.add(currentItem.path);
+            unchangedAdmins.add(peerAdmin);
+            currentAdminFingerprints[i] = fp;
+          } else {
+            peerDrift = true;
+            deltaIndices.push(i);
+          }
         }
+      } else {
+        // Non-standard gitdir path: keep out of unchangedPaths/unchangedAdmins so
+        // it never self-collides if included in deltaEntries.
+        extraCheckIndices.push(i);
       }
     } else {
       extraCheckIndices.push(i);
     }
+  }
+  if (monotonic() >= deadlineMs) {
+    return {
+      ok: false,
+      reason: "inspection-timeout",
+      next: options.retryCommand,
+      detail: "D_seal expired during 6.3 peer admin verification",
+    };
   }
   if (peerDrift) {
     // Incremental peerDrift Δ: re-verify ONLY new/changed peers (plus any
@@ -1819,6 +1837,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       };
     }
     const deltaEntries: ReturnType<typeof registrations> = [];
+    const deltaOriginalIndices: number[] = [];
     const seenDeltaIdx = new Set<number>();
     const pushDelta = (idx: number) => {
       if (idx < 0 || seenDeltaIdx.has(idx)) return;
@@ -1826,6 +1845,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       if (item === undefined) return;
       seenDeltaIdx.add(idx);
       deltaEntries.push(item);
+      deltaOriginalIndices.push(idx);
     };
     pushDelta(selfIdx);
     for (const idx of deltaIndices) pushDelta(idx);
@@ -1899,7 +1919,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       }
       if (peerCand.admin !== options.common) {
         const peerBackPtr = readSmallText(join(peerCand.admin, "gitdir"))?.trim();
-        if (peerBackPtr !== join(peerCand.target, ".git")) {
+        if (
+          peerBackPtr === undefined ||
+          !resolvesToPeerGit(peerCand.admin, peerBackPtr, peerCand.target)
+        ) {
           return {
             ok: false,
             reason: "unreadable-git-identity",
@@ -1908,11 +1931,20 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
           };
         }
       }
+      const origIdx = deltaOriginalIndices[j];
+      if (origIdx !== undefined)
+        currentAdminFingerprints[origIdx] = capturePeerAdminFingerprint(
+          peerCand.admin,
+          options.common,
+          monotonic,
+          deadlineMs,
+        );
     }
   }
   const updatedPeerGitBaseline: PeerGitBaseline = {
     rawPaths: currentRawPaths,
     entries: currentPeerEntries,
+    adminFingerprints: currentAdminFingerprints,
   };
 
   // F29 (6.3): mountinfo diff #3a IMMEDIATELY before in-process before-reads!

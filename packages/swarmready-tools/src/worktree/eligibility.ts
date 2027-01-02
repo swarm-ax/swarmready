@@ -15,6 +15,7 @@ import {
   type PeerGitEntry,
 } from "./git.ts";
 import {
+  capturePeerAdminFingerprint,
   identityBatchCount,
   lookupIdentities,
   resolveIdentities,
@@ -118,6 +119,7 @@ export interface CandidateEligibility {
 export interface PeerGitBaseline {
   readonly rawPaths: readonly Buffer[];
   readonly entries: readonly PeerGitEntry[];
+  readonly adminFingerprints?: readonly (string | undefined)[];
 }
 
 export interface EligibilityOptions extends Options {
@@ -681,7 +683,26 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         const peerEntries = canReusePeerEntries
           ? peerGitEntries
           : await peerGitSnapshot(rawPaths, cap);
-        peerGitBaseline = { rawPaths, entries: peerEntries };
+        const adminFingerprints = entries.map((_, index) => {
+          const candAdmin = identities[index]?.candidate?.admin;
+          return candAdmin === undefined
+            ? undefined
+            : capturePeerAdminFingerprint(candAdmin, common, monotonic, deadlineMs);
+        });
+        if (monotonic() >= deadlineMs) {
+          for (const context of activeContexts) {
+            if (decisions.get(context)?.verdict === "pass") {
+              const retryNext = options.singlePathRetry?.(context) ?? context.retry;
+              decisions.set(context, {
+                verdict: "keep",
+                reason: "inspection-timeout",
+                next: hasUserinfo(retryNext) ? "swarmready help worktree" : retryNext,
+              });
+            }
+          }
+        } else {
+          peerGitBaseline = { rawPaths, entries: peerEntries, adminFingerprints };
+        }
       }
     }
 

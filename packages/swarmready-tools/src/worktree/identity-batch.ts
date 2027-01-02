@@ -1,7 +1,20 @@
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  type BigIntStats,
+} from "node:fs";
+import { join } from "node:path";
+
 import { shellQuote } from "../shared/output.ts";
 import { nodeProgram, type GitProgram } from "./git-program.ts";
 import { isInspectionTimeout, superviseIdentity, type PeerGitEntry } from "./git.ts";
 import { worker, workerFileLimit } from "./identity-worker.ts";
+import { closeOnExec } from "./lock-dir.ts";
 import type { Registration } from "./registrations.ts";
 
 export type Answer =
@@ -501,4 +514,174 @@ export async function resolveIdentities(
       ? { peerGitEntries: result.peerGitEntries }
       : {}),
   };
+}
+
+const adminFileReadFlags =
+  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec;
+
+function sameRegularStat(a: BigIntStats, b: BigIntStats): boolean {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs
+  );
+}
+
+function hashRegularAdminFile(
+  hash: ReturnType<typeof createHash>,
+  label: string,
+  filePath: string,
+  allowEmpty: boolean,
+  monotonic?: () => number,
+  deadlineMs?: number,
+): boolean {
+  if (monotonic !== undefined && deadlineMs !== undefined && monotonic() >= deadlineMs)
+    return false;
+  let fd: number;
+  try {
+    fd = openSync(filePath, adminFileReadFlags);
+  } catch {
+    return false;
+  }
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (
+      !opened.isFile() ||
+      (!allowEmpty && opened.size === 0n) ||
+      opened.size > BigInt(workerFileLimit)
+    )
+      return false;
+    const expectedSize = Number(opened.size);
+    const data = Buffer.alloc(expectedSize);
+    for (let offset = 0; offset < expectedSize;) {
+      if (monotonic !== undefined && deadlineMs !== undefined && monotonic() >= deadlineMs)
+        return false;
+      const count = readSync(fd, data, offset, expectedSize - offset, null);
+      if (count <= 0) return false;
+      offset += count;
+    }
+    if (readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0) return false;
+    if (!sameRegularStat(opened, fstatSync(fd, { bigint: true }))) return false;
+    hash.update(
+      label +
+        "\0file\0" +
+        String(opened.dev) +
+        ":" +
+        String(opened.ino) +
+        ":" +
+        String(opened.size) +
+        ":" +
+        String(opened.mtimeNs) +
+        ":" +
+        String(opened.ctimeNs) +
+        "\0",
+    );
+    hash.update(data);
+    hash.update("\0");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function hashOptionalAdminFile(
+  hash: ReturnType<typeof createHash>,
+  label: string,
+  filePath: string,
+  monotonic?: () => number,
+  deadlineMs?: number,
+): boolean {
+  try {
+    const st = lstatSync(filePath, { bigint: true });
+    if (!st.isFile()) return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      hash.update(label + "\0absent\0");
+      return true;
+    }
+    return false;
+  }
+  return hashRegularAdminFile(hash, label, filePath, true, monotonic, deadlineMs);
+}
+
+function hashOptionalAdminDir(
+  hash: ReturnType<typeof createHash>,
+  label: string,
+  dirPath: string,
+): boolean {
+  try {
+    const st = lstatSync(dirPath, { bigint: true });
+    if (!st.isDirectory()) return false;
+    hash.update(label + "\0dir\0" + String(st.dev) + ":" + String(st.ino) + "\0");
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      hash.update(label + "\0absent\0");
+      return true;
+    }
+    return false;
+  }
+}
+
+// Capture a bounded, symlink-refusing SHA-256 fingerprint of a verified peer
+// admin directory's identity metadata (HEAD, commondir, gitdir, config.worktree,
+// reftable) so Step 6.3 can confirm unchanged non-standard peers in memory
+// without re-spawning git rev-parse while still escalating any mutation.
+export function capturePeerAdminFingerprint(
+  admin: string,
+  common: string,
+  monotonic?: () => number,
+  deadlineMs?: number,
+): string | undefined {
+  if (monotonic !== undefined && deadlineMs !== undefined && monotonic() >= deadlineMs)
+    return undefined;
+  let adminSt: BigIntStats;
+  try {
+    adminSt = lstatSync(admin, { bigint: true });
+  } catch {
+    return undefined;
+  }
+  if (!adminSt.isDirectory()) return undefined;
+  const hash = createHash("sha256");
+  hash.update("admin\0" + String(adminSt.dev) + ":" + String(adminSt.ino) + "\0");
+  if (admin === common) {
+    try {
+      const objSt = lstatSync(join(common, "objects"), { bigint: true });
+      if (!objSt.isDirectory()) return undefined;
+      hash.update("objects\0" + String(objSt.dev) + ":" + String(objSt.ino) + "\0");
+    } catch {
+      return undefined;
+    }
+    if (!hashOptionalAdminDir(hash, "refs", join(common, "refs"))) return undefined;
+    if (!hashOptionalAdminDir(hash, "reftable", join(common, "reftable"))) return undefined;
+    if (!hashRegularAdminFile(hash, "HEAD", join(common, "HEAD"), false, monotonic, deadlineMs))
+      return undefined;
+    if (!hashRegularAdminFile(hash, "config", join(common, "config"), true, monotonic, deadlineMs))
+      return undefined;
+    return hash.digest("hex");
+  }
+  if (!hashRegularAdminFile(hash, "HEAD", join(admin, "HEAD"), false, monotonic, deadlineMs))
+    return undefined;
+  if (
+    !hashRegularAdminFile(hash, "commondir", join(admin, "commondir"), false, monotonic, deadlineMs)
+  )
+    return undefined;
+  if (!hashRegularAdminFile(hash, "gitdir", join(admin, "gitdir"), false, monotonic, deadlineMs))
+    return undefined;
+  if (
+    !hashOptionalAdminFile(
+      hash,
+      "config.worktree",
+      join(admin, "config.worktree"),
+      monotonic,
+      deadlineMs,
+    )
+  )
+    return undefined;
+  if (!hashOptionalAdminDir(hash, "reftable", join(admin, "reftable"))) return undefined;
+  return hash.digest("hex");
 }
