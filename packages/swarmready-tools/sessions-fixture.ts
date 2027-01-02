@@ -46,18 +46,43 @@ export function sessionsFixture(root: string): {
     INSERT INTO ${prefix}runs VALUES (1, 'live', 1, 'waiting');
   `);
   writer.prepare("INSERT INTO projection_projects VALUES ('example', ?, '[]', NULL)").run(repo);
+  const current = new Date().toISOString();
   const insert = writer.prepare(
-    `INSERT INTO ${prefix}threads VALUES (?, 'example', NULL, NULL, ?, 'private-title')`,
+    `INSERT INTO ${prefix}threads VALUES (?, 'example', ?, NULL, ?, 'private-title')`,
   );
-  insert.run("live", JSON.stringify({ worktreePath: repo, branch: "main" }));
-  insert.run("open", JSON.stringify({ worktreePath: null }));
+  insert.run("live", null, JSON.stringify({ worktreePath: repo, branch: "main" }));
+  insert.run("open", null, JSON.stringify({ worktreePath: null }));
   insert.run(
     "settled",
+    null,
+    JSON.stringify({
+      worktreePath: linked,
+      branch: "topic",
+      settledAt: current,
+    }),
+  );
+  insert.run(
+    "stale",
+    null,
     JSON.stringify({
       worktreePath: linked,
       branch: "topic",
       settledAt: "2025-01-01T00:00:00.000Z",
     }),
+  );
+  insert.run(
+    "archivedChild",
+    current,
+    JSON.stringify({
+      worktreePath: linked,
+      branch: "topic",
+      settledAt: current,
+      snoozedUntil: "2099-01-01T00:00:00.000Z",
+      limitRecovery: { autoResume: 1, resetAt: "2099-01-01T00:00:00.000Z" },
+    }),
+  );
+  writer.exec(
+    `INSERT INTO ${prefix}subagents VALUES ('settled', 'archivedChild', 'app_owned', 'running', NULL);`,
   );
   writer
     .prepare(`INSERT INTO ${prefix}threads VALUES ('elsewhere', 'other', NULL, NULL, ?, 'private')`)

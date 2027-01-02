@@ -632,7 +632,30 @@ try {
     const node = run(process.execPath, ["src/cli.ts", ...args]);
     const native = run(bin, args);
     assert.equal(node.stderr, "");
-    assert.match(node.stdout, /"complete":true.*"id":"settled"/u);
+    const parsed = JSON.parse(node.stdout) as {
+      data: {
+        complete: boolean;
+        sessions: {
+          id: string;
+          state: string;
+          settled: boolean;
+          path?: string;
+          checkout?: string;
+        }[];
+      };
+    };
+    assert.equal(parsed.data.complete, true);
+    const byId = new Map(parsed.data.sessions.map((row) => [row.id, row]));
+    assert.equal(byId.get("archivedChild")?.state, "closed");
+    assert.equal(byId.get("archivedChild")?.settled, true);
+    assert.equal(byId.get("archivedChild")?.path, sessions.linked);
+    assert.equal(byId.get("settled")?.state, "completed");
+    assert.equal(byId.get("settled")?.settled, true);
+    assert.equal(byId.get("settled")?.path, sessions.linked);
+    assert.equal(byId.get("stale")?.state, "completed");
+    assert.equal(byId.get("stale")?.settled, true);
+    assert.equal(byId.get("stale")?.checkout, "none");
+    assert.equal(byId.get("stale")?.path, undefined);
     const timestamp = /"observed_at":"\d{4}-\d{2}-\d{2}T[\d:.]+Z"/u;
     assert.match(native.stdout, timestamp);
     assert.deepEqual(

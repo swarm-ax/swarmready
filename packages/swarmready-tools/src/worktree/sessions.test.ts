@@ -3,19 +3,27 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 
-import { openT3State, t3Sessions } from "./sessions-t3.ts";
-import { sessionObservation, sessionRepo } from "./sessions.ts";
+import { checkoutBirthFloorMs, openT3State, t3Sessions } from "./sessions-t3.ts";
+import {
+  sessionObservation,
+  sessionRepo,
+  type SessionCheckoutPin,
+  type SessionRecord,
+} from "./sessions.ts";
 
 const now = Date.parse("2026-01-01T00:00:00Z");
 const old = "2025-01-01T00:00:00.000Z";
@@ -339,4 +347,371 @@ void test("a missing path is matched as text only without redirection", async (t
       { ...done, id: "owned" },
     ]);
   }
+});
+
+void test("archived and deleted children ignore dormant timers and residual subagents while keeping live signals fail-closed", async (t) => {
+  const { writer, thread, linked, input } = fixture(t);
+  const root = join(input.primaryRoot, "..");
+  const goneOwned = join(root, "gone-owned");
+  const goneOpen = join(root, "gone-open");
+  const locked = join(root, "locked-owned");
+  mkdirSync(join(locked, "inside"), { recursive: true });
+
+  // Archived/deleted via column or payload_json with dormant timers and autoResume.
+  thread("archCol", {
+    settledAt: null,
+    snoozedUntil: later,
+    limitRecovery: { autoResume: 1, resetAt: later },
+  });
+  thread("delCol", {
+    settledAt: null,
+    snoozedUntil: later,
+    limitRecovery: { autoResume: 1, resetAt: later },
+  });
+  thread("archJson", {
+    settledAt: null,
+    archivedAt: old,
+    snoozedUntil: later,
+    limitRecovery: { autoResume: 1, resetAt: later },
+  });
+  thread("delJson", {
+    settledAt: null,
+    deletedAt: old,
+    snoozedUntil: later,
+    limitRecovery: { autoResume: 1, resetAt: later },
+  });
+  writer.exec(`
+    UPDATE ${prefix}threads SET archived_at = '${old}' WHERE thread_id = 'archCol';
+    UPDATE ${prefix}threads SET deleted_at = '${old}' WHERE thread_id = 'delCol';
+  `);
+
+  // Archived children with direct live signals remain running and keep parents running.
+  thread("archLiveRun", { archivedAt: old, settledAt: null });
+  thread("archLiveSettle", { archivedAt: old, settledAt: null });
+  writer.exec(`
+    INSERT INTO ${prefix}runs VALUES (2, 'archLiveRun', 1, 'running');
+    INSERT INTO pending_settle_scripts VALUES ('archLiveSettle', '[]');
+  `);
+
+  // Parents and residual subagents.
+  thread("parentClean");
+  thread("parentIdleClean");
+  thread("parentWithLiveChild");
+  thread("parentWithLiveIdleChild");
+  thread("parentNative");
+  thread("parentPendingDelivery");
+  thread("archivedParentPending", { archivedAt: old, settledAt: null });
+  thread("archivedParentRunning", { archivedAt: old, settledAt: null });
+  thread("openDeliveredChild", { settledAt: null });
+  writer.exec(`
+    INSERT INTO ${prefix}provider_threads VALUES ('openDeliveredChild', 'not_loaded', '{}');
+    INSERT INTO ${prefix}subagents VALUES
+      ('parentClean', 'archCol', 'app_owned', 'running', 'delivered'),
+      ('parentClean', 'archJson', 'app_owned', 'running', NULL),
+      ('parentIdleClean', 'delJson', 'app_owned', 'idle', NULL),
+      ('parentWithLiveChild', 'archLiveRun', 'app_owned', 'running', NULL),
+      ('parentWithLiveIdleChild', 'archLiveRun', 'app_owned', 'idle', NULL),
+      ('parentNative', NULL, 'provider_native', 'running', NULL),
+      ('parentPendingDelivery', 'archCol', 'app_owned', 'completed', 'pending'),
+      ('archivedParentPending', 'archLiveRun', 'app_owned', 'completed', 'claimed'),
+      ('archivedParentRunning', 'archLiveRun', 'app_owned', 'running', NULL);
+  `);
+
+  // Settled vs open own-project deleted unregistered checkouts and EACCES.
+  thread("goneSettled", { worktreePath: goneOwned, branch: "topic" });
+  thread("goneOpen", { worktreePath: goneOpen, branch: "topic", settledAt: null });
+  thread("eaccesSettled", { worktreePath: join(locked, "inside"), branch: "topic" });
+
+  chmodSync(locked, 0);
+  let result;
+  try {
+    result = await t3Sessions.read(input);
+  } finally {
+    chmodSync(locked, 0o700);
+  }
+  assert.equal(result.complete, true);
+  const rows = new Map(result.sessions.map((row) => [row.id, row]));
+  const closed = { state: "closed", settled: true, resumable: false, retry: false };
+  const done = { state: "completed", settled: true, resumable: false, retry: false };
+  for (const id of ["archCol", "delCol", "archJson", "delJson"])
+    assert.deepEqual(rows.get(id), { ...closed, id, path: linked }, id);
+  for (const id of ["archLiveRun", "archLiveSettle"]) {
+    assert.equal(rows.get(id)?.state, "running", id);
+    assert.equal(rows.get(id)?.settled, false, id);
+  }
+  for (const id of ["parentClean", "parentIdleClean"])
+    assert.deepEqual(rows.get(id), { ...done, id, path: linked }, id);
+  for (const id of [
+    "parentWithLiveChild",
+    "parentWithLiveIdleChild",
+    "parentNative",
+    "parentPendingDelivery",
+  ]) {
+    assert.equal(rows.get(id)?.state, "running", id);
+    assert.equal(rows.get(id)?.settled, false, id);
+  }
+  for (const id of ["archivedParentPending", "archivedParentRunning"])
+    assert.deepEqual(rows.get(id), { ...closed, id, path: linked }, id);
+  assert.deepEqual(rows.get("openDeliveredChild"), {
+    id: "openDeliveredChild",
+    state: "open",
+    settled: false,
+    resumable: true,
+    retry: false,
+    path: linked,
+  });
+  assert.deepEqual(rows.get("goneSettled"), { ...done, id: "goneSettled", checkout: "none" });
+  assert.deepEqual(rows.get("goneOpen"), {
+    id: "goneOpen",
+    state: "open",
+    settled: false,
+    resumable: true,
+    retry: false,
+    path: goneOpen,
+    branch: "refs/heads/topic",
+  });
+  assert.deepEqual(rows.get("eaccesSettled"), { ...done, id: "eaccesSettled" });
+  for (const row of result.sessions) assert.equal("checkout_pin" in row, false, row.id);
+});
+
+void test("stale closed rows before a live linked checkout birth floor emit checkout none", async (t) => {
+  const { writer, linked, input } = fixture(t);
+  writer.exec(`ALTER TABLE ${prefix}threads ADD COLUMN updated_at`);
+  const insert = writer.prepare(
+    `INSERT INTO ${prefix}threads(thread_id, project_id, archived_at, deleted_at, updated_at, payload_json, title) VALUES (?, 'repo', ?, NULL, ?, ?, 'private')`,
+  );
+  // Create .git in a later millisecond so max(target.birthtimeNs, git.birthtimeNs) uses .git.
+  const dirBirthMs = Number(lstatSync(linked, { bigint: true }).birthtimeNs / 1_000_000n);
+  const gitPath = join(linked, ".git");
+  const deadline = performance.now() + 500;
+  let gitBirthMs = dirBirthMs;
+  while (performance.now() < deadline) {
+    writeFileSync(gitPath, "gitdir: /nonexistent\n");
+    gitBirthMs = Number(lstatSync(gitPath, { bigint: true }).birthtimeNs / 1_000_000n);
+    if (gitBirthMs > dirBirthMs) break;
+    unlinkSync(gitPath);
+  }
+  assert.ok(gitBirthMs > dirBirthMs, "Expected .git birthtimeNs to exceed directory birthtimeNs.");
+  const between = new Date(dirBirthMs).toISOString();
+  const after = new Date(Math.max(Date.now(), gitBirthMs)).toISOString();
+  const payload = (settledAt: string | null, extra: object = {}) =>
+    JSON.stringify({ worktreePath: linked, branch: "topic", settledAt, ...extra });
+
+  insert.run("stale", null, after, payload(old));
+  insert.run("staleEmptyDirReuse", null, after, payload(between));
+  insert.run("staleByArchivedCol", old, after, payload(after));
+  insert.run("staleByArchivedJson", null, after, payload(after, { archivedAt: old }));
+  insert.run("current", null, after, payload(after));
+  insert.run("openStale", null, after, payload(null));
+
+  const result = await t3Sessions.read({ ...input, now: Date.now() });
+  assert.equal(result.complete, true);
+  const rows = new Map(result.sessions.map((row) => [row.id, row]));
+  for (const id of ["stale", "staleEmptyDirReuse"]) {
+    assert.deepEqual(
+      rows.get(id),
+      {
+        id,
+        state: "completed",
+        settled: true,
+        resumable: false,
+        retry: false,
+        checkout: "none",
+      },
+      id,
+    );
+  }
+  for (const id of ["staleByArchivedCol", "staleByArchivedJson"]) {
+    assert.deepEqual(
+      rows.get(id),
+      {
+        id,
+        state: "closed",
+        settled: true,
+        resumable: false,
+        retry: false,
+        checkout: "none",
+      },
+      id,
+    );
+  }
+  assert.deepEqual(rows.get("current"), {
+    id: "current",
+    state: "completed",
+    settled: true,
+    resumable: false,
+    retry: false,
+    path: linked,
+    branch: "refs/heads/topic",
+  });
+  assert.deepEqual(rows.get("openStale"), {
+    id: "openStale",
+    state: "open",
+    settled: false,
+    resumable: true,
+    retry: false,
+    path: linked,
+    branch: "refs/heads/topic",
+  });
+  for (const row of result.sessions) assert.equal("checkout_pin" in row, false, row.id);
+
+  // Unreadable .git on a live linked checkout referenced by a settled row fails closed.
+  if (process.getuid?.() !== 0) {
+    chmodSync(linked, 0);
+    try {
+      const failed = await t3Sessions.read({ ...input, now: Date.now() });
+      assert.equal(failed.complete, false);
+      assert.deepEqual(failed.sessions, []);
+    } finally {
+      chmodSync(linked, 0o700);
+    }
+  }
+});
+
+void test("SessionRecord restricts checkout_pin to locator rows", () => {
+  const base = {
+    id: "s1",
+    state: "completed" as const,
+    settled: true,
+    resumable: false,
+    retry: false,
+  };
+  const pin: SessionCheckoutPin = {
+    target: { dev: "1", ino: "2", birthtime_ns: "3" },
+    git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+  };
+  const validRecords: SessionRecord[] = [
+    { ...base, checkout: "none" },
+    { ...base },
+    { ...base, branch: "refs/heads/topic" },
+    { ...base, pr: { forge: "github", repo: "example/repo", id: 1 } },
+    { ...base, path: "/worktree" },
+    { ...base, path: "/worktree", checkout_pin: pin },
+    { ...base, admin_dir: "/repo/.git/worktrees/w", checkout_pin: pin },
+    { ...base, path: "/worktree", admin_dir: "/repo/.git/worktrees/w", checkout_pin: pin },
+  ];
+  assert.equal(validRecords.length, 8);
+  // @ts-expect-error -- checkout_pin requires path or admin_dir
+  const _pinNoLocator: SessionRecord = { ...base, checkout_pin: pin };
+  // @ts-expect-error -- checkout_pin cannot appear with branch only
+  const _pinBranchOnly: SessionRecord = { ...base, branch: "refs/heads/topic", checkout_pin: pin };
+  // @ts-expect-error -- checkout_pin cannot appear with pr only
+  const _pinPrOnly: SessionRecord = {
+    ...base,
+    pr: { forge: "github", repo: "example/repo", id: 1 },
+    checkout_pin: pin,
+  };
+  // @ts-expect-error -- checkout_pin cannot appear with checkout: "none"
+  const _pinWithNone: SessionRecord = { ...base, checkout: "none", checkout_pin: pin };
+  assert.equal([_pinNoLocator, _pinBranchOnly, _pinPrOnly, _pinWithNone].length, 4);
+});
+
+void test("checkoutBirthFloorMs rejects zero birthtimeNs and non-matching kinds", () => {
+  const dir = { status: "present" as const, kind: "dir" as const, dev: "1", ino: "2" };
+  const file = { status: "present" as const, kind: "file" as const, dev: "1", ino: "3" };
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "0" }, { ...file, birthtimeNs: "5000000" }),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "5000000" }, { ...file, birthtimeNs: "0" }),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "0" }, { ...file, birthtimeNs: "0" }),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs(
+      { ...dir, kind: "symlink", birthtimeNs: "5000000" },
+      { ...file, birthtimeNs: "6000000" },
+    ),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs(
+      { ...dir, birthtimeNs: "5000000" },
+      { ...file, kind: "dir", birthtimeNs: "6000000" },
+    ),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ status: "missing" }, { ...file, birthtimeNs: "6000000" }),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "10000000" }, { ...file, birthtimeNs: "12999999" }),
+    12,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "15999999" }, { ...file, birthtimeNs: "12000000" }),
+    15,
+  );
+});
+
+void test("invalid closing ISO timestamps are ignored rather than causing false stale exclusions", async (t) => {
+  const { writer, linked, input } = fixture(t);
+  writeFileSync(join(linked, ".git"), "gitdir: /nonexistent\n");
+  const after = new Date(
+    Math.max(
+      Date.now(),
+      Number(lstatSync(join(linked, ".git"), { bigint: true }).birthtimeNs / 1_000_000n),
+    ),
+  ).toISOString();
+  const insert = writer.prepare(
+    `INSERT INTO ${prefix}threads VALUES (?, 'repo', ?, ?, ?, 'private')`,
+  );
+  const payload = (extra: object) =>
+    JSON.stringify({ worktreePath: linked, branch: "topic", ...extra });
+
+  // Only invalid timestamps: effectiveClosedMs is undefined -> keep path (fail-closed).
+  insert.run(
+    "onlyInvalid",
+    "closed",
+    "2025-02-30T00:00:00.000Z",
+    payload({
+      settledAt: "not-a-timestamp",
+      archivedAt: "2025-01-01T00:00:00Z",
+      deletedAt: "2025-01-01 00:00:00.000Z",
+    }),
+  );
+  // Invalid settledAt plus valid old archived_at -> valid old timestamp still marks stale.
+  insert.run("invalidSettledValidOldArchive", old, null, payload({ settledAt: "bad-date" }));
+  // Valid current settledAt plus invalid deleted_at -> invalid value ignored, keeps path.
+  insert.run(
+    "validCurrentInvalidDelete",
+    null,
+    "2025-02-30T00:00:00.000Z",
+    payload({ settledAt: after }),
+  );
+
+  const result = await t3Sessions.read({ ...input, now: Date.now() });
+  assert.equal(result.complete, true);
+  const rows = new Map(result.sessions.map((row) => [row.id, row]));
+  assert.deepEqual(rows.get("onlyInvalid"), {
+    id: "onlyInvalid",
+    state: "closed",
+    settled: true,
+    resumable: false,
+    retry: false,
+    path: linked,
+    branch: "refs/heads/topic",
+  });
+  assert.deepEqual(rows.get("invalidSettledValidOldArchive"), {
+    id: "invalidSettledValidOldArchive",
+    state: "closed",
+    settled: true,
+    resumable: false,
+    retry: false,
+    checkout: "none",
+  });
+  assert.deepEqual(rows.get("validCurrentInvalidDelete"), {
+    id: "validCurrentInvalidDelete",
+    state: "closed",
+    settled: true,
+    resumable: false,
+    retry: false,
+    path: linked,
+    branch: "refs/heads/topic",
+  });
 });

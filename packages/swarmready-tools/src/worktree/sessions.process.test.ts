@@ -46,6 +46,15 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
   assert.match(valid.data.observed_at, /^\d{4}-\d{2}-\d{2}T.*Z$/u);
   assert.deepEqual(valid.data.sessions, [
     {
+      id: "archivedChild",
+      state: "closed",
+      settled: true,
+      resumable: false,
+      retry: false,
+      path: linked,
+      branch: "refs/heads/topic",
+    },
+    {
       id: "live",
       state: "running",
       settled: false,
@@ -63,8 +72,16 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
       path: linked,
       branch: "refs/heads/topic",
     },
+    {
+      id: "stale",
+      state: "completed",
+      settled: true,
+      resumable: false,
+      retry: false,
+      checkout: "none",
+    },
   ]);
-  assert.equal(invoke(base).stdout, "sessions=3 complete=true\n");
+  assert.equal(invoke(base).stdout, "sessions=5 complete=true\n");
 
   const requested = json([
     ...base,
@@ -77,6 +94,7 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
   ]);
   assert.equal(requested.data.complete, true);
   assert.deepEqual(requested.data.sessions, [
+    valid.data.sessions[0],
     {
       id: "elsewhere",
       state: "open",
@@ -85,7 +103,7 @@ void test("worktree sessions exports WAL metadata and fails closed with actionab
       retry: false,
       checkout: "none",
     },
-    ...valid.data.sessions,
+    ...valid.data.sessions.slice(1),
   ]);
 
   const host = "example.com";
