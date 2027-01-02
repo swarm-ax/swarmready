@@ -18,12 +18,17 @@ import {
   discoverGit,
   inspectGit,
   InspectionTimeoutError,
+  inspectionTimeout,
   outside,
   outsideCanonicalTarget,
   type DiscoveryQuery,
   type GitInspection,
 } from "./git.ts";
-import { lookupIdentities, resolveIdentities } from "./identity-batch.ts";
+import {
+  identitySupervisorBudgetMs,
+  lookupIdentities,
+  resolveIdentities,
+} from "./identity-batch.ts";
 import { hashPathBytes, utf8PathBytes } from "./journal.ts";
 import type { DirectoryCheckOptions } from "./lock-dir.ts";
 import { parseMounts, type Table } from "./mounts.ts";
@@ -75,7 +80,82 @@ export function checkIndex(runtime = process.argv[0], dir = import.meta.dirname 
     );
 }
 
-type GateVerdict = { verdict: "pass" } | ({ verdict: "keep" } & Failure);
+export const timeoutStages = [
+  "discovery",
+  "repo-config",
+  "identity-batch",
+  "ownership-adapter",
+  "ownership-pr-lookup",
+  "process-scan",
+  "gate-40-git-identity",
+  "gate-64-tree-walk",
+  "gate-80-ignored",
+  "gate-200-publication",
+  "gate-210-trusted-remote",
+  "step5-peer-git-snapshot",
+  "step6.0-seal",
+  "step6.3-peer-drift",
+] as const;
+
+export type TimeoutStage = (typeof timeoutStages)[number];
+
+export function formatTimeoutDiagnostic(
+  stage: TimeoutStage,
+  elapsedMs: number,
+  budgetMs: number,
+): string {
+  const safeElapsed = Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0;
+  const safeBudget = Number.isFinite(budgetMs) ? Math.max(0, Math.round(budgetMs)) : 0;
+  const raw = "timeout: " + stage + " (" + String(safeElapsed) + "ms/" + String(safeBudget) + "ms)";
+  const cleaned = sanitizeDiagnostic(raw);
+  return hasUserinfo(cleaned) ? "timeout: " + stage + " (0ms/0ms)" : cleaned;
+}
+
+export function formatTimeoutComment(
+  reason: string,
+  diagnostic: string | undefined,
+): string | undefined {
+  if (reason !== "inspection-timeout" || diagnostic === undefined || diagnostic === "")
+    return undefined;
+  const cleaned = sanitizeDiagnostic(diagnostic);
+  if (cleaned === "" || hasUserinfo(cleaned)) return undefined;
+  return cleaned.startsWith("timeout: ") ? "# " + cleaned : undefined;
+}
+
+export interface GateVerdictTiming {
+  readonly passStart: number;
+  readonly deadlineMs?: number | undefined;
+  readonly monotonic: () => number;
+  readonly identityDiagnostic?: string | undefined;
+  readonly onDeadlineExceeded?: (stage: TimeoutStage, elapsedMs: number, budgetMs: number) => void;
+}
+
+function gateTimeoutStage(order: number, context: Context): TimeoutStage {
+  if (order === 40)
+    return context.identityTimedOut === true ? "identity-batch" : "gate-40-git-identity";
+  if (order === 55) return "process-scan";
+  if (order === 64) return "gate-64-tree-walk";
+  if (order === 80) return "gate-80-ignored";
+  if (order === 200) return "gate-200-publication";
+  if (order === 210) return "gate-210-trusted-remote";
+  if (order >= 60 && order < 80) return "gate-64-tree-walk";
+  return "gate-40-git-identity";
+}
+
+function gateFallbackBudgetMs(order: number, context: Context): number {
+  if (order === 64) return context.options.walkBudgetMs ?? 1000;
+  if (order === 200 || order === 210) return context.options.lookupTimeoutMs ?? 15_000;
+  return inspectionTimeout;
+}
+
+export type GateVerdict =
+  | { readonly verdict: "pass" }
+  | {
+      readonly verdict: "keep";
+      readonly reason: string;
+      readonly next: string;
+      readonly diagnostic?: string;
+    };
 
 // Inventory and retirement use the same decision. Only an explicit pass can
 // advance to retirement. Inventory still reports incomplete for a clean pass.
@@ -84,11 +164,17 @@ type GateVerdict = { verdict: "pass" } | ({ verdict: "keep" } & Failure);
 export const gateWaveSize = 12;
 const forgeGateWaveSize = 5;
 
-export async function gateVerdicts(contexts: Context[]): Promise<Map<Context, GateVerdict>> {
+export async function gateVerdicts(
+  contexts: Context[],
+  timing?: GateVerdictTiming,
+): Promise<Map<Context, GateVerdict>> {
   const decisions = new Map<Context, GateVerdict>();
+  const clock = timing?.monotonic ?? (() => performance.now());
+  let deadlineExceededReported = false;
   let remaining = contexts;
   for (const gate of gates) {
     const pass: Pass = { candidates: remaining };
+    const gateStart = clock();
     // Keep forge publication lookups (Gate 200) capped at 5 concurrent queries.
     const waveSize = gate.order === 200 ? forgeGateWaveSize : gateWaveSize;
     for (let i = 0; i < remaining.length; i += waveSize) {
@@ -97,23 +183,67 @@ export async function gateVerdicts(contexts: Context[]): Promise<Map<Context, Ga
         group.map(async (context) => {
           try {
             const failure = await gate.check(context, pass);
-            if (failure !== undefined)
+            if (failure !== undefined) {
+              let diagnostic: string | undefined;
+              if (failure.reason === "inspection-timeout") {
+                if (
+                  gate.order === 40 &&
+                  context.identityTimedOut === true &&
+                  timing?.identityDiagnostic !== undefined
+                ) {
+                  diagnostic = timing.identityDiagnostic;
+                } else {
+                  const stage = gateTimeoutStage(gate.order, context);
+                  const elapsed =
+                    timing?.deadlineMs !== undefined
+                      ? clock() - timing.passStart
+                      : clock() - gateStart;
+                  const budget =
+                    timing?.deadlineMs !== undefined
+                      ? timing.deadlineMs - timing.passStart
+                      : gateFallbackBudgetMs(gate.order, context);
+                  diagnostic = formatTimeoutDiagnostic(stage, elapsed, budget);
+                }
+              }
               decisions.set(context, {
                 verdict: "keep",
                 reason: failure.reason,
                 next: hasUserinfo(failure.next) ? "swarmready help worktree" : failure.next,
+                ...(diagnostic === undefined ? {} : { diagnostic }),
               });
+            }
           } catch (error) {
+            const timedOut = error instanceof StalledWitnessError;
+            const stage = gateTimeoutStage(gate.order, context);
+            const elapsed =
+              timing?.deadlineMs !== undefined ? clock() - timing.passStart : clock() - gateStart;
+            const budget =
+              timing?.deadlineMs !== undefined
+                ? timing.deadlineMs - timing.passStart
+                : gateFallbackBudgetMs(gate.order, context);
             decisions.set(context, {
               verdict: "keep",
-              reason:
-                error instanceof StalledWitnessError
-                  ? "inspection-timeout"
-                  : "inspection-incomplete",
+              reason: timedOut ? "inspection-timeout" : "inspection-incomplete",
               next: hasUserinfo(context.retry) ? "swarmready help worktree" : context.retry,
+              ...(timedOut ? { diagnostic: formatTimeoutDiagnostic(stage, elapsed, budget) } : {}),
             });
           }
         }),
+      );
+    }
+    if (
+      !deadlineExceededReported &&
+      timing?.deadlineMs !== undefined &&
+      clock() >= timing.deadlineMs
+    ) {
+      deadlineExceededReported = true;
+      const sample = remaining[0] ?? contexts[0];
+      const stage =
+        sample === undefined ? "gate-40-git-identity" : gateTimeoutStage(gate.order, sample);
+      timing.onDeadlineExceeded?.(
+        stage,
+        clock() - timing.passStart,
+        timing.deadlineMs - timing.passStart,
       );
     }
     remaining = remaining.filter((c) => !decisions.has(c));
@@ -146,8 +276,24 @@ export type Verdict = Pick<Registration, "id" | "path" | "branch" | "head"> & {
   verdict: "keep";
   reason: string;
   next: string;
+  diagnostic?: string;
   secondary?: Failure;
 };
+
+export function formatInventoryRowHuman(row: Verdict): string {
+  const timeoutComment = formatTimeoutComment(row.reason, row.diagnostic);
+  return [
+    row.verdict,
+    row.id,
+    row.reason,
+    "ownership=" + row.ownership,
+    row.next,
+    ...(timeoutComment === undefined ? [] : [timeoutComment]),
+    ...(row.secondary === undefined
+      ? []
+      : ["secondary=" + row.secondary.reason, row.secondary.next]),
+  ].join(" ");
+}
 
 interface DiscoveredRegistration {
   readonly path: string;
@@ -444,8 +590,16 @@ async function inspectInventoryBody(
   const requestedPath = options.inventoryPath;
   let selectedIndex: number | undefined;
   const selectedTargetHashes = new Set<string>();
+  const monotonic = options.monotonic ?? (() => performance.now());
+  const passStart = monotonic();
+  let activeStage: TimeoutStage = "repo-config";
+  let stageStart = passStart;
+  let stageBudget = inspectionTimeout;
   try {
     return await witness.wrapHelper(repoScope, async () => {
+      activeStage = "repo-config";
+      stageStart = monotonic();
+      stageBudget = inspectionTimeout;
       const repoConfig = await loadRepoWorktreeConfig({
         repo,
         git,
@@ -509,16 +663,28 @@ async function inspectInventoryBody(
           if (entry !== undefined && isDetachedLinked(entry)) selectedIdentityIndices.add(i);
         }
       }
+      activeStage = "identity-batch";
+      stageStart = monotonic();
+      const identityClassifyOptions =
+        selectedIdentityIndices === undefined
+          ? undefined
+          : { selectedIndices: selectedIdentityIndices };
+      stageBudget = identitySupervisorBudgetMs(
+        entries.map((entry) => entry.raw),
+        common,
+        identityClassifyOptions,
+      );
       const lookup = (data: string[]) => lookupIdentities(data, program ?? null);
       const { targets, shared, identities } = await resolveIdentities(
         entries,
         common,
         gitRepo,
         program === undefined ? lookup : (options.identityLookup ?? lookup),
-        selectedIdentityIndices === undefined
-          ? undefined
-          : { selectedIndices: selectedIdentityIndices },
+        identityClassifyOptions,
       );
+      const identityDiagnostic = identities.some((id) => id.timedOut === true)
+        ? formatTimeoutDiagnostic("identity-batch", monotonic() - stageStart, stageBudget)
+        : undefined;
       if (requestedPath !== undefined && requestedTarget !== undefined) {
         const { canonical, canonicalRaw, requestedRaw } = requestedTarget;
         const index = entries.findIndex((entry, i) => {
@@ -584,7 +750,15 @@ async function inspectInventoryBody(
         rowIndices.set(index, rowIndices.size);
         return true;
       });
-      const decisions = await gateVerdicts(activeContexts);
+      activeStage = "gate-40-git-identity";
+      stageStart = monotonic();
+      stageBudget = inspectionTimeout;
+      const decisions = await gateVerdicts(activeContexts, {
+        passStart,
+        deadlineMs: options.deadlineMs,
+        monotonic,
+        identityDiagnostic,
+      });
       const secondaryReasons = await secondaryWorkingTreeReasons(activeContexts, decisions);
       const rows: Verdict[] = activeContexts.map((context): Verdict => {
         const { id, path, head, branch } = context.entry;
@@ -601,6 +775,7 @@ async function inspectInventoryBody(
           verdict: "keep",
           reason: failure?.reason ?? "inspection-incomplete",
           next: hasUserinfo(next) ? "swarmready help worktree" : next,
+          ...(failure?.diagnostic === undefined ? {} : { diagnostic: failure.diagnostic }),
         };
         if (secondary !== undefined) row.secondary = secondary;
         return row;
@@ -661,9 +836,15 @@ async function inspectInventoryBody(
             const existing = rows[rowIndex];
             if (existing !== undefined)
               rows[rowIndex] = {
-                ...existing,
+                id: existing.id,
+                path: existing.path,
+                head: existing.head,
+                branch: existing.branch,
+                ownership: existing.ownership,
+                verdict: "keep",
                 reason: finding.reason,
                 next: safeNext,
+                ...(existing.secondary === undefined ? {} : { secondary: existing.secondary }),
               };
           } else {
             rows.push({
@@ -684,9 +865,15 @@ async function inspectInventoryBody(
             const existing = rows[rowIndex];
             if (existing !== undefined)
               rows[rowIndex] = {
-                ...existing,
+                id: existing.id,
+                path: existing.path,
+                head: existing.head,
+                branch: existing.branch,
+                ownership: existing.ownership,
+                verdict: "keep",
                 reason: "recovery-required",
                 next: safeNext,
+                ...(existing.secondary === undefined ? {} : { secondary: existing.secondary }),
               };
           } else {
             rows.push({
@@ -744,7 +931,12 @@ async function inspectInventoryBody(
         "Could not match --path to a Git registration.",
         safeRetry,
       );
-    if (timedOut)
+    if (timedOut) {
+      const diagnostic = formatTimeoutDiagnostic(
+        activeStage,
+        monotonic() - stageStart,
+        stageBudget,
+      );
       return {
         warnings: [],
         rows: entries
@@ -762,6 +954,7 @@ async function inspectInventoryBody(
             verdict: "keep",
             reason: "inspection-timeout",
             next: safeRetry,
+            diagnostic,
           })),
         gitRegistrations: entries.map((entry): DiscoveredRegistration => ({
           path: entry.path,
@@ -770,6 +963,7 @@ async function inspectInventoryBody(
           prunable: entry.prunable,
         })),
       };
+    }
     throw error;
   }
 }
