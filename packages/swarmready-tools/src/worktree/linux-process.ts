@@ -299,6 +299,17 @@ interface Permission {
   name: string;
   userService: boolean;
 }
+interface UnreadableTask {
+  start: string;
+  files: boolean;
+}
+interface ProofSnapshot {
+  dir: string;
+  raw: string;
+  start: string;
+  files: boolean;
+  denied: boolean;
+}
 interface ScanOptions {
   visibility?: LinuxProcessVisibility;
   containerInspectionComplete?: boolean;
@@ -355,17 +366,15 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   const prefixes: (string | undefined)[] = [""];
   const snapshots = new Map<string, string>([["/proc/self/mountinfo", info]]);
   const scoped = options.visibility === "same-uid-visible";
-  const unreadable = new Map<string, Map<string, string>>();
+  const unreadable = new Map<string, Map<string, UnreadableTask>>();
   const processStarts = new Map<string, string>();
-  const proofSnapshots = new Map<
-    string,
-    { dir: string; raw: string; start: string; denied: boolean }
-  >();
+  const proofSnapshots = new Map<string, ProofSnapshot>();
   let otherUidSkipped = 0;
-  function checkStart(dir: string, expected: string): boolean {
-    const status = classifyTask(fs, dir, expected, false);
+  function checkStart(dir: string, expected: string, requireWholeProcessDead = false): boolean {
+    const status = classifyTask(fs, dir, expected, requireWholeProcessDead);
     if (status === "exited") return false;
     if (status === "reused") markChanged("task-pid-reused");
+    else if (status === "surviving-threads") markChanged("task-files-surviving-threads");
     else if (status === "unreadable") markIncomplete("task-stat-unreadable");
     return true;
   }
@@ -406,8 +415,9 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
     try {
       if (scoped) {
         const base = dir.split("/task/")[0] ?? dir;
-        const dirs = unreadable.get(base) ?? new Map<string, string>();
-        dirs.set(dir, expectedStart);
+        const dirs = unreadable.get(base) ?? new Map<string, UnreadableTask>();
+        const prev = dirs.get(dir);
+        dirs.set(dir, { start: expectedStart, files: files || prev?.files === true });
         unreadable.set(base, dirs);
         if (expectedNs !== undefined && fs.link(dir + "/ns/mnt") !== expectedNs)
           markChanged("denied-task-ns-changed");
@@ -521,7 +531,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
         ns = fs.link(dir + "/ns/mnt");
       } catch (error) {
         if (scoped) {
-          failure(dir, error, undefined, start, tid === pid || !live);
+          if (failure(dir, error, undefined, start, tid === pid || !live)) live = true;
           continue;
         }
         if (!gone(error)) {
@@ -564,6 +574,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       } catch (error) {
         const liveDenied = failure(dir, error, ns, start, tid === pid || !live);
         if (liveDenied) {
+          if (scoped) live = true;
           if (!scoped && readers.get(ns)?.root !== "/")
             markIncomplete("foreign-ns-root-unreadable");
           // Threads share the leader's credentials. The process is already recorded as unreadable.
@@ -626,6 +637,10 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
               } catch (linkError) {
                 const linkCode = code(linkError);
                 if (linkCode === "ENOENT" || linkCode === "ESRCH") return;
+                if (linkCode === "EINVAL") {
+                  markIncomplete("inspect-fd-stat-gone");
+                  return;
+                }
                 failure(dir, linkError, ns, start, files);
                 return;
               }
@@ -644,6 +659,10 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
                   } catch (probeError) {
                     const probeCode = code(probeError);
                     if (probeCode === "ENOENT" || probeCode === "ESRCH") return;
+                    if (probeCode === "EINVAL") {
+                      markIncomplete("inspect-fd-stat-gone");
+                      return;
+                    }
                     failure(dir, probeError, ns, start, files);
                   }
                   return;
@@ -767,8 +786,10 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   const cache: CanonicalCache = new Map();
   const proofTablesByRaw = new Map<string, { table: Table; id: number }>();
   const proofMatchers = new Map<string, ReturnType<typeof mountMatcher>>();
-  function exception(base: string, dirs: Map<string, string>) {
-    const liveDirs = Array.from(dirs).filter(([dir, start]) => checkStart(dir, start));
+  function exception(base: string, dirs: Map<string, UnreadableTask>) {
+    const liveDirs = Array.from(dirs).filter(([dir, entry]) =>
+      checkStart(dir, entry.start, entry.files),
+    );
     if (liveDirs.length === 0) return { exited: true };
     try {
       const status = fs.read(base + "/status");
@@ -780,18 +801,24 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       const roots: RootPrefix[] = [""];
       const key: [number, string | undefined][] = [];
       const seen = new Set<string>();
-      for (const [dir, start] of liveDirs) {
+      for (const [dir, entry] of liveDirs) {
         const file = dir + "/mountinfo";
         let raw: string;
         try {
           raw = snapshots.get(file) ?? fs.read(file);
         } catch (error) {
-          if (gone(error) && !checkStart(dir, start)) continue;
+          if (gone(error) && !checkStart(dir, entry.start, entry.files)) continue;
           throw error;
         }
         // Threads can change namespace or root independently. Recheck every
         // source even when the first snapshots have identical bytes.
-        const snapshot = { dir, raw, start, denied: false };
+        const snapshot: ProofSnapshot = {
+          dir,
+          raw,
+          start: entry.start,
+          files: entry.files,
+          denied: false,
+        };
         proofSnapshots.set(file, snapshot);
         if (seen.has(raw)) continue;
         seen.add(raw);
@@ -829,7 +856,10 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       }
       return { mounts };
     } catch (error) {
-      if (gone(error) && liveDirs.every(([dir, start]) => !checkStart(dir, start)))
+      if (
+        gone(error) &&
+        liveDirs.every(([dir, entry]) => !checkStart(dir, entry.start, entry.files))
+      )
         return { exited: true };
       return {};
     }
@@ -846,18 +876,29 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   for (const [base, start] of Array.from(processStarts)) {
     checkStart(base, start);
   }
-  for (const [file, { dir, raw, start, denied }] of Array.from(proofSnapshots)) {
+  for (const [file, { dir, raw, start, files, denied }] of Array.from(proofSnapshots)) {
     try {
       if (fs.read(file) !== raw) markChanged("proof-mountinfo-changed");
-      if (denied && !rootIsDenied(fs, dir) && checkStart(dir, start))
+      if (denied && !rootIsDenied(fs, dir) && checkStart(dir, start, files))
         markChanged("proof-root-changed");
     } catch (error) {
       if (snapshots.has(file)) markChanged("mountinfo-snapshot-changed");
-      if (!gone(error) || checkStart(dir, start)) markIncomplete("proof-mountinfo-unreadable");
+      if (!gone(error)) {
+        markIncomplete("proof-mountinfo-unreadable");
+      } else {
+        const status = classifyTask(fs, dir, start, files);
+        if (status === "surviving-threads") markChanged("task-files-surviving-threads");
+        else if (status === "reused") {
+          markChanged("task-pid-reused");
+          markIncomplete("proof-mountinfo-unreadable");
+        } else if (status !== "exited") {
+          markIncomplete("proof-mountinfo-unreadable");
+        }
+      }
     }
   }
   for (const dirs of unreadable.values()) {
-    for (const [dir, expected] of Array.from(dirs)) checkStart(dir, expected);
+    for (const [dir, entry] of Array.from(dirs)) checkStart(dir, entry.start, entry.files);
   }
   const ancestors = new Set<string>();
   for (const path of paths) {

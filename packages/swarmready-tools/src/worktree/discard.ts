@@ -27,6 +27,7 @@ import {
 } from "./journal.ts";
 import { closeOnExec, currentUid, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { nestedMountNext, resolveMountForPath } from "./mounts.ts";
+import { uncertainTag } from "./observation.ts";
 import type { AdmissionHold, AdmissionLockProvider } from "./platform.ts";
 import type { LinuxProcessMountProvider } from "./process-mount.ts";
 import { defaultReleaseBudgetMs } from "./release.ts";
@@ -280,7 +281,7 @@ export async function executeManualEvidenceDiscard(
     if (match.uncertain !== undefined || scan.view.partial !== false) {
       const suffix =
         match.uncertain !== undefined
-          ? " # " + JSON.stringify(match.uncertain)
+          ? " # " + uncertainTag(match)
           : scan.view.partialReason === undefined
             ? ""
             : " # " + scan.view.partialReason;

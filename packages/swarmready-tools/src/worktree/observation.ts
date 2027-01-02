@@ -20,6 +20,19 @@ export interface View {
   containerWarning?: "container mounts not inspected";
   match?: (target: string, allow?: string[], admin?: string) => Match;
 }
+// Static ASCII tag for Match.uncertain so seal/discard guidance never echoes raw
+// paths, process names, or error strings into next commands.
+export function uncertainTag(match: Match): string {
+  if (
+    match.uncertain === "unreadable same-UID process" ||
+    (match.linuxProcessEvidence?.sameUidDenied ?? 0) > 0
+  )
+    return "uncertain:unreadable-same-uid-process";
+  if (match.uncertain === "container runtime inspection failed")
+    return "uncertain:container-inspection-failed";
+  if (match.exposed) return "uncertain:mount-exposure";
+  return "uncertain";
+}
 function macTool([name, ...args]: string[], timeout: number) {
   if (name !== "/bin/ps" && name !== "/usr/sbin/lsof") throw new Error("Unknown scanner");
   return scanTool(name, args, timeout);

@@ -462,12 +462,25 @@ void test("R8: partialReason formats and propagates through scanBatch/restoreSca
   const sealUncertain = await runSeal60b({
     paths: [],
     complete: false,
-    partial: false,
-    match: () => ({ active: false, exposed: false, uncertain: "ssh-agent" }),
+    partial: true,
+    partialReason: "changed:task-ns-changed (attempts=3/3)",
+    match: () => ({ active: false, exposed: false, uncertain: "secret-daemon" }),
   });
   assert.equal(sealUncertain.ok, false);
   assert.equal(sealUncertain.reason, "unknown-checkout-process");
-  assert.ok(sealUncertain.next.includes(' # "ssh-agent"'), sealUncertain.next);
+  assert.ok(sealUncertain.next.endsWith(" # uncertain"), sealUncertain.next);
+  assert.ok(!sealUncertain.next.includes("secret-daemon"), sealUncertain.next);
+
+  const sealUncertainPath = await runSeal60b({
+    paths: [],
+    complete: false,
+    partial: false,
+    match: () => ({ active: false, exposed: true, uncertain: "/secret/path" }),
+  });
+  assert.equal(sealUncertainPath.ok, false);
+  assert.equal(sealUncertainPath.reason, "unknown-checkout-process");
+  assert.ok(sealUncertainPath.next.endsWith(" # uncertain:mount-exposure"), sealUncertainPath.next);
+  assert.ok(!sealUncertainPath.next.includes("/secret/path"), sealUncertainPath.next);
 
   const sealFallback = await runSeal60b({
     paths: [],
@@ -523,15 +536,41 @@ void test("R8: partialReason formats and propagates through scanBatch/restoreSca
   const discardUncertain = await runDiscardPrecheck({
     paths: [],
     complete: false,
-    partial: false,
+    partial: true,
+    partialReason: "changed:mountinfo-snapshot-changed (attempts=3/3)",
     match: () => ({ active: false, exposed: false, uncertain: "unreadable same-UID process" }),
   });
   assert.equal(discardUncertain.ok, false);
   assert.equal(discardUncertain.reason, "unknown-checkout-process");
   assert.ok(
-    discardUncertain.next.includes(' # "unreadable same-UID process"'),
+    discardUncertain.next.endsWith(" # uncertain:unreadable-same-uid-process"),
     discardUncertain.next,
   );
+
+  const discardUncertainError = await runDiscardPrecheck({
+    paths: [],
+    complete: false,
+    partial: false,
+    match: () => ({ active: false, exposed: true, uncertain: "EACCES: /run/secret.sock" }),
+  });
+  assert.equal(discardUncertainError.ok, false);
+  assert.equal(discardUncertainError.reason, "unknown-checkout-process");
+  assert.ok(
+    discardUncertainError.next.endsWith(" # uncertain:mount-exposure"),
+    discardUncertainError.next,
+  );
+  assert.ok(!discardUncertainError.next.includes("/run/secret.sock"), discardUncertainError.next);
+
+  const discardUncertainName = await runDiscardPrecheck({
+    paths: [],
+    complete: false,
+    partial: false,
+    match: () => ({ active: false, exposed: false, uncertain: "secret-daemon" }),
+  });
+  assert.equal(discardUncertainName.ok, false);
+  assert.equal(discardUncertainName.reason, "unknown-checkout-process");
+  assert.ok(discardUncertainName.next.endsWith(" # uncertain"), discardUncertainName.next);
+  assert.ok(!discardUncertainName.next.includes("secret-daemon"), discardUncertainName.next);
 
   const discardFallback = await runDiscardPrecheck({
     paths: [],
@@ -935,3 +974,133 @@ void test("oldest foreign mount-ns reader wins over younger task at /", () => {
   assert.deepEqual(readTables, [dOld + "/mountinfo", dOld + "/mountinfo"]);
   assert.equal(view.match?.(target).active, true);
 });
+
+// --- Round 1 Review Regression Tests (F1, F2) ---
+
+void test("F1: same-uid-visible leader EACCES then pthread_exit() Z (num_threads=2) before exception() rescans or fails closed", () => {
+  const procDir = "/proc/" + other;
+  const leaderDir = procDir + "/task/" + other;
+  const workerDir = procDir + "/task/9999";
+  const base = baseProc();
+
+  // Transient: Scan 1 leader hits EACCES while live, then turns Z (num_threads=2)
+  // before exception(); Scan 2 sees leader already Z and inspects live worker holding checkout.
+  {
+    let scans = 0;
+    let leaderStatReads = 0;
+    let leaderDead = false;
+    const view = linuxPaths(
+      {
+        ...base,
+        list(path) {
+          if (path === "/proc") scans++;
+          if (path === procDir + "/task") return [other, "9999"];
+          if (path === workerDir + "/fd") return ["5"];
+          return base.list(path);
+        },
+        read(path) {
+          if (path === leaderDir + "/stat") {
+            leaderStatReads++;
+            // Scan 1: read 1 (Loop 1) and read 2 (failure()) are live S;
+            // read 3+ (exception() checkStart) is Z with num_threads=2.
+            if (scans === 1 && leaderStatReads >= 3) leaderDead = true;
+            return statLine(other, leaderDead ? "Z" : "S", 2, "100");
+          }
+          if (path === procDir + "/stat") return statLine(other, leaderDead ? "Z" : "S", 2, "100");
+          if (path === workerDir + "/stat") return statLine("9999", "S", 2, "100");
+          return base.read(path);
+        },
+        link(path) {
+          if (path === leaderDir + "/ns/mnt") return fail("EACCES");
+          if (path === workerDir + "/fd/5") return target + "/held";
+          return base.link(path);
+        },
+      },
+      undefined,
+      scoped,
+    );
+    const m = view.match?.(target);
+    assert.ok(m);
+    assert.equal(scans, 2);
+    assert.equal(view.partial, false);
+    assert.equal(m.active, true);
+  }
+
+  // Persistent: leader hits EACCES while live then turns Z (num_threads=2) before
+  // exception() on every scan -> must fail closed, never return partial=false & clear.
+  {
+    let leaderStatReads = 0;
+    const view = linuxPaths(
+      {
+        ...base,
+        list(path) {
+          if (path === "/proc") leaderStatReads = 0;
+          if (path === procDir + "/task") return [other, "9999"];
+          return base.list(path);
+        },
+        read(path) {
+          if (path === leaderDir + "/stat") {
+            leaderStatReads++;
+            return statLine(other, leaderStatReads >= 3 ? "Z" : "S", 2, "100");
+          }
+          if (path === procDir + "/stat")
+            return statLine(other, leaderStatReads >= 3 ? "Z" : "S", 2, "100");
+          if (path === workerDir + "/stat") return statLine("9999", "S", 2, "100");
+          return base.read(path);
+        },
+        link(path) {
+          if (path === leaderDir + "/ns/mnt") return fail("EACCES");
+          return base.link(path);
+        },
+      },
+      undefined,
+      scoped,
+    );
+    assert.equal(view.partial, true);
+    assert.equal(view.partialReason, "changed:task-files-surviving-threads (attempts=3/3)");
+  }
+});
+
+for (const mode of ["strict", "same-uid-visible"] as const) {
+  for (const probeFailAt of [3, 4] as const) {
+    void test(
+      "F2: EINVAL on /fd/<n> readlink re-probe (call " +
+        String(probeFailAt) +
+        ") stays fail-closed (" +
+        mode +
+        ")",
+      () => {
+        const taskDir = "/proc/" + other + "/task/" + other;
+        const fdLink = taskDir + "/fd/5";
+        let linkCalls = 0;
+        const base = baseProc();
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === "/proc") linkCalls = 0;
+              if (path === taskDir + "/fd") return ["5"];
+              return base.list(path);
+            },
+            link(path) {
+              if (path === fdLink) {
+                linkCalls++;
+                if (linkCalls >= probeFailAt) return fail("EINVAL");
+                return "/tmp/file-" + String(linkCalls);
+              }
+              return base.link(path);
+            },
+            stat(path) {
+              if (path === fdLink) return fail("ENOENT");
+              return base.stat(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        assert.equal(view.partial, true);
+        assert.equal(view.partialReason, "incomplete:inspect-fd-stat-gone");
+      },
+    );
+  }
+}
