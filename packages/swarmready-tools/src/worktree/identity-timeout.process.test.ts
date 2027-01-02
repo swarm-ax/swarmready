@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -17,7 +18,13 @@ import {
   outsideBatch,
   type GitInspection,
 } from "./git.ts";
-import type { Candidate } from "./identity-batch.ts";
+import {
+  identityWorkerArgs,
+  lookupIdentities,
+  parseBatch,
+  type Candidate,
+} from "./identity-batch.ts";
+import { worker, writeIdentityBatch } from "./identity-worker.ts";
 import { verified, verifyBatch } from "./identity.ts";
 import { inventory } from "./inventory.ts";
 import { registrations, type Registration } from "./registrations.ts";
@@ -707,4 +714,394 @@ void test("unavailable witness keeps identity unreadable without claiming a stal
     async () => gitIdentityGate.check(ctx, { candidates: [ctx] }),
   );
   assert.deepEqual(failure, { reason: "unreadable-git-identity", next: ctx.identityNext });
+});
+
+void test("two-level budget: single 2,000 ms git call and 2x1,800 ms small batch succeed via lookupIdentities", async (t) => {
+  const { root, first, second, common } = makeFixture(t);
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+  const hex = (value: string) => Buffer.from(value).toString("hex");
+  const savedPath = process.env.PATH;
+  t.after(() => {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  });
+
+  // 1. Single git call taking 2,000 ms in a 1-entry batch (Node + native parity).
+  const slowOneDir = join(root, "bin-slow-one");
+  execFileSync("mkdir", ["-p", slowOneDir]);
+  const slowOneGit = join(slowOneDir, "git");
+  writeFileSync(
+    slowOneGit,
+    [
+      "#!/bin/sh",
+      'if [ "$PWD" = ' +
+        shellQuote(first) +
+        ' ] && [ "$3" = --absolute-git-dir ]; then /bin/sleep 2; fi',
+      "exec " + shellQuote(realGit) + ' "$@"',
+      "",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  process.env.PATH = slowOneDir + ":/usr/bin:/bin";
+  await withGitSelection(async () => {
+    const program = requireProgram(gitProgram());
+    const transport = await lookupIdentities([hex(common), hex(first)], program);
+    const parsed = parseBatch(transport, 1);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.rows[0]?.kind, "found");
+    assert.equal(parsed.rows[0].target, first);
+  });
+
+  // Native writeIdentityBatch parity for the same 2,000 ms git call.
+  const nativeWorkerUrl = new URL("./git.ts", import.meta.url).href;
+  const nativeArgs = identityWorkerArgs([hex(common), hex(first)]).workerData;
+  const nativeOneOut = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      "const {writeNativeIdentity} = await import(process.argv[1]); writeNativeIdentity(process.argv.slice(2));",
+      nativeWorkerUrl,
+      hex(slowOneGit),
+      ...nativeArgs,
+    ],
+    { timeout: 10000 },
+  );
+  const parsedNativeOne = parseBatch(
+    {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: nativeOneOut,
+      stderr: Buffer.alloc(0),
+    },
+    1,
+  );
+  assert.equal(parsedNativeOne.ok, true);
+  assert.equal(parsedNativeOne.rows[0]?.kind, "found");
+  assert.equal(parsedNativeOne.rows[0].target, first);
+
+  // 2. Small batch (2 git entries x 1,800 ms = 3.6 s) succeeds for both.
+  const slowTwoDir = join(root, "bin-slow-two");
+  execFileSync("mkdir", ["-p", slowTwoDir]);
+  writeFileSync(
+    join(slowTwoDir, "git"),
+    [
+      "#!/bin/sh",
+      'if [ "$3" = --absolute-git-dir ]; then /bin/sleep 1.8; fi',
+      "exec " + shellQuote(realGit) + ' "$@"',
+      "",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  process.env.PATH = slowTwoDir + ":/usr/bin:/bin";
+  await withGitSelection(async () => {
+    const program = requireProgram(gitProgram());
+    const transport = await lookupIdentities([hex(common), hex(first), hex(second)], program);
+    const parsed = parseBatch(transport, 2);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.rows[0]?.kind, "found");
+    assert.equal(parsed.rows[0].target, first);
+    assert.equal(parsed.rows[1]?.kind, "found");
+    assert.equal(parsed.rows[1].target, second);
+  });
+});
+
+void test("two-level budget: short timeoutMs=800 emits clean SR1 TIMEOUT and WL-stalled-fuse sleep 10 cuts off at ~5 s", async (t) => {
+  const { root, first, common } = makeFixture(t);
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+  const hex = (value: string) => Buffer.from(value).toString("hex");
+  const savedPath = process.env.PATH;
+  t.after(() => {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  });
+
+  const stallDir = join(root, "bin-stall");
+  execFileSync("mkdir", ["-p", stallDir]);
+  const stallGit = join(stallDir, "git");
+  writeFileSync(
+    stallGit,
+    [
+      "#!/bin/sh",
+      'if [ "$PWD" = ' +
+        shellQuote(first) +
+        ' ] && [ "$3" = --absolute-git-dir ]; then exec /bin/sleep 10; fi',
+      "exec " + shellQuote(realGit) + ' "$@"',
+      "",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  process.env.PATH = stallDir + ":/usr/bin:/bin";
+
+  // 4. Short caller timeoutMs = 800 caps budget/call < 800 (budget:600, call:600), and executing
+  //    the worker directly with those emitted tokens returns clean SR1 TIMEOUT without a
+  //    supervisor startup-jitter race under heavy host load.
+  const shortPlan = identityWorkerArgs([hex(common), hex(first)], 800);
+  assert.deepEqual(shortPlan.workerData.slice(0, 3), [hex(common), "budget:600", "call:600"]);
+  assert.equal(shortPlan.effectiveTimeoutMs, 800);
+  const shortOut = execFileSync(
+    process.execPath,
+    ["-e", worker, "--", hex(stallGit), ...shortPlan.workerData],
+    { timeout: 10000 },
+  );
+  const shortParsed = parseBatch(
+    {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: shortOut,
+      stderr: Buffer.alloc(0),
+    },
+    1,
+  );
+  assert.equal(shortParsed.ok, true);
+  assert.deepEqual(shortParsed.rows, [{ kind: "unknown", target: first, timedOut: true }]);
+
+  await withGitSelection(async () => {
+    const program = requireProgram(gitProgram());
+
+    // 5. Real hang (WL-stalled-fuse): sleep 10 via lookupIdentities cuts off at ~5 s with SR1 TIMEOUT.
+    const hangTransport = await lookupIdentities([hex(common), hex(first)], program);
+    const hangParsed = parseBatch(hangTransport, 1);
+    assert.equal(hangParsed.ok, true);
+    assert.deepEqual(hangParsed.rows, [{ kind: "unknown", target: first, timedOut: true }]);
+  });
+});
+
+void test("two-level budget: differentiated scaling, 45 s cap, headroom scaling, and explicit token preservation", () => {
+  const hex = (value: string) => Buffer.from(value).toString("hex");
+  const root = hex("/r/.git");
+  const gitEntry = hex("/w/g");
+  const peerEntry = "p:" + hex("/w/p");
+  const makeBatch = (gitCount: number, peerCount: number, prefix: string[] = []) => [
+    root,
+    ...prefix,
+    ...Array.from({ length: gitCount }, () => gitEntry),
+    ...Array.from({ length: peerCount }, () => peerEntry),
+  ];
+
+  // Differentiated scaling & 45 s cap:
+  // (1 git, 0 p) -> 5000/5000
+  const oneGit = identityWorkerArgs(makeBatch(1, 0));
+  assert.deepEqual(oneGit.workerData.slice(0, 3), [root, "budget:5000", "call:5000"]);
+  assert.equal(oneGit.effectiveTimeoutMs, 6000);
+
+  // (1 git, 19 p) -> 6250/5000
+  const twentyMixed = identityWorkerArgs(makeBatch(1, 19, ["peer-git"]));
+  assert.deepEqual(twentyMixed.workerData.slice(0, 4), [
+    root,
+    "budget:6250",
+    "call:5000",
+    "peer-git",
+  ]);
+  assert.equal(twentyMixed.effectiveTimeoutMs, 7250);
+
+  // (1 git, 63 p) -> 17250/5000
+  const sixtyFourMixed = identityWorkerArgs(makeBatch(1, 63, ["peer-git"]));
+  assert.deepEqual(sixtyFourMixed.workerData.slice(0, 4), [
+    root,
+    "budget:17250",
+    "call:5000",
+    "peer-git",
+  ]);
+  assert.equal(sixtyFourMixed.effectiveTimeoutMs, 18250);
+
+  // (64 git, 0 p) -> 45000/5000
+  const sixtyFourGit = identityWorkerArgs(makeBatch(64, 0));
+  assert.deepEqual(sixtyFourGit.workerData.slice(0, 3), [root, "budget:45000", "call:5000"]);
+  assert.equal(sixtyFourGit.effectiveTimeoutMs, 46000);
+
+  // Short caller timeoutMs = 800 caps both budget: and call: below 800 (and below 1500).
+  const shortCap = identityWorkerArgs(makeBatch(1, 0), 800);
+  assert.deepEqual(shortCap.workerData.slice(0, 3), [root, "budget:600", "call:600"]);
+  assert.equal(shortCap.effectiveTimeoutMs, 800);
+  assert.ok(shortCap.effectiveWorkerMs < 800 && shortCap.effectiveCallMs < 800);
+
+  // Caller timeoutMs = 2000 lands on default 1500/1500 -> omits redundant tokens.
+  const defaultCap = identityWorkerArgs(makeBatch(1, 0), 2000);
+  assert.deepEqual(defaultCap.workerData, [root, gitEntry]);
+  assert.equal(defaultCap.effectiveTimeoutMs, 2000);
+
+  // Caller-provided explicit budget: or call: tokens are preserved without duplication/override.
+  const explicitBudget = identityWorkerArgs(makeBatch(1, 0, ["budget:9000"]));
+  assert.deepEqual(explicitBudget.workerData.slice(0, 3), [root, "call:5000", "budget:9000"]);
+  const explicitCall = identityWorkerArgs(makeBatch(1, 0, ["call:2500"]));
+  assert.deepEqual(explicitCall.workerData.slice(0, 3), [root, "budget:5000", "call:2500"]);
+  const explicitBoth = identityWorkerArgs(makeBatch(1, 0, ["budget:9000", "call:2500"]));
+  assert.deepEqual(explicitBoth.workerData.slice(0, 3), [root, "budget:9000", "call:2500"]);
+});
+
+void test("two-level budget: invalid call:<ms> tokens and deterministic per-call cap parity in Node and native", async (t) => {
+  const { first, second, common } = makeFixture(t);
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+  const hex = (value: string) => Buffer.from(value).toString("hex");
+
+  const queries = {
+    stat: (p: string) => fs.statSync(p, { bigint: true }),
+    realpath: (p: string) => fs.realpathSync.native(p, { encoding: "buffer" }),
+    gitAdmin: () => assert.fail("gitAdmin must not run for invalid call tokens"),
+  };
+
+  // call:0 and call:x fail closed with SR1 UNKNOWN 0 - in both Node and native.
+  for (const badToken of ["call:0", "call:x"]) {
+    const nodeOut = execFileSync(
+      process.execPath,
+      ["-e", worker, "--", hex(realGit), hex(common), badToken, hex(first)],
+      { encoding: "utf8" },
+    );
+    assert.equal(nodeOut, "SR1 BEGIN 0\nSR1 UNKNOWN 0 -\nSR1 END 1\n", "Node " + badToken);
+
+    const nativeOut = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        [
+          "const { writeIdentityBatch } = await import(process.argv[1]);",
+          "writeIdentityBatch(process.argv.slice(2), {",
+          '  stat: () => { throw new Error("unexpected stat"); },',
+          '  realpath: () => { throw new Error("unexpected realpath"); },',
+          '  gitAdmin: () => { throw new Error("unexpected gitAdmin"); },',
+          "});",
+        ].join("\n"),
+        new URL("./identity-worker.ts", import.meta.url).href,
+        hex(realGit),
+        hex(common),
+        badToken,
+        hex(first),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(nativeOut, "SR1 BEGIN 0\nSR1 UNKNOWN 0 -\nSR1 END 1\n", "Native " + badToken);
+  }
+
+  // call:60001 exceeds 60_000 ms range -> worker exits non-zero (ok: false) in Node and throws in native.
+  const badNodeRun = childProcess.spawnSync(
+    process.execPath,
+    ["-e", worker, "--", hex(realGit), hex(common), "call:60001", hex(first)],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  assert.notEqual(badNodeRun.status, 0);
+  assert.equal(
+    parseBatch(
+      {
+        status: badNodeRun.status,
+        signal: badNodeRun.signal,
+        error: badNodeRun.error,
+        stdout: badNodeRun.stdout,
+        stderr: badNodeRun.stderr,
+      },
+      1,
+    ).ok,
+    false,
+  );
+  assert.throws(
+    () => writeIdentityBatch([hex(realGit), hex(common), "call:60001", hex(first)], queries),
+    /Uncertain Git identity/u,
+  );
+
+  // Deterministic clock parity: budget:5000 + call:5000 with 2x 1,800 ms calls passes [5000, 3200]
+  // in both Node worker and native writeIdentityBatch.
+  const tmpDir = mkdtempSync(join(tmpdir(), "two-level-budget-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const nodeRecordPath = join(tmpDir, "node-record.json");
+  const nodeHarness = [
+    'const cp = require("node:child_process");',
+    'const nodeFs = require("node:fs");',
+    "const recordPath = process.env.SR_RECORD_PATH;",
+    "let nowNs = 1000000000n;",
+    "process.hrtime.bigint = () => nowNs;",
+    "const seen = [];",
+    "const realSpawnSync = cp.spawnSync;",
+    "cp.spawnSync = (file, argv, options) => {",
+    "  seen.push(Number(options.timeout));",
+    "  nowNs += 1800000000n;",
+    "  return realSpawnSync(file, argv, options);",
+    "};",
+    worker,
+    "nodeFs.writeFileSync(recordPath, JSON.stringify(seen));",
+  ].join("\n");
+  const nodeStdout = execFileSync(
+    process.execPath,
+    [
+      "-e",
+      nodeHarness,
+      "--",
+      hex(realGit),
+      hex(common),
+      "budget:5000",
+      "call:5000",
+      hex(first),
+      hex(second),
+    ],
+    { encoding: "utf8", env: { ...process.env, SR_RECORD_PATH: nodeRecordPath } },
+  );
+  const parsedNode = parseBatch(
+    {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: Buffer.from(nodeStdout, "latin1"),
+      stderr: Buffer.alloc(0),
+    },
+    2,
+  );
+  assert.equal(parsedNode.ok, true);
+  assert.equal(parsedNode.rows[0]?.kind, "found");
+  assert.equal(parsedNode.rows[1]?.kind, "found");
+  assert.deepEqual(JSON.parse(fs.readFileSync(nodeRecordPath, "utf8")), [5000, 3200]);
+
+  const nativeRecordPath = join(tmpDir, "native-record.json");
+  const nativeStdout = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      [
+        'import { spawnSync } from "node:child_process";',
+        'import { realpathSync, statSync, writeFileSync } from "node:fs";',
+        "const { writeIdentityBatch } = await import(process.argv[1]);",
+        "const recordPath = process.argv[2];",
+        "let nowMs = 1000;",
+        "performance.now = () => nowMs;",
+        "const seen = [];",
+        "writeIdentityBatch(process.argv.slice(3), {",
+        "  stat: (p) => statSync(p, { bigint: true }),",
+        '  realpath: (p) => realpathSync.native(p, { encoding: "buffer" }),',
+        "  gitAdmin(prog, cwd, timeout) {",
+        "    seen.push(timeout);",
+        "    nowMs += 1800;",
+        '    const r = spawnSync(prog, ["--no-optional-locks", "rev-parse", "--absolute-git-dir"], { cwd, env: { LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }, timeout, stdio: ["ignore", "pipe", "pipe"] });',
+        '    if (r.status !== 0) throw new Error("git failed");',
+        "    return r.stdout.subarray(0, r.stdout.length - 1);",
+        "  },",
+        "});",
+        "writeFileSync(recordPath, JSON.stringify(seen));",
+      ].join("\n"),
+      new URL("./identity-worker.ts", import.meta.url).href,
+      nativeRecordPath,
+      hex(realGit),
+      hex(common),
+      "budget:5000",
+      "call:5000",
+      hex(first),
+      hex(second),
+    ],
+    { encoding: "utf8" },
+  );
+  const parsedNative = parseBatch(
+    {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: Buffer.from(nativeStdout, "latin1"),
+      stderr: Buffer.alloc(0),
+    },
+    2,
+  );
+  assert.equal(parsedNative.ok, true);
+  assert.equal(parsedNative.rows[0]?.kind, "found");
+  assert.equal(parsedNative.rows[1]?.kind, "found");
+  assert.deepEqual(JSON.parse(fs.readFileSync(nativeRecordPath, "utf8")), [5000, 3200]);
 });

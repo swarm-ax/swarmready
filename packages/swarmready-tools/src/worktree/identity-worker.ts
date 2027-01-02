@@ -55,9 +55,9 @@ function newSha256() {
 }
 // Git answers within this per-call budget, and the whole batch stays within
 // its monotonic budget before the supervisor's deadline ends this process.
-const perCallBudgetNs = 1500000000n;
+let callBudgetNs = 1500000000n;
 const startTimeNs = process.hrtime.bigint();
-let batchDeadlineNs = startTimeNs + perCallBudgetNs;
+let batchDeadlineNs = startTimeNs + 1500000000n;
 const myUid = typeof process.getuid === "function" ? BigInt(process.getuid()) : undefined;
 
 function check(ok) {
@@ -366,7 +366,7 @@ function inspectCommonHealth(common) {
 function resolve(runGit, target) {
   const leftNs = batchDeadlineNs - process.hrtime.bigint();
   if (leftNs <= 0n) return undefined;
-  const callNs = leftNs < perCallBudgetNs ? leftNs : perCallBudgetNs;
+  const callNs = leftNs < callBudgetNs ? leftNs : callBudgetNs;
   const left = callNs / 1000000n;
   if (left <= 0n) return undefined;
   const result = runGit(["--no-optional-locks", "rev-parse", "--absolute-git-dir"], {
@@ -627,6 +627,11 @@ while (argIndex < rest.length) {
     const budgetMs = BigInt(token.slice(7));
     check(budgetMs >= 1n && budgetMs <= 600000n);
     batchDeadlineNs = startTimeNs + budgetMs * 1000000n;
+    argIndex++;
+  } else if (typeof token === "string" && /^call:[1-9][0-9]*$/.test(token)) {
+    const callMs = BigInt(token.slice(5));
+    check(callMs >= 1n && callMs <= 60000n);
+    callBudgetNs = callMs * 1000000n;
     argIndex++;
   } else {
     break;
@@ -1179,6 +1184,7 @@ function classifyNative(
   common: string,
   program: string,
   deadline: number,
+  callBudgetMs: number,
   queries: IdentityQueries,
   state: NativeBatchState,
 ): NativeClassifyResult {
@@ -1263,7 +1269,7 @@ function classifyNative(
       );
     if (!fastVerified) {
       const remaining = Math.floor(deadline - performance.now());
-      const left = Math.min(1500, remaining);
+      const left = Math.min(callBudgetMs, remaining);
       const output = left > 0 ? queries.gitAdmin(program, physical, left) : undefined;
       if (output === undefined)
         return { answer: ["TIMEOUT", pathHex(physical)], peer: undefined, fp: undefined };
@@ -1324,6 +1330,7 @@ export function writeIdentityBatch(
   const common = decodePath(root);
   let capturePeerGit = false;
   let budgetMs = 1500;
+  let callBudgetMs = 1500;
   let argIndex = 0;
   while (argIndex < rest.length) {
     const token = rest[argIndex];
@@ -1336,6 +1343,11 @@ export function writeIdentityBatch(
         Number.isSafeInteger(parsedBudget) && parsedBudget >= 1 && parsedBudget <= 600_000,
       );
       budgetMs = parsedBudget;
+      argIndex++;
+    } else if (token !== undefined && /^call:[1-9][0-9]*$/u.test(token)) {
+      const parsedCall = Number(token.slice(5));
+      checkIdentity(Number.isSafeInteger(parsedCall) && parsedCall >= 1 && parsedCall <= 60_000);
+      callBudgetMs = parsedCall;
       argIndex++;
     } else {
       break;
@@ -1355,7 +1367,15 @@ export function writeIdentityBatch(
   let count = 0;
   for (const path of paths) {
     writeRecord("SR1 BEGIN " + count + "\n");
-    const { answer, peer, fp } = classifyNative(path, common, program, deadline, queries, state);
+    const { answer, peer, fp } = classifyNative(
+      path,
+      common,
+      program,
+      deadline,
+      callBudgetMs,
+      queries,
+      state,
+    );
     const [kind = "UNKNOWN", ...fields] = answer;
     writeRecord(["SR1", kind, String(count), ...fields].join(" ") + "\n");
     if (capturePeerGit && peer !== undefined)

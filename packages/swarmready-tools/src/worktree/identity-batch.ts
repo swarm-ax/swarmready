@@ -268,18 +268,76 @@ export function parseBatch(
 }
 
 const defaultWorkerBudgetMs = 1500;
-const defaultSupervisorHeadroomMs = 500;
-const perEntryBatchBudgetMs = 500;
-const maxBatchWorkerBudgetMs = 30_000;
+const defaultPerCallBudgetMs = 5000;
+const perGitEntryBatchBudgetMs = 1500;
+const perPeerEntryBatchBudgetMs = 250;
+const minBatchWorkerBudgetMs = 5000;
+const maxBatchWorkerBudgetMs = 45_000;
+const defaultSupervisorHeadroomMs = 1000;
 
-function batchEntryCount(data: readonly string[]): number {
+function countBatchEntries(data: readonly string[]): { gitCount: number; peerCount: number } {
   let start = 1;
   while (start < data.length) {
     const token = data[start];
-    if (token === "peer-git" || (token !== undefined && token.startsWith("budget:"))) start++;
+    if (
+      token === "peer-git" ||
+      (token !== undefined && (token.startsWith("budget:") || token.startsWith("call:")))
+    )
+      start++;
     else break;
   }
-  return Math.max(0, data.length - start);
+  let gitCount = 0;
+  let peerCount = 0;
+  for (let index = start; index < data.length; index++) {
+    const entry = data[index];
+    if (entry !== undefined && entry.startsWith("p:")) peerCount++;
+    else gitCount++;
+  }
+  return { gitCount, peerCount };
+}
+
+export function identityWorkerArgs(
+  data: readonly string[],
+  timeoutMs?: number,
+): {
+  workerData: string[];
+  effectiveTimeoutMs: number;
+  effectiveWorkerMs: number;
+  effectiveCallMs: number;
+} {
+  const { gitCount, peerCount } = countBatchEntries(data);
+  const recommendedWorkerMs = Math.min(
+    maxBatchWorkerBudgetMs,
+    Math.max(
+      minBatchWorkerBudgetMs,
+      gitCount * perGitEntryBatchBudgetMs + peerCount * perPeerEntryBatchBudgetMs,
+    ),
+  );
+  const headroom =
+    timeoutMs === undefined
+      ? defaultSupervisorHeadroomMs
+      : Math.max(0, Math.min(defaultSupervisorHeadroomMs, Math.floor(timeoutMs / 4)));
+  const effectiveTimeoutMs =
+    timeoutMs === undefined
+      ? recommendedWorkerMs + defaultSupervisorHeadroomMs
+      : Math.min(timeoutMs, recommendedWorkerMs + headroom);
+  const effectiveWorkerMs = Math.min(
+    recommendedWorkerMs,
+    Math.max(1, effectiveTimeoutMs - headroom),
+  );
+  const effectiveCallMs = Math.min(defaultPerCallBudgetMs, effectiveWorkerMs);
+  const hasExplicitBudget = data.slice(1).some((token) => token.startsWith("budget:"));
+  const hasExplicitCall = data.slice(1).some((token) => token.startsWith("call:"));
+  const injected: string[] = [];
+  if (!hasExplicitBudget && effectiveWorkerMs !== defaultWorkerBudgetMs)
+    injected.push("budget:" + String(effectiveWorkerMs));
+  if (!hasExplicitCall && effectiveCallMs !== defaultWorkerBudgetMs)
+    injected.push("call:" + String(effectiveCallMs));
+  const workerData =
+    data.length > 0 && injected.length > 0
+      ? [data[0] as string, ...injected, ...data.slice(1)]
+      : [...data];
+  return { workerData, effectiveTimeoutMs, effectiveWorkerMs, effectiveCallMs };
 }
 
 export async function lookupIdentities(
@@ -290,31 +348,7 @@ export async function lookupIdentities(
   const node = nodeProgram();
   const native = process.argv[0] === "scriptc";
   if ((node !== undefined || native) && git !== null) {
-    const entriesInBatch = batchEntryCount(data);
-    const recommendedWorkerMs =
-      entriesInBatch <= 3
-        ? defaultWorkerBudgetMs
-        : Math.min(
-            maxBatchWorkerBudgetMs,
-            Math.max(defaultWorkerBudgetMs, entriesInBatch * perEntryBatchBudgetMs),
-          );
-    const recommendedSupervisorMs = recommendedWorkerMs + defaultSupervisorHeadroomMs;
-    const effectiveTimeoutMs =
-      timeoutMs === undefined
-        ? recommendedSupervisorMs
-        : Math.min(timeoutMs, recommendedSupervisorMs);
-    const effectiveWorkerMs =
-      timeoutMs === undefined
-        ? recommendedWorkerMs
-        : Math.min(
-            recommendedWorkerMs,
-            Math.max(1, effectiveTimeoutMs - defaultSupervisorHeadroomMs),
-          );
-    const hasExplicitBudget = data.slice(1).some((token) => token.startsWith("budget:"));
-    const workerData =
-      !hasExplicitBudget && data.length > 0 && effectiveWorkerMs > defaultWorkerBudgetMs
-        ? [data[0] as string, "budget:" + String(effectiveWorkerMs), ...data.slice(1)]
-        : data;
+    const { workerData, effectiveTimeoutMs } = identityWorkerArgs(data, timeoutMs);
     const result = await superviseIdentity(node, git, worker, workerData, effectiveTimeoutMs);
     return {
       status: 0,
