@@ -282,6 +282,44 @@ function batchEntryCount(data: readonly string[]): number {
   return Math.max(0, data.length - start);
 }
 
+export function identityBatchBudgetMs(entriesInBatch: number): number {
+  const workerMs =
+    entriesInBatch <= 3
+      ? defaultWorkerBudgetMs
+      : Math.min(
+          maxBatchWorkerBudgetMs,
+          Math.max(defaultWorkerBudgetMs, entriesInBatch * perEntryBatchBudgetMs),
+        );
+  return workerMs + defaultSupervisorHeadroomMs;
+}
+
+export function identitySupervisorBudgetMs(
+  raw: readonly string[],
+  common: string,
+  selectedIndices?: ReadonlySet<number>,
+): number {
+  const rootLength = Buffer.from(common).length * 2;
+  let total = 0;
+  let index = 0;
+  while (index < raw.length) {
+    let used = rootLength + 1;
+    let count = 0;
+    const end = Math.min(raw.length, index + rows);
+    for (let i = index; i < end; i++) {
+      const hexLength = Buffer.from(raw[i] as string, "latin1").length * 2;
+      const tokenLength =
+        selectedIndices !== undefined && !selectedIndices.has(i) ? hexLength + 2 : hexLength;
+      used += tokenLength + 1;
+      if (used > bytes) break;
+      count++;
+    }
+    if (count === 0) return total + identityBatchBudgetMs(1);
+    total += identityBatchBudgetMs(count);
+    index += count;
+  }
+  return total > 0 ? total : identityBatchBudgetMs(0);
+}
+
 export async function lookupIdentities(
   data: string[],
   git: GitProgram | null,
@@ -291,14 +329,8 @@ export async function lookupIdentities(
   const native = process.argv[0] === "scriptc";
   if ((node !== undefined || native) && git !== null) {
     const entriesInBatch = batchEntryCount(data);
-    const recommendedWorkerMs =
-      entriesInBatch <= 3
-        ? defaultWorkerBudgetMs
-        : Math.min(
-            maxBatchWorkerBudgetMs,
-            Math.max(defaultWorkerBudgetMs, entriesInBatch * perEntryBatchBudgetMs),
-          );
-    const recommendedSupervisorMs = recommendedWorkerMs + defaultSupervisorHeadroomMs;
+    const recommendedSupervisorMs = identityBatchBudgetMs(entriesInBatch);
+    const recommendedWorkerMs = recommendedSupervisorMs - defaultSupervisorHeadroomMs;
     const effectiveTimeoutMs =
       timeoutMs === undefined
         ? recommendedSupervisorMs

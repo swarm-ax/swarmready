@@ -24,7 +24,11 @@ import {
   type DiscoveryQuery,
   type GitInspection,
 } from "./git.ts";
-import { lookupIdentities, resolveIdentities } from "./identity-batch.ts";
+import {
+  identitySupervisorBudgetMs,
+  lookupIdentities,
+  resolveIdentities,
+} from "./identity-batch.ts";
 import { hashPathBytes, utf8PathBytes } from "./journal.ts";
 import type { DirectoryCheckOptions } from "./lock-dir.ts";
 import { parseMounts, type Table } from "./mounts.ts";
@@ -662,10 +666,11 @@ async function inspectInventoryBody(
       }
       activeStage = "identity-batch";
       stageStart = monotonic();
-      stageBudget =
-        entries.length <= 3
-          ? inspectionTimeout
-          : Math.min(30_500, Math.max(inspectionTimeout, entries.length * 500 + 500));
+      stageBudget = identitySupervisorBudgetMs(
+        entries.map((entry) => entry.raw),
+        common,
+        selectedIdentityIndices,
+      );
       const lookup = (data: string[]) => lookupIdentities(data, program ?? null);
       const { targets, shared, identities } = await resolveIdentities(
         entries,

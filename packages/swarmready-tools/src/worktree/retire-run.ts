@@ -49,7 +49,12 @@ import {
   type GitInspection,
   type PathStatResult,
 } from "./git.ts";
-import { lookupIdentities, resolveIdentities, type Identity } from "./identity-batch.ts";
+import {
+  identitySupervisorBudgetMs,
+  lookupIdentities,
+  resolveIdentities,
+  type Identity,
+} from "./identity-batch.ts";
 import { emptyIgnoredPolicy, ignoredOption, ignoredRetry } from "./ignored-policy.ts";
 import {
   checkIndex,
@@ -1984,11 +1989,11 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   const step1Start = monotonic();
   const { targets, identities } = await resolveEntries(step1Selected);
   const step1Elapsed = Math.max(0, monotonic() - step1Start);
-  const step1Count = step1Selected === undefined ? entries.length : step1Selected.size;
-  const step1Budget =
-    step1Count <= 3
-      ? inspectionTimeout
-      : Math.min(30_500, Math.max(inspectionTimeout, step1Count * 500 + 500));
+  const step1Budget = identitySupervisorBudgetMs(
+    entries.map((entry) => entry.raw),
+    common,
+    step1Selected,
+  );
   const finalRows: RetireRow[] = [];
   const admittedItems: CandidateItem[] = [];
   const directKeepIndices: number[] = [];

@@ -35,9 +35,9 @@ import {
 } from "./eligibility.ts";
 import { github, type Forge, type Observation } from "./forge.ts";
 import { emptyOptions } from "./gate.ts";
-import { gitProgram } from "./git-program.ts";
-import { InspectionTimeoutError, inspectionTimeout } from "./git.ts";
-import { lookupIdentities } from "./identity-batch.ts";
+import { gitProgram, requireProgram } from "./git-program.ts";
+import { inspectGit, InspectionTimeoutError, inspectionTimeout } from "./git.ts";
+import { identitySupervisorBudgetMs, lookupIdentities } from "./identity-batch.ts";
 import {
   formatInventoryRowHuman,
   formatTimeoutDiagnostic,
@@ -1145,30 +1145,12 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
     );
 
     // Stage: step5-peer-git-snapshot when monotonic deadline expires right at peer snapshot capture.
-    // Count monotonic() calls on a passing baseline, then expire on the exact remainingTimeout()
-    // read at Step 5 peer snapshot capture.
-    let baselineTicks = 0;
-    const baselinePass = await evaluateEligibility({
-      ...emptyOptions(fx.repo, fx.repo),
-      defaultBranch: "main",
-      ownership: "none",
-      minIdleHours: 1,
-      remoteReachability: "local-tracking",
-      capturePeerGitBaseline: true,
-      passBudgetMs: 10_000,
-      monotonic: () => {
-        baselineTicks += 1;
-        return 0;
-      },
-      stallWitness: witness,
-      processMount: baseMount,
-      selectedTarget: target,
-    });
-    assert.equal(
-      baselinePass.candidates.find((c) => c.target === target)?.decision.verdict,
-      "pass",
-    );
-    let snapTick = 0;
+    // Anchor expiry deterministically after Gate 210's final `for-each-ref refs/remotes/` completes
+    // (wt-diag is at origin/main tip so P4b fast-paths without rev-list; 1st monotonic() after
+    // Gate 210 = gateVerdicts end check, 2nd = eligibility post-gate check, 3rd = remainingTimeout()
+    // at step5-peer-git-snapshot).
+    let seenFinalGate = false;
+    let ticksAfterFinalGate = 0;
     const snapElig = await evaluateEligibility({
       ...emptyOptions(fx.repo, fx.repo),
       defaultBranch: "main",
@@ -1178,13 +1160,28 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
       capturePeerGitBaseline: true,
       passBudgetMs: 10_000,
       monotonic: () => {
-        snapTick += 1;
-        return snapTick >= baselineTicks ? 15_000 : 0;
+        if (seenFinalGate) {
+          ticksAfterFinalGate += 1;
+          if (ticksAfterFinalGate >= 3) return 15_000;
+        }
+        return 0;
+      },
+      runner: async (cwd, args, ceiling) => {
+        const out = await inspectGit(requireProgram(gitProgram()), cwd, args, ceiling);
+        if (args.includes("for-each-ref") && args.includes("refs/remotes/")) {
+          seenFinalGate = true;
+        }
+        return out;
       },
       stallWitness: witness,
       processMount: baseMount,
       selectedTarget: target,
     });
+    assert.equal(
+      seenFinalGate,
+      true,
+      "Gate 210 refs/remotes/ must run before step5 snapshot expiry",
+    );
     const snapCand = snapElig.candidates.find((c) => c.target === target);
     assert.ok(snapCand !== undefined && snapCand.decision.verdict === "keep");
     assert.equal(snapCand.decision.reason, "inspection-timeout");
@@ -1298,30 +1295,27 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
       assert.equal(pinCand.decision.reason, "inspection-timeout");
       assert.equal(pinCand.decision.diagnostic, "timeout: gate-40-git-identity (1200ms/5000ms)");
 
-      // Expire the monotonic clock right after evaluateEligibility finishes, before captureCheckoutPins.
-      let revalBaselineTicks = 0;
-      const revalPass = await revalidateCandidates({
-        ...emptyOptions(fx.repo, fx.repo),
-        defaultBranch: "main",
-        ownership: "none",
-        minIdleHours: 1,
-        remoteReachability: "local-tracking",
-        releasedAt: 0,
-        expectedPinsByTarget,
-        passBudgetMs: 5000,
-        monotonic: () => {
-          revalBaselineTicks += 1;
-          return 1000;
+      // F6: Expire the monotonic clock deterministically when revalidateCandidates looks up
+      // expectedPinsByTarget.get(target) immediately before its `remaining <= 0` check
+      // (zero cross-run tick counting; evaluateEligibility always sees clock = 1000).
+      let revalClock = 1000;
+      let pinLookupTriggered = false;
+      const expiringPinsByTarget: ReadonlyMap<string, (typeof captured)["pins"]> = {
+        size: expectedPinsByTarget.size,
+        has: (key) => expectedPinsByTarget.has(key),
+        get: (key) => {
+          if (key === wtReval.target) {
+            pinLookupTriggered = true;
+            revalClock = 7200;
+          }
+          return expectedPinsByTarget.get(key);
         },
-        stallWitness: witness,
-        processMount: baseMount,
-        selectedTarget: wtReval.target,
-      });
-      assert.equal(
-        revalPass.candidates.find((c) => c.target === wtReval.target)?.decision.verdict,
-        "pass",
-      );
-      let revalTick = 0;
+        entries: () => expectedPinsByTarget.entries(),
+        keys: () => expectedPinsByTarget.keys(),
+        values: () => expectedPinsByTarget.values(),
+        forEach: (cb, thisArg) => expectedPinsByTarget.forEach(cb, thisArg),
+        [Symbol.iterator]: () => expectedPinsByTarget[Symbol.iterator](),
+      };
       const expiredReval = await revalidateCandidates({
         ...emptyOptions(fx.repo, fx.repo),
         defaultBranch: "main",
@@ -1329,16 +1323,18 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
         minIdleHours: 1,
         remoteReachability: "local-tracking",
         releasedAt: 0,
-        expectedPinsByTarget,
+        expectedPinsByTarget: expiringPinsByTarget,
         passBudgetMs: 5000,
-        monotonic: () => {
-          revalTick += 1;
-          return revalTick >= revalBaselineTicks ? 7200 : 1000;
-        },
+        monotonic: () => revalClock,
         stallWitness: witness,
         processMount: baseMount,
         selectedTarget: wtReval.target,
       });
+      assert.equal(
+        pinLookupTriggered,
+        true,
+        "expectedPinsByTarget.get must fire before remaining <= 0",
+      );
       const expiredCand = expiredReval.candidates.find((c) => c.target === wtReval.target);
       assert.ok(expiredCand !== undefined && expiredCand.decision.verdict === "keep");
       assert.equal(expiredCand.decision.reason, "inspection-timeout");
@@ -1349,7 +1345,25 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
     });
   }
 
-  // F4: retire --apply direct-keep identity timeout reports real elapsed (not hardcoded 0ms).
+  // F4 (r2): identitySupervisorBudgetMs counts ALL batch entries including `p:` peers.
+  // With 1 selected among 41 entries, lookupIdentities allows 41 * 500 + 500 = 21_000 ms (not 2_000 ms).
+  {
+    const raw41 = Array.from(
+      { length: 41 },
+      (_, i) => "/tmp/repo/wt-" + String(i).padStart(2, "0"),
+    );
+    assert.equal(identitySupervisorBudgetMs(raw41, "/tmp/repo/.git", new Set([1])), 21_000);
+    const raw3 = raw41.slice(0, 3);
+    assert.equal(identitySupervisorBudgetMs(raw3, "/tmp/repo/.git", new Set([1])), 2_000);
+    const raw70 = Array.from(
+      { length: 70 },
+      (_, i) => "/tmp/repo/wt-" + String(i).padStart(2, "0"),
+    );
+    assert.equal(identitySupervisorBudgetMs(raw70, "/tmp/repo/.git", new Set([1])), 30_500 + 3_500);
+  }
+
+  // F4: retire --apply direct-keep identity timeout reports real elapsed AND real supervisor
+  // budget counting all batch entries (including `p:` peers), not hardcoded 0ms or selected-only 2000ms.
   {
     const wtId = fx.addDetached("wt-step1-id-timeout");
     let step1Clock = 1000;
@@ -1377,7 +1391,7 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
             return Promise.reject(new InspectionTimeoutError("step1 identity timeout"));
           }
           // Step 3 direct-keep re-evaluation resolves cleanly via real lookupIdentities so
-          // the Step 1 fallback branch at retire-run.ts triggers with real step1Elapsed.
+          // the Step 1 fallback branch at retire-run.ts triggers with real step1Elapsed & step1Budget.
           return lookupIdentities(data, gitProgram() ?? null);
         },
       }),
@@ -1385,7 +1399,50 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
     const idRow = first(idRes.rows, "step1 direct-keep identity timeout row");
     assert.equal(idRow.verdict, "keep");
     assert.equal(idRow.reason, "inspection-timeout");
-    assert.equal(idRow.diagnostic, "timeout: identity-batch (2345ms/2000ms)");
+    // fx has 6 total registrations (1 primary + 5 linked: wt-diag, wt-seal-60, wt-seal-63,
+    // wt-reval-diag, wt-step1-id-timeout) -> 6 * 500 + 500 = 3500ms supervisor budget.
+    assert.equal(idRow.diagnostic, "timeout: identity-batch (2345ms/3500ms)");
+  }
+
+  // F4 (r2): live 41-entry repo (1 primary + 40 linked, 1 selected via --path) reports 21000ms
+  // supervisor budget (matching lookupIdentities with `p:` peers), NOT 2000ms.
+  {
+    const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+    const fleet41 = makePerfFleetFixture(t, realGit, 20, 20, 1);
+    const target41 = first(fleet41.detached, "41-entry target").target;
+    const containerSocket41 = await makeContainerSocketFixture(t, 1, 1);
+    const mount41 = fleet41.makeProcessMount(containerSocket41);
+    let clock41 = 1000;
+    let calls41 = 0;
+    const flags41 = fleet41.baseFlags([
+      "--apply",
+      "--path",
+      target41,
+      "--remote-reachability",
+      "local-tracking",
+    ]);
+    const tr41 = flags41.indexOf("--trusted-remote");
+    if (tr41 >= 0) flags41.splice(tr41, 2);
+    const res41 = await retire(
+      flags41,
+      true,
+      fleet41.env,
+      fleet41.baseOverrides(mount41.processMount, {
+        monotonic: () => clock41,
+        identityLookup: (data) => {
+          calls41 += 1;
+          if (calls41 === 1) {
+            clock41 += 2345;
+            return Promise.reject(new InspectionTimeoutError("41-entry step1 identity timeout"));
+          }
+          return lookupIdentities(data, gitProgram() ?? null);
+        },
+      }),
+    );
+    const row41 = first(res41.rows, "41-entry step1 direct-keep identity timeout row");
+    assert.equal(row41.verdict, "keep");
+    assert.equal(row41.reason, "inspection-timeout");
+    assert.equal(row41.diagnostic, "timeout: identity-batch (2345ms/21000ms)");
   }
 });
 
@@ -1557,7 +1614,7 @@ void test("Scenario B: retire --path <1> preview and --apply enforce O(1) budget
   const gitCounter = makeGitCounter(fx.root, realGit);
   const selected = first(fx.detached, "detached target");
 
-  // 1. Preview (local-tracking): strict <= 15 git subprocess budget matching design §2.4.
+  // 1. Preview (local-tracking): strict O(1) <= 18 git subprocess budget (exact breakdown below).
   const previewOutside = { paths: 0, real: 0 };
   const previewMount = fx.makeProcessMount(containerSocket);
   const previewRemote = fx.makeRemoteLookup();
@@ -1604,20 +1661,18 @@ void test("Scenario B: retire --path <1> preview and --apply enforce O(1) budget
   assert.ok(previewGit.status <= 1, "preview git status <= 1, got " + previewGit.status);
   assert.equal(previewMount.counts.scans, 1);
   assert.ok(previewRemote.calls.count <= 1);
-  // Exact O(1) preview git subprocess breakdown (18 calls, independent of N=40):
+  // Exact O(1) preview git subprocess breakdown (18 calls, independent of N=40; preview returns
+  // before Step 1 resolveEntries):
   //   Step 1.5 discovery (2: worktree list, rev-parse --git-common-dir)
-  // + Step 1 scoped resolveEntries (1: rev-parse --absolute-git-dir)
   // + Step 3 evaluateEligibility discovery (2: worktree list, rev-parse --git-common-dir)
   // + loadRepoWorktreeConfig (3: config --name-only --list, for-each-ref refs/remotes/origin/main, ls-tree -- .swarmready)
   // + validPolicy (2: check-ref-format, show-ref --verify)
-  // + Step 3 scoped resolveIdentities (1: rev-parse --absolute-git-dir)
-  // + Gate 40 verifyBatch (1: rev-parse --show-toplevel --absolute-git-dir ...)
-  // + Gate 60 readTreeConfig (1: config --get-regexp)
-  // + Gate 64 index-state (1: status --porcelain --untracked-files=all -z; ls-files --stage === 0)
+  // + Step 3 resolveIdentities / identity-worker (2: rev-parse --absolute-git-dir for primary checkout's .git dir + 1 selected linked checkout; remaining 39 peers fast-verified without spawning git)
+  // + Gate 40 git-identity / verifyBatch (1: rev-parse --show-toplevel --absolute-git-dir ...)
+  // + Gate 62 edits via treeGate (2: readTreeConfig config --get-regexp + status --porcelain --untracked-files=all -z; Gate 64 index-state runs parseGitIndex with ls-files --stage === 0)
   // + Gate 80 ignored (1: ls-files --others --ignored ...)
-  // + Gate 210 local-tracking (3: for-each-ref refs/remotes/, rev-list --no-walk=unsorted, rev-list --not --remotes)
-  // = 18 total (3 above design §2.4's 15-call target because retire runs discovery + scoped identity
-  // once in Step 1.5/1 and once inside Step 3 evaluateEligibility, plus 3 repo-config git calls).
+  // + Gate 210 trusted-remote local-tracking (3: for-each-ref refs/remotes/, rev-list --no-walk=unsorted, rev-list --not --remotes)
+  // = 18 total.
   assert.ok(
     previewGit.total <= 18,
     "preview git subprocesses must be <= 18 (exact O(1) breakdown), got " +
