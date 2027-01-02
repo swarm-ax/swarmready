@@ -56,7 +56,7 @@ import {
 } from "./journal.ts";
 import { closeOnExec, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { nestedMountNext, type Table } from "./mounts.ts";
-import type { LinuxProcessVisibility } from "./observation.ts";
+import { uncertainTag, type LinuxProcessVisibility } from "./observation.ts";
 import type { AdmissionHold } from "./platform.ts";
 import type { LinuxProcessMountProvider } from "./process-mount.ts";
 import {
@@ -950,18 +950,26 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
           next: procNext,
           detail: "6.0b active process",
         };
-      if (m.uncertain !== undefined || scan.view.partial !== false)
+      if (m.uncertain !== undefined || scan.view.partial !== false) {
+        const suffix =
+          m.uncertain !== undefined
+            ? " # " + uncertainTag(m)
+            : scan.view.partialReason === undefined
+              ? ""
+              : " # " + scan.view.partialReason;
         return {
           ok: false,
           reason: "unknown-checkout-process",
-          next: procNext,
+          next: procNext + suffix,
           detail: "6.0b incomplete scan",
         };
+      }
     } else if (!scan.view.complete) {
       return {
         ok: false,
         reason: "unknown-checkout-process",
-        next: procNext,
+        next:
+          procNext + (scan.view.partialReason === undefined ? "" : " # " + scan.view.partialReason),
         detail: "6.0b incomplete scan",
       };
     }
