@@ -1357,6 +1357,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       readonly selectedTargets?: ReadonlySet<string> | undefined;
       readonly selectedRegistration?: string | undefined;
       readonly selectedRegistrations?: ReadonlySet<string> | undefined;
+      readonly identityScopePaths?: ReadonlySet<string> | undefined;
+      readonly identityScopeBranch?: string | undefined;
     } = {},
   ): EligibilityOptions => ({
     ignored: options.ignored,
@@ -1412,6 +1414,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     selectedTargets: scope.selectedTargets,
     selectedRegistration: scope.selectedRegistration,
     selectedRegistrations: scope.selectedRegistrations,
+    identityScopePaths: scope.identityScopePaths,
+    identityScopeBranch: scope.identityScopeBranch,
   });
 
   const publishAdvisoryIfUnfiltered = (eligibleDetachedPaths: readonly Buffer[]) => {
@@ -1475,20 +1479,49 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   });
 
   const lookup = (data: string[]) => lookupIdentities(data, program ?? null);
-  const resolveEntries = () =>
+  const selectStep1Indices = (scopePaths: readonly string[]): Set<number> | undefined => {
+    const hasPaths = scopePaths.length > 0;
+    const hasBranch = !hasPaths && parsed.branch !== undefined;
+    const hasDetached = !hasPaths && !hasBranch && options.detached === true;
+    if (!hasPaths && !hasBranch && !hasDetached) return undefined;
+    const pathSet = new Set<string>(scopePaths);
+    const childTargets = new Set<string>();
+    if (overrides.validationChildren !== undefined) {
+      for (const children of overrides.validationChildren.values()) {
+        for (const child of children) childTargets.add(child);
+      }
+    }
+    const selected = new Set<number>();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry === undefined) continue;
+      if (hasPaths) {
+        if (entry.pathValid && (pathSet.has(entry.path) || childTargets.has(entry.path)))
+          selected.add(i);
+      } else if (hasBranch) {
+        if (entry.branch === parsed.branch || (entry.pathValid && childTargets.has(entry.path)))
+          selected.add(i);
+      } else if (hasDetached && isDetachedLinked(entry)) {
+        selected.add(i);
+      }
+    }
+    return selected;
+  };
+  const resolveEntries = (selectedIndices?: ReadonlySet<number>) =>
     resolveIdentities(
       entries,
       common,
       gitRepo,
       program === undefined ? lookup : (options.identityLookup ?? lookup),
+      selectedIndices === undefined ? undefined : { selectedIndices },
     );
 
   // Step 1.3b: Automatic mode global switch pre-check before admission/forge.
   // If global switch is explicitly false or unset, keep matched candidates
   // with zero forge calls, zero release calls, and zero removals.
   if (isAutomatic && effectiveAutoEnabled !== true) {
-    const { targets } = await resolveEntries();
     const paths = await Promise.all(parsed.paths.map(canonicalPath));
+    const { targets } = await resolveEntries(selectStep1Indices([...parsed.paths, ...paths]));
     const matchedIndices = selectMatchedIndices(
       entries,
       targets,
@@ -1546,6 +1579,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
             ? (target !== undefined && paths.has(target)) ||
               (entry.pathValid && paths.has(entry.path))
             : parsed.branch === undefined || entry.branch === parsed.branch,
+        identityScopePaths: paths.size > 0 ? paths : undefined,
+        identityScopeBranch: paths.size === 0 ? parsed.branch : undefined,
       }),
     );
 
@@ -1795,17 +1830,24 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     };
   }
 
-  const { targets, identities } = await resolveEntries();
+  const requestedApply =
+    parsed.paths.length > 0
+      ? await Promise.all(
+          parsed.paths.map(async (raw) => ({ raw, canonical: await canonicalPath(raw) })),
+        )
+      : [];
+  const { targets, identities } = await resolveEntries(
+    selectStep1Indices(requestedApply.flatMap(({ raw, canonical }) => [raw, canonical])),
+  );
   const finalRows: RetireRow[] = [];
   const admittedItems: CandidateItem[] = [];
   const directKeepIndices: number[] = [];
 
   // Select candidates by --path, --branch, --detached, or unfiltered (--mode auto).
   let activeOrphanScanIncomplete = false;
-  if (parsed.paths.length > 0) {
+  if (requestedApply.length > 0) {
     const seenIndices = new Set<number>();
-    for (const reqPath of parsed.paths) {
-      const canonicalReq = await canonicalPath(reqPath);
+    for (const { raw: reqPath, canonical: canonicalReq } of requestedApply) {
       const idx = entries.findIndex(
         (entry, i) =>
           targets[i] === canonicalReq ||
@@ -2955,6 +2997,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       }
 
       // --- Steps 6 & 7: Per-candidate seal -> remove, verify & commit ---
+      let activePeerGitBaseline = reval.peerGitBaseline;
       for (let i = 0; i < step6Candidates.length; i++) {
         const slot = step6Candidates[i];
         if (slot === undefined) continue;
@@ -2982,7 +3025,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           item.admin === undefined ||
           item.step1Pins === undefined ||
           reval.mountTable === undefined ||
-          reval.peerGitBaseline === undefined
+          activePeerGitBaseline === undefined
         ) {
           await admission.release(hold);
           finalRows.push({
@@ -3034,7 +3077,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           pins: item.step1Pins,
           baselineMountTable: reval.mountTable,
           processScanObservedAt: reval.processScanObservedAt,
-          peerGitBaseline: reval.peerGitBaseline,
+          peerGitBaseline: activePeerGitBaseline,
           releasedAt,
           admission: memberAdmission,
           hold,
@@ -3080,6 +3123,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           if (sealRes.batchHalted === true) haltState.halted = true;
           continue;
         }
+        if (sealRes.peerGitBaseline !== undefined) activePeerGitBaseline = sealRes.peerGitBaseline;
 
         await overrides.onBeforeRemove?.({
           candidateIndex: i,
