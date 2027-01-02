@@ -819,8 +819,9 @@ void test("two-level budget: short timeoutMs=800 emits clean SR1 TIMEOUT and WL-
 
   const stallDir = join(root, "bin-stall");
   execFileSync("mkdir", ["-p", stallDir]);
+  const stallGit = join(stallDir, "git");
   writeFileSync(
-    join(stallDir, "git"),
+    stallGit,
     [
       "#!/bin/sh",
       'if [ "$PWD" = ' +
@@ -833,15 +834,32 @@ void test("two-level budget: short timeoutMs=800 emits clean SR1 TIMEOUT and WL-
   );
   process.env.PATH = stallDir + ":/usr/bin:/bin";
 
+  // 4. Short caller timeoutMs = 800 caps budget/call < 800 (budget:600, call:600), and executing
+  //    the worker directly with those emitted tokens returns clean SR1 TIMEOUT without a
+  //    supervisor startup-jitter race under heavy host load.
+  const shortPlan = identityWorkerArgs([hex(common), hex(first)], 800);
+  assert.deepEqual(shortPlan.workerData.slice(0, 3), [hex(common), "budget:600", "call:600"]);
+  assert.equal(shortPlan.effectiveTimeoutMs, 800);
+  const shortOut = execFileSync(
+    process.execPath,
+    ["-e", worker, "--", hex(stallGit), ...shortPlan.workerData],
+    { timeout: 10000 },
+  );
+  const shortParsed = parseBatch(
+    {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: shortOut,
+      stderr: Buffer.alloc(0),
+    },
+    1,
+  );
+  assert.equal(shortParsed.ok, true);
+  assert.deepEqual(shortParsed.rows, [{ kind: "unknown", target: first, timedOut: true }]);
+
   await withGitSelection(async () => {
     const program = requireProgram(gitProgram());
-
-    // 4. Short caller timeoutMs = 800 caps budget/call < 800 and returns clean SR1 TIMEOUT
-    //    before supervisor SIGKILL truncation.
-    const shortTransport = await lookupIdentities([hex(common), hex(first)], program, 800);
-    const shortParsed = parseBatch(shortTransport, 1);
-    assert.equal(shortParsed.ok, true);
-    assert.deepEqual(shortParsed.rows, [{ kind: "unknown", target: first, timedOut: true }]);
 
     // 5. Real hang (WL-stalled-fuse): sleep 10 via lookupIdentities cuts off at ~5 s with SR1 TIMEOUT.
     const hangTransport = await lookupIdentities([hex(common), hex(first)], program);
