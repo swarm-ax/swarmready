@@ -1070,6 +1070,9 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
           paths: result.view.paths,
           complete: result.view.complete,
           ...(result.view.partial === undefined ? {} : { partial: result.view.partial }),
+          ...(result.view.partialReason === undefined
+            ? {}
+            : { partialReason: result.view.partialReason }),
           ...(result.view.failure === undefined ? {} : { failure: result.view.failure }),
           ...(message === undefined ? {} : { containerWarning: message }),
           match(target, allow, admin) {

@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { first, idleProcessMount, makeFixture } from "../test/retire-e2e-fixture.ts";
+import { gate as checkoutProcessGate } from "./gates/checkout-process.ts";
 import * as observation from "./observation.ts";
+import { createLinuxProcessMountProvider } from "./process-mount.ts";
+import { retire } from "./retire.ts";
+import { createLinuxStallWitness, procWitnessScope, StalledWitnessError } from "./stall-witness.ts";
 
 const busy = "WL-checkout-process ";
 const self = String(process.pid);
@@ -610,3 +615,294 @@ void test(busy + "restoreScan preserves partialReason across JSON serialization"
   assert.equal(restored.partialReason, "changed:mountinfo-snapshot-changed (attempts=3/3)");
   assert.deepEqual(restored.match?.("/checkout"), { active: false, exposed: false });
 });
+
+// --- tools-v0.22.1 Red->Green Matrix (T1-T3, T8, T9) ---
+
+void test(
+  busy + "T1: processScanBudgetMs scaling, bounds, countProcEntries, and deadlineMs clamping",
+  async () => {
+    assert.equal(observation.minProcessScanBudgetMs, 3000);
+    assert.equal(observation.maxProcessScanBudgetMs, 10_000);
+    assert.equal(observation.processScanBudgetMs(0, 0), 3000);
+    assert.equal(observation.processScanBudgetMs(0, 1), 3001);
+    assert.equal(observation.processScanBudgetMs(100, 2), 3301);
+    assert.equal(observation.processScanBudgetMs(1200, 1), 6601);
+    assert.equal(observation.processScanBudgetMs(1200, 1073), 7137);
+    assert.equal(observation.processScanBudgetMs(5000, 5000), 10_000);
+    assert.equal(observation.processScanBudgetMs(Number.NaN, -5), 3000);
+    assert.equal(observation.processScanBudgetMs(Number.POSITIVE_INFINITY, 1), 3001);
+
+    assert.equal(
+      observation.countProcEntries(() => ["1", "42", "self", "cpuinfo", "1234", "12a"]),
+      3,
+    );
+    assert.equal(
+      observation.countProcEntries(() => {
+        throw new Error("unreadable");
+      }),
+      0,
+    );
+
+    // Already-expired deadlineMs returns immediate timeout diagnostic without spawning.
+    let now = 5000;
+    const expired = await observation.processObservation(
+      undefined,
+      undefined,
+      "none",
+      [],
+      "strict",
+      5000,
+      () => now,
+    )([{ target: "/tmp" }]);
+    assert.equal(expired.complete, false);
+    assert.match(
+      expired.failure ?? "",
+      /^Process scan exceeded 0 ms \(elapsed=0ms, procs=\d+, targets=1\)$/u,
+    );
+
+    now = 5001;
+    const past = await observation.processObservation(
+      undefined,
+      undefined,
+      "none",
+      [],
+      "strict",
+      5000,
+      () => now,
+    )([{ target: "/tmp" }, { target: "/var" }]);
+    assert.equal(past.complete, false);
+    assert.match(
+      past.failure ?? "",
+      /^Process scan exceeded 0 ms \(elapsed=0ms, procs=\d+, targets=2\)$/u,
+    );
+  },
+);
+
+void test(
+  busy + "writeProcessScan --stdin validates payloads and closes inherited descriptors",
+  () => {
+    const closed: number[] = [];
+    assert.throws(
+      () =>
+        observation.writeProcessScan(
+          ["--stdin"],
+          {
+            list: () => ["2", "3"],
+            flags: () => "flags:\t01\n",
+            close: (fd: number) => closed.push(fd),
+          },
+          () => "{",
+        ),
+      SyntaxError,
+    );
+    assert.deepEqual(closed, [3]);
+
+    for (const [args, stdin] of [
+      [["--stdin", "extra"], JSON.stringify({ targets: ["/tmp"] })],
+      [["--stdin"], "[]"],
+      [["--stdin"], JSON.stringify({ targets: ["relative"] })],
+      [["--stdin"], JSON.stringify({ targets: ["/bad\0path"] })],
+      [["--stdin"], JSON.stringify({ targets: ["/a", "/b"], admins: ["/only-one"] })],
+      [["--stdin"], JSON.stringify({ targets: ["/a"], admins: ["/bad\0admin"] })],
+      [["--stdin"], JSON.stringify({ targets: ["/a"], sockets: ["/bad\0sock"] })],
+      [["--stdin"], JSON.stringify({ targets: ["/a"], allow: ["ok\0bad"] })],
+      [["--stdin"], JSON.stringify({ targets: ["/a"], visibility: "bogus" })],
+      [["--stdin"], JSON.stringify({ targets: ["/a"], retryBudgetMs: -1 })],
+    ] as const) {
+      assert.throws(
+        () => observation.writeProcessScan([...args], undefined, () => stdin),
+        SyntaxError,
+        stdin,
+      );
+    }
+  },
+);
+
+void test(
+  busy + "T2: large fleet payload exceeding 131,072 B succeeds cleanly via stdin IPC",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "scan-large-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const pad = "w".repeat(60);
+    const candidates: { target: string; admin: string }[] = [{ target: root, admin: root }];
+    for (let i = 1; i < 1500; i++) {
+      const target = join(root, pad + "-" + String(i));
+      const admin = join(root, "admin-" + pad + "-" + String(i));
+      candidates.push({ target, admin });
+    }
+    const approxBytes = Buffer.byteLength(JSON.stringify(candidates));
+    assert.ok(approxBytes > 131_072, "expected payload > 131,072 B, got " + String(approxBytes));
+    const view = await observation.processObservation(
+      undefined,
+      undefined,
+      "none",
+      [],
+      "same-uid-visible",
+    )(candidates);
+    assert.equal(view.failure, undefined, view.failure);
+    assert.equal(typeof view.match, "function");
+    const real = view.match?.(root);
+    assert.ok(real);
+    assert.equal(real.active, false);
+    const last = candidates[candidates.length - 1];
+    assert.ok(last);
+    const tail = view.match?.(last.target);
+    assert.ok(tail);
+    assert.equal(tail.active, false);
+  },
+);
+
+void test(
+  busy + "T3: diagnostic separation distinguishes timeout, failure, and stalled witness",
+  { skip: process.platform !== "linux" },
+  async () => {
+    const timedOut = await observation.processObservation(
+      undefined,
+      undefined,
+      "none",
+      [],
+      "same-uid-visible",
+      performance.now() + 1,
+    )([{ target: "/tmp" }]);
+    assert.equal(timedOut.complete, false);
+    assert.match(
+      timedOut.failure ?? "",
+      /^Process scan exceeded 1 ms \(elapsed=\d+ms, procs=\d+, targets=1\)$/u,
+    );
+
+    const bad = await observation.processObservation(
+      undefined,
+      undefined,
+      "none",
+    )([{ target: "/invalid\0argument" }]);
+    assert.equal(bad.complete, false);
+    assert.match(
+      bad.failure ?? "",
+      /^Process scan failed \(elapsed=\d+ms, budget=\d+ms, procs=\d+, targets=1\)$/u,
+    );
+
+    const witnessBlocked = await observation.processObservation(
+      undefined,
+      {
+        wrapHelper: () =>
+          Promise.reject(
+            new StalledWitnessError(procWitnessScope, "/tmp/witness", "fuser -v /tmp/witness"),
+          ),
+      } as never,
+      "none",
+    )([{ target: "/tmp" }]);
+    assert.equal(witnessBlocked.complete, false);
+    assert.equal(
+      witnessBlocked.failure,
+      "Process scan blocked by stalled witness (fuser -v /tmp/witness)",
+    );
+  },
+);
+
+void test(
+  busy +
+    "T8 (adversarial): tight deadlineMs kills stalled helper, trips stall witness, and fails closed",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "scan-timeout-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const witness = createLinuxStallWitness({ witnessDir: root });
+    const now = performance.now();
+    const provider = createLinuxProcessMountProvider({
+      witness,
+      containersConfig: "none",
+    });
+    const firstRun = await provider.scanBatchWithSnapshot([{ target: root }], undefined, {
+      deadlineMs: now + 15,
+      containersConfig: "none",
+      processVisibility: "same-uid-visible",
+    });
+    assert.equal(firstRun.view.complete, false);
+    assert.match(
+      firstRun.view.failure ?? "",
+      /^Process scan exceeded \d+ ms \(elapsed=\d+ms, procs=\d+, targets=1\)$/u,
+    );
+    const gateResult = await checkoutProcessGate.check(
+      {
+        entry: { path: root },
+        target: root,
+        options: {},
+        processes: () => Promise.resolve(firstRun.view),
+      } as never,
+      { candidates: [{ target: root } as never] },
+    );
+    assert.ok(gateResult);
+    assert.equal(gateResult.reason, "unknown-checkout-process");
+    assert.match(
+      gateResult.next,
+      /# Process scan exceeded \d+ ms \(elapsed=\d+ms, procs=\d+, targets=1\)/u,
+    );
+  },
+);
+
+void test(
+  busy + "T9: retire-run forwards partialReason through same-uid-visible view wrapper",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const fx = makeFixture(t);
+    const { target } = fx.addDetached("wt-partial-reason");
+    const config = join(fx.configDir, "worktree.json");
+    writeFileSync(config, JSON.stringify({ linuxProcessVisibility: "same-uid-visible" }), {
+      mode: 0o600,
+    });
+    const idle = idleProcessMount();
+    const processMount = {
+      ...idle,
+      async scanBatchWithSnapshot(
+        ...args: Parameters<typeof idle.scanBatchWithSnapshot>
+      ): ReturnType<typeof idle.scanBatchWithSnapshot> {
+        const scan = await idle.scanBatchWithSnapshot(...args);
+        return {
+          ...scan,
+          view: {
+            ...scan.view,
+            complete: false,
+            partial: true,
+            partialReason: "changed:task-exiting (attempts=3/3)",
+            match: () => ({
+              active: false,
+              exposed: false,
+              linuxProcessEvidence: {
+                visibility: "same-uid-visible" as const,
+                sameUid: 1,
+                sameUidAllowlisted: 0,
+                sameUidContainerVerified: 0,
+                sameUidDenied: 0,
+                otherUidSkipped: 1,
+                foreignNamespaces: 0,
+              },
+            }),
+          },
+        };
+      },
+    };
+    const row = first(
+      (
+        await retire(
+          fx.baseFlags([
+            "--path",
+            target,
+            "--user-config",
+            config,
+            "--process-visibility",
+            "same-uid-visible",
+          ]),
+          true,
+          fx.env,
+          fx.baseOverrides({ processMount }),
+        )
+      ).rows,
+    );
+    assert.equal(row.reason, "unknown-checkout-process");
+    assert.ok(
+      row.next.includes(" # changed:task-exiting (attempts=3/3)"),
+      "expected forwarded partialReason in row.next, got: " + row.next,
+    );
+  },
+);

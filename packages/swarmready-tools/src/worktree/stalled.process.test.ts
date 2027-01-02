@@ -100,7 +100,7 @@ try:
         "--ownership", "none", "--min-idle-hours", "0"], cwd="repo", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         pass_fds=(inherited,))
     os.close(inherited)
-    out, err = child.communicate(timeout=5)
+    out, err = child.communicate(timeout=15)
     if shape == "nested":
         assert child.returncode == 0 and not err, (out, err)
         assert select.select([held], [], [], 1)[0] and os.read(held, 1) == b""
@@ -126,7 +126,7 @@ try:
         child = subprocess.Popen([os.environ["SWARMREADY_TEST_PROCESS_PROBE"], "scan", str(base / "first")],
             cwd="repo", stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(inherited,))
         os.close(inherited)
-        scan, err = child.communicate(timeout=5)
+        scan, err = child.communicate(timeout=15)
         assert err == b"", err
         assert child.returncode == 0
         assert select.select([held], [], [], 1)[0] and os.read(held, 1) == b""
@@ -192,7 +192,7 @@ for (const shape of [
         {
           cwd,
           encoding: "utf8",
-          timeout: 15000,
+          timeout: 25000,
           env: {
             SWARMREADY_TEST_PROCESS_PROBE: process.env.SWARMREADY_TEST_PROCESS_PROBE,
             PATH: "/usr/bin:/bin",
@@ -228,7 +228,10 @@ for (const shape of [
         assert.match(result.stdout, /WORKTREE_DISCOVERY.*Keep/u);
         return;
       }
-      assert.match(result.stdout, /Process scan failed or exceeded 2000 ms/u);
+      assert.match(
+        result.stdout,
+        /Process scan exceeded \d+ ms \(elapsed=\d+ms, procs=\d+, targets=\d+\)/u,
+      );
       for (const name of ["first", "second"])
         assert.ok(
           result.stdout.includes(

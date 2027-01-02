@@ -33,6 +33,7 @@ import {
 import { latin1PathBytes } from "./journal.ts";
 import { defaultWitnessDir } from "./lock-dir.ts";
 import type { Table } from "./mounts.ts";
+import { maxProcessScanBudgetMs } from "./observation.ts";
 import { ownershipPass, type Ownership } from "./ownership.ts";
 import type { StallWitnessProvider } from "./platform.ts";
 import {
@@ -58,7 +59,7 @@ import {
 
 // Default base monotonic local inspection budget for Step 3 (D_pass) and Step 5 (D_final).
 export const defaultPassBudgetMs = 5000;
-export const defaultProcessScanBudgetMs = 4000;
+export const defaultProcessScanBudgetMs = maxProcessScanBudgetMs;
 
 const maxAdaptiveBudgetMs = 2_147_483_647;
 const forgeBatchSize = 25;

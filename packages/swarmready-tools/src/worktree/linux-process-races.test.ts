@@ -25,14 +25,23 @@ function fail(code: string): never {
   throw Object.assign(new Error(code), { code });
 }
 
-function statLine(pid: string, state = "S", threads = 1, start = "100", comm = "w"): string {
+function statLine(
+  pid: string,
+  state = "S",
+  threads = 1,
+  start = "100",
+  comm = "w",
+  flags = 0,
+): string {
   return (
     pid +
     " (" +
     comm +
     ") " +
     state +
-    " 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 " +
+    " 1 1 1 0 -1 " +
+    String(flags) +
+    " 0 0 0 0 0 0 0 0 20 0 " +
     String(threads) +
     " 0 " +
     start +
@@ -1160,6 +1169,388 @@ for (const deniedLink of ["ns/mnt", "root", "cwd"] as const) {
       assert.equal(view.partial, false);
       assert.equal(m.active, true);
       assert.equal(m.uncertain, undefined);
+    },
+  );
+}
+
+// --- tools-v0.22.1 PF_EXITING Matrix (T4-T7) ---
+
+const pfExitingFlags = 0x40000c;
+
+for (const mode of ["strict", "same-uid-visible"] as const) {
+  void test(
+    "T4: single-threaded PF_EXITING (state=R, flags=0x40000c, threads=1) post-ns/mnt-gone is harmless in " +
+      mode,
+    () => {
+      const procDir = "/proc/" + other;
+      const taskDir = procDir + "/task/" + other;
+      const base = baseProc();
+
+      // T4a: /fd EACCES + /ns/mnt ENOENT in failure().
+      {
+        let scans = 0;
+        let exiting = false;
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === "/proc") {
+                scans++;
+                exiting = false;
+              }
+              if (path === taskDir + "/fd") {
+                exiting = true;
+                return fail("EACCES");
+              }
+              return base.list(path);
+            },
+            read(path) {
+              if (path === taskDir + "/stat" || path === procDir + "/stat")
+                return statLine(
+                  other,
+                  exiting ? "R" : "S",
+                  1,
+                  "100",
+                  "w",
+                  exiting ? pfExitingFlags : 0,
+                );
+              return base.read(path);
+            },
+            link(path) {
+              if (path === taskDir + "/ns/mnt" && exiting) return fail("ENOENT");
+              return base.link(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        const m = view.match?.(target);
+        assert.ok(m);
+        assert.equal(view.partial, false, view.partialReason);
+        assert.equal(scans, 1);
+        assert.equal(m.uncertain, undefined);
+        if (mode === "same-uid-visible") assert.equal(m.linuxProcessEvidence?.sameUidDenied, 0);
+      }
+
+      // T4b: Loop 3 /ns/mnt ENOENT on single-threaded PF_EXITING task.
+      {
+        let scans = 0;
+        let exiting = false;
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === "/proc") {
+                scans++;
+                exiting = false;
+              }
+              return base.list(path);
+            },
+            read(path) {
+              if (path === taskDir + "/maps") {
+                exiting = true;
+                return "";
+              }
+              if (path === taskDir + "/stat" || path === procDir + "/stat")
+                return statLine(
+                  other,
+                  exiting ? "R" : "S",
+                  1,
+                  "100",
+                  "w",
+                  exiting ? pfExitingFlags : 0,
+                );
+              return base.read(path);
+            },
+            link(path) {
+              if (path === taskDir + "/ns/mnt" && exiting) return fail("ENOENT");
+              return base.link(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        assert.equal(view.partial, false, view.partialReason);
+        assert.equal(scans, 1);
+        assert.equal(view.match?.(target).active, false);
+      }
+    },
+  );
+}
+
+for (const mode of ["strict", "same-uid-visible"] as const) {
+  void test(
+    "T5 (adversarial): live state=R without PF_EXITING (flags=0) whose ns/mnt returns ENOENT stays partial (" +
+      mode +
+      ")",
+    () => {
+      const procDir = "/proc/" + other;
+      const taskDir = procDir + "/task/" + other;
+      const base = baseProc();
+
+      // T5a: /fd EACCES + /ns/mnt ENOENT with flags=0.
+      {
+        let scans = 0;
+        let nsGone = false;
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === "/proc") {
+                scans++;
+                nsGone = false;
+              }
+              if (path === taskDir + "/fd") {
+                nsGone = true;
+                return fail("EACCES");
+              }
+              return base.list(path);
+            },
+            read(path) {
+              if (path === taskDir + "/stat" || path === procDir + "/stat")
+                return statLine(other, "R", 1, "100", "w", 0);
+              return base.read(path);
+            },
+            link(path) {
+              if (path === taskDir + "/ns/mnt" && nsGone) return fail("ENOENT");
+              return base.link(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        assert.equal(view.partial, true);
+        assert.equal(view.partialReason, "incomplete:denied-task-ns-gone");
+        assert.equal(scans, 1);
+      }
+
+      // T5b: Loop 3 /ns/mnt ENOENT with flags=0.
+      {
+        let scans = 0;
+        let nsGone = false;
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === "/proc") {
+                scans++;
+                nsGone = false;
+              }
+              return base.list(path);
+            },
+            read(path) {
+              if (path === taskDir + "/maps") {
+                nsGone = true;
+                return "";
+              }
+              if (path === taskDir + "/stat" || path === procDir + "/stat")
+                return statLine(other, "R", 1, "100", "w", 0);
+              return base.read(path);
+            },
+            link(path) {
+              if (path === taskDir + "/ns/mnt" && nsGone) return fail("ENOENT");
+              return base.link(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        assert.equal(view.partial, true);
+        assert.equal(view.partialReason, "incomplete:task-ns-gone-while-live");
+        assert.equal(scans, 1);
+      }
+    },
+  );
+}
+
+for (const mode of ["strict", "same-uid-visible"] as const) {
+  void test(
+    "T6 (adversarial): multi-threaded PF_EXITING leader (threads=2, files=true) whose ns/mnt returns ENOENT rescans or fails closed (" +
+      mode +
+      ")",
+    () => {
+      const procDir = "/proc/" + other;
+      const leaderDir = procDir + "/task/" + other;
+      const workerDir = procDir + "/task/9999";
+      const base = baseProc();
+
+      // T6a: /fd EACCES + /ns/mnt ENOENT on leader -> surviving-threads -> rescan detects live worker holding checkout.
+      {
+        let scans = 0;
+        let leaderExiting = false;
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === "/proc") scans++;
+              if (path === procDir + "/task") return scans === 1 ? [other, "9999"] : ["9999"];
+              if (path === leaderDir + "/fd") {
+                leaderExiting = true;
+                return fail("EACCES");
+              }
+              if (path === workerDir + "/fd") return ["5"];
+              return base.list(path);
+            },
+            read(path) {
+              if (path === procDir + "/stat" || path === leaderDir + "/stat")
+                return statLine(
+                  other,
+                  leaderExiting ? "R" : "S",
+                  2,
+                  "100",
+                  "w",
+                  leaderExiting ? pfExitingFlags : 0,
+                );
+              if (path === workerDir + "/stat") return statLine("9999", "S", 2, "100");
+              if (path === leaderDir + "/maps") return "";
+              if (path === workerDir + "/maps") return "1-2 r--p 0 0:0 0 " + target + "/lib.so\n";
+              return base.read(path);
+            },
+            link(path) {
+              if (path === leaderDir + "/ns/mnt" && leaderExiting) return fail("ENOENT");
+              if (path === workerDir + "/fd/5") return target + "/held";
+              return base.link(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        const m = view.match?.(target);
+        assert.ok(m);
+        assert.equal(scans, 2);
+        assert.equal(view.partial, false, view.partialReason);
+        assert.equal(m.active, true);
+      }
+
+      // T6b: Persistent multi-threaded PF_EXITING leader in Loop 3 MUST stay fail-closed with surviving-threads.
+      {
+        let leaderExiting = false;
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === "/proc") leaderExiting = false;
+              if (path === procDir + "/task") return [other, "9999"];
+              return base.list(path);
+            },
+            read(path) {
+              if (path === leaderDir + "/maps") {
+                leaderExiting = true;
+                return "";
+              }
+              if (path === procDir + "/stat" || path === leaderDir + "/stat")
+                return statLine(
+                  other,
+                  leaderExiting ? "R" : "S",
+                  2,
+                  "100",
+                  "w",
+                  leaderExiting ? pfExitingFlags : 0,
+                );
+              if (path === workerDir + "/stat") return statLine("9999", "S", 2, "100");
+              return base.read(path);
+            },
+            link(path) {
+              if (path === leaderDir + "/ns/mnt" && leaderExiting) return fail("ENOENT");
+              return base.link(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        assert.equal(view.partial, true);
+        assert.equal(view.partialReason, "changed:task-files-surviving-threads (attempts=3/3)");
+      }
+    },
+  );
+}
+
+for (const mode of ["strict", "same-uid-visible"] as const) {
+  void test(
+    "T7 (adversarial): PF_EXITING task with LIVE ns/mnt still detects open checkout file and never silently drops /fd EACCES (" +
+      mode +
+      ")",
+    () => {
+      const procDir = "/proc/" + other;
+      const taskDir = procDir + "/task/" + other;
+      const base = baseProc();
+
+      // T7a: PF_EXITING (flags=0x4) with live /ns/mnt holding an open checkout file -> active=true.
+      {
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === taskDir + "/fd") return ["5"];
+              return base.list(path);
+            },
+            read(path) {
+              if (path === taskDir + "/stat" || path === procDir + "/stat")
+                return statLine(other, "R", 1, "100", "w", 0x4);
+              return base.read(path);
+            },
+            link(path) {
+              if (path === taskDir + "/fd/5") return target + "/held-while-exiting";
+              return base.link(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        const m = view.match?.(target);
+        assert.ok(m);
+        assert.equal(view.partial, false, view.partialReason);
+        assert.equal(m.active, true);
+      }
+
+      // T7b: PF_EXITING (flags=0x4) with live /ns/mnt throwing EACCES on /fd -> sets changed=true (task-exiting), never silently dropped.
+      {
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === taskDir + "/fd") return fail("EACCES");
+              return base.list(path);
+            },
+            read(path) {
+              if (path === taskDir + "/stat" || path === procDir + "/stat")
+                return statLine(other, "R", 1, "100", "w", 0x4);
+              return base.read(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        assert.equal(view.partial, true);
+        assert.equal(view.partialReason, "changed:task-exiting (attempts=3/3)");
+      }
+
+      // T7c: Transient PF_EXITING with live /ns/mnt on scan 1 retries and recovers once exited on scan 2.
+      {
+        let scans = 0;
+        const view = linuxPaths(
+          {
+            ...base,
+            list(path) {
+              if (path === "/proc") {
+                scans++;
+                return scans === 1 ? ["1", self, other] : ["1", self];
+              }
+              if (path === taskDir + "/fd") return fail("EACCES");
+              return base.list(path);
+            },
+            read(path) {
+              if (path === taskDir + "/stat" || path === procDir + "/stat")
+                return statLine(other, "R", 1, "100", "w", 0x4);
+              return base.read(path);
+            },
+          },
+          undefined,
+          mode === "strict" ? {} : scoped,
+        );
+        assert.equal(scans, 2);
+        assert.equal(view.partial, false, view.partialReason);
+      }
     },
   );
 }
