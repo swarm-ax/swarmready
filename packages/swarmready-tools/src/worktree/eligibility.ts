@@ -15,7 +15,9 @@ import {
   type PeerGitEntry,
 } from "./git.ts";
 import {
+  identityBatchBudgetMs,
   identityBatchCount,
+  identitySupervisorBudgetMs,
   lookupIdentities,
   resolveIdentities,
   type Identity,
@@ -62,10 +64,6 @@ const forgeBatchSize = 25;
 const prLookupBatchSize = 50;
 const defaultWalkBudgetMs = 1000;
 const defaultLookupTimeoutMs = 15_000;
-const defaultIdentityWorkerMs = 1500;
-const defaultIdentityHeadroomMs = 500;
-const perEntryIdentityBudgetMs = 500;
-const maxIdentityWorkerMs = 30_000;
 
 function addCapped(base: number, extra: number): number {
   if (Number.isNaN(extra) || extra <= 0) return base;
@@ -77,6 +75,7 @@ function addCapped(base: number, extra: number): number {
 export interface AdaptivePassBudgetInput {
   readonly identityBatches: number;
   readonly identityEntries?: number | undefined;
+  readonly identityBudgetMs?: number | undefined;
   readonly identityBatchTimeoutMs?: number | undefined;
   readonly identityConcurrency?: number | undefined;
   readonly ownershipMode?: "none" | "file" | "command" | undefined;
@@ -102,7 +101,9 @@ export interface AdaptivePassBudgetInput {
 export function adaptivePassBudgetMs(input: AdaptivePassBudgetInput): number {
   let budget = defaultPassBudgetMs;
   const batches = Math.max(0, input.identityBatches);
-  if (batches > 0) {
+  if (input.identityBudgetMs !== undefined) {
+    budget = addCapped(budget, input.identityBudgetMs);
+  } else if (batches > 0) {
     const concurrency =
       input.identityConcurrency !== undefined && input.identityConcurrency > 0
         ? Math.floor(input.identityConcurrency)
@@ -112,14 +113,7 @@ export function adaptivePassBudgetMs(input: AdaptivePassBudgetInput): number {
       batchTimeoutMs = Math.max(0, input.identityBatchTimeoutMs);
     } else if (input.identityEntries !== undefined && input.identityEntries > 0) {
       const entriesPerBatch = Math.ceil(input.identityEntries / batches);
-      const workerMs =
-        entriesPerBatch <= 3
-          ? defaultIdentityWorkerMs
-          : Math.min(
-              maxIdentityWorkerMs,
-              Math.max(defaultIdentityWorkerMs, entriesPerBatch * perEntryIdentityBudgetMs),
-            );
-      batchTimeoutMs = workerMs + defaultIdentityHeadroomMs;
+      batchTimeoutMs = identityBatchBudgetMs(entriesPerBatch);
     } else {
       batchTimeoutMs = inspectionTimeout;
     }
@@ -506,16 +500,20 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     const effectiveRetry = policyRetry(effective);
     effective.ignored = merged.ignored;
     effective.branchPublication = merged.branchPublication;
-    const identityBatches = identityBatchCount(
-      entries.map((entry) => entry.raw),
+    const rawEntries = entries.map((entry) => entry.raw);
+    const identityBatches = identityBatchCount(rawEntries, common);
+    const selectedIdentityIndices = selectIdentityIndices(entries, options);
+    const identityBudgetMs = identitySupervisorBudgetMs(
+      rawEntries,
       common,
+      selectedIdentityIndices,
     );
     if (explicitDeadline === undefined) {
       deadlineMs =
         passStart +
         adaptivePassBudgetMs({
           identityBatches,
-          identityEntries: entries.length,
+          identityBudgetMs,
           activeCount: 0,
           hasForge: false,
           uniqueAttachedBranches: 0,
@@ -529,7 +527,6 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         throw new InspectionTimeoutError("Eligibility pass exceeded monotonic deadline");
       return lookupIdentities(data, program ?? null, cap);
     };
-    const selectedIdentityIndices = selectIdentityIndices(entries, options);
     const identityBudgetSnapshot = budgetMs();
     const { targets, shared, identities, peerGitEntries, adminFingerprints } =
       await resolveIdentities(
@@ -661,7 +658,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         passStart +
         adaptivePassBudgetMs({
           identityBatches,
-          identityEntries: entries.length,
+          identityBudgetMs,
           ownershipMode,
           ownershipTimeoutMs: ownBudget?.timeoutMs,
           ownershipHasPendingPrs: ownBudget?.hasPendingPrs,

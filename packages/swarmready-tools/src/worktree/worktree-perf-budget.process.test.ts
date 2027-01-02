@@ -674,7 +674,7 @@ void test("adaptivePassBudgetMs scales explicitly by stage and honors explicit p
   assert.equal(
     fullFleet,
     defaultPassBudgetMs +
-      18 * 30_500 + // ceil(1096/18)=61 -> min(30000, 30500) + 500 headroom
+      18 * 46_000 + // ceil(1096/18)=61 -> min(45000, 61*1500) + 1000 headroom
       60_000 +
       15_000 + // ownership command + pending PR lookup
       defaultProcessScanBudgetMs +
@@ -683,7 +683,7 @@ void test("adaptivePassBudgetMs scales explicitly by stage and honors explicit p
       2 * 15_000, // 1 trusted remote + 1 origin publication lookup
   );
 
-  // Small repo file ownership: <= 3 entries -> 2000ms identity batch, file -> inspectionTimeout.
+  // Small repo file ownership: 2 entries -> min worker floor 5000ms + 1000ms headroom = 6000ms, file -> inspectionTimeout.
   const fileOwnership = adaptivePassBudgetMs({
     identityBatches: 1,
     identityEntries: 2,
@@ -697,7 +697,7 @@ void test("adaptivePassBudgetMs scales explicitly by stage and honors explicit p
   assert.equal(
     fileOwnership,
     defaultPassBudgetMs +
-      inspectionTimeout +
+      6_000 +
       inspectionTimeout +
       defaultProcessScanBudgetMs +
       (2 * inspectionTimeout + 1_000),
@@ -1345,21 +1345,23 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
     });
   }
 
-  // F4 (r2): identitySupervisorBudgetMs counts ALL batch entries including `p:` peers.
-  // With 1 selected among 41 entries, lookupIdentities allows 41 * 500 + 500 = 21_000 ms (not 2_000 ms).
+  // F4 (r2): identitySupervisorBudgetMs shares #898's two-level formula (1500ms/git + 250ms/peer,
+  // clamped to [5000, 45000] + 1000ms supervisor headroom). With 1 selected among 41 entries
+  // (1 git + 40 `p:` peers), lookupIdentities allows 1*1500 + 40*250 + 1000 = 12_500 ms.
   {
     const raw41 = Array.from(
       { length: 41 },
       (_, i) => "/tmp/repo/wt-" + String(i).padStart(2, "0"),
     );
-    assert.equal(identitySupervisorBudgetMs(raw41, "/tmp/repo/.git", new Set([1])), 21_000);
+    assert.equal(identitySupervisorBudgetMs(raw41, "/tmp/repo/.git", new Set([1])), 12_500);
+    assert.equal(identitySupervisorBudgetMs(raw41, "/tmp/repo/.git"), 46_000);
     const raw3 = raw41.slice(0, 3);
-    assert.equal(identitySupervisorBudgetMs(raw3, "/tmp/repo/.git", new Set([1])), 2_000);
+    assert.equal(identitySupervisorBudgetMs(raw3, "/tmp/repo/.git", new Set([1])), 6_000);
     const raw70 = Array.from(
       { length: 70 },
       (_, i) => "/tmp/repo/wt-" + String(i).padStart(2, "0"),
     );
-    assert.equal(identitySupervisorBudgetMs(raw70, "/tmp/repo/.git", new Set([1])), 30_500 + 3_500);
+    assert.equal(identitySupervisorBudgetMs(raw70, "/tmp/repo/.git", new Set([1])), 18_250 + 6_000);
   }
 
   // F4: retire --apply direct-keep identity timeout reports real elapsed AND real supervisor
@@ -1399,13 +1401,13 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
     const idRow = first(idRes.rows, "step1 direct-keep identity timeout row");
     assert.equal(idRow.verdict, "keep");
     assert.equal(idRow.reason, "inspection-timeout");
-    // fx has 6 total registrations (1 primary + 5 linked: wt-diag, wt-seal-60, wt-seal-63,
-    // wt-reval-diag, wt-step1-id-timeout) -> 6 * 500 + 500 = 3500ms supervisor budget.
-    assert.equal(idRow.diagnostic, "timeout: identity-batch (2345ms/3500ms)");
+    // fx has 6 total registrations (1 selected + 5 `p:` peers) ->
+    // max(5000, 1*1500 + 5*250) + 1000 = 6000ms supervisor budget.
+    assert.equal(idRow.diagnostic, "timeout: identity-batch (2345ms/6000ms)");
   }
 
-  // F4 (r2): live 41-entry repo (1 primary + 40 linked, 1 selected via --path) reports 21000ms
-  // supervisor budget (matching lookupIdentities with `p:` peers), NOT 2000ms.
+  // F4 (r2): live 41-entry repo (1 primary + 40 linked, 1 selected via --path -> 1 git + 40 `p:` peers)
+  // reports 12500ms supervisor budget (matching #898 lookupIdentities), NOT selected-only 6000ms.
   {
     const realGit = (await testGitPath()) ?? assert.fail("Git is required");
     const fleet41 = makePerfFleetFixture(t, realGit, 20, 20, 1);
@@ -1442,7 +1444,7 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
     const row41 = first(res41.rows, "41-entry step1 direct-keep identity timeout row");
     assert.equal(row41.verdict, "keep");
     assert.equal(row41.reason, "inspection-timeout");
-    assert.equal(row41.diagnostic, "timeout: identity-batch (2345ms/21000ms)");
+    assert.equal(row41.diagnostic, "timeout: identity-batch (2345ms/12500ms)");
   }
 });
 
