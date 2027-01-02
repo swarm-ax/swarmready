@@ -9,6 +9,7 @@ import { sanitizeDiagnostic } from "./setup-config.ts";
 import { StalledWitnessError } from "./witness-context.ts";
 
 const configPath = ".swarmready/worktree.json";
+const swarmreadyTreeName = Buffer.from(".swarmready", "utf8");
 const maxBytes = 65_536;
 const maxGitConfigBytes = 4 * 1024 * 1024;
 const maxPackedRefsBytes = 8 * 1024 * 1024;
@@ -373,6 +374,8 @@ function readSimpleRemoteSelection(
           // Including worktreeconfig or any unknown extension: fall back to Git.
           return undefined;
         }
+      } else if (key === "promisor" || key === "partialclonefilter") {
+        return undefined;
       } else if (key === "url" && subsection !== undefined) {
         if (
           subsection === "" ||
@@ -442,23 +445,114 @@ function readPackedRefOid(common: string, ref: string, oidLen: 40 | 64): string 
   let text: string;
   try {
     text = utf8.decode(raw);
+    if (!Buffer.from(text, "utf8").equals(raw)) return undefined;
   } catch {
     return undefined;
   }
+  if (text.length === 0 || !text.endsWith("\n") || text.includes("\r")) return undefined;
+  const lines = text.slice(0, -1).split("\n");
+  let sorted = false;
+  let start = 0;
+  const firstLine = lines[0];
+  if (firstLine !== undefined && firstLine.startsWith("#")) {
+    const headerPrefix = "# pack-refs with: ";
+    if (!firstLine.startsWith(headerPrefix)) return undefined;
+    const traits = firstLine.slice(headerPrefix.length).split(" ");
+    sorted = traits.includes("sorted");
+    start = 1;
+  }
   let found: string | undefined;
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (line === "" || line.startsWith("#") || line.startsWith("^")) continue;
+  let prevRefBuf: Buffer | undefined;
+  let allowPeeled = false;
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i] as string;
+    if (line === "" || line.startsWith("#")) return undefined;
+    if (line.startsWith("^")) {
+      if (!allowPeeled) return undefined;
+      const peeled = line.slice(1);
+      if (peeled.length !== oidLen || !oidPattern.test(peeled)) return undefined;
+      allowPeeled = false;
+      continue;
+    }
     const space = line.indexOf(" ");
     if (space !== oidLen) return undefined;
     const oid = line.slice(0, space);
-    if (!oidPattern.test(oid) || oid.length !== oidLen) return undefined;
-    if (line.slice(space + 1) === ref) {
+    if (!oidPattern.test(oid) || oid.length !== oidLen || /^0+$/u.test(oid)) return undefined;
+    const name = line.slice(space + 1);
+    if (name.length === 0) return undefined;
+    if (sorted) {
+      const nameBuf = Buffer.from(name, "utf8");
+      if (prevRefBuf !== undefined && Buffer.compare(prevRefBuf, nameBuf) >= 0) return undefined;
+      prevRefBuf = nameBuf;
+    }
+    allowPeeled = true;
+    if (name === ref) {
       if (found !== undefined) return undefined;
       found = oid;
     }
   }
   return found;
+}
+
+// Parse exact binary `git cat-file --batch` output for `<commitOid>\n<commitOid>^{tree}\n`.
+// Declare "absent" only when the commit object and its root tree object are both read
+// cleanly and the verified root tree contains no `.swarmready` entry.
+function parseBatchCommitAndRootTree(
+  batchRaw: Buffer,
+  commitOid: string,
+  oidLen: 40 | 64,
+): "absent" | "present" | "fallback" {
+  const nl1 = batchRaw.indexOf(0x0a);
+  if (nl1 <= 0) return "fallback";
+  const header1 = batchRaw.subarray(0, nl1).toString("latin1");
+  const prefix1 = commitOid + " commit ";
+  if (!header1.startsWith(prefix1)) return "fallback";
+  const size1Text = header1.slice(prefix1.length);
+  if (!/^\d+$/u.test(size1Text)) return "fallback";
+  const size1 = Number(size1Text);
+  if (!Number.isSafeInteger(size1) || size1 <= 0) return "fallback";
+  const body1Start = nl1 + 1;
+  const body1End = body1Start + size1;
+  if (body1End >= batchRaw.length || batchRaw[body1End] !== 0x0a) return "fallback";
+
+  const commitTreeNl = batchRaw.indexOf(0x0a, body1Start);
+  if (commitTreeNl < 0 || commitTreeNl > body1End) return "fallback";
+  const firstCommitLine = batchRaw.subarray(body1Start, commitTreeNl).toString("latin1");
+  if (!firstCommitLine.startsWith("tree ")) return "fallback";
+  const treeOid = firstCommitLine.slice("tree ".length);
+  if (treeOid.length !== oidLen || !oidPattern.test(treeOid)) return "fallback";
+
+  const rec2Start = body1End + 1;
+  const nl2 = batchRaw.indexOf(0x0a, rec2Start);
+  if (nl2 <= rec2Start) return "fallback";
+  const header2 = batchRaw.subarray(rec2Start, nl2).toString("latin1");
+  const prefix2 = treeOid + " tree ";
+  if (!header2.startsWith(prefix2)) return "fallback";
+  const size2Text = header2.slice(prefix2.length);
+  if (!/^\d+$/u.test(size2Text)) return "fallback";
+  const size2 = Number(size2Text);
+  if (!Number.isSafeInteger(size2)) return "fallback";
+  const body2Start = nl2 + 1;
+  const body2End = body2Start + size2;
+  if (body2End + 1 !== batchRaw.length || batchRaw[body2End] !== 0x0a) return "fallback";
+
+  const hashBytes = oidLen / 2;
+  let pos = body2Start;
+  while (pos < body2End) {
+    const sp = batchRaw.indexOf(0x20, pos);
+    if (sp <= pos || sp >= body2End) return "fallback";
+    const modeLen = sp - pos;
+    if (modeLen < 5 || modeLen > 6) return "fallback";
+    for (let i = pos; i < sp; i++) {
+      const b = batchRaw[i] ?? 0;
+      if (b < 0x30 || b > 0x37) return "fallback";
+    }
+    const nul = batchRaw.indexOf(0x00, sp + 1);
+    if (nul <= sp + 1 || nul + 1 + hashBytes > body2End) return "fallback";
+    if (batchRaw.subarray(sp + 1, nul).equals(swarmreadyTreeName)) return "present";
+    pos = nul + 1 + hashBytes;
+  }
+  return pos === body2End ? "absent" : "fallback";
 }
 
 function readFastRefTarget(
@@ -506,6 +600,7 @@ function readFastRefTarget(
     const packed = readPackedRefOid(common, ref, oidLen);
     if (packed !== undefined) return { branch, ref, commitOid: packed };
   }
+  if (defaultBranch === undefined) return undefined;
   return { branch, ref, commitOid: undefined };
 }
 
@@ -546,9 +641,10 @@ export async function readRepoWorktreeConfig({
     let commitOid: string | undefined;
     let skipDirectDirProbe = false;
 
-    // Fast path: when <common>/config has no [include]/worktreeConfig and the
-    // ref resolves to a loose/packed OID, coalesce commit verification and the
-    // .swarmready existence probe into a single cat-file --batch-check call.
+    // Fast path: when <common>/config has no [include]/worktreeConfig/promisor
+    // and the ref resolves to a loose/packed OID, coalesce commit verification
+    // and root-tree inspection into a single `cat-file --batch` call. Declare
+    // `absent` only after verifying both the commit and its full root tree.
     if (
       fastSelection !== undefined &&
       fastTarget !== undefined &&
@@ -559,28 +655,28 @@ export async function readRepoWorktreeConfig({
       try {
         batchRaw = await gitInput(
           repo,
-          ["-c", "core.commitGraph=false", "cat-file", "--batch-check=%(objecttype) %(objectname)"],
-          fastTarget.commitOid + "\n" + fastTarget.commitOid + ":.swarmready\n",
+          ["-c", "core.commitGraph=false", "cat-file", "--batch"],
+          fastTarget.commitOid + "\n" + fastTarget.commitOid + "^{tree}\n",
         );
       } catch (error) {
         if (error instanceof InspectionTimeoutError || error instanceof StalledWitnessError)
           throw error;
-        // Fall back to the exact Git sequence on any unexpected batch-check failure.
+        // Fall back to the exact Git sequence on any unexpected batch failure.
       }
       if (batchRaw !== undefined) {
-        const lines = utf8.decode(batchRaw).split("\n");
-        if (
-          lines.length === 3 &&
-          lines[2] === "" &&
-          lines[0] === "commit " + fastTarget.commitOid
-        ) {
+        const treeProbe = parseBatchCommitAndRootTree(
+          batchRaw,
+          fastTarget.commitOid,
+          fastSelection.oidLen,
+        );
+        if (treeProbe === "absent" || treeProbe === "present") {
           remote = fastSelection.remote;
           selectedRemote = remote ?? undefined;
           branch = fastTarget.branch;
           ref = fastTarget.ref;
           commitOid = fastTarget.commitOid;
           shortSha = commitOid.slice(0, 12);
-          if (lines[1] === commitOid + ":.swarmready missing") {
+          if (treeProbe === "absent") {
             return {
               status: "absent",
               commitOid,
@@ -590,7 +686,7 @@ export async function readRepoWorktreeConfig({
               remote: selectedRemote,
             };
           }
-          // .swarmready exists in commitOid: continue into exact treeEntry/cat-file validation.
+          // .swarmready exists in the verified root tree: continue into exact treeEntry/cat-file validation.
           skipDirectDirProbe = true;
         }
       }

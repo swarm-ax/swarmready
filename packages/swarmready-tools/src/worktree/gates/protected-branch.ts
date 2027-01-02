@@ -1,12 +1,4 @@
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readdirSync,
-  readSync,
-} from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 
 import { shellQuote } from "../../shared/output.ts";
 import { evidenceProofRetry } from "../evidence-proof-cli.ts";
@@ -170,88 +162,22 @@ function inspectCommonOidLength(common: string): 40 | 64 | undefined {
   return oidLen;
 }
 
-function readExactAt(fd: number, dst: Buffer, position: number): boolean {
-  for (let offset = 0; offset < dst.length;) {
-    const n = readSync(fd, dst, offset, dst.length - offset, position + offset);
-    if (n <= 0) return false;
-    offset += n;
-  }
-  return true;
-}
-
-function packIdxContainsOid(idxPath: string, oidBytes: Buffer): boolean {
-  const hashLen = oidBytes.length;
-  const packPath = idxPath.slice(0, -4) + ".pack";
-  try {
-    if (!lstatSync(packPath).isFile()) return false;
-  } catch {
-    return false;
-  }
-  let fd: number | undefined;
-  try {
-    fd = openSync(idxPath, fileReadFlags);
-    const st = fstatSync(fd);
-    const headerLen = 8 + 256 * 4;
-    if (!st.isFile() || st.size < headerLen + 2 * hashLen) return false;
-    const header = Buffer.alloc(headerLen);
-    if (!readExactAt(fd, header, 0)) return false;
-    // Pack index v2 magic (\xfftOc) and version 2.
-    if (header.readUInt32BE(0) !== 0xff744f63 || header.readUInt32BE(4) !== 2) return false;
-    const total = header.readUInt32BE(8 + 255 * 4);
-    const minSize = headerLen + total * (hashLen + 8) + 2 * hashLen;
-    if (total === 0 || st.size < minSize) return false;
-    const first = oidBytes[0] ?? 0;
-    let lo = first === 0 ? 0 : header.readUInt32BE(8 + (first - 1) * 4);
-    let hi = header.readUInt32BE(8 + first * 4);
-    if (lo > hi || hi > total) return false;
-    const probe = Buffer.alloc(hashLen);
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (!readExactAt(fd, probe, headerLen + mid * hashLen)) return false;
-      const cmp = probe.compare(oidBytes);
-      if (cmp === 0) return true;
-      if (cmp < 0) lo = mid + 1;
-      else hi = mid;
-    }
-    return false;
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-}
-
-function objectExistsInCommon(common: string, oid: string): boolean {
+function looseObjectExistsInCommon(common: string, oid: string): boolean {
   const objectsDir = subPath(common, "objects");
   if (!isNoFollowDir(objectsDir)) return false;
   const prefixDir = subPath(objectsDir, oid.slice(0, 2));
-  if (isNoFollowDir(prefixDir)) {
-    try {
-      if (lstatSync(subPath(prefixDir, oid.slice(2))).isFile()) return true;
-    } catch {
-      // Check pack indexes below.
-    }
-  }
-  const packDir = subPath(objectsDir, "pack");
-  if (!isNoFollowDir(packDir)) return false;
-  let entries: string[];
+  if (!isNoFollowDir(prefixDir)) return false;
   try {
-    entries = readdirSync(packDir);
+    return lstatSync(subPath(prefixDir, oid.slice(2))).isFile();
   } catch {
     return false;
   }
-  const oidBytes = Buffer.from(oid, "hex");
-  for (const name of entries) {
-    if (!name.endsWith(".idx")) continue;
-    if (packIdxContainsOid(subPath(packDir, name), oidBytes)) return true;
-  }
-  return false;
 }
 
 // Strict allowlist fast-path for validPolicy when common is known and
 // <common>/refs/heads/<defaultBranch> is a regular non-symlink loose ref
-// pointing to a present object. Any miss, packed ref, symlink, symref,
-// reftable, unusual name, or error falls back unconditionally to Git.
+// pointing to a loose object. Any packed object, packed ref, miss, symlink,
+// symref, reftable, unusual name, or error falls back unconditionally to Git.
 function canFastValidatePolicy(
   common: string | undefined,
   defaultBranch: string,
@@ -283,7 +209,7 @@ function canFastValidatePolicy(
   }
   if (allZero) return false;
   const oid = raw.subarray(0, oidLen).toString("latin1");
-  return objectExistsInCommon(common, oid);
+  return looseObjectExistsInCommon(common, oid);
 }
 
 // Verify the caller-supplied policy once per inventory, independently of checkout count.

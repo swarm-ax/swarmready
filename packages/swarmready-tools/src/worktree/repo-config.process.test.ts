@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -37,9 +41,17 @@ import { rowsError } from "./contract.ts";
 import { emptyOptions } from "./gate.ts";
 import { gate as processGate } from "./gates/checkout-process.ts";
 import { validPolicy } from "./gates/protected-branch.ts";
-import { InspectionTimeoutError, pinnedGitEnvironment, type GitInspection } from "./git.ts";
+import { gitProgram, requireProgram, withGitSelection } from "./git-program.ts";
+import {
+  inspectGit as inspectGitReal,
+  inspectGitInput,
+  InspectionTimeoutError,
+  pinnedGitEnvironment,
+  type GitInspection,
+} from "./git.ts";
 import { runDetailedInventory, type Verdict } from "./inventory.ts";
 import { utf8PathBytes } from "./journal.ts";
+import { readRepoWorktreeConfig } from "./repo-config.ts";
 import { retire } from "./retire.ts";
 
 const ref = "refs/remotes/origin/main";
@@ -420,19 +432,46 @@ void test("PR-23c: validPolicy fast-path skips Git on simple loose ref and falls
     );
   }
 
-  // 2. Simple loose ref pointing to a packed object (after git gc --prune=now, re-materialized loose ref) still skips Git.
+  // 2. Packed object (even with a loose ref) falls back to Git so corrupt/truncated/unreadable .pack
+  //    files are never accepted fail-open (F2).
   {
-    git("gc", "-q");
+    git("repack", "-adq");
+    git("prune-packed");
     writeFileSync(join(common, "refs", "heads", "main"), head + "\n");
-    const { calls, runner } = makeCountingGit();
+    const { calls: intactCalls, runner: intactRunner } = makeCountingGit();
     const opts = emptyOptions(repo, repo);
     opts.defaultBranch = "main";
-    assert.equal(await validPolicy(opts, runner, common), true);
-    assert.equal(
-      calls.length,
-      0,
-      "expected 0 Git calls for loose ref with packed object: " + JSON.stringify(calls),
+    assert.equal(await validPolicy(opts, intactRunner, common), true);
+    assert.ok(
+      intactCalls.some((args) => args[0] === "show-ref"),
+      "packed object must fall back to git show-ref",
     );
+
+    const packFile = readdirSync(join(common, "objects", "pack"))
+      .filter((name) => name.endsWith(".pack"))
+      .map((name) => join(common, "objects", "pack", name))[0];
+    assert.ok(packFile !== undefined);
+    const savedPack = readFileSync(packFile);
+    try {
+      // Unreadable (chmod 000) .pack -> false matching Git.
+      chmodSync(packFile, 0o000);
+      assert.equal(await validPolicy(opts, inspectGit, common), false);
+      assert.equal(await validPolicy(opts, inspectGit), false);
+
+      // Zeroed .pack -> false matching Git.
+      chmodSync(packFile, 0o644);
+      writeFileSync(packFile, Buffer.alloc(statSync(packFile).size));
+      assert.equal(await validPolicy(opts, inspectGit, common), false);
+      assert.equal(await validPolicy(opts, inspectGit), false);
+
+      // 0-byte truncated .pack -> false matching Git.
+      truncateSync(packFile, 0);
+      assert.equal(await validPolicy(opts, inspectGit, common), false);
+      assert.equal(await validPolicy(opts, inspectGit), false);
+    } finally {
+      chmodSync(packFile, 0o644);
+      writeFileSync(packFile, savedPack);
+    }
   }
 
   // 3. Packed-only default branch (ENOENT loose ref) falls back to git check-ref-format + show-ref and passes.
@@ -504,13 +543,13 @@ void test("PR-23c: validPolicy fast-path skips Git on simple loose ref and falls
   }
 });
 
-void test("PR-23c: loadRepoWorktreeConfig coalesces absent policy to 1 cat-file --batch-check, falls back on [include], and catches mid-run policy addition", async (t) => {
+void test("PR-23c: loadRepoWorktreeConfig coalesces absent policy to 1 cat-file --batch, falls back on [include], and catches mid-run policy addition", async (t) => {
   const f = fixture(t);
   const { target, admin } = f.add("wt-config-coalesce");
   const realGit = (await testGitPath()) ?? assert.fail("Git is required");
 
   // 1. Real production PATH shim proves preview skips git config --name-only, for-each-ref,
-  //    check-ref-format, and show-ref, using a single cat-file --batch-check for repo-config.
+  //    check-ref-format, and show-ref, using a single cat-file --batch for repo-config.
   const shimBin = mkdtempSync(join(lockFixtureRoot(), "git-shim-23c-"));
   t.after(() => rmSync(shimBin, { recursive: true, force: true }));
   const callLog = join(shimBin, "git-calls.log");
@@ -548,9 +587,9 @@ void test("PR-23c: loadRepoWorktreeConfig coalesces absent policy to 1 cat-file 
       "coalesced absent repo-config must skip git ls-tree",
     );
     assert.equal(
-      lines.filter((line) => line.includes("cat-file --batch-check=")).length,
+      lines.filter((line) => line.includes("cat-file --batch")).length,
       1,
-      "coalesced absent repo-config must use exactly 1 cat-file --batch-check",
+      "coalesced absent repo-config must use exactly 1 cat-file --batch",
     );
     assert.equal(
       lines.filter((line) => line.includes("check-ref-format") || line.includes("show-ref")).length,
@@ -580,9 +619,9 @@ void test("PR-23c: loadRepoWorktreeConfig coalesces absent policy to 1 cat-file 
       "[include] must fall back to git ls-tree",
     );
     assert.equal(
-      fallbackLines.filter((line) => line.includes("cat-file --batch-check=")).length,
+      fallbackLines.filter((line) => line.includes("cat-file --batch")).length,
       0,
-      "[include] fallback must not use cat-file --batch-check",
+      "[include] fallback must not use cat-file --batch",
     );
     assert.ok(
       fallbackLines.some((line) => line.includes("show-ref")),
@@ -611,4 +650,160 @@ void test("PR-23c: loadRepoWorktreeConfig coalesces absent policy to 1 cat-file 
   assert.ok(existsSync(wt2.target));
   await f2.locksFree(wt2.target, wt2.admin);
   await f.locksFree(target, admin);
+});
+
+void test("PR-23c F1/F3/F4: fail-closed parity on missing trees, treeless partial clone, dangling origin/HEAD, and malformed packed-refs", async (t) => {
+  // F1(a) E2E: missing root tree must reject with WORKTREE_CONFIG and preserve run.dat evidence.
+  {
+    const f = fixture(t);
+    const commit = f.setPolicy({ version: 1, ignored: { evidence: ["*.dat"] } });
+    const rootTree = f.fx.git(f.fx.repo, "rev-parse", commit + "^{tree}");
+    unlinkSync(join(f.fx.common, "objects", rootTree.slice(0, 2), rootTree.slice(2)));
+    const { target, admin } = f.add("wt-missing-root-tree", { "run.dat": "evidence" });
+    const evidenceFile = join(target, "run.dat");
+    for (const extra of [[], ["--apply"]]) {
+      await assert.rejects(
+        f.retireWith([...extra, "--path", target]),
+        (error: unknown) =>
+          error instanceof ToolError &&
+          error.code === "WORKTREE_CONFIG" &&
+          error.message.includes("could not inspect .swarmready"),
+      );
+      assert.equal(existsSync(evidenceFile), true, "missing root tree must preserve run.dat");
+    }
+    await f.locksFree(target, admin);
+  }
+
+  // Parity helper comparing baseline readRepoWorktreeConfig against common + gitInput fast-path.
+  const root = realpathSync(mkdtempSync(join(lockFixtureRoot(), "repo-cfg-parity-23c-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let repoCounter = 0;
+  const gitEnv = {
+    ...pinnedGitEnvironment(),
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@localhost",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@localhost",
+  };
+  const runGit = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, {
+      cwd,
+      env: gitEnv,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  const makeRepo = (withPolicy: boolean) => {
+    const dir = join(root, "r-" + String(repoCounter++));
+    restoreGitTemplate(dir, { commit: { message: "initial" } });
+    if (withPolicy) {
+      mkdirSync(join(dir, ".swarmready"), { recursive: true });
+      writeFileSync(
+        join(dir, ".swarmready", "worktree.json"),
+        JSON.stringify({ version: 1, ignored: { evidence: ["*.dat"] } }),
+      );
+      runGit(dir, "add", ".swarmready/worktree.json");
+      runGit(dir, "commit", "-qm", "policy");
+    }
+    runGit(dir, "remote", "add", "origin", "/nonexistent");
+    runGit(dir, "update-ref", "refs/remotes/origin/main", "HEAD");
+    runGit(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    return dir;
+  };
+
+  await withGitSelection(async () => {
+    const program = requireProgram(gitProgram());
+    const git: GitInspection = (cwd, args, ceiling) => inspectGitReal(program, cwd, args, ceiling);
+    const gitInput = (cwd: string, args: string[], input: string | Buffer) =>
+      inspectGitInput(program, cwd, args, input);
+    const assertParity = async (
+      label: string,
+      repoDir: string,
+      defaultBranch?: string,
+      expectedStatus?: string,
+    ) => {
+      const common = realpathSync(join(repoDir, ".git"));
+      const base = await readRepoWorktreeConfig({ repo: repoDir, defaultBranch, git });
+      const fast = await readRepoWorktreeConfig({
+        repo: repoDir,
+        defaultBranch,
+        git,
+        common,
+        gitInput,
+      });
+      assert.deepEqual(fast, base, label + ": fast-path must match Git baseline");
+      if (expectedStatus !== undefined) {
+        assert.equal(fast.status, expectedStatus, label + ": unexpected status");
+      }
+      return fast;
+    };
+
+    // F1(a) direct: missing root tree -> invalid.
+    {
+      const repoDir = makeRepo(true);
+      const treeOid = runGit(repoDir, "rev-parse", "HEAD^{tree}");
+      unlinkSync(join(repoDir, ".git", "objects", treeOid.slice(0, 2), treeOid.slice(2)));
+      await assertParity("F1a missing root tree", repoDir, "main", "invalid");
+    }
+
+    // F1(b): missing .swarmready subtree object -> invalid.
+    {
+      const repoDir = makeRepo(true);
+      const subOid = runGit(repoDir, "rev-parse", "HEAD:.swarmready");
+      unlinkSync(join(repoDir, ".git", "objects", subOid.slice(0, 2), subOid.slice(2)));
+      await assertParity("F1b missing .swarmready subtree", repoDir, "main", "invalid");
+    }
+
+    // F1(c): --filter=tree:0 partial clone after fetch with GIT_NO_LAZY_FETCH=1 -> invalid.
+    {
+      const src = makeRepo(true);
+      runGit(src, "config", "uploadpack.allowFilter", "true");
+      runGit(src, "config", "uploadpack.allowAnySHA1InWant", "true");
+      const cloneDir = join(root, "treeless-clone");
+      const cloneEnv: NodeJS.ProcessEnv = { ...gitEnv };
+      delete cloneEnv.GIT_NO_LAZY_FETCH;
+      delete cloneEnv.GIT_GRAFT_FILE;
+      execFileSync("git", ["clone", "-q", "--filter=tree:0", "file://" + src, cloneDir], {
+        env: cloneEnv,
+        stdio: "pipe",
+      });
+      writeFileSync(join(src, "extra.txt"), "new commit");
+      runGit(src, "add", "extra.txt");
+      runGit(src, "commit", "-qm", "second");
+      runGit(cloneDir, "fetch", "-q");
+      await assertParity("F1c treeless partial clone (HEAD)", cloneDir, undefined, "invalid");
+      await assertParity("F1c treeless partial clone (main)", cloneDir, "main", "invalid");
+    }
+
+    // F3: dangling origin/HEAD returns unresolved (matching Git baseline).
+    {
+      const repoDir = makeRepo(true);
+      runGit(repoDir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/gone");
+      await assertParity("F3 dangling origin/HEAD", repoDir, undefined, "unresolved");
+    }
+
+    // F4: malformed packed-refs (no trailing LF, mid-file #, CRLF, unsorted with sorted header)
+    //     all fall back to Git and match baseline identically.
+    {
+      const repoDir = makeRepo(false);
+      runGit(repoDir, "pack-refs", "--all");
+      const packedPath = join(repoDir, ".git", "packed-refs");
+      const orig = readFileSync(packedPath, "utf8");
+
+      writeFileSync(packedPath, orig.replace(/\n$/u, ""));
+      await assertParity("F4 packed-refs missing trailing LF", repoDir, "main", "invalid");
+
+      writeFileSync(packedPath, orig + "# mid-file comment\n");
+      await assertParity("F4 packed-refs mid-file #", repoDir, "main", "invalid");
+
+      writeFileSync(packedPath, orig.replaceAll("\n", "\r\n"));
+      await assertParity("F4 packed-refs CRLF", repoDir, "main", "missing-ref");
+
+      const lines = orig.split("\n");
+      const header = lines[0] as string;
+      const body = lines.slice(1, -1).reverse();
+      assert.ok(body.length >= 2, "expected at least 2 packed refs to test unsorted order");
+      writeFileSync(packedPath, [header, ...body, ""].join("\n"));
+      await assertParity("F4 packed-refs unsorted with sorted header", repoDir, "main", "invalid");
+    }
+  });
 });
