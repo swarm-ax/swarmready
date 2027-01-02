@@ -41,10 +41,23 @@ export interface OriginPublicationState {
   readonly retry: string | undefined;
 }
 
+export interface AncestryBatchResult {
+  readonly ok: boolean;
+  readonly timedOut: boolean;
+  readonly checkedHeads: ReadonlySet<string>;
+  readonly notAncestors: ReadonlySet<string> | undefined;
+}
+
+export interface AncestryCache {
+  readonly group: readonly Context[];
+  readonly byTip: Map<string, Promise<AncestryBatchResult>>;
+}
+
 export interface OriginPublicationEntry {
   readonly key: string;
   readonly remoteLookup: RemoteLookup | undefined;
   readonly state: Promise<OriginPublicationState>;
+  readonly ancestry: AncestryCache;
 }
 
 export interface Options {
@@ -257,6 +270,12 @@ export interface Gate {
   reasons: string[];
   check(context: Context, pass: Pass): Failure | undefined | Promise<Failure | undefined>;
 }
+export interface BranchLookupEntry {
+  readonly forge: Forge;
+  readonly resolveUpstream: boolean;
+  readonly results: Promise<ReadonlyMap<string, import("./forge.ts").Observation>>;
+}
+
 export interface Pass {
   storage?: Map<string, Promise<string>>;
   verified?: Promise<Map<Context, import("./identity.ts").VerifyOutcome>>;
@@ -264,6 +283,7 @@ export interface Pass {
   remoteResults?: Promise<Map<Context, Failure>>;
   githubOrigins?: Map<string, Promise<string | undefined>>;
   originPublication?: OriginPublicationEntry[];
+  branchLookups?: BranchLookupEntry[];
 }
 export interface Failure {
   reason: string;

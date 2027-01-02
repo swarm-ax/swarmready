@@ -1,8 +1,21 @@
 import { shellQuote } from "../../shared/output.ts";
-import { advertisedRefs, matches, type Observation, type Pull } from "../forge.ts";
-import type { Context, Gate, OriginPublicationState, Pass } from "../gate.ts";
+import { advertisedRefs, matches, type Forge, type Observation, type Pull } from "../forge.ts";
+import type {
+  AncestryBatchResult,
+  AncestryCache,
+  Context,
+  Gate,
+  OriginPublicationState,
+  Pass,
+} from "../gate.ts";
 import { requireProgram } from "../git-program.ts";
-import { inspectRemote, remoteCommand, transportConfig } from "../git.ts";
+import {
+  inspectGitInput,
+  InspectionTimeoutError,
+  inspectRemote,
+  remoteCommand,
+  transportConfig,
+} from "../git.ts";
 import { hasUserinfo } from "../remote-url.ts";
 import { StalledWitnessError } from "../stall-witness.ts";
 
@@ -135,6 +148,8 @@ async function sameRepository(context: Context, pass: Pass, repository: string) 
   return slug.toLowerCase() === repository.toLowerCase();
 }
 
+const emptySet: ReadonlySet<string> = new Set<string>();
+
 async function isAncestor({ git, options }: Context, sha: string, tip: string): Promise<boolean> {
   if (sha === tip) return true;
   try {
@@ -151,6 +166,121 @@ async function isAncestor({ git, options }: Context, sha: string, tip: string): 
     if (error instanceof StalledWitnessError) throw error;
     return false;
   }
+}
+
+async function batchNotAncestors(
+  context: Context,
+  group: readonly Context[],
+  tip: string,
+): Promise<AncestryBatchResult> {
+  const failed = (timedOut: boolean): AncestryBatchResult => ({
+    ok: false,
+    timedOut,
+    checkedHeads: emptySet,
+    notAncestors: undefined,
+  });
+  if (context.program === undefined || !shaPattern.test(tip)) return failed(false);
+  const headSet = new Set<string>();
+  for (const candidate of group) {
+    const head = candidate.entry.head;
+    if (shaPattern.test(head) && head !== tip) headSet.add(head);
+  }
+  if (headSet.size === 0) {
+    return {
+      ok: true,
+      timedOut: false,
+      checkedHeads: emptySet,
+      notAncestors: emptySet,
+    };
+  }
+  if (headSet.size === 1) return failed(false);
+  const heads = [...headSet].sort();
+  try {
+    const raw = await inspectGitInput(
+      requireProgram(context.program),
+      context.options.repo,
+      ["-c", "core.commitGraph=false", "rev-list", "^" + tip, "--stdin"],
+      heads.join("\n") + "\n",
+    );
+    const notAncestors = new Set<string>();
+    for (const line of decodeLines(raw)) {
+      if (!shaPattern.test(line)) return failed(false);
+      notAncestors.add(line);
+    }
+    return {
+      ok: true,
+      timedOut: false,
+      checkedHeads: headSet,
+      notAncestors,
+    };
+  } catch (error) {
+    if (error instanceof StalledWitnessError) throw error;
+    if (error instanceof InspectionTimeoutError) return failed(true);
+    return failed(false);
+  }
+}
+
+async function isAncestorBatched(
+  context: Context,
+  cache: AncestryCache,
+  sha: string,
+  tip: string,
+): Promise<boolean> {
+  if (sha === tip) return true;
+  let pending = cache.byTip.get(tip);
+  if (pending === undefined) {
+    pending = batchNotAncestors(context, cache.group, tip);
+    cache.byTip.set(tip, pending);
+  }
+  const result = await pending;
+  if (result.ok && result.notAncestors !== undefined && result.checkedHeads.has(sha))
+    return !result.notAncestors.has(sha);
+  if (result.timedOut) return false;
+  return isAncestor(context, sha, tip);
+}
+
+async function lookupBranch(
+  context: Context,
+  pass: Pass,
+  forge: Forge,
+  branch: string,
+): Promise<Observation> {
+  const resolveUpstream = context.options.branchPublication !== "remote-reachable";
+  if (forge.lookupBranches === undefined) return forge.lookup(branch);
+  const group = pass.candidates.filter(
+    (candidate) =>
+      candidate.options.forge === forge &&
+      candidate.entry.branch !== null &&
+      (candidate.options.branchPublication !== "remote-reachable") === resolveUpstream,
+  );
+  if (!group.includes(context)) group.push(context);
+  const branchSet = new Set<string>();
+  for (const candidate of group) {
+    if (candidate.entry.branch !== null) branchSet.add(candidate.entry.branch);
+  }
+  const branches = [...branchSet].sort();
+  if (resolveUpstream && branches.length <= 1) return forge.lookup(branch);
+  const entries = (pass.branchLookups ??= []);
+  let cached = entries.find(
+    (item) => item.forge === forge && item.resolveUpstream === resolveUpstream,
+  );
+  if (cached === undefined) {
+    const targetForge = forge;
+    cached = {
+      forge,
+      resolveUpstream,
+      results: Promise.resolve().then(() => {
+        if (targetForge.lookupBranches === undefined)
+          throw new Error("Missing lookupBranches handler");
+        return targetForge.lookupBranches(branches, { resolveUpstream });
+      }),
+    };
+    entries.push(cached);
+  }
+  const map = await cached.results;
+  const observed = map.get(branch);
+  if (observed === undefined) throw new Error("Missing branch observation");
+  return observed;
 }
 
 async function readOriginRefs(
@@ -321,15 +451,18 @@ async function verifyOriginBranchReachable(
       key,
       remoteLookup,
       state: loadOriginPublication(context, group),
+      ancestry: { group, byTip: new Map() },
     };
     pass.originPublication.push(cached);
   }
+  const cache = cached.ancestry;
   const state = await cached.state;
   const branchRef = "refs/remotes/origin/" + branch;
   const localDefaultSha =
     state.defaultRef === undefined ? undefined : state.localRefs.get(state.defaultRef);
   const localDefaultMatch =
-    localDefaultSha !== undefined && (await isAncestor(context, head, localDefaultSha));
+    localDefaultSha !== undefined &&
+    (await isAncestorBatched(context, cache, head, localDefaultSha));
   const localBranchMatch = state.localRefs.get(branchRef) === head;
   if (state.mode === "local-tracking") {
     return localDefaultMatch || localBranchMatch ? { ok: true } : { ok: false };
@@ -344,7 +477,8 @@ async function verifyOriginBranchReachable(
     const liveDefault = state.advertised.get("refs/heads/" + defaultBranch);
     if (
       liveDefault !== undefined &&
-      (liveDefault === localDefaultSha || (await isAncestor(context, head, liveDefault)))
+      (liveDefault === localDefaultSha ||
+        (await isAncestorBatched(context, cache, head, liveDefault)))
     )
       return { ok: true };
   }
@@ -393,7 +527,7 @@ export const gate: Gate = {
     let result: Observation;
     let pulls: Pull[];
     try {
-      result = await forge.lookup(branch);
+      result = await lookupBranch(context, pass, forge, branch);
       const now = forge.now();
       const fresh =
         result.complete === true &&
