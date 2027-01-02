@@ -1,23 +1,75 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { readOptional } from "../../shared/files.ts";
+import type { Failure } from "../gate.ts";
+import { parseGitIndex } from "../git-index.ts";
 import { requireProgram } from "../git-program.ts";
 import { checkoutCeiling, inspectGitInput } from "../git.ts";
 import { treeGate } from "../tree.ts";
 
+const maxIndexBytes = 64 * 1024 * 1024;
+
+interface FastIndexCheck {
+  readonly handled: boolean;
+  readonly failure: Failure | undefined;
+}
+
+// Parse <admin>/index in memory when supported and free of skip-worktree entries.
+// Any unsupported format, parse error, or skip-worktree entry falls back to git ls-files.
+function checkIndexInMemory(
+  admin: string,
+  head: string,
+  command: string,
+  hidden: Failure,
+): FastIndexCheck {
+  const indexPath = join(admin, "index");
+  let raw: Buffer;
+  try {
+    const stat = lstatSync(indexPath);
+    if (!stat.isFile() || stat.size > maxIndexBytes) return { handled: false, failure: undefined };
+    raw = readFileSync(indexPath);
+  } catch {
+    return { handled: false, failure: undefined };
+  }
+  const oidByteLength: 20 | 32 = head.length === 64 ? 32 : 20;
+  const parsed = parseGitIndex(raw, oidByteLength);
+  if (!parsed.ok) return { handled: false, failure: undefined };
+  for (const idxEntry of parsed.entries) {
+    if ((idxEntry.mode & 0o170000) === 0o160000) {
+      return {
+        handled: true,
+        failure: { reason: "nested-repository", next: command + " ls-files --stage" },
+      };
+    }
+    if (idxEntry.skipWorktree || (idxEntry.mode & 0o170000) === 0o040000) {
+      return { handled: false, failure: undefined };
+    }
+    if (idxEntry.assumeValid) {
+      return { handled: true, failure: hidden };
+    }
+  }
+  return { handled: true, failure: undefined };
+}
+
 export const gate = treeGate(61, ["hidden-index-edits", "nested-repository"], async (context) => {
-  const { git, program, admin, target, command, treeConfig } = context;
+  const { git, program, admin, target, command, treeConfig, entry } = context;
+  const hidden: Failure = {
+    reason: "hidden-index-edits",
+    next: command + " -c core.sparseCheckout=false ls-files -v --stage",
+  };
+  const fast = checkIndexInMemory(admin, entry.head, command, hidden);
+  if (fast.handled) {
+    if (fast.failure !== undefined) return fast.failure;
+    context.sparseSkipWorktree = [];
+    return undefined;
+  }
   // Read stored bits before sparse checkout clears skip-worktree for present files.
   const entries = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
     .decode(
       await git(target, ["-c", "core.sparseCheckout=false", "ls-files", "-v", "--stage", "-z"]),
     )
     .split("\0");
-  const hidden = {
-    reason: "hidden-index-edits",
-    next: command + " -c core.sparseCheckout=false ls-files -v --stage",
-  };
   const included: string[] = [],
     skipped: string[] = [];
   for (const record of entries) {

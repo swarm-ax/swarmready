@@ -264,6 +264,7 @@ export interface Pass {
   remoteResults?: Promise<Map<Context, Failure>>;
   githubOrigins?: Map<string, Promise<string | undefined>>;
   originPublication?: OriginPublicationEntry[];
+  sharedTreeConfig?: Map<string, Promise<import("./tree-config.ts").SharedTreeConfigResult>>;
 }
 export interface Failure {
   reason: string;
