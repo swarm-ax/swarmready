@@ -118,6 +118,7 @@ export interface CandidateEligibility {
 export interface PeerGitBaseline {
   readonly rawPaths: readonly Buffer[];
   readonly entries: readonly PeerGitEntry[];
+  readonly adminFingerprints?: readonly (string | undefined)[];
 }
 
 export interface EligibilityOptions extends Options {
@@ -128,6 +129,8 @@ export interface EligibilityOptions extends Options {
   readonly selectedTargets?: ReadonlySet<string> | undefined;
   readonly selectedRegistration?: string | undefined;
   readonly selectedRegistrations?: ReadonlySet<string> | undefined;
+  readonly identityScopePaths?: ReadonlySet<string> | undefined;
+  readonly identityScopeBranch?: string | undefined;
   readonly passBudgetMs?: number | undefined;
   readonly processMount?: LinuxProcessMountProvider | undefined;
   readonly validationChildren?: ReadonlyMap<string, readonly string[]> | undefined;
@@ -162,6 +165,49 @@ function scopedGit(
       target !== undefined && (cwd === target || cwd === path) ? checkoutCeiling(target) : ceiling;
     return git(cwd, args, effectiveCeiling);
   };
+}
+
+function selectIdentityIndices(
+  entries: readonly Registration[],
+  options: EligibilityOptions,
+): Set<number> | undefined {
+  const hasExplicitScope =
+    options.selectedTarget !== undefined ||
+    options.selectedTargets !== undefined ||
+    options.selectedRegistration !== undefined ||
+    options.selectedRegistrations !== undefined ||
+    options.identityScopePaths !== undefined ||
+    options.identityScopeBranch !== undefined;
+  if (!hasExplicitScope && options.detached !== true) return undefined;
+  const childTargets = new Set<string>();
+  if (options.validationChildren !== undefined) {
+    for (const children of options.validationChildren.values()) {
+      for (const child of children) childTargets.add(child);
+    }
+  }
+  const selected = new Set<number>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry === undefined) continue;
+    if (hasExplicitScope) {
+      if (
+        (options.selectedRegistration !== undefined &&
+          entry.raw === options.selectedRegistration) ||
+        options.selectedRegistrations?.has(entry.raw) === true ||
+        (entry.pathValid &&
+          ((options.selectedTarget !== undefined && entry.path === options.selectedTarget) ||
+            options.selectedTargets?.has(entry.path) === true ||
+            options.identityScopePaths?.has(entry.path) === true ||
+            childTargets.has(entry.path))) ||
+        (options.identityScopeBranch !== undefined && entry.branch === options.identityScopeBranch)
+      ) {
+        selected.add(i);
+      }
+    } else if (options.detached === true && isDetachedLinked(entry)) {
+      selected.add(i);
+    }
+  }
+  return selected;
 }
 
 // Verify that declared validation children are registered linked worktrees
@@ -398,17 +444,27 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       effective.deadlineMs = deadlineMs;
     }
     const lookup = (data: string[]) => {
-      const cap = remainingTimeout();
+      const cap = Math.max(0, Math.floor(deadlineMs - monotonic()));
       if (cap <= 0)
         throw new InspectionTimeoutError("Eligibility pass exceeded monotonic deadline");
       return lookupIdentities(data, program ?? null, cap);
     };
-    const { targets, shared, identities } = await resolveIdentities(
-      entries,
-      common,
-      gitRepo,
-      program === undefined ? lookup : (options.identityLookup ?? lookup),
-    );
+    const selectedIdentityIndices = selectIdentityIndices(entries, options);
+    const { targets, shared, identities, peerGitEntries, adminFingerprints } =
+      await resolveIdentities(
+        entries,
+        common,
+        gitRepo,
+        program === undefined ? lookup : (options.identityLookup ?? lookup),
+        selectedIdentityIndices === undefined && options.capturePeerGitBaseline !== true
+          ? undefined
+          : {
+              ...(selectedIdentityIndices === undefined
+                ? {}
+                : { selectedIndices: selectedIdentityIndices }),
+              ...(options.capturePeerGitBaseline === true ? { capturePeerGit: true } : {}),
+            },
+      );
 
     const verifiedExcluded = verifyValidationSubtrees(
       options.validationChildren,
@@ -619,8 +675,27 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         }
       } else {
         const rawPaths = entries.map((entry) => latin1PathBytes(entry.raw));
-        const peerEntries = await peerGitSnapshot(rawPaths, cap);
-        peerGitBaseline = { rawPaths, entries: peerEntries };
+        const native = process.argv[0] === "scriptc";
+        const canReusePeerEntries =
+          peerGitEntries !== undefined &&
+          peerGitEntries.length === rawPaths.length &&
+          (!native || !peerGitEntries.some((item) => item.status === "error"));
+        const peerEntries = canReusePeerEntries
+          ? peerGitEntries
+          : await peerGitSnapshot(rawPaths, cap);
+        const verifiedFingerprints =
+          canReusePeerEntries &&
+          adminFingerprints !== undefined &&
+          adminFingerprints.length === rawPaths.length
+            ? adminFingerprints
+            : undefined;
+        peerGitBaseline = {
+          rawPaths,
+          entries: peerEntries,
+          ...(verifiedFingerprints === undefined
+            ? {}
+            : { adminFingerprints: verifiedFingerprints }),
+        };
       }
     }
 

@@ -1,8 +1,10 @@
 import { shellQuote } from "../shared/output.ts";
 import { nodeProgram, type GitProgram } from "./git-program.ts";
-import { isInspectionTimeout, superviseIdentity } from "./git.ts";
-import { worker } from "./identity-worker.ts";
+import { isInspectionTimeout, superviseIdentity, type PeerGitEntry } from "./git.ts";
+import { capturePeerAdminFingerprint, worker, workerFileLimit } from "./identity-worker.ts";
 import type { Registration } from "./registrations.ts";
+
+export { capturePeerAdminFingerprint };
 
 export type Answer =
   | { kind: "found"; target: string; admin: string; dev: string; ino: string }
@@ -21,6 +23,10 @@ export interface Transport {
   stderr: Buffer;
 }
 export type Lookup = (data: string[]) => Transport | Promise<Transport>;
+export interface ClassifyOptions {
+  readonly selectedIndices?: ReadonlySet<number> | undefined;
+  readonly capturePeerGit?: boolean | undefined;
+}
 // Only a candidate reaches verification. next names the command that shows
 // why a registration without a candidate failed the identity gate.
 export interface Candidate {
@@ -51,6 +57,27 @@ const absentRoot = new RegExp("^SR1 ABSENT " + count + " ROOT " + cause + " -$",
 const absentDot = new RegExp("^SR1 ABSENT " + count + " DOT " + cause + " " + path + "$", "u");
 const timeout = new RegExp("^SR1 TIMEOUT " + count + " " + path + "$", "u");
 const unknown = new RegExp("^SR1 UNKNOWN " + count + " (?:-|" + path + ")$", "u");
+const peerFile = new RegExp(
+  "^SR1 PEER " +
+    count +
+    " file " +
+    count +
+    " " +
+    count +
+    " " +
+    count +
+    " " +
+    count +
+    " (-|(?:[0-9a-f]{2})+)$",
+  "u",
+);
+const peerOther = new RegExp(
+  "^SR1 PEER " + count + " (dir|symlink|other) " + count + " " + count + " " + count + "$",
+  "u",
+);
+const peerMissing = new RegExp("^SR1 PEER " + count + " missing$", "u");
+const peerError = new RegExp("^SR1 PEER " + count + " error ([A-Z][A-Z0-9_]*)$", "u");
+const adminFp = new RegExp("^SR1 FP " + count + " ([0-9a-f]{64})$", "u");
 
 function decode(hex: string): string {
   const raw = Buffer.from(hex, "hex");
@@ -101,13 +128,75 @@ function answer(line: string, ordinal: number): Answer | undefined {
   return undefined;
 }
 
+function parsePeerLine(line: string, ordinal: number): PeerGitEntry | undefined {
+  const index = String(ordinal);
+  let match = peerFile.exec(line);
+  if (match !== null) {
+    if (match[1] !== index) return undefined;
+    const mode = Number(match[4]);
+    const size = Number(match[5]);
+    const rawHex = match[6] ?? "";
+    const contentHex = rawHex === "-" ? "" : rawHex;
+    if (
+      !Number.isInteger(mode) ||
+      mode < 0 ||
+      mode > 0o177777 ||
+      !Number.isInteger(size) ||
+      size < 0 ||
+      size > workerFileLimit ||
+      contentHex.length !== 2 * size
+    )
+      return undefined;
+    return {
+      status: "file",
+      dev: match[2] ?? "",
+      ino: match[3] ?? "",
+      size,
+      mode,
+      contentHex,
+    };
+  }
+  match = peerOther.exec(line);
+  if (match !== null) {
+    if (match[1] !== index) return undefined;
+    const status = match[2] as "dir" | "symlink" | "other";
+    const mode = Number(match[5]);
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0o177777) return undefined;
+    return {
+      status,
+      dev: match[3] ?? "",
+      ino: match[4] ?? "",
+      mode,
+    };
+  }
+  match = peerMissing.exec(line);
+  if (match !== null) return match[1] === index ? { status: "missing" } : undefined;
+  match = peerError.exec(line);
+  if (match !== null)
+    return match[1] === index ? { status: "error", code: match[2] ?? "" } : undefined;
+  return undefined;
+}
+
 // Admit no answer until the whole batch is valid. A BEGIN without its answer
 // only locates the failure for the next command; it proves nothing.
 export function parseBatch(
   result: Transport,
   size: number,
-): { ok: true; rows: Answer[] } | { ok: false; open: number | undefined } {
+):
+  | {
+      ok: true;
+      rows: Answer[];
+      peerEntries?: PeerGitEntry[];
+      adminFingerprints?: (string | undefined)[];
+    }
+  | { ok: false; open: number | undefined } {
   const parsed: Answer[] = [];
+  const peerEntries: PeerGitEntry[] = [];
+  const adminFingerprints: (string | undefined)[] = [];
+  let sawPeer = false;
+  let missingPeer = false;
+  let awaitPeerFor: number | undefined;
+  let awaitFpFor: number | undefined;
   let open: number | undefined;
   try {
     const lines = result.stdout.toString("latin1").split("\n");
@@ -119,31 +208,78 @@ export function parseBatch(
         const row = answer(line, open);
         if (row === undefined) return { ok: false, open };
         parsed.push(row);
+        adminFingerprints.push(undefined);
+        awaitPeerFor = row.kind === "unknown" ? undefined : open;
+        awaitFpFor = undefined;
         open = undefined;
+      } else if (awaitPeerFor !== undefined && line.startsWith("SR1 PEER ")) {
+        const peer = parsePeerLine(line, awaitPeerFor);
+        if (peer === undefined) return { ok: false, open };
+        peerEntries.push(peer);
+        sawPeer = true;
+        awaitFpFor = parsed[awaitPeerFor]?.kind === "found" ? awaitPeerFor : undefined;
+        awaitPeerFor = undefined;
+      } else if (awaitFpFor !== undefined && line.startsWith("SR1 FP ")) {
+        const match = adminFp.exec(line);
+        if (match === null || match[1] !== String(awaitFpFor)) return { ok: false, open };
+        adminFingerprints[awaitFpFor] = match[2];
+        awaitFpFor = undefined;
       } else if (
         begin.exec(line)?.[1] === String(parsed.length) &&
         parsed.length < size &&
         parsed[parsed.length - 1]?.kind !== "unknown"
-      )
+      ) {
+        if (awaitPeerFor !== undefined) {
+          missingPeer = true;
+          awaitPeerFor = undefined;
+        }
+        awaitFpFor = undefined;
         open = parsed.length;
-      else if (end.exec(line)?.[1] === String(parsed.length)) ended = true;
-      else return { ok: false, open };
+      } else if (end.exec(line)?.[1] === String(parsed.length)) {
+        if (awaitPeerFor !== undefined) {
+          missingPeer = true;
+          awaitPeerFor = undefined;
+        }
+        awaitFpFor = undefined;
+        ended = true;
+      } else {
+        return { ok: false, open };
+      }
     }
     if (
       last === "" &&
       ended &&
+      !(sawPeer && missingPeer) &&
       result.status === 0 &&
       result.signal === null &&
       result.error === undefined &&
       result.stderr.length === 0 &&
       result.stdout.length <= outputLimit &&
       (parsed.length === size || parsed[parsed.length - 1]?.kind === "unknown")
-    )
+    ) {
+      if (sawPeer && peerEntries.length === parsed.length)
+        return { ok: true, rows: parsed, peerEntries, adminFingerprints };
       return { ok: true, rows: parsed };
+    }
   } catch {
     // A malformed answer proves nothing about any entry.
   }
   return { ok: false, open };
+}
+
+const defaultWorkerBudgetMs = 1500;
+const defaultSupervisorHeadroomMs = 500;
+const perEntryBatchBudgetMs = 500;
+const maxBatchWorkerBudgetMs = 30_000;
+
+function batchEntryCount(data: readonly string[]): number {
+  let start = 1;
+  while (start < data.length) {
+    const token = data[start];
+    if (token === "peer-git" || (token !== undefined && token.startsWith("budget:"))) start++;
+    else break;
+  }
+  return Math.max(0, data.length - start);
 }
 
 export async function lookupIdentities(
@@ -154,7 +290,32 @@ export async function lookupIdentities(
   const node = nodeProgram();
   const native = process.argv[0] === "scriptc";
   if ((node !== undefined || native) && git !== null) {
-    const result = await superviseIdentity(node, git, worker, data, timeoutMs);
+    const entriesInBatch = batchEntryCount(data);
+    const recommendedWorkerMs =
+      entriesInBatch <= 3
+        ? defaultWorkerBudgetMs
+        : Math.min(
+            maxBatchWorkerBudgetMs,
+            Math.max(defaultWorkerBudgetMs, entriesInBatch * perEntryBatchBudgetMs),
+          );
+    const recommendedSupervisorMs = recommendedWorkerMs + defaultSupervisorHeadroomMs;
+    const effectiveTimeoutMs =
+      timeoutMs === undefined
+        ? recommendedSupervisorMs
+        : Math.min(timeoutMs, recommendedSupervisorMs);
+    const effectiveWorkerMs =
+      timeoutMs === undefined
+        ? recommendedWorkerMs
+        : Math.min(
+            recommendedWorkerMs,
+            Math.max(1, effectiveTimeoutMs - defaultSupervisorHeadroomMs),
+          );
+    const hasExplicitBudget = data.slice(1).some((token) => token.startsWith("budget:"));
+    const workerData =
+      !hasExplicitBudget && data.length > 0 && effectiveWorkerMs > defaultWorkerBudgetMs
+        ? [data[0] as string, "budget:" + String(effectiveWorkerMs), ...data.slice(1)]
+        : data;
+    const result = await superviseIdentity(node, git, worker, workerData, effectiveTimeoutMs);
     return {
       status: 0,
       signal: null,
@@ -203,24 +364,41 @@ export async function classifyAll(
   raw: readonly string[],
   common: string,
   lookup: Lookup,
-): Promise<{ rows: Answer[]; timedOut?: true; failed: boolean; at: number | undefined }> {
+  options?: ClassifyOptions,
+): Promise<{
+  rows: Answer[];
+  peerGitEntries?: PeerGitEntry[];
+  adminFingerprints?: (string | undefined)[];
+  timedOut?: true;
+  failed: boolean;
+  at: number | undefined;
+}> {
   const classified: Answer[] = [];
+  const capturePeerGit = options?.capturePeerGit === true;
+  const selectedIndices = options?.selectedIndices;
+  let capturedPeers: PeerGitEntry[] | undefined = capturePeerGit ? [] : undefined;
+  let capturedFingerprints: (string | undefined)[] | undefined = capturePeerGit ? [] : undefined;
   const root = Buffer.from(common).toString("hex");
   while (classified.length < raw.length) {
     const start = classified.length;
-    const data = [root];
-    let used = root.length + 1;
-    for (const value of raw.slice(start, start + rows)) {
+    const data = capturePeerGit ? [root, "peer-git"] : [root];
+    const headerCount = data.length;
+    let used = root.length + 1 + (capturePeerGit ? "peer-git".length + 1 : 0);
+    const slice = raw.slice(start, start + rows);
+    for (let offset = 0; offset < slice.length; offset++) {
+      const value = slice[offset] as string;
       const hex = Buffer.from(value, "latin1").toString("hex");
-      used += hex.length + 1;
+      const token =
+        selectedIndices !== undefined && !selectedIndices.has(start + offset) ? "p:" + hex : hex;
+      used += token.length + 1;
       if (used > bytes) break;
-      data.push(hex);
+      data.push(token);
     }
     // A registration that does not fit alone is unknown, never truncated.
-    if (data.length === 1) return { rows: classified, failed: true, at: start };
+    if (data.length === headerCount) return { rows: classified, failed: true, at: start };
     let batch: ReturnType<typeof parseBatch>;
     try {
-      batch = parseBatch(await lookup(data), data.length - 1);
+      batch = parseBatch(await lookup(data), data.length - headerCount);
     } catch (error) {
       if (isInspectionTimeout(error))
         return { rows: classified, failed: true, at: undefined, timedOut: true };
@@ -233,6 +411,22 @@ export async function classifyAll(
         at: batch.open === undefined ? undefined : start + batch.open,
       };
     classified.push(...batch.rows);
+    if (capturedPeers !== undefined) {
+      if (batch.peerEntries !== undefined && batch.peerEntries.length === batch.rows.length) {
+        capturedPeers.push(...batch.peerEntries);
+        if (capturedFingerprints !== undefined) {
+          if (
+            batch.adminFingerprints !== undefined &&
+            batch.adminFingerprints.length === batch.rows.length
+          )
+            capturedFingerprints.push(...batch.adminFingerprints);
+          else capturedFingerprints = undefined;
+        }
+      } else {
+        capturedPeers = undefined;
+        capturedFingerprints = undefined;
+      }
+    }
     const last = classified[classified.length - 1];
     if (last?.kind === "unknown")
       return {
@@ -242,7 +436,17 @@ export async function classifyAll(
         ...(last.timedOut ? { timedOut: true } : {}),
       };
   }
-  return { rows: classified, failed: false, at: undefined };
+  return {
+    rows: classified,
+    ...(capturedPeers !== undefined && capturedPeers.length === raw.length
+      ? { peerGitEntries: capturedPeers }
+      : {}),
+    ...(capturedFingerprints !== undefined && capturedFingerprints.length === raw.length
+      ? { adminFingerprints: capturedFingerprints }
+      : {}),
+    failed: false,
+    at: undefined,
+  };
 }
 
 // The single consumer of classifier answers. Any unknown answer or failed
@@ -252,12 +456,33 @@ export async function resolveIdentities(
   common: string,
   gitRepo: string,
   lookup: Lookup,
-): Promise<{ targets: (string | undefined)[]; shared: boolean[]; identities: Identity[] }> {
-  const result = await classifyAll(
-    entries.map((entry) => entry.raw),
-    common,
-    lookup,
-  );
+  options?: ClassifyOptions,
+): Promise<{
+  targets: (string | undefined)[];
+  shared: boolean[];
+  identities: Identity[];
+  peerGitEntries?: PeerGitEntry[];
+  adminFingerprints?: (string | undefined)[];
+}> {
+  // Immediate RAM guard for non-UTF-8 registrations (WL-non-utf8-registration):
+  // when index 0 is invalid, fail closed immediately with zero worker spawns;
+  // when a later index is invalid, stop before touching it or anything after it.
+  const firstInvalid = entries.findIndex((entry) => !entry.pathValid);
+  let result: Awaited<ReturnType<typeof classifyAll>>;
+  if (firstInvalid === 0) {
+    result = { rows: [], failed: true, at: 0 };
+  } else {
+    const prefix = firstInvalid > 0 ? entries.slice(0, firstInvalid) : entries;
+    result = await classifyAll(
+      prefix.map((entry) => entry.raw),
+      common,
+      lookup,
+      options,
+    );
+    if (firstInvalid > 0 && !result.failed) {
+      result = { rows: result.rows, failed: true, at: firstInvalid };
+    }
+  }
   const targets = entries.map((_, index) => result.rows[index]?.target);
   const seen = new Map<string, number>();
   for (const target of targets)
@@ -305,5 +530,19 @@ export async function resolveIdentities(
         return { candidate: undefined, next: own };
     }
   });
-  return { targets, shared, identities };
+  return {
+    targets,
+    shared,
+    identities,
+    ...(!result.failed && result.peerGitEntries !== undefined
+      ? { peerGitEntries: result.peerGitEntries }
+      : {}),
+    ...(!result.failed && result.adminFingerprints !== undefined
+      ? {
+          adminFingerprints: result.adminFingerprints.map((fp, index) =>
+            identities[index]?.candidate === undefined ? undefined : fp,
+          ),
+        }
+      : {}),
+  };
 }

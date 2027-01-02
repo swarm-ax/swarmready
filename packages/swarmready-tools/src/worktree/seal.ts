@@ -36,7 +36,11 @@ import {
   pinnedGitSettings,
   type PeerGitEntry,
 } from "./git.ts";
-import { lookupIdentities, resolveIdentities } from "./identity-batch.ts";
+import {
+  capturePeerAdminFingerprint,
+  lookupIdentities,
+  resolveIdentities,
+} from "./identity-batch.ts";
 import {
   commitTerminalRecord,
   defaultJournalDir,
@@ -125,6 +129,7 @@ export type SealCandidateResult =
       readonly recoveryRecordDigest: string;
       readonly dispatchPath: string;
       readonly finalMountTable: Table;
+      readonly peerGitBaseline?: PeerGitBaseline;
     }
   | {
       readonly ok: false;
@@ -413,6 +418,166 @@ function peerPointsToAdmin(entry: PeerGitEntry, peerRaw: Buffer, candidateAdmin:
   const rawDest = text.slice(8);
   const resolved = isAbsolute(rawDest) ? rawDest : join(peerRaw.toString("utf8"), rawDest);
   return resolved === candidateAdmin || resolved.startsWith(candidateAdmin + "/");
+}
+
+function isEnoent(path: string): boolean {
+  try {
+    lstatSync(path, { bigint: true });
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+function strictSingleLineSeal(data: Buffer): string | undefined {
+  if (data.includes(0) || data.includes(13)) return undefined;
+  let text: string;
+  try {
+    text = utf8.decode(data);
+  } catch {
+    return undefined;
+  }
+  const line = text.endsWith("\n") ? text.slice(0, -1) : text;
+  if (line.length === 0 || line.includes("\n")) return undefined;
+  return line;
+}
+
+function isValidFastHeadRef(data: Buffer, oidLen: number): boolean {
+  const line = strictSingleLineSeal(data);
+  if (line === undefined) return false;
+  if (line.length === oidLen && /^[0-9a-f]+$/u.test(line)) return true;
+  if (!line.startsWith("ref: ")) return false;
+  const ref = line.slice(5);
+  if (!/^refs\/[A-Za-z0-9._/@+-]+$/u.test(ref)) return false;
+  if (
+    ref.includes("..") ||
+    ref.includes("//") ||
+    ref.includes("/.") ||
+    ref.includes(".lock/") ||
+    ref.includes("@{") ||
+    ref.endsWith("/") ||
+    ref.endsWith(".") ||
+    ref.endsWith(".lock")
+  )
+    return false;
+  return true;
+}
+
+function resolvesToPeerGit(peerAdmin: string, rawGitdir: string, peerTarget: string): boolean {
+  const expected = join(peerTarget, ".git");
+  if (rawGitdir === expected) return true;
+  const resolved = isAbsolute(rawGitdir) ? rawGitdir : join(peerAdmin, rawGitdir);
+  return resolved === expected;
+}
+
+function isUnchangedLinkedPeerAdminHealthy(
+  common: string,
+  peerTarget: string,
+  peerAdmin: string,
+  oidLen: number,
+  monotonic: () => number,
+  deadlineMs: number,
+): boolean {
+  if (monotonic() >= deadlineMs) return false;
+  try {
+    const adminSt = lstatSync(peerAdmin, { bigint: true });
+    if (!adminSt.isDirectory()) return false;
+    const headRead = readRegularBounded(
+      join(peerAdmin, "HEAD"),
+      1024 * 1024,
+      monotonic,
+      deadlineMs,
+    );
+    if (!headRead.ok || headRead.data.length === 0 || !isValidFastHeadRef(headRead.data, oidLen))
+      return false;
+    const commonRead = readRegularBounded(
+      join(peerAdmin, "commondir"),
+      1024 * 1024,
+      monotonic,
+      deadlineMs,
+    );
+    if (!commonRead.ok || commonRead.data.length === 0) return false;
+    const rawCommon = strictSingleLineSeal(commonRead.data);
+    if (rawCommon === undefined) return false;
+    const resolvedCommon = isAbsolute(rawCommon) ? rawCommon : join(peerAdmin, rawCommon);
+    if (resolvedCommon !== common) return false;
+    const gitdirRead = readRegularBounded(
+      join(peerAdmin, "gitdir"),
+      1024 * 1024,
+      monotonic,
+      deadlineMs,
+    );
+    if (!gitdirRead.ok || gitdirRead.data.length === 0) return false;
+    const rawGitdir = strictSingleLineSeal(gitdirRead.data);
+    if (rawGitdir === undefined || !resolvesToPeerGit(peerAdmin, rawGitdir, peerTarget))
+      return false;
+    if (!isEnoent(join(peerAdmin, "config.worktree"))) return false;
+    if (!isEnoent(join(peerAdmin, "reftable"))) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isUnchangedPrimaryHealthy(
+  common: string,
+  oidLen: number,
+  monotonic: () => number,
+  deadlineMs: number,
+): boolean {
+  if (monotonic() >= deadlineMs) return false;
+  try {
+    if (!lstatSync(join(common, "objects"), { bigint: true }).isDirectory()) return false;
+    if (!lstatSync(join(common, "refs"), { bigint: true }).isDirectory()) return false;
+    if (!isEnoent(join(common, "reftable"))) return false;
+    if (!isEnoent(join(common, "config.worktree"))) return false;
+    const headRead = readRegularBounded(join(common, "HEAD"), 1024 * 1024, monotonic, deadlineMs);
+    return headRead.ok && headRead.data.length > 0 && isValidFastHeadRef(headRead.data, oidLen);
+  } catch {
+    return false;
+  }
+}
+
+function parseLinkedGitdirRelative(
+  contentHex: string,
+  peerTarget: string,
+  common: string,
+): string | undefined {
+  const data = Buffer.from(contentHex, "hex");
+  const line = strictSingleLineSeal(data);
+  if (line === undefined || !line.startsWith("gitdir: ")) return undefined;
+  const rawDest = line.slice(8);
+  const dest = isAbsolute(rawDest) ? rawDest : join(peerTarget, rawDest);
+  const prefix = common + "/worktrees/";
+  if (!dest.startsWith(prefix)) return undefined;
+  const name = dest.slice(prefix.length);
+  if (name === "" || name === "." || name === ".." || name.includes("/")) return undefined;
+  return dest;
+}
+
+// Fast-path for Step 6.4 refs/worktree/: skip git for-each-ref only when
+// refStorage === "files" (<common>/refs is a dir, reftable absent) and
+// <common>/packed-refs, <admin>/packed-refs, and <admin>/refs/worktree all return ENOENT.
+function canSkipWorktreeRefsLookup(common: string, admin: string): boolean {
+  try {
+    const commonRefs = lstatSync(join(common, "refs"), { bigint: true });
+    if (!commonRefs.isDirectory()) return false;
+    if (!isEnoent(join(common, "reftable"))) return false;
+    if (!isEnoent(join(admin, "reftable"))) return false;
+    if (!isEnoent(join(common, "packed-refs"))) return false;
+    if (!isEnoent(join(admin, "packed-refs"))) return false;
+    const adminRefsPath = join(admin, "refs");
+    let adminRefs: BigIntStats;
+    try {
+      adminRefs = lstatSync(adminRefsPath, { bigint: true });
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
+    if (!adminRefs.isDirectory()) return false;
+    return isEnoent(join(adminRefsPath, "worktree"));
+  } catch {
+    return false;
+  }
 }
 
 interface RefChainSnapshot {
@@ -1526,34 +1691,143 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       detail: "peer .git snapshot failed at 6.3",
     };
   }
-  const baselineByHex = new Map<string, PeerGitEntry>();
+  if (currentEntries.some((item) => !item.pathValid)) {
+    return {
+      ok: false,
+      reason: "unreadable-git-identity",
+      next: listNext,
+      detail: "non-UTF-8 registration detected at 6.3 (F5)",
+    };
+  }
+  const baselineByHex = new Map<
+    string,
+    { readonly entry: PeerGitEntry; readonly adminFingerprint: string | undefined }
+  >();
   for (let i = 0; i < options.peerGitBaseline.rawPaths.length; i++) {
     const rawP = options.peerGitBaseline.rawPaths[i];
     const ent = options.peerGitBaseline.entries[i];
-    if (rawP !== undefined && ent !== undefined) baselineByHex.set(rawP.toString("hex"), ent);
+    if (rawP !== undefined && ent !== undefined)
+      baselineByHex.set(rawP.toString("hex"), {
+        entry: ent,
+        adminFingerprint: options.peerGitBaseline.adminFingerprints?.[i],
+      });
   }
+  const selfIdx = currentEntries.findIndex((e) => e.raw === entry.raw);
+  const peerOidLen = entry.head.length === 64 ? 64 : 40;
+  const deltaIndices: number[] = [];
+  const extraCheckIndices: number[] = [];
+  const unchangedAdmins = new Set<string>();
+  const unchangedPaths = new Set<string>();
+  const currentAdminFingerprints: (string | undefined)[] = currentEntries.map(
+    (): string | undefined => undefined,
+  );
   let peerDrift = false;
   for (let i = 0; i < currentEntries.length; i++) {
+    if (i === selfIdx) continue;
     const currentItem = currentEntries[i];
-    if (currentItem === undefined || currentItem.raw === entry.raw) continue;
     const rawP = currentRawPaths[i];
     const peerStat = currentPeerEntries[i];
-    if (rawP === undefined || peerStat === undefined) {
-      peerDrift = true;
-      break;
+    if (currentItem === undefined || rawP === undefined || peerStat === undefined) {
+      return {
+        ok: false,
+        reason: "unreadable-git-identity",
+        next: listNext,
+        detail: "incomplete peer .git snapshot at 6.3 (F5)",
+      };
     }
-    const basePeer = baselineByHex.get(rawP.toString("hex"));
+    const baseRecord = baselineByHex.get(rawP.toString("hex"));
     if (
-      basePeer === undefined ||
-      !peerEntryEquals(basePeer, peerStat) ||
+      baseRecord === undefined ||
+      !peerEntryEquals(baseRecord.entry, peerStat) ||
       peerPointsToAdmin(peerStat, rawP, admin)
     ) {
       peerDrift = true;
-      break;
+      deltaIndices.push(i);
+      continue;
+    }
+    if (peerStat.status === "missing") {
+      // Prunable/absent peer unchanged since Step 5.
+      unchangedPaths.add(currentItem.path);
+    } else if (peerStat.status === "dir") {
+      if (
+        currentItem.primary &&
+        !unchangedAdmins.has(options.common) &&
+        !unchangedPaths.has(currentItem.path)
+      ) {
+        const fp = capturePeerAdminFingerprint(
+          options.common,
+          options.common,
+          monotonic,
+          deadlineMs,
+        );
+        const primaryOk =
+          baseRecord.adminFingerprint !== undefined
+            ? fp !== undefined && fp === baseRecord.adminFingerprint
+            : isUnchangedPrimaryHealthy(options.common, peerOidLen, monotonic, deadlineMs);
+        if (primaryOk) {
+          unchangedPaths.add(currentItem.path);
+          unchangedAdmins.add(options.common);
+          currentAdminFingerprints[i] = fp;
+        } else {
+          peerDrift = true;
+          deltaIndices.push(i);
+        }
+      } else {
+        peerDrift = true;
+        deltaIndices.push(i);
+      }
+    } else if (peerStat.status === "file") {
+      const peerAdmin = parseLinkedGitdirRelative(
+        peerStat.contentHex,
+        currentItem.path,
+        options.common,
+      );
+      if (peerAdmin !== undefined) {
+        if (unchangedAdmins.has(peerAdmin) || unchangedPaths.has(currentItem.path)) {
+          peerDrift = true;
+          deltaIndices.push(i);
+        } else {
+          const fp = capturePeerAdminFingerprint(peerAdmin, options.common, monotonic, deadlineMs);
+          const linkedOk =
+            baseRecord.adminFingerprint !== undefined
+              ? fp !== undefined && fp === baseRecord.adminFingerprint
+              : isUnchangedLinkedPeerAdminHealthy(
+                  options.common,
+                  currentItem.path,
+                  peerAdmin,
+                  peerOidLen,
+                  monotonic,
+                  deadlineMs,
+                );
+          if (linkedOk) {
+            unchangedPaths.add(currentItem.path);
+            unchangedAdmins.add(peerAdmin);
+            currentAdminFingerprints[i] = fp;
+          } else {
+            peerDrift = true;
+            deltaIndices.push(i);
+          }
+        }
+      } else {
+        // Non-standard gitdir path: keep out of unchangedPaths/unchangedAdmins so
+        // it never self-collides if included in deltaEntries.
+        extraCheckIndices.push(i);
+      }
+    } else {
+      extraCheckIndices.push(i);
     }
   }
+  if (monotonic() >= deadlineMs) {
+    return {
+      ok: false,
+      reason: "inspection-timeout",
+      next: options.retryCommand,
+      detail: "D_seal expired during 6.3 peer admin verification",
+    };
+  }
   if (peerDrift) {
-    // Re-run unscoped resolveIdentities across all registrations, bounded by D_seal.
+    // Incremental peerDrift Δ: re-verify ONLY new/changed peers (plus any
+    // non-canonical unchanged peers and the current candidate) bounded by D_seal.
     const idCap = remainingCap();
     if (idCap <= 0) {
       return {
@@ -1563,16 +1837,32 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         detail: "D_seal expired before 6.3 identity re-resolution",
       };
     }
+    const deltaEntries: ReturnType<typeof registrations> = [];
+    const deltaOriginalIndices: number[] = [];
+    const seenDeltaIdx = new Set<number>();
+    const pushDelta = (idx: number) => {
+      if (idx < 0 || seenDeltaIdx.has(idx)) return;
+      const item = currentEntries[idx];
+      if (item === undefined) return;
+      seenDeltaIdx.add(idx);
+      deltaEntries.push(item);
+      deltaOriginalIndices.push(idx);
+    };
+    pushDelta(selfIdx);
+    for (const idx of deltaIndices) pushDelta(idx);
+    for (const idx of extraCheckIndices) pushDelta(idx);
+
     const lookup = (data: string[]) => {
       const rem = remainingCap();
       if (rem <= 0) throw new InspectionTimeoutError("D_seal expired during 6.3 identity lookup");
       return lookupIdentities(data, program, rem);
     };
     const resolved = await resolveIdentities(
-      currentEntries,
+      deltaEntries,
       options.common,
       "git -C " + shellQuote(options.repo),
       lookup,
+      { capturePeerGit: true },
     );
     if (
       monotonic() >= deadlineMs ||
@@ -1585,8 +1875,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         detail: "6.3 identity lookup timed out",
       };
     }
-    const selfIdx = currentEntries.findIndex((e) => e.raw === entry.raw);
-    const selfId = selfIdx >= 0 ? resolved.identities[selfIdx] : undefined;
+    const selfId = resolved.identities[0];
     if (
       selfId?.candidate === undefined ||
       selfId.candidate.target !== target ||
@@ -1600,13 +1889,29 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         detail: "peer .git swap or collision detected at 6.3 (F5)",
       };
     }
-    // Check EVERY peer's identity and linked admin/gitdir back-pointer (catches peer1 -> peer2 swaps too).
-    for (let i = 0; i < currentEntries.length; i++) {
-      if (i === selfIdx) continue;
-      const reg = currentEntries[i];
+    // Check EVERY changed/new peer's identity, collision against self and
+    // unchanged peers, and linked admin/gitdir back-pointer (catches peer1 -> peer2 swaps too).
+    for (let j = 1; j < deltaEntries.length; j++) {
+      const reg = deltaEntries[j];
+      const peerTarget = resolved.targets[j];
+      if (peerTarget !== undefined && (peerTarget === target || unchangedPaths.has(peerTarget))) {
+        return {
+          ok: false,
+          reason: "unreadable-git-identity",
+          next: listNext,
+          detail: "peer target collision detected at 6.3 (F5)",
+        };
+      }
       if (reg === undefined || reg.prunable) continue;
-      const peerCand = resolved.identities[i]?.candidate;
-      if (peerCand === undefined) {
+      const peerCand = resolved.identities[j]?.candidate;
+      if (
+        peerCand === undefined ||
+        peerCand.target === target ||
+        peerCand.admin === admin ||
+        unchangedPaths.has(peerCand.target) ||
+        unchangedAdmins.has(peerCand.admin) ||
+        (!reg.primary && peerCand.admin === options.common)
+      ) {
         return {
           ok: false,
           reason: "unreadable-git-identity",
@@ -1616,7 +1921,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       }
       if (peerCand.admin !== options.common) {
         const peerBackPtr = readSmallText(join(peerCand.admin, "gitdir"))?.trim();
-        if (peerBackPtr !== join(peerCand.target, ".git")) {
+        if (
+          peerBackPtr === undefined ||
+          !resolvesToPeerGit(peerCand.admin, peerBackPtr, peerCand.target)
+        ) {
           return {
             ok: false,
             reason: "unreadable-git-identity",
@@ -1625,8 +1933,29 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
           };
         }
       }
+      const origIdx = deltaOriginalIndices[j];
+      if (origIdx !== undefined) {
+        const verifiedFp = resolved.adminFingerprints?.[j];
+        const resolvedPeer = resolved.peerGitEntries?.[j];
+        const snapPeer = currentPeerEntries[origIdx];
+        if (
+          verifiedFp !== undefined &&
+          resolvedPeer !== undefined &&
+          snapPeer !== undefined &&
+          peerEntryEquals(snapPeer, resolvedPeer) &&
+          capturePeerAdminFingerprint(peerCand.admin, options.common, monotonic, deadlineMs) ===
+            verifiedFp
+        ) {
+          currentAdminFingerprints[origIdx] = verifiedFp;
+        }
+      }
     }
   }
+  const updatedPeerGitBaseline: PeerGitBaseline = {
+    rawPaths: currentRawPaths,
+    entries: currentPeerEntries,
+    adminFingerprints: currentAdminFingerprints,
+  };
 
   // F29 (6.3): mountinfo diff #3a IMMEDIATELY before in-process before-reads!
   const diff3a = runDiff(
@@ -1739,41 +2068,46 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   // Keep the last helper before the mount bracket for the in-process reads.
   let worktreeRefOids: string[];
   const worktreeRefNames = new Set<string>();
-  try {
-    const cap = remainingCap();
-    if (cap <= 0) throw new Error("seal expired");
-    const raw = await inspectGit(
-      requireProgram(program),
-      target,
-      [...overrides, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/worktree/"],
-      checkoutCeiling(target),
-      cap,
-    );
-    const oidSet = new Set<string>();
-    for (const row of utf8.decode(raw).split("\n").filter(Boolean)) {
-      const parts = row.split("\t");
-      if (parts.length !== 2) throw new Error("invalid ref row");
-      const [name, oid] = parts;
-      if (
-        name === undefined ||
-        oid === undefined ||
-        !name.startsWith("refs/worktree/") ||
-        worktreeRefNames.has(name) ||
-        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid)
-      ) {
-        throw new Error("invalid ref");
+  const skippedWorktreeRefsGit = canSkipWorktreeRefsLookup(options.common, admin);
+  if (skippedWorktreeRefsGit) {
+    worktreeRefOids = [];
+  } else {
+    try {
+      const cap = remainingCap();
+      if (cap <= 0) throw new Error("seal expired");
+      const raw = await inspectGit(
+        requireProgram(program),
+        target,
+        [...overrides, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/worktree/"],
+        checkoutCeiling(target),
+        cap,
+      );
+      const oidSet = new Set<string>();
+      for (const row of utf8.decode(raw).split("\n").filter(Boolean)) {
+        const parts = row.split("\t");
+        if (parts.length !== 2) throw new Error("invalid ref row");
+        const [name, oid] = parts;
+        if (
+          name === undefined ||
+          oid === undefined ||
+          !name.startsWith("refs/worktree/") ||
+          worktreeRefNames.has(name) ||
+          !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid)
+        ) {
+          throw new Error("invalid ref");
+        }
+        worktreeRefNames.add(name);
+        oidSet.add(oid);
       }
-      worktreeRefNames.add(name);
-      oidSet.add(oid);
+      worktreeRefOids = [...oidSet];
+    } catch {
+      return {
+        ok: false,
+        reason: monotonic() >= deadlineMs ? "inspection-timeout" : "inspection-incomplete",
+        next: options.retryCommand,
+        detail: "cannot record per-worktree refs at 6.4",
+      };
     }
-    worktreeRefOids = [...oidSet];
-  } catch {
-    return {
-      ok: false,
-      reason: monotonic() >= deadlineMs ? "inspection-timeout" : "inspection-incomplete",
-      next: options.retryCommand,
-      detail: "cannot record per-worktree refs at 6.4",
-    };
   }
   const diff4 = runDiff(
     "6.4",
@@ -1788,7 +2122,10 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       detail: "D_seal expired at 6.4",
     };
   }
-  if (!verifyLooseWorktreeRefs(admin, worktreeRefNames, monotonic, deadlineMs)) {
+  if (
+    (skippedWorktreeRefsGit && !canSkipWorktreeRefsLookup(options.common, admin)) ||
+    !verifyLooseWorktreeRefs(admin, worktreeRefNames, monotonic, deadlineMs)
+  ) {
     return {
       ok: false,
       reason: monotonic() >= deadlineMs ? "inspection-timeout" : "inspection-incomplete",
@@ -2149,5 +2486,6 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     recoveryRecordDigest: persisted.digest,
     dispatchPath: writtenDispatch.path,
     finalMountTable: diff5.table,
+    peerGitBaseline: updatedPeerGitBaseline,
   };
 }

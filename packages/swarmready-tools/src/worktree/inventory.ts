@@ -466,13 +466,15 @@ async function inspectInventoryBody(
       const effectiveRetry = policyRetry(effective);
       effective.ignored = merged.ignored;
       effective.branchPublication = merged.branchPublication;
-      const lookup = (data: string[]) => lookupIdentities(data, program ?? null);
-      const { targets, shared, identities } = await resolveIdentities(
-        entries,
-        common,
-        gitRepo,
-        program === undefined ? lookup : (options.identityLookup ?? lookup),
-      );
+      let requestedTarget:
+        | {
+            readonly requestedBytes: Buffer;
+            readonly canonical: Buffer;
+            readonly canonicalRaw: string;
+            readonly requestedRaw: string;
+          }
+        | undefined;
+      let selectedIdentityIndices: Set<number> | undefined;
       if (requestedPath !== undefined) {
         const requestedBytes = utf8PathBytes(requestedPath);
         let result: Awaited<ReturnType<typeof outsideCanonicalTarget>>;
@@ -488,6 +490,37 @@ async function inspectInventoryBody(
         const canonical = result.ok ? result.canonical : requestedBytes;
         const canonicalRaw = canonical.toString("latin1");
         const requestedRaw = requestedBytes.toString("latin1");
+        requestedTarget = { requestedBytes, canonical, canonicalRaw, requestedRaw };
+        selectedIdentityIndices = new Set<number>();
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (
+            entry !== undefined &&
+            (entry.raw === canonicalRaw ||
+              entry.raw === requestedRaw ||
+              (entry.pathValid && entry.path === requestedPath))
+          )
+            selectedIdentityIndices.add(i);
+        }
+      } else if (options.detached === true) {
+        selectedIdentityIndices = new Set<number>();
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (entry !== undefined && isDetachedLinked(entry)) selectedIdentityIndices.add(i);
+        }
+      }
+      const lookup = (data: string[]) => lookupIdentities(data, program ?? null);
+      const { targets, shared, identities } = await resolveIdentities(
+        entries,
+        common,
+        gitRepo,
+        program === undefined ? lookup : (options.identityLookup ?? lookup),
+        selectedIdentityIndices === undefined
+          ? undefined
+          : { selectedIndices: selectedIdentityIndices },
+      );
+      if (requestedPath !== undefined && requestedTarget !== undefined) {
+        const { canonical, canonicalRaw, requestedRaw } = requestedTarget;
         const index = entries.findIndex((entry, i) => {
           const target = targets[i];
           return (
