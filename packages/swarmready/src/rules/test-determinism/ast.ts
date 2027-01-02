@@ -234,12 +234,13 @@ export function nodeTest(
 ): api is Api & { module: "node:test" | "test-context" } {
   if (api?.module === "test-context") return api.path.length === 1 && api.path[0] === "test";
   if (api?.module !== "node:test") return false;
-  const [name, modifier] = api.path;
+  const path = api.path[0] === "default" ? api.path.slice(1) : api.path;
+  const [name, modifier] = path;
   return (
     (name === undefined ||
       ["test", "it", "describe", "suite", "skip", "only", "todo"].includes(name)) &&
     (modifier === undefined || ["skip", "only", "todo"].includes(modifier)) &&
-    api.path.length <= 2
+    path.length <= 2
   );
 }
 

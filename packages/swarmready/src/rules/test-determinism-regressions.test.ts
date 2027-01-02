@@ -182,6 +182,210 @@ skip.invalid(
   "import test from 'node:test';\n// capability: always disabled\ntest('fixture', { skip: true }, fn);",
   "needs a tracked reason",
 );
+skip.invalid(
+  "rejects test.todo without a tracked quarantine",
+  "import test from 'node:test'; test.todo('pending', fn);",
+  'Todo test "pending" needs a tracked reason',
+);
+skip.invalid(
+  "rejects describe.todo without a tracked quarantine",
+  "import { describe } from 'node:test'; describe.todo('suite', fn);",
+  'Todo test "suite" needs a tracked reason',
+);
+skip.invalid(
+  "rejects it.todo without a tracked quarantine",
+  "import { it } from 'node:test'; it.todo('case', fn);",
+  'Todo test "case" needs a tracked reason',
+);
+skip.invalid(
+  "rejects suite.todo without a tracked quarantine",
+  "import { suite } from 'node:test'; suite.todo('suite', fn);",
+  'Todo test "suite" needs a tracked reason',
+);
+skip.invalid(
+  "rejects aliased todo modifier without a tracked quarantine",
+  "import { test as nodeTest } from 'node:test'; const defer = nodeTest.todo; defer('aliased', fn);",
+  'Todo test "aliased" needs a tracked reason',
+);
+skip.invalid(
+  "rejects contextual t.todo without a tracked quarantine or capability guard",
+  "import test from 'node:test'; test('contextual', (t) => { t.todo('not ready'); });",
+  'Todo test "contextual" needs a tracked reason',
+);
+skip.invalid(
+  "rejects literal boolean todo option",
+  "import test from 'node:test'; test('bool', { todo: true }, fn);",
+  'Todo test "bool" needs a tracked reason',
+);
+skip.invalid(
+  "rejects literal string todo option",
+  "import test from 'node:test'; test('str', { todo: 'later' }, fn);",
+  'Todo test "str" needs a tracked reason',
+);
+skip.invalid(
+  "rejects non-literal todo option values",
+  "import test from 'node:test'; test('dynamic', { todo: divergent }, fn);",
+  'Todo test "dynamic" needs a tracked reason',
+);
+skip.invalid(
+  "rejects conditional todo option values",
+  "import test from 'node:test'; test('branch', { todo: cond ? 'reason' : false }, fn);",
+  'Todo test "branch" needs a tracked reason',
+);
+skip.invalid(
+  "rejects conditional option objects containing todo",
+  "import test from 'node:test'; test('conditional-obj', divergent === undefined ? {} : { todo: divergent }, fn);",
+  'Todo test "conditional-obj" needs a tracked reason',
+);
+skip.invalid(
+  "rejects conditional option objects containing todo in subtests",
+  "import test from 'node:test'; test('outer', (t) => t.test('inner', cond ? {} : { todo: reason }, fn));",
+  'Todo test "inner" needs a tracked reason',
+);
+skip.invalid(
+  "a capability marker does not excuse an unconditional todo option",
+  "import test from 'node:test';\n// capability: always pending\ntest('fixture', { todo: true }, fn);",
+  'Todo test "fixture" needs a tracked reason',
+);
+skip.valid(
+  "allows todo disabled with literal false, undefined, or void",
+  `import test from 'node:test';
+  const disabled = false;
+  test('false-todo', { todo: false }, fn);
+  test('const-false-todo', { todo: disabled }, fn);
+  test('undef-todo', { todo: undefined }, fn);
+  test('void-todo', { todo: void 0 }, fn);
+  test('undef-skip', { skip: undefined }, fn);
+  test('branch-disabled', cond ? { todo: false } : { todo: undefined }, fn);`,
+);
+skip.valid(
+  "allows tracked quarantines and capability guards on todo",
+  `import test from 'node:test';
+  // quarantine: #123 tracked parity divergence
+  test.todo('tracked-method', fn);
+  // quarantine: #123 tracked parity divergence
+  test('tracked-dynamic', divergent === undefined ? {} : { todo: divergent }, fn);
+  test('tracked-ctx', (t) => {
+    // quarantine: #123 tracked parity divergence
+    t.todo('pending');
+  });
+  test('cap-ctx', (t) => {
+    if (process.arch !== 'arm64') t.todo('arm64 required');
+  });
+  test('cap-opt', { todo: process.platform === 'win32' }, fn);
+  // capability: runner needs the fixture service
+  test('cap-env', { todo: !process.env.FIXTURE_SERVICE }, fn);`,
+);
+skip.invalid(
+  "rejects test.only unconditionally",
+  "import test from 'node:test'; test.only('focused', fn);",
+  'Focused test "focused" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects describe.only unconditionally",
+  "import { describe } from 'node:test'; describe.only('suite', fn);",
+  'Focused test "suite" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects it.only unconditionally",
+  "import { it } from 'node:test'; it.only('case', fn);",
+  'Focused test "case" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects suite.only unconditionally",
+  "import { suite } from 'node:test'; suite.only('suite', fn);",
+  'Focused test "suite" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects aliased only modifier unconditionally",
+  "import { test as nodeTest } from 'node:test'; const focus = nodeTest.only; focus('aliased', fn);",
+  'Focused test "aliased" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects literal only option unconditionally",
+  "import test from 'node:test'; test('lit', { only: true }, fn);",
+  'Focused test "lit" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects non-literal only option unconditionally",
+  "import test from 'node:test'; test('dyn', { only: flag }, fn);",
+  'Focused test "dyn" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects conditional option objects containing only",
+  "import test from 'node:test'; test('cond-only', cond ? {} : { only: flag }, fn);",
+  'Focused test "cond-only" skips the rest of the suite',
+);
+skip.invalid(
+  "does not exempt test.only with a quarantine comment",
+  "import test from 'node:test';\n// quarantine: #123 debug\ntest.only('focused', fn);",
+  'Focused test "focused" skips the rest of the suite',
+);
+skip.invalid(
+  "does not exempt only option with a quarantine comment",
+  "import test from 'node:test';\n// quarantine: #123 debug\ntest('quarantined-only', { only: true }, fn);",
+  'Focused test "quarantined-only" skips the rest of the suite',
+);
+skip.invalid(
+  "does not exempt only option with a capability check",
+  "import test from 'node:test'; test('cap-only', { only: process.platform === 'win32' }, fn);",
+  'Focused test "cap-only" skips the rest of the suite',
+);
+skip.invalid(
+  "does not exempt test.only inside a capability guard",
+  "import test from 'node:test'; if (process.platform === 'win32') test.only('guarded-only', fn);",
+  'Focused test "guarded-only" skips the rest of the suite',
+);
+skip.valid(
+  "allows only disabled with literal false or undefined and shadowed lookalikes",
+  `import test from 'node:test';
+  test('false-only', { only: false }, fn);
+  test('undef-only', { only: undefined }, fn);
+  test('cond-disabled-only', cond ? {} : { only: false }, fn);
+  function custom(test) { test.todo('other', fn); test.only('other', fn); }`,
+);
+skip.valid(
+  "allows an unconditional later spread that disables skip, todo, or only",
+  `import test from 'node:test';
+  test('re-enabled-skip', { skip: true, ...{ skip: false } }, fn);
+  test('re-enabled-todo', { todo: true, ...{ todo: false } }, fn);
+  test('re-enabled-only', { only: true, ...{ only: false } }, fn);`,
+);
+skip.invalid(
+  "rejects a later spread that enables skip",
+  "import test from 'node:test'; test('spread-skip', { skip: false, ...{ skip: true } }, fn);",
+  'Skipped test "spread-skip" needs a tracked reason',
+);
+skip.invalid(
+  "rejects a later spread that enables todo",
+  "import test from 'node:test'; test('spread-todo', { todo: false, ...{ todo: true } }, fn);",
+  'Todo test "spread-todo" needs a tracked reason',
+);
+skip.invalid(
+  "rejects a later spread that enables only",
+  "import test from 'node:test'; test('spread-only', { only: false, ...{ only: true } }, fn);",
+  'Focused test "spread-only" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects a conditional spread that only sometimes disables skip",
+  "import test from 'node:test'; test('maybe-skip', { skip: true, ...(cond ? {} : { skip: false }) }, fn);",
+  'Skipped test "maybe-skip" needs a tracked reason',
+);
+skip.invalid(
+  "rejects default-reexport alias check.only",
+  "import { default as check } from 'node:test'; check.only('focused', fn);",
+  'Focused test "focused" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects default-reexport alias check.todo",
+  "import { default as check } from 'node:test'; check.todo('pending', fn);",
+  'Todo test "pending" needs a tracked reason',
+);
+skip.invalid(
+  "rejects default-reexport alias check.skip",
+  "import { default as check } from 'node:test'; check.skip('omitted', fn);",
+  'Skipped test "omitted" needs a tracked reason',
+);
 wall.valid(
   "retains controlled-clock relative deadlines",
   "import test from 'node:test'; test('deadline', (t) => { t.mock.timers.enable({ apis: ['Date'] }); const t0 = Date.now(); t.mock.timers.tick(50); assert.ok(Date.now() < t0 + 100); });",
