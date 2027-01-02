@@ -331,6 +331,69 @@ skip.valid(
   test('cond-disabled-only', cond ? {} : { only: false }, fn);
   function custom(test) { test.todo('other', fn); test.only('other', fn); }`,
 );
+skip.valid(
+  "allows an unconditional later spread that disables skip, todo, or only",
+  `import test from 'node:test';
+  test('re-enabled-skip', { skip: true, ...{ skip: false } }, fn);
+  test('re-enabled-todo', { todo: true, ...{ todo: false } }, fn);
+  test('re-enabled-only', { only: true, ...{ only: false } }, fn);`,
+);
+skip.invalid(
+  "rejects a later spread that enables skip",
+  "import test from 'node:test'; test('spread-skip', { skip: false, ...{ skip: true } }, fn);",
+  'Skipped test "spread-skip" needs a tracked reason',
+);
+skip.invalid(
+  "rejects a conditional spread that only sometimes disables skip",
+  "import test from 'node:test'; test('maybe-skip', { skip: true, ...(cond ? {} : { skip: false }) }, fn);",
+  'Skipped test "maybe-skip" needs a tracked reason',
+);
+skip.invalid(
+  "rejects default-reexport alias check.only",
+  "import { default as check } from 'node:test'; check.only('focused', fn);",
+  'Focused test "focused" skips the rest of the suite',
+);
+skip.invalid(
+  "rejects default-reexport alias check.todo",
+  "import { default as check } from 'node:test'; check.todo('pending', fn);",
+  'Todo test "pending" needs a tracked reason',
+);
+skip.invalid(
+  "rejects default-reexport alias check.skip",
+  "import { default as check } from 'node:test'; check.skip('omitted', fn);",
+  'Skipped test "omitted" needs a tracked reason',
+);
+skip.invalid(
+  "rejects t.todo inside a module-local function declaration callback",
+  "import test from 'node:test'; function run(t) { t.todo('later'); } test('fn-decl', run);",
+  'Todo test "fn-decl" needs a tracked reason',
+);
+skip.invalid(
+  "rejects t.skip inside a module-local const arrow callback",
+  "import test from 'node:test'; const run = (t) => { t.skip('later'); }; test('const-arrow', run);",
+  'Skipped test "const-arrow" needs a tracked reason',
+);
+skip.invalid(
+  "rejects t.todo inside a module-local const arrow callback",
+  "import test from 'node:test'; const run = (t) => { t.todo('later'); }; test('const-arrow-todo', run);",
+  'Todo test "const-arrow-todo" needs a tracked reason',
+);
+skip.valid(
+  "allows quarantined t.todo inside module-local named callbacks and unrelated helpers",
+  `import test from 'node:test';
+  function runDecl(t) {
+    // quarantine: #123 tracked parity divergence
+    t.todo('later');
+  }
+  const runArrow = (t) => {
+    // quarantine: #123 tracked parity divergence
+    t.todo('later');
+  };
+  function unrelated(t) { t.todo('not a node:test callback'); }
+  test('fn-decl', runDecl);
+  test('const-arrow', runArrow);
+  invoke(unrelated);`,
+);
 wall.valid(
   "retains controlled-clock relative deadlines",
   "import test from 'node:test'; test('deadline', (t) => { t.mock.timers.enable({ apis: ['Date'] }); const t0 = Date.now(); t.mock.timers.tick(50); assert.ok(Date.now() < t0 + 100); });",

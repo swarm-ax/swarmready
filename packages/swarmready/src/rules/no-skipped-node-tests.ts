@@ -1,6 +1,6 @@
 import { defineRule, type ESTree, type SourceCode } from "@oxlint/plugins";
 
-import { nodeTest, property, reference, resolve, value } from "./test-determinism/ast.ts";
+import { nodeTest, reference, resolve, value } from "./test-determinism/ast.ts";
 import { documented } from "./test-determinism/policy.ts";
 
 const quarantine = /^quarantine: #[1-9]\d* \S/u;
@@ -82,21 +82,30 @@ function isDisabledOptionValue(sourceCode: SourceCode, input: ESTree.Node, depth
   return false;
 }
 
-function optionValues(
+type OptionState = {
+  values: ESTree.Node[];
+  alwaysDefined: boolean;
+};
+
+function optionState(
   sourceCode: SourceCode,
   input: ESTree.Node,
   name: string,
   depth = 0,
-): ESTree.Node[] {
-  if (depth >= 20) return [];
+): OptionState {
+  if (depth >= 20) return { values: [], alwaysDefined: false };
   const node = resolve(sourceCode, input);
   if (node.type === "ObjectExpression") {
-    const direct = property(node, name);
-    if (direct !== undefined) return [direct.value];
-    const values: ESTree.Node[] = [];
-    for (const entry of node.properties.toReversed()) {
+    let state: OptionState = { values: [], alwaysDefined: false };
+    for (const entry of node.properties) {
       if (entry.type === "SpreadElement") {
-        values.push(...optionValues(sourceCode, entry.argument, name, depth + 1));
+        const spread = optionState(sourceCode, entry.argument, name, depth + 1);
+        if (spread.alwaysDefined) state = spread;
+        else if (spread.values.length > 0)
+          state = {
+            values: [...state.values, ...spread.values],
+            alwaysDefined: state.alwaysDefined,
+          };
         continue;
       }
       const keyNode = entry.key;
@@ -106,27 +115,35 @@ function optionValues(
           : keyNode.type === "Literal" && typeof keyNode.value === "string"
             ? keyNode.value
             : undefined;
-      if (propName === name) {
-        values.push(entry.value);
-        break;
-      }
+      if (propName === name) state = { values: [entry.value], alwaysDefined: true };
     }
-    return values;
+    return state;
   }
   if (node.type === "ConditionalExpression") {
-    return [
-      ...optionValues(sourceCode, node.consequent, name, depth + 1),
-      ...optionValues(sourceCode, node.alternate, name, depth + 1),
-    ];
+    const consequent = optionState(sourceCode, node.consequent, name, depth + 1);
+    const alternate = optionState(sourceCode, node.alternate, name, depth + 1);
+    return {
+      values: [...consequent.values, ...alternate.values],
+      alwaysDefined: consequent.alwaysDefined && alternate.alwaysDefined,
+    };
   }
   if (node.type === "LogicalExpression") {
-    if (node.operator === "&&") return optionValues(sourceCode, node.right, name, depth + 1);
-    return [
-      ...optionValues(sourceCode, node.left, name, depth + 1),
-      ...optionValues(sourceCode, node.right, name, depth + 1),
-    ];
+    if (node.operator === "&&") {
+      const right = optionState(sourceCode, node.right, name, depth + 1);
+      return { values: right.values, alwaysDefined: false };
+    }
+    const left = optionState(sourceCode, node.left, name, depth + 1);
+    const right = optionState(sourceCode, node.right, name, depth + 1);
+    return {
+      values: [...left.values, ...right.values],
+      alwaysDefined: left.alwaysDefined && right.alwaysDefined,
+    };
   }
-  return [];
+  return { values: [], alwaysDefined: false };
+}
+
+function optionValues(sourceCode: SourceCode, input: ESTree.Node, name: string): ESTree.Node[] {
+  return optionState(sourceCode, input, name).values;
 }
 
 export default defineRule({

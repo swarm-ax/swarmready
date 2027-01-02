@@ -135,15 +135,52 @@ function moduleName(source: Source, node: Node): string | undefined {
   return undefined;
 }
 
+function testCallForCallback(
+  source: Source,
+  callback: Node,
+  depth: number,
+): ESTree.CallExpression | undefined {
+  const parent = callback.parent;
+  if (parent?.type === "CallExpression") return parent;
+  const bindingId =
+    callback.type === "FunctionDeclaration"
+      ? callback.id
+      : parent?.type === "VariableDeclarator" &&
+          parent.init === callback &&
+          parent.id.type === "Identifier" &&
+          parent.parent.type === "VariableDeclaration" &&
+          parent.parent.kind === "const"
+        ? parent.id
+        : null;
+  if (bindingId === null) return undefined;
+  const binding = variable(source, bindingId);
+  if (binding === undefined) return undefined;
+  for (const ref of binding.references) {
+    if (ref.init) continue;
+    const call = ref.identifier.parent;
+    if (call.type !== "CallExpression" || !call.arguments.some((arg) => arg === ref.identifier))
+      continue;
+    const api = reference(source, call.callee, depth + 1);
+    if (nodeTest(api) && api.path[0] !== "describe" && api.path[0] !== "suite") return call;
+  }
+  return undefined;
+}
+
 function contextual(source: Source, parameter: Node, depth: number): Api | undefined {
+  if (depth >= 20) return;
   const callback = parameter.parent;
-  if (callback?.type !== "ArrowFunctionExpression" && callback?.type !== "FunctionExpression")
+  if (
+    callback?.type !== "ArrowFunctionExpression" &&
+    callback?.type !== "FunctionExpression" &&
+    callback?.type !== "FunctionDeclaration"
+  )
     return;
   if (callback.params[0] !== parameter) return;
-  const call = callback.parent;
-  if (call.type !== "CallExpression") return;
+  const call = testCallForCallback(source, callback, depth);
+  if (call === undefined) return;
   const callee = unwrap(call.callee);
   if (
+    callback.parent === call &&
     call.arguments[0] === callback &&
     callee.type === "MemberExpression" &&
     !call.optional &&
@@ -155,7 +192,7 @@ function contextual(source: Source, parameter: Node, depth: number): Api | undef
     if (module !== undefined) return { module, path: [] };
   }
   const api = reference(source, callee, depth + 1);
-  if (nodeTest(api) && api.path[0] !== "describe")
+  if (nodeTest(api) && api.path[0] !== "describe" && api.path[0] !== "suite")
     return { module: "test-context", path: [], testCall: call };
   return undefined;
 }
@@ -234,12 +271,13 @@ export function nodeTest(
 ): api is Api & { module: "node:test" | "test-context" } {
   if (api?.module === "test-context") return api.path.length === 1 && api.path[0] === "test";
   if (api?.module !== "node:test") return false;
-  const [name, modifier] = api.path;
+  const path = api.path[0] === "default" ? api.path.slice(1) : api.path;
+  const [name, modifier] = path;
   return (
     (name === undefined ||
       ["test", "it", "describe", "suite", "skip", "only", "todo"].includes(name)) &&
     (modifier === undefined || ["skip", "only", "todo"].includes(modifier)) &&
-    api.path.length <= 2
+    path.length <= 2
   );
 }
 
