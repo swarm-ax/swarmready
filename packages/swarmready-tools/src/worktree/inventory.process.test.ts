@@ -383,21 +383,30 @@ void test("WL-unreadable-git-identity", async (t) => {
   assert.equal(reason(), "unreadable-git-identity");
   renameSync(saved, pointer);
   const { inventory } = await import("./inventory.ts");
-  for (const fault of ["timeout", "head"]) {
-    const results = await Promise.resolve(
-      inventory(
-        { repo, cwd: repo, processes: () => [], defaultBranch: "main", refs: [], patterns: [] },
-        async (cwd, args) => {
-          if (cwd === topic && fault === "timeout") throw new Error("ETIMEDOUT");
-          const bytes = await inspectGit(cwd, args);
-          return cwd === topic
-            ? Buffer.from(bytes.toString().replace(git("rev-parse", "HEAD"), "0".repeat(40)))
-            : bytes;
-        },
-      ),
-    );
-    assert.equal(results.find((row) => row.path === topic)?.reason, "unreadable-git-identity");
-    assert.equal(results.find((row) => row.path === other)?.reason, "recent-activity");
+  const topicConfigWorktree = join(
+    git("-C", topic, "rev-parse", "--absolute-git-dir"),
+    "config.worktree",
+  );
+  writeFileSync(topicConfigWorktree, "\n");
+  try {
+    for (const fault of ["timeout", "head"]) {
+      const results = await Promise.resolve(
+        inventory(
+          { repo, cwd: repo, processes: () => [], defaultBranch: "main", refs: [], patterns: [] },
+          async (cwd, args) => {
+            if (cwd === topic && fault === "timeout") throw new Error("ETIMEDOUT");
+            const bytes = await inspectGit(cwd, args);
+            return cwd === topic
+              ? Buffer.from(bytes.toString().replace(git("rev-parse", "HEAD"), "0".repeat(40)))
+              : bytes;
+          },
+        ),
+      );
+      assert.equal(results.find((row) => row.path === topic)?.reason, "unreadable-git-identity");
+      assert.equal(results.find((row) => row.path === other)?.reason, "recent-activity");
+    }
+  } finally {
+    rmSync(topicConfigWorktree, { force: true });
   }
   assert.ok(existsSync(pointer) && existsSync(other));
   assert.equal(git("worktree", "list").split("\n").length, 3);

@@ -121,6 +121,9 @@ function makeContext(
 void test("git-identity reports inspection-timeout on real git rev-parse deadline and keeps verified peer isolated", async (t) => {
   const realGit = (await testGitPath()) ?? assert.fail("Git is required");
   const fixture = makeFixture(t);
+  // Trigger matches() fallback so this test exercises real git rev-parse deadline handling.
+  writeFileSync(join(fixture.firstCandidate.admin, "config.worktree"), "\n");
+  writeFileSync(join(fixture.secondCandidate.admin, "config.worktree"), "\n");
   const binDir = join(fixture.root, "bin");
   const savedPath = process.env.PATH;
   t.after(() => {
@@ -182,6 +185,8 @@ void test("git-identity reports inspection-timeout on real git rev-parse deadlin
 void test("git-identity keeps fast non-zero git rev-parse exit and malformed output as unreadable-git-identity", async (t) => {
   const realGit = (await testGitPath()) ?? assert.fail("Git is required");
   const fixture = makeFixture(t);
+  writeFileSync(join(fixture.firstCandidate.admin, "config.worktree"), "\n");
+  writeFileSync(join(fixture.secondCandidate.admin, "config.worktree"), "\n");
   const binDir = join(fixture.root, "bin");
   const savedPath = process.env.PATH;
   t.after(() => {
@@ -245,6 +250,7 @@ void test("git-identity keeps fast non-zero git rev-parse exit and malformed out
 
 void test("git-identity reports inspection-timeout on StalledWitnessError and blocked witness", async (t) => {
   const fixture = makeFixture(t);
+  writeFileSync(join(fixture.firstCandidate.admin, "config.worktree"), "\n");
 
   const stalledCtx = makeContext(fixture, fixture.firstEntry, fixture.firstCandidate, () =>
     Promise.reject(new StalledWitnessError("repo-test", "/tmp/stalled.lock", "fuser -v /lock")),
@@ -355,6 +361,7 @@ for (const phase of ["paths", "lstat"] as const)
 
 void test("verifyBatch returns typed outcomes, preserves verified() contract, and keeps non-timeout outsideBatch unreadable", async (t) => {
   const fixture = makeFixture(t);
+  writeFileSync(join(fixture.firstCandidate.admin, "config.worktree"), "\n");
   await withGitSelection(async () => {
     const program = requireProgram(gitProgram());
     const realGit =
@@ -1135,7 +1142,7 @@ void test("T1: verifyBatch isolates chunk 0 outsideBatch(paths) timeout so healt
   const fixture = makeFixture(t);
   await withGitSelection(async () => {
     const program = requireProgram(gitProgram());
-    const chunk0 = Array.from({ length: 32 }, () =>
+    const chunk0 = Array.from({ length: 128 }, () =>
       makeContext(
         fixture,
         fixture.firstEntry,
@@ -1177,6 +1184,7 @@ void test("T1: verifyBatch isolates chunk 0 outsideBatch(paths) timeout so healt
 
 void test("T2: verifyBatch isolates chunk 0 outsideLstatBatch timeout while preserving unreadable rows and verifying chunk 1", async (t) => {
   const fixture = makeFixture(t);
+  writeFileSync(join(fixture.firstCandidate.admin, "config.worktree"), "\n");
   await withGitSelection(async () => {
     const program = requireProgram(gitProgram());
     // Row 0 fails links() (admin outside <common>/worktrees); row 1 fails matches() (bad output).
@@ -1189,7 +1197,7 @@ void test("T2: verifyBatch isolates chunk 0 outsideLstatBatch timeout while pres
     const matchesFail = makeContext(fixture, fixture.firstEntry, fixture.firstCandidate, () =>
       Promise.resolve(Buffer.from("wrong-output\n")),
     );
-    const matchedChunk0 = Array.from({ length: 30 }, () =>
+    const matchedChunk0 = Array.from({ length: 126 }, () =>
       makeContext(
         fixture,
         fixture.firstEntry,
@@ -1311,14 +1319,24 @@ void test("T3: verifyBatch scales helper timeouts by path count, preserves 2 s s
       const smallOut = await verifyBatch(smallTwo);
       for (const ctx of smallTwo) assert.deepEqual(smallOut.get(ctx), { kind: "timeout" });
 
-      // 6. Pass deadline clamping: remaining = 1,200 ms clamps chunk 0 below 6,300 ms and
+      // 6. Pass deadline clamping: remaining = 1,200 ms clamps chunk 0 below 10,000 ms and
       //    skips chunk 1 with 0 helper spawns once expired.
       clock = 10_000;
       pathsDelta = 1300;
       lstatDelta = 0;
       helperSpawns = 0;
       const deadline = clock + 1200;
-      const clampedChunk0 = make32(deadline, () => clock);
+      const clampedChunk0 = Array.from({ length: 128 }, () => {
+        const ctx = makeContext(
+          fixture,
+          fixture.firstEntry,
+          fixture.firstCandidate,
+          fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+        );
+        ctx.options.deadlineMs = deadline;
+        ctx.options.monotonic = () => clock;
+        return ctx;
+      });
       const clampedChunk1 = makeContext(
         fixture,
         fixture.secondEntry,
@@ -1373,7 +1391,7 @@ for (const phase of ["paths", "lstat"] as const)
       const fixture = makeFixture(t);
       await withGitSelection(async () => {
         const program = requireProgram(gitProgram());
-        const chunk0 = Array.from({ length: 32 }, () =>
+        const chunk0 = Array.from({ length: 128 }, () =>
           makeContext(
             fixture,
             fixture.firstEntry,
@@ -1506,7 +1524,7 @@ for (const phase of ["paths", "lstat"] as const)
     async (t) => {
       const fixture = makeFixture(t);
       await withGitSelection(async () => {
-        const chunk0 = Array.from({ length: 32 }, () =>
+        const chunk0 = Array.from({ length: 128 }, () =>
           makeContext(
             fixture,
             fixture.firstEntry,
@@ -1578,7 +1596,7 @@ void test("T6b: verifyBatch resolves repo-scoped StalledWitnessError short-circu
       { ...fixture.firstCandidate, admin: join(fixture.root, "not-in-worktrees") },
       fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
     );
-    const chunk0Active = Array.from({ length: 31 }, () =>
+    const chunk0Active = Array.from({ length: 127 }, () =>
       makeContext(
         fixture,
         fixture.firstEntry,
@@ -1629,6 +1647,7 @@ void test("T6b: verifyBatch resolves repo-scoped StalledWitnessError short-circu
 
 void test("T6c (F1): verifyBatch short-circuits matches() on repo-scoped StalledWitnessError with 0 extra rev-parse/lstat/chunk-1 spawns", async (t) => {
   const fixture = makeFixture(t);
+  writeFileSync(join(fixture.firstCandidate.admin, "config.worktree"), "\n");
   await withGitSelection(async () => {
     const okGit = fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common);
     let laterGroupGitCalls = 0;
@@ -1636,7 +1655,7 @@ void test("T6c (F1): verifyBatch short-circuits matches() on repo-scoped Stalled
     let pathsSpawns = 0;
     let lstatSpawns = 0;
 
-    // Chunk 0 (32 contexts):
+    // Chunk 0 (128 contexts):
     // - row 0 (skipped before rows[]): links() fails -> unreadable
     const linksFail = makeContext(
       fixture,
@@ -1644,31 +1663,31 @@ void test("T6c (F1): verifyBatch short-circuits matches() on repo-scoped Stalled
       { ...fixture.firstCandidate, admin: join(fixture.root, "not-in-worktrees") },
       okGit,
     );
-    // - rows[0] (group 0): passes links(), fails outsideBatch("paths") resolved check -> unreadable
+    // - resolvedFailGroup0: passes links(), fails outsideBatch("paths") resolved check -> unreadable
     const resolvedFailGroup0 = makeContext(
       fixture,
       fixture.firstEntry,
       { ...fixture.firstCandidate, target: fixture.second },
       () => assert.fail("resolved-failed row must not invoke git"),
     );
-    // - rows[1] (group 0): matches() returns false -> unreadable
+    // - fallbackRows[0] (wave 0): matches() returns false -> unreadable
     const matchesFalseGroup0 = makeContext(
       fixture,
       fixture.firstEntry,
       fixture.firstCandidate,
       () => Promise.resolve(Buffer.from("wrong-output\n")),
     );
-    // - rows[2] (group 0): matches() throws repo-scoped StalledWitnessError -> triggers short-circuit
+    // - fallbackRows[1] (wave 0): matches() throws repo-scoped StalledWitnessError -> triggers short-circuit
     const stalledGroup0 = makeContext(fixture, fixture.firstEntry, fixture.firstCandidate, () =>
       Promise.reject(
         new StalledWitnessError("repo-stalled", "/var/lock/stalled.lock", "fuser -v /lock"),
       ),
     );
-    // - rows[3..4] (group 0): matches() succeeds in same group, skipped before outsideLstatBatch -> timeout
-    const matchedGroup0 = Array.from({ length: 2 }, () =>
+    // - fallbackRows[2..11] (wave 0, 10 rows): matches() succeeds in same wave, skipped before outsideLstatBatch -> timeout
+    const matchedGroup0 = Array.from({ length: 10 }, () =>
       makeContext(fixture, fixture.firstEntry, fixture.firstCandidate, okGit),
     );
-    // - rows[5] (group 1, r >= 5): passes links(), fails resolved check -> MUST stay unreadable
+    // - resolvedFailLaterGroup: passes links(), fails resolved check -> MUST stay unreadable
     const resolvedFailLaterGroup = makeContext(
       fixture,
       fixture.firstEntry,
@@ -1678,8 +1697,8 @@ void test("T6c (F1): verifyBatch short-circuits matches() on repo-scoped Stalled
         return okGit(fixture.first, []);
       },
     );
-    // - rows[6..30] (groups 1..6, 25 rows): healthy rows after group 0 -> 0 git calls, timeout
-    const laterGroupsHealthy = Array.from({ length: 25 }, () =>
+    // - fallbackRows[12..124] (waves 1+, 113 rows): healthy rows after wave 0 -> 0 git calls, timeout
+    const laterGroupsHealthy = Array.from({ length: 113 }, () =>
       makeContext(fixture, fixture.firstEntry, fixture.firstCandidate, () => {
         laterGroupGitCalls++;
         return okGit(fixture.first, []);
@@ -1714,7 +1733,7 @@ void test("T6c (F1): verifyBatch short-circuits matches() on repo-scoped Stalled
       chunk1Active,
       chunk1NoCand,
     ];
-    assert.equal(all.length, 34);
+    assert.equal(all.length, 130);
 
     const realSpawn = childProcess.spawn.bind(childProcess);
     t.mock.method(childProcess, "spawn", (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
