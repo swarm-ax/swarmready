@@ -126,6 +126,8 @@ export function createLinuxProcessMountProvider(
       effectiveContainers,
       scanOptions?.containerMountAllowlist,
       scanOptions?.processVisibility,
+      scanOptions?.deadlineMs,
+      monotonic,
     );
     const view = await observer(
       candidates.map(

@@ -1814,8 +1814,58 @@ void test(busy + "failed launch preserves the deadline reason through inventory"
   const view = await processObservation()([{ target: "/invalid\0argument" }]);
   const row = candidate(await inspect({}, { processes: () => view }));
   assert.equal(row.reason, "unknown-checkout-process");
-  assert.match(row.next, /Process scan failed or exceeded 2000 ms/u);
+  assert.match(
+    row.next,
+    /Process scan failed \(elapsed=\d+ms, budget=\d+ms, procs=\d+, targets=1\)/u,
+  );
 });
+
+void test(
+  busy + "T9: high-churn process stress scan stays accurate in same-uid-visible and strict modes",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "scan-churn-"));
+    const idleDir = join(dir, "idle");
+    const busyDir = join(dir, "busy");
+    mkdirSync(idleDir);
+    mkdirSync(busyDir);
+    const holder = spawn("/bin/sleep", ["30"], { cwd: busyDir, stdio: "ignore" });
+    const churn = spawn(
+      "/bin/sh",
+      ["-c", "i=0; while [ $i -lt 200 ]; do /bin/true; i=$((i+1)); done"],
+      { cwd: dir, stdio: "ignore" },
+    );
+    t.after(() => {
+      holder.kill("SIGKILL");
+      churn.kill("SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const scopedView = await processObservation(
+      undefined,
+      undefined,
+      "none",
+      [],
+      "same-uid-visible",
+    )([{ target: idleDir }, { target: busyDir }]);
+    assert.equal(scopedView.failure, undefined, scopedView.failure);
+    assert.equal(scopedView.partial, false, scopedView.partialReason);
+    assert.ok(scopedView.match);
+    assert.equal(scopedView.match(idleDir).active, false);
+    assert.equal(scopedView.match(busyDir).active, true);
+
+    const strictView = await processObservation(
+      undefined,
+      undefined,
+      "none",
+      [],
+      "strict",
+    )([{ target: idleDir }, { target: busyDir }]);
+    assert.equal(strictView.failure, undefined, strictView.failure);
+    assert.ok(strictView.match);
+    assert.equal(strictView.match(busyDir).active, true);
+  },
+);
 
 // The supervisor itself must exit while the descendant still holds stdout.
 void test(

@@ -132,7 +132,7 @@ function same(a: Identity, b: Identity) {
 }
 const deniedRoot = Symbol("denied procfs root");
 type RootPrefix = string | typeof deniedRoot | undefined;
-type CanonicalCache = Map<string, string | typeof deniedRoot | undefined | null>;
+type CanonicalCache = Map<string, string | symbol | undefined | null>;
 
 function rootIsDenied(fs: Proc, dir: string): boolean {
   try {
@@ -189,7 +189,8 @@ function canonical(
         cache.set(key, null);
         return null;
       }
-    if (target === deniedRoot) return lexical([next, ...parts].join("/"));
+    if (target === deniedRoot || typeof target === "symbol")
+      return lexical([next, ...parts].join("/"));
     if (target === null) return null;
     if (target === undefined) {
       done = next;
@@ -201,16 +202,18 @@ function canonical(
   }
   return done || "/";
 }
-export function canonicalPath(path: string): string {
+export function canonicalPath(path: string, cache?: CanonicalCache): string {
   const raw = Buffer.from(path).toString("latin1");
-  return canonical(proc, new Map(), "", raw) ?? lexical(raw) ?? raw;
+  return canonical(proc, cache ?? new Map(), "", raw) ?? lexical(raw) ?? raw;
 }
+const pfExiting = 0x4;
 interface TaskStat {
   state: string;
+  flags: number;
   threads: number;
   start: string;
 }
-type TaskLiveness = "live" | "exited" | "reused" | "surviving-threads" | "unreadable";
+type TaskLiveness = "live" | "exiting" | "exited" | "reused" | "surviving-threads" | "unreadable";
 
 function parseTaskStat(raw: string): TaskStat | undefined {
   const end = raw.lastIndexOf(") ");
@@ -220,18 +223,21 @@ function parseTaskStat(raw: string): TaskStat | undefined {
     .trim()
     .split(/\s+/u);
   const state = fields[0];
+  const flagsRaw = fields[6];
   const threadsRaw = fields[17];
   const start = fields[19];
   if (
     state === undefined ||
     state.length !== 1 ||
+    flagsRaw === undefined ||
+    !/^\d+$/u.test(flagsRaw) ||
     threadsRaw === undefined ||
     !/^\d+$/u.test(threadsRaw) ||
     start === undefined ||
     !/^\d+$/u.test(start)
   )
     return undefined;
-  return { state, threads: Number(threadsRaw), start };
+  return { state, flags: Number(flagsRaw), threads: Number(threadsRaw), start };
 }
 
 function isDeadState(state: string): boolean {
@@ -243,6 +249,7 @@ function classifyTask(
   dir: string,
   expectedStart: string,
   requireWholeProcessDead: boolean,
+  allowPfExiting = false,
 ): TaskLiveness {
   let raw: string;
   try {
@@ -276,8 +283,9 @@ function classifyTask(
   const stat = parseTaskStat(raw);
   if (stat === undefined) return "unreadable";
   if (stat.start !== expectedStart) return "reused";
-  if (isDeadState(stat.state))
+  if (isDeadState(stat.state) || (allowPfExiting && (stat.flags & pfExiting) !== 0))
     return !requireWholeProcessDead || stat.threads === 1 ? "exited" : "surviving-threads";
+  if ((stat.flags & pfExiting) !== 0) return "exiting";
   return "live";
 }
 interface Reader {
@@ -313,6 +321,7 @@ interface ProofSnapshot {
 interface ScanOptions {
   visibility?: LinuxProcessVisibility;
   containerInspectionComplete?: boolean;
+  retryBudgetMs?: number;
 }
 
 const defaults = ["ssh-agent", "gpg-agent", "sshd-session", "systemd", "(sd-pam)"];
@@ -412,25 +421,52 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       markIncomplete("denied-task-stat-unreadable");
       return false;
     }
+    let nsGone = false;
     try {
+      if (expectedNs !== undefined) {
+        let currentNs: string;
+        try {
+          currentNs = fs.link(dir + "/ns/mnt");
+        } catch (nsErr) {
+          if (gone(nsErr)) nsGone = true;
+          throw nsErr;
+        }
+        if (currentNs !== expectedNs) {
+          if (scoped) {
+            const base = dir.split("/task/")[0] ?? dir;
+            const dirs = unreadable.get(base) ?? new Map<string, UnreadableTask>();
+            const prev = dirs.get(dir);
+            dirs.set(dir, { start: expectedStart, files: files || prev?.files === true });
+            unreadable.set(base, dirs);
+            markChanged("denied-task-ns-changed");
+            return true;
+          }
+          if (!denied.has(dir)) denied.set(dir, permission(fs, dir));
+          markIncomplete("denied-task-ns-changed");
+          return false;
+        }
+      }
+      if (status === "exiting") {
+        markChanged("task-exiting");
+        return false;
+      }
       if (scoped) {
         const base = dir.split("/task/")[0] ?? dir;
         const dirs = unreadable.get(base) ?? new Map<string, UnreadableTask>();
         const prev = dirs.get(dir);
         dirs.set(dir, { start: expectedStart, files: files || prev?.files === true });
         unreadable.set(base, dirs);
-        if (expectedNs !== undefined && fs.link(dir + "/ns/mnt") !== expectedNs)
-          markChanged("denied-task-ns-changed");
         return true;
       }
       if (!denied.has(dir)) denied.set(dir, permission(fs, dir));
-      if (expectedNs !== undefined && fs.link(dir + "/ns/mnt") !== expectedNs) {
-        markIncomplete("denied-task-ns-changed");
-        return false;
-      }
       const recheck = classifyTask(fs, dir, expectedStart, files);
       if (recheck === "exited") {
         denied.delete(dir);
+        return false;
+      }
+      if (recheck === "exiting") {
+        denied.delete(dir);
+        markChanged("task-exiting");
         return false;
       }
       if (recheck === "surviving-threads") {
@@ -449,7 +485,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       return true;
     } catch (err) {
       if (gone(err)) {
-        const after = classifyTask(fs, dir, expectedStart, files);
+        const after = classifyTask(fs, dir, expectedStart, files, nsGone);
         if (after === "exited") {
           if (scoped) dropUnreadable(dir);
           else denied.delete(dir);
@@ -775,7 +811,7 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       if (!gone(error)) {
         markIncomplete("task-ns-recheck-unreadable");
       } else {
-        const after = classifyTask(fs, dir, start, files);
+        const after = classifyTask(fs, dir, start, files, true);
         if (after === "exited") continue;
         if (after === "reused") markChanged("task-pid-reused");
         else if (after === "surviving-threads") markChanged("task-files-surviving-threads");
@@ -1011,10 +1047,14 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   };
 }
 const maxScanAttempts = 3;
-const retryBudgetMs = 1200;
+const defaultRetryBudgetMs = 1200;
 
 export function linuxPaths(fs: Proc = proc, inspector?: number, options: ScanOptions = {}): View {
   const startedAt = performance.now();
+  const retryBudgetMs =
+    options.retryBudgetMs !== undefined && Number.isFinite(options.retryBudgetMs)
+      ? Math.max(0, options.retryBudgetMs)
+      : defaultRetryBudgetMs;
   try {
     let attempts = 1;
     let chosen = scan(fs, inspector, options);
