@@ -1,6 +1,13 @@
 import { shellQuote } from "../../shared/output.ts";
 import { advertisedRefs, matches, type Forge, type Observation, type Pull } from "../forge.ts";
-import type { Context, Gate, OriginPublicationState, Pass } from "../gate.ts";
+import type {
+  AncestryBatchResult,
+  AncestryCache,
+  Context,
+  Gate,
+  OriginPublicationState,
+  Pass,
+} from "../gate.ts";
 import { requireProgram } from "../git-program.ts";
 import {
   inspectGitInput,
@@ -141,23 +148,6 @@ async function sameRepository(context: Context, pass: Pass, repository: string) 
   return slug.toLowerCase() === repository.toLowerCase();
 }
 
-interface AncestryBatchResult {
-  readonly ok: boolean;
-  readonly timedOut: boolean;
-  readonly checkedHeads: ReadonlySet<string>;
-  readonly notAncestors: ReadonlySet<string> | undefined;
-}
-interface AncestryCache {
-  readonly group: readonly Context[];
-  readonly byTip: Map<string, Promise<AncestryBatchResult>>;
-}
-interface BranchLookupEntry {
-  readonly forge: Forge;
-  readonly resolveUpstream: boolean;
-  readonly results: Promise<ReadonlyMap<string, Observation>>;
-}
-const ancestryCaches = new WeakMap<OriginPublicationState, AncestryCache>();
-const branchLookups = new WeakMap<Pass, BranchLookupEntry[]>();
 const emptySet: ReadonlySet<string> = new Set<string>();
 
 async function isAncestor({ git, options }: Context, sha: string, tip: string): Promise<boolean> {
@@ -232,13 +222,11 @@ async function batchNotAncestors(
 
 async function isAncestorBatched(
   context: Context,
-  state: OriginPublicationState,
+  cache: AncestryCache,
   sha: string,
   tip: string,
 ): Promise<boolean> {
   if (sha === tip) return true;
-  const cache = ancestryCaches.get(state);
-  if (cache === undefined) return isAncestor(context, sha, tip);
   let pending = cache.byTip.get(tip);
   if (pending === undefined) {
     pending = batchNotAncestors(context, cache.group, tip);
@@ -272,20 +260,20 @@ async function lookupBranch(
   }
   const branches = [...branchSet].sort();
   if (resolveUpstream && branches.length <= 1) return forge.lookup(branch);
-  let entries = branchLookups.get(pass);
-  if (entries === undefined) {
-    entries = [];
-    branchLookups.set(pass, entries);
-  }
+  const entries = (pass.branchLookups ??= []);
   let cached = entries.find(
     (item) => item.forge === forge && item.resolveUpstream === resolveUpstream,
   );
   if (cached === undefined) {
-    const lookupBranches = forge.lookupBranches.bind(forge);
+    const targetForge = forge;
     cached = {
       forge,
       resolveUpstream,
-      results: Promise.resolve().then(() => lookupBranches(branches, { resolveUpstream })),
+      results: Promise.resolve().then(() => {
+        if (targetForge.lookupBranches === undefined)
+          throw new Error("Missing lookupBranches handler");
+        return targetForge.lookupBranches(branches, { resolveUpstream });
+      }),
     };
     entries.push(cached);
   }
@@ -462,20 +450,19 @@ async function verifyOriginBranchReachable(
     cached = {
       key,
       remoteLookup,
-      state: loadOriginPublication(context, group).then((loaded) => {
-        ancestryCaches.set(loaded, { group, byTip: new Map() });
-        return loaded;
-      }),
+      state: loadOriginPublication(context, group),
+      ancestry: { group, byTip: new Map() },
     };
     pass.originPublication.push(cached);
   }
+  const cache = cached.ancestry;
   const state = await cached.state;
   const branchRef = "refs/remotes/origin/" + branch;
   const localDefaultSha =
     state.defaultRef === undefined ? undefined : state.localRefs.get(state.defaultRef);
   const localDefaultMatch =
     localDefaultSha !== undefined &&
-    (await isAncestorBatched(context, state, head, localDefaultSha));
+    (await isAncestorBatched(context, cache, head, localDefaultSha));
   const localBranchMatch = state.localRefs.get(branchRef) === head;
   if (state.mode === "local-tracking") {
     return localDefaultMatch || localBranchMatch ? { ok: true } : { ok: false };
@@ -491,7 +478,7 @@ async function verifyOriginBranchReachable(
     if (
       liveDefault !== undefined &&
       (liveDefault === localDefaultSha ||
-        (await isAncestorBatched(context, state, head, liveDefault)))
+        (await isAncestorBatched(context, cache, head, liveDefault)))
     )
       return { ok: true };
   }

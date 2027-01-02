@@ -247,9 +247,8 @@ export function github(
     const args = ["api", "--hostname", "github.com", "repos/" + repository + "/git/ref/" + ref];
     result.next = "gh " + args.map(shellQuote).join(" ");
     try {
-      const retained: unknown = JSON.parse(await gh(args));
-      if (validRef(retained) && retained.ref === "refs/" + ref)
-        result.retained_head_sha = retained.object.sha;
+      const sha = retainedRefSha(JSON.parse(await gh(args)), "refs/" + ref);
+      if (sha !== undefined) result.retained_head_sha = sha;
     } catch {
       // Leave retained_head_sha unset so exact-pr fails closed with result.next.
     }
@@ -321,9 +320,8 @@ export function github(
         else if (exact.length === 0) {
           result.upstream = "deleted";
           const ref = "pull/" + pull.number + "/head";
-          const retained = await query("ref/" + ref);
-          if (validRef(retained) && retained.ref === "refs/" + ref)
-            result.retained_head_sha = retained.object.sha;
+          const sha = retainedRefSha(await query("ref/" + ref), "refs/" + ref);
+          if (sha !== undefined) result.retained_head_sha = sha;
         }
       } catch {
         return result;
@@ -537,4 +535,10 @@ function validRef(value: unknown): value is Ref {
     typeof value.object.sha === "string" &&
     shaPattern.test(value.object.sha)
   );
+}
+function retainedRefSha(value: unknown, expectedRef: string): string | undefined {
+  if (!record(value) || value.ref !== expectedRef || !record(value.object)) return undefined;
+  const { type, sha } = value.object;
+  if (type !== "commit" || typeof sha !== "string" || !shaPattern.test(sha)) return undefined;
+  return sha;
 }
