@@ -590,29 +590,38 @@ void test("closed-catalog stage diagnostics cover inventory, eligibility, revali
     assert.match(procCand.decision.diagnostic ?? "", /^timeout: process-scan \(\d+ms\/5000ms\)$/u);
 
     const realGit = (await testGitPath()) ?? assert.fail("Git is required");
-    const gate40Elig = await evaluateEligibility({
-      ...emptyOptions(fx.repo, fx.repo),
-      defaultBranch: "main",
-      ownership: "none",
-      minIdleHours: 1,
-      remoteReachability: "local-tracking",
-      passBudgetMs: 3000,
-      monotonic: () => 500,
-      stallWitness: fx.witness,
-      processMount: fx.processMount,
-      selectedTarget: target,
-      runner: (cwd, args) => {
-        if (args.includes("--show-toplevel") && args.includes("--absolute-git-dir"))
-          return Promise.reject(new InspectionTimeoutError("gate-40 timeout"));
-        return Promise.resolve(
-          execFileSync(realGit, args, {
-            cwd,
-            env: { ...baseEnv, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
-            stdio: ["ignore", "pipe", "pipe"],
-          }),
-        );
-      },
-    });
+    const adminStatBeforeGate40 = statSync(admin);
+    const gate40ConfigWorktree = join(admin, "config.worktree");
+    writeFileSync(gate40ConfigWorktree, "\n");
+    let gate40Elig: Awaited<ReturnType<typeof evaluateEligibility>>;
+    try {
+      gate40Elig = await evaluateEligibility({
+        ...emptyOptions(fx.repo, fx.repo),
+        defaultBranch: "main",
+        ownership: "none",
+        minIdleHours: 1,
+        remoteReachability: "local-tracking",
+        passBudgetMs: 3000,
+        monotonic: () => 500,
+        stallWitness: fx.witness,
+        processMount: fx.processMount,
+        selectedTarget: target,
+        runner: (cwd, args) => {
+          if (args.includes("--show-toplevel") && args.includes("--absolute-git-dir"))
+            return Promise.reject(new InspectionTimeoutError("gate-40 timeout"));
+          return Promise.resolve(
+            execFileSync(realGit, args, {
+              cwd,
+              env: { ...baseEnv, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+              stdio: ["ignore", "pipe", "pipe"],
+            }),
+          );
+        },
+      });
+    } finally {
+      rmSync(gate40ConfigWorktree, { force: true });
+      utimesSync(admin, adminStatBeforeGate40.atime, adminStatBeforeGate40.mtime);
+    }
     const gate40Cand = gate40Elig.candidates.find((c) => c.target === target);
     assert.ok(gate40Cand !== undefined && gate40Cand.decision.verdict === "keep");
     assert.equal(gate40Cand.decision.reason, "inspection-timeout");

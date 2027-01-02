@@ -1,8 +1,17 @@
-import { lstatSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  type BigIntStats,
+} from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 
 import { readOptional } from "../shared/files.ts";
 import type { Context } from "./gate.ts";
+import { gitProgramPath } from "./git-program.ts";
 import {
   inspectionTimeout,
   isInspectionTimeout,
@@ -12,8 +21,420 @@ import {
 } from "./git.ts";
 import type { Candidate } from "./identity-batch.ts";
 import type { CheckoutPins, InodePin } from "./journal.ts";
+import { closeOnExec } from "./lock-dir.ts";
 import type { Registration } from "./registrations.ts";
 import { StalledWitnessError } from "./witness-context.ts";
+
+const big = { bigint: true } as const;
+const verifyChunkSize = 128;
+const fallbackMatchConcurrency = 12;
+const maxVerifyHelperMs = 10_000;
+// Keep native outsideLstatBatch single-argv hex JSON comfortably below Linux MAX_ARG_STRLEN (128 KiB).
+const maxVerifyArgvBytes = 96 * 1024;
+const maxMetaBytes = 1024 * 1024;
+const maxPackedRefsBytes = 16 * 1024 * 1024;
+const noFollowReadFlags =
+  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec;
+const lowerHex = /^[0-9a-f]+$/u;
+const safeBranchRef = /^[A-Za-z0-9._/@+-]+$/u;
+
+function errnoCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null
+    ? (error as NodeJS.ErrnoException).code
+    : undefined;
+}
+
+function sameRegularStat(a: BigIntStats, b: BigIntStats): boolean {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs
+  );
+}
+
+function ownedDir(st: BigIntStats, myUid: bigint | undefined): boolean {
+  return (
+    st.isDirectory() && (st.mode & 0o500n) === 0o500n && (myUid === undefined || st.uid === myUid)
+  );
+}
+
+function ownedFile(st: BigIntStats, myUid: bigint | undefined): boolean {
+  return st.isFile() && (myUid === undefined || st.uid === myUid);
+}
+
+function isAbsentNoFollow(path: string): boolean {
+  try {
+    lstatSync(path, big);
+    return false;
+  } catch (error) {
+    return errnoCode(error) === "ENOENT";
+  }
+}
+
+type ReadNoFollowResult =
+  | { readonly kind: "ok"; readonly data: Buffer; readonly stat: BigIntStats }
+  | { readonly kind: "missing" }
+  | { readonly kind: "invalid" };
+
+// Open a regular file without following symlinks or blocking on a FIFO, and verify
+// fstat metadata did not change between open and EOF.
+function readRegularNoFollow(
+  filePath: string,
+  myUid: bigint | undefined,
+  maxBytes: number,
+  allowEmpty: boolean,
+): ReadNoFollowResult {
+  let fd: number;
+  try {
+    fd = openSync(filePath, noFollowReadFlags);
+  } catch (error) {
+    return errnoCode(error) === "ENOENT" ? { kind: "missing" } : { kind: "invalid" };
+  }
+  try {
+    const opened = fstatSync(fd, big);
+    if (
+      !ownedFile(opened, myUid) ||
+      (!allowEmpty && opened.size === 0n) ||
+      opened.size > BigInt(maxBytes)
+    )
+      return { kind: "invalid" };
+    const expectedSize = Number(opened.size);
+    const data = Buffer.alloc(expectedSize);
+    for (let offset = 0; offset < expectedSize;) {
+      const count = readSync(fd, data, offset, expectedSize - offset, null);
+      if (count <= 0) return { kind: "invalid" };
+      offset += count;
+    }
+    if (readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0) return { kind: "invalid" };
+    if (!sameRegularStat(opened, fstatSync(fd, big))) return { kind: "invalid" };
+    return { kind: "ok", data, stat: opened };
+  } catch {
+    return { kind: "invalid" };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function strictSingleLine(data: Buffer): string | undefined {
+  if (data.includes(0) || data.includes(13)) return undefined;
+  const raw = data.toString("utf8");
+  if (!Buffer.from(raw, "utf8").equals(data)) return undefined;
+  const line = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
+  if (line.length === 0 || line.includes("\n")) return undefined;
+  return line;
+}
+
+function isValidBranchName(branch: string): boolean {
+  if (branch.length === 0 || !safeBranchRef.test(branch)) return false;
+  if (
+    branch.startsWith("/") ||
+    branch.endsWith("/") ||
+    branch.startsWith(".") ||
+    branch.endsWith(".") ||
+    branch.includes("..") ||
+    branch.includes("//") ||
+    branch.includes("/.") ||
+    branch.includes(".lock/") ||
+    branch.includes("@{") ||
+    branch.endsWith(".lock")
+  )
+    return false;
+  return true;
+}
+
+interface PackedRefsCache {
+  readonly stat: BigIntStats | undefined;
+  readonly refs: ReadonlyMap<string, string>;
+}
+
+interface CommonHealth {
+  readonly ok: boolean;
+  readonly oidLen: number;
+  readonly myUid: bigint | undefined;
+  readonly commonStat: BigIntStats | undefined;
+  packedRefs: PackedRefsCache | null | undefined;
+}
+
+function inspectCommonHealth(common: string, myUid: bigint | undefined): CommonHealth {
+  const bad: CommonHealth = {
+    ok: false,
+    oidLen: 40,
+    myUid,
+    commonStat: undefined,
+    packedRefs: null,
+  };
+  try {
+    const commonStat = lstatSync(common, big);
+    if (!ownedDir(commonStat, myUid)) return bad;
+    const objectsStat = lstatSync(join(common, "objects"), big);
+    if (!ownedDir(objectsStat, myUid)) return bad;
+    if (!isAbsentNoFollow(join(common, "reftable"))) return bad;
+    const refsStat = lstatSync(join(common, "refs"), big);
+    if (!ownedDir(refsStat, myUid)) return bad;
+    const worktreesStat = lstatSync(join(common, "worktrees"), big);
+    if (!ownedDir(worktreesStat, myUid)) return bad;
+    const configRes = readRegularNoFollow(join(common, "config"), myUid, maxMetaBytes, true);
+    if (configRes.kind !== "ok") return bad;
+    if (configRes.data.includes(0)) return bad;
+    const configText = configRes.data.toString("utf8");
+    if (!Buffer.from(configText, "utf8").equals(configRes.data)) return bad;
+    let section = "";
+    let oidLen = 40;
+    let repoFormatVersion: number | undefined;
+    let sawExtensions = false;
+    for (const rawLine of configText.split("\n")) {
+      const line = rawLine.replace(/\r$/u, "").trimStart();
+      if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+      if (line.startsWith("[")) {
+        const match = /^\[([A-Za-z0-9-]+)(?:\s+"([^"\\]*)")?\]\s*(?:[#;].*)?$/u.exec(line);
+        if (match === null) return bad;
+        section = (match[1] ?? "").toLowerCase();
+        if (section === "include" || section === "includeif") return bad;
+        if ((section === "core" || section === "extensions") && match[2] !== undefined) return bad;
+        if (section === "extensions") sawExtensions = true;
+        continue;
+      }
+      if (section !== "core" && section !== "extensions") continue;
+      const eq = line.indexOf("=");
+      if (eq <= 0) return bad;
+      const key = line.slice(0, eq).trim().toLowerCase();
+      let val = line.slice(eq + 1);
+      if (val.includes('"') || val.includes("\\")) return bad;
+      const comment = val.search(/[#;]/u);
+      if (comment >= 0) val = val.slice(0, comment);
+      val = val.trim();
+      if (section === "core") {
+        if (key === "repositoryformatversion") {
+          if (val === "0") repoFormatVersion = 0;
+          else if (val === "1") repoFormatVersion = 1;
+          else return bad;
+        } else if (key === "worktree") {
+          return bad;
+        }
+      } else {
+        if (key === "objectformat") {
+          const lower = val.toLowerCase();
+          if (lower === "sha1") oidLen = 40;
+          else if (lower === "sha256") oidLen = 64;
+          else return bad;
+        } else if (key === "worktreeconfig" || key === "relativeworktrees") {
+          const lower = val.toLowerCase();
+          if (lower !== "true" && lower !== "false") return bad;
+        } else {
+          return bad;
+        }
+      }
+    }
+    if (sawExtensions && repoFormatVersion === 0) return bad;
+    return { ok: true, oidLen, myUid, commonStat, packedRefs: undefined };
+  } catch {
+    return bad;
+  }
+}
+
+function parsePackedRefs(data: Buffer, oidLen: number): Map<string, string> | null {
+  if (data.includes(0) || data.includes(13)) return null;
+  const text = data.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(data)) return null;
+  const refs = new Map<string, string>();
+  if (text.length === 0) return refs;
+  if (!text.endsWith("\n")) return null;
+  const lines = text.slice(0, -1).split("\n");
+  let prevRefName: string | undefined;
+  for (const line of lines) {
+    if (line.startsWith("#")) {
+      prevRefName = undefined;
+      continue;
+    }
+    if (line.startsWith("^")) {
+      if (
+        prevRefName === undefined ||
+        prevRefName.startsWith("refs/heads/") ||
+        line.length !== oidLen + 1 ||
+        !lowerHex.test(line.slice(1))
+      )
+        return null;
+      prevRefName = undefined;
+      continue;
+    }
+    if (line.length <= oidLen + 1 || line[oidLen] !== " ") return null;
+    const oid = line.slice(0, oidLen);
+    if (!lowerHex.test(oid)) return null;
+    const refName = line.slice(oidLen + 1);
+    if (!refName.startsWith("refs/") || refName.includes(" ") || refs.has(refName)) return null;
+    refs.set(refName, oid);
+    prevRefName = refName;
+  }
+  return refs;
+}
+
+function lookupPackedRef(
+  common: string,
+  refName: string,
+  commonHealth: CommonHealth,
+): string | undefined {
+  if (commonHealth.packedRefs === null) return undefined;
+  const packedPath = join(common, "packed-refs");
+  if (commonHealth.packedRefs !== undefined) {
+    const cached = commonHealth.packedRefs;
+    if (cached.stat === undefined) {
+      if (isAbsentNoFollow(packedPath)) return undefined;
+      commonHealth.packedRefs = undefined;
+    } else {
+      try {
+        const currentStat = lstatSync(packedPath, big);
+        if (!sameRegularStat(currentStat, cached.stat)) return undefined;
+      } catch {
+        return undefined;
+      }
+      return cached.refs.get(refName);
+    }
+  }
+  const res = readRegularNoFollow(packedPath, commonHealth.myUid, maxPackedRefsBytes, true);
+  if (res.kind === "missing") {
+    commonHealth.packedRefs = { stat: undefined, refs: new Map() };
+    return undefined;
+  }
+  if (res.kind !== "ok") {
+    commonHealth.packedRefs = null;
+    return undefined;
+  }
+  const parsed = parsePackedRefs(res.data, commonHealth.oidLen);
+  if (parsed === null) {
+    commonHealth.packedRefs = null;
+    return undefined;
+  }
+  commonHealth.packedRefs = { stat: res.stat, refs: parsed };
+  return parsed.get(refName);
+}
+
+function matchesBranchRef(
+  common: string,
+  branch: string,
+  refName: string,
+  expectedHead: string,
+  commonHealth: CommonHealth,
+): boolean {
+  const parts = branch.split("/");
+  let dir = join(common, "refs", "heads");
+  try {
+    const headsStat = lstatSync(dir, big);
+    if (!ownedDir(headsStat, commonHealth.myUid)) return false;
+  } catch (error) {
+    if (errnoCode(error) === "ENOENT")
+      return lookupPackedRef(common, refName, commonHealth) === expectedHead;
+    return false;
+  }
+  for (let i = 0; i < parts.length - 1; i++) {
+    const segment = parts[i];
+    if (segment === undefined || segment === "" || segment === "." || segment === "..")
+      return false;
+    dir = join(dir, segment);
+    try {
+      const segStat = lstatSync(dir, big);
+      if (!ownedDir(segStat, commonHealth.myUid)) return false;
+    } catch (error) {
+      if (errnoCode(error) === "ENOENT")
+        return lookupPackedRef(common, refName, commonHealth) === expectedHead;
+      return false;
+    }
+  }
+  const leaf = parts[parts.length - 1];
+  if (leaf === undefined || leaf === "" || leaf === "." || leaf === "..") return false;
+  const looseRes = readRegularNoFollow(join(dir, leaf), commonHealth.myUid, maxMetaBytes, false);
+  if (looseRes.kind === "ok") {
+    return looseRes.data.equals(Buffer.from(expectedHead + "\n", "utf8"));
+  }
+  if (looseRes.kind === "missing") {
+    return lookupPackedRef(common, refName, commonHealth) === expectedHead;
+  }
+  return false;
+}
+
+// Strict in-memory allowlist fast-path mirroring Git rev-parse for standard linked worktrees.
+// Any ambiguity, symlink, non-standard layout, or mismatch returns false to fall back to matches().
+function canFastMatch(
+  entry: Registration,
+  candidate: Candidate,
+  common: string,
+  commonHealth: CommonHealth,
+  gitPin: InodePin,
+  gitLink: string,
+  program: Context["program"] | undefined,
+): boolean {
+  try {
+    if (!commonHealth.ok || commonHealth.commonStat === undefined) return false;
+    if (program !== undefined) {
+      try {
+        gitProgramPath(program);
+      } catch {
+        return false;
+      }
+    }
+    if (entry.path !== candidate.target) return false;
+    if (entry.head.length !== commonHealth.oidLen || !lowerHex.test(entry.head)) return false;
+    if (dirname(candidate.admin) !== join(common, "worktrees")) return false;
+    const targetStat = lstatSync(candidate.target, big);
+    if (!ownedDir(targetStat, commonHealth.myUid)) return false;
+    const adminStat = lstatSync(candidate.admin, big);
+    if (
+      !ownedDir(adminStat, commonHealth.myUid) ||
+      String(adminStat.dev) !== candidate.dev ||
+      String(adminStat.ino) !== candidate.ino
+    )
+      return false;
+    const pointerRes = readRegularNoFollow(
+      join(candidate.target, ".git"),
+      commonHealth.myUid,
+      maxMetaBytes,
+      false,
+    );
+    if (
+      pointerRes.kind !== "ok" ||
+      String(pointerRes.stat.dev) !== gitPin.dev ||
+      String(pointerRes.stat.ino) !== gitPin.ino ||
+      String(pointerRes.stat.birthtimeNs) !== gitPin.birthtimeNs ||
+      !pointerRes.data.equals(Buffer.from(gitLink, "utf8"))
+    )
+      return false;
+    if (
+      !isAbsentNoFollow(join(candidate.admin, "config.worktree")) ||
+      !isAbsentNoFollow(join(candidate.admin, "reftable"))
+    )
+      return false;
+    const commondirRes = readRegularNoFollow(
+      join(candidate.admin, "commondir"),
+      commonHealth.myUid,
+      maxMetaBytes,
+      false,
+    );
+    if (commondirRes.kind !== "ok") return false;
+    const commondirLine = strictSingleLine(commondirRes.data);
+    if (
+      commondirLine === undefined ||
+      (commondirLine !== "../.." && commondirLine !== "../../" && commondirLine !== common)
+    )
+      return false;
+    const headRes = readRegularNoFollow(
+      join(candidate.admin, "HEAD"),
+      commonHealth.myUid,
+      maxMetaBytes,
+      false,
+    );
+    if (headRes.kind !== "ok") return false;
+    if (entry.branch === null) {
+      return headRes.data.equals(Buffer.from(entry.head + "\n", "utf8"));
+    }
+    if (!isValidBranchName(entry.branch)) return false;
+    const refName = "refs/heads/" + entry.branch;
+    if (!headRes.data.equals(Buffer.from("ref: " + refName + "\n", "utf8"))) return false;
+    return matchesBranchRef(common, entry.branch, refName, entry.head, commonHealth);
+  } catch {
+    return false;
+  }
+}
 
 // Resolve the way Git does: a relative path joins the physical directory
 // before symlinks are resolved, so link/.. follows the link.
@@ -42,7 +463,7 @@ function links(entry: Registration, expected: Candidate, common: string) {
     ino: String(stat.ino),
     birthtimeNs: String(stat.birthtimeNs),
   };
-  return { paths: [forward, physical(admin, back)], gitPin };
+  return { paths: [forward, physical(admin, back)], gitPin, link };
 }
 
 async function matches(
@@ -67,11 +488,18 @@ async function matches(
 
 type Input = Pick<Context, "entry" | "candidate" | "common" | "git"> & {
   readonly options?: Pick<Context["options"], "deadlineMs" | "monotonic"> | undefined;
+  readonly program?: Context["program"] | undefined;
 };
 
-const maxVerifyHelperMs = 10_000;
 function verifyHelperTimeoutMs(pathCount: number): number {
   return Math.min(maxVerifyHelperMs, Math.max(inspectionTimeout, 1500 + pathCount * 75));
+}
+
+function estimatedRowLstatBytes(candidate: Candidate | undefined): number {
+  if (candidate === undefined) return 0;
+  const targetBytes = Buffer.byteLength(candidate.target, "utf8");
+  const adminBytes = Buffer.byteLength(candidate.admin, "utf8");
+  return 2 * (targetBytes + targetBytes + 5 + adminBytes) + 12;
 }
 
 export type VerifyOutcome =
@@ -79,8 +507,8 @@ export type VerifyOutcome =
   | { readonly kind: "timeout" }
   | { readonly kind: "unreadable" };
 
-// Batch each phase separately. Only validated links reach Git. Recheck
-// target, .git pointer, and admin pins after Git, never from the earlier path snapshot.
+// Batch each phase separately. Only validated links reach fast-path or Git. Recheck
+// target, .git pointer, and admin pins after verification, never from the earlier path snapshot.
 export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T, VerifyOutcome>> {
   const outcomes = new Map<T, VerifyOutcome>();
   let deadlineMs: number | undefined;
@@ -93,6 +521,9 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
       monotonic = context.options.monotonic;
   }
   const now = monotonic ?? (() => performance.now());
+  const rawUid = process.getuid?.();
+  const myUid = rawUid === undefined ? undefined : BigInt(rawUid);
+  const commonHealthCache = new Map<string, CommonHealth>();
   const markRemainingTimeouts = (fromIndex: number): void => {
     for (let k = fromIndex; k < contexts.length; k++) {
       const ctx = contexts[k];
@@ -107,29 +538,47 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
     return Math.min(scaled, remaining);
   };
 
-  for (let start = 0; start < contexts.length; start += 32) {
+  for (let start = 0; start < contexts.length;) {
     if (deadlineMs !== undefined && !(Math.floor(deadlineMs - now()) > 0)) {
       markRemainingTimeouts(start);
       break;
     }
-    const rows = contexts.slice(start, start + 32).flatMap((context) => {
+    let end = start;
+    let chunkBytes = 2;
+    while (end < contexts.length && end - start < verifyChunkSize) {
+      const nextBytes = estimatedRowLstatBytes(contexts[end]?.candidate);
+      if (end > start && chunkBytes + nextBytes > maxVerifyArgvBytes) break;
+      chunkBytes += nextBytes;
+      end++;
+    }
+    const nextStart = end;
+    const rows = contexts.slice(start, nextStart).flatMap((context) => {
       const { candidate, entry, common } = context;
       if (!candidate) return [];
       try {
         const result = links(entry, candidate, common);
         return result !== false
-          ? [{ context, candidate, paths: result.paths, gitPin: result.gitPin }]
+          ? [
+              {
+                context,
+                candidate,
+                paths: result.paths,
+                gitPin: result.gitPin,
+                gitLink: result.link,
+              },
+            ]
           : [];
       } catch {
         return [];
       }
     });
+    start = nextStart;
     if (!rows.length) continue;
     const paths = rows.flatMap((row) => row.paths);
     const pathsBudget = computeHelperBudget(paths.length);
     if (pathsBudget === undefined) {
       for (const row of rows) outcomes.set(row.context, { kind: "timeout" });
-      markRemainingTimeouts(start + 32);
+      markRemainingTimeouts(nextStart);
       break;
     }
     let resolved: (string | null)[];
@@ -138,7 +587,7 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
     } catch (error) {
       if (error instanceof StalledWitnessError && error.witnessPath !== undefined) {
         for (const row of rows) outcomes.set(row.context, { kind: "timeout" });
-        markRemainingTimeouts(start + 32);
+        markRemainingTimeouts(nextStart);
         break;
       }
       if (isInspectionTimeout(error)) {
@@ -147,17 +596,42 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
       continue;
     }
     const matched: typeof rows = [];
+    const fallbackRows: typeof rows = [];
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      if (row === undefined) continue;
+      const index = 2 * r;
+      if (
+        resolved[index] !== row.candidate.admin ||
+        resolved[index + 1] !== join(row.candidate.target, ".git")
+      )
+        continue;
+      let commonHealth = commonHealthCache.get(row.context.common);
+      if (commonHealth === undefined) {
+        commonHealth = inspectCommonHealth(row.context.common, myUid);
+        commonHealthCache.set(row.context.common, commonHealth);
+      }
+      if (
+        canFastMatch(
+          row.context.entry,
+          row.candidate,
+          row.context.common,
+          commonHealth,
+          row.gitPin,
+          row.gitLink,
+          row.context.program,
+        )
+      ) {
+        matched.push(row);
+      } else {
+        fallbackRows.push(row);
+      }
+    }
     let stalled = false;
-    for (let i = 0; i < rows.length; i += 5) {
+    for (let i = 0; i < fallbackRows.length; i += fallbackMatchConcurrency) {
       const groupStalled = await Promise.all(
-        rows.slice(i, i + 5).map(async (row, j): Promise<boolean> => {
+        fallbackRows.slice(i, i + fallbackMatchConcurrency).map(async (row): Promise<boolean> => {
           const { candidate, context } = row;
-          const index = 2 * (i + j);
-          if (
-            resolved[index] !== candidate.admin ||
-            resolved[index + 1] !== join(candidate.target, ".git")
-          )
-            return false;
           try {
             if (await matches(context.entry, candidate, context.common, context.git))
               matched.push(row);
@@ -174,17 +648,11 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
       if (groupStalled.includes(true)) {
         stalled = true;
         for (const row of matched) outcomes.set(row.context, { kind: "timeout" });
-        for (let r = i + 5; r < rows.length; r++) {
-          const row = rows[r];
-          if (row === undefined) continue;
-          const index = 2 * r;
-          if (
-            resolved[index] === row.candidate.admin &&
-            resolved[index + 1] === join(row.candidate.target, ".git")
-          )
-            outcomes.set(row.context, { kind: "timeout" });
+        for (let r = i + fallbackMatchConcurrency; r < fallbackRows.length; r++) {
+          const row = fallbackRows[r];
+          if (row !== undefined) outcomes.set(row.context, { kind: "timeout" });
         }
-        markRemainingTimeouts(start + 32);
+        markRemainingTimeouts(nextStart);
         break;
       }
     }
@@ -201,7 +669,7 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
     const lstatBudget = computeHelperBudget(statPaths.length);
     if (lstatBudget === undefined) {
       for (const row of matched) outcomes.set(row.context, { kind: "timeout" });
-      markRemainingTimeouts(start + 32);
+      markRemainingTimeouts(nextStart);
       break;
     }
     let stats: Awaited<ReturnType<typeof outsideLstatBatch>>;
@@ -210,7 +678,7 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
     } catch (error) {
       if (error instanceof StalledWitnessError && error.witnessPath !== undefined) {
         for (const row of matched) outcomes.set(row.context, { kind: "timeout" });
-        markRemainingTimeouts(start + 32);
+        markRemainingTimeouts(nextStart);
         break;
       }
       if (isInspectionTimeout(error)) {
