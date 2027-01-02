@@ -167,6 +167,41 @@ void test("shared treeConfig falls back to per-worktree git config when includeI
   assert.equal(treeConfigCalls.length, 3);
 });
 
+void test("shared treeConfig ignores valueless boolean core.sparseCheckoutCone", async (t) => {
+  const f = setupWorktrees(t, 3);
+  const configPath = join(f.repo, ".git", "config");
+  writeFileSync(configPath, "[core]\n\tsparseCheckoutCone\n", { flag: "a" });
+
+  const { rows, commands } = await f.runInventory();
+  for (const wt of f.trees) {
+    assert.equal(rows.find((r) => r.path === wt)?.reason, "unknown-pr");
+  }
+  const treeConfigCalls = commands.filter(
+    ({ args }) => args.includes("config") && args.includes("--get-regexp"),
+  );
+  assert.equal(treeConfigCalls.length, 1);
+});
+
+void test("shared treeConfig falls back cleanly without sharing when inactive includeIf has unexpandable user path", async (t) => {
+  const f = setupWorktrees(t, 3);
+  f.main(
+    "config",
+    "includeIf.gitdir:/nonexistent-worktree-prefix/.path",
+    "~nonexistent_user_xyz/extra.gitconfig",
+  );
+
+  const { rows, commands } = await f.runInventory();
+  for (const wt of f.trees) {
+    assert.equal(rows.find((r) => r.path === wt)?.reason, "unknown-pr");
+  }
+  // Combined query fails on ~nonexistent_user_xyz and falls back to per-worktree readTreeConfig without sharing:
+  // 1 failed combined query + 3 per-worktree fallback queries = 4 calls total.
+  const treeConfigCalls = commands.filter(
+    ({ args }) => args.includes("config") && args.includes("--get-regexp"),
+  );
+  assert.equal(treeConfigCalls.length, 4);
+});
+
 void test("trusted-remote skips for-each-ref refs/worktree/ when absent and falls back on admin refs or packed-refs", async (t) => {
   const f = setupDetachedWithRemote(t);
 
