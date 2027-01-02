@@ -41,9 +41,10 @@ import { gitProgram, requireProgram, withGitSelection } from "./git-program.ts";
 import {
   discoverGit,
   inspectGit,
+  inspectGitInput,
   InspectionTimeoutError,
   inspectionTimeout,
-  outside,
+  outsideBatch,
   outsideCanonicalTarget,
   type DiscoveryQuery,
   type GitInspection,
@@ -1299,17 +1300,17 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       const commonOut = await discover("common-dir");
       if (commonOut[commonOut.length - 1] !== 10)
         throw new Error("Incomplete Git common directory");
-      const cap1 = discoverRemaining();
-      if (cap1 <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
-      const discoveredCommon = await outside(
-        "real",
-        utf8.decode(commonOut.subarray(0, -1)),
-        "",
-        cap1,
+      const cap = discoverRemaining();
+      if (cap <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
+      const [discoveredCommon, discoveredCwd] = await outsideBatch(
+        "paths",
+        [utf8.decode(commonOut.subarray(0, -1)), options.cwd],
+        cap,
       );
-      const cap2 = discoverRemaining();
-      if (cap2 <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
-      const discoveredCwd = await outside("real", options.cwd, "", cap2);
+      if (discoveredCommon === null || discoveredCommon === undefined)
+        throw new Error("Could not resolve Git common directory");
+      if (discoveredCwd === null || discoveredCwd === undefined)
+        throw new Error("Could not resolve working directory");
       entries = discoveredEntries;
       common = discoveredCommon;
       cwd = discoveredCwd;
@@ -1461,6 +1462,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     scope: {
       readonly onRepoConfigInvalid?: "keep";
       readonly expectedRepoConfig?: RepoConfigPin;
+      readonly preDiscovered?: EligibilityOptions["preDiscovered"];
       readonly previewFilter?: EligibilityOptions["previewFilter"];
       readonly selectedTarget?: string | undefined;
       readonly selectedTargets?: ReadonlySet<string> | undefined;
@@ -1518,6 +1520,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     runner: overrides.runner,
     onRepoConfigInvalid: scope.onRepoConfigInvalid,
     expectedRepoConfig: scope.expectedRepoConfig,
+    preDiscovered: scope.preDiscovered,
     previewFilter: scope.previewFilter,
     selectedTarget: scope.selectedTarget,
     selectedTargets: scope.selectedTargets,
@@ -1683,6 +1686,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     const paths = new Set(requested.flatMap(({ raw, canonical }) => [raw, canonical]));
     const step3 = await evaluateEligibility(
       buildEvalOptions(passBudgetMs, true, {
+        preDiscovered: { entries, common, cwd },
         previewFilter: ({ entry, target }) =>
           paths.size > 0
             ? (target !== undefined && paths.has(target)) ||
@@ -2234,11 +2238,22 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           throw new InspectionTimeoutError("Repository policy inspection exceeded deadline");
         return inspectGit(requireProgram(program), path, args, ceiling, cap);
       });
+    const gitInput =
+      overrides.runner !== undefined || program === undefined
+        ? undefined
+        : (path: string, args: string[], input: string | Buffer) => {
+            const cap = Math.min(inspectionTimeout, Math.floor(configDeadline - monotonic()));
+            if (cap <= 0)
+              throw new InspectionTimeoutError("Repository policy inspection exceeded deadline");
+            return inspectGitInput(requireProgram(program), path, args, input, undefined, cap);
+          };
     try {
       await witness.wrapHelper(repoWitnessScope(common), () =>
         loadRepoWorktreeConfig({
           repo: options.repo,
+          common,
           git,
+          gitInput,
           defaultBranch: options.defaultBranch,
           trustedRemotes: options.trustedRemotes,
         }),

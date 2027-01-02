@@ -1,12 +1,24 @@
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+
 import { shellQuote, ToolError, type Warning } from "../shared/output.ts";
 import type { BranchPublicationMode, Options } from "./gate.ts";
 import { InspectionTimeoutError, type GitInspection } from "./git.ts";
 import { validDisposable, type IgnoredPolicy } from "./ignored-policy.ts";
+import { closeOnExec } from "./lock-dir.ts";
 import { sanitizeDiagnostic } from "./setup-config.ts";
 import { StalledWitnessError } from "./witness-context.ts";
 
 const configPath = ".swarmready/worktree.json";
+const swarmreadyTreeName = Buffer.from(".swarmready", "utf8");
 const maxBytes = 65_536;
+const maxGitConfigBytes = 4 * 1024 * 1024;
+const maxPackedRefsBytes = 8 * 1024 * 1024;
+const maxSimpleRefBytes = 512;
+const simpleBranchPattern = /^[A-Za-z0-9._/-]+$/u;
+const dirOpenFlags =
+  constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | closeOnExec;
+const fileReadFlags =
+  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec;
 const oidPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const unsafeChars = /[\p{Cc}\p{Cs}\u2028\u2029]/u;
 class RepoConfigError extends Error {}
@@ -207,14 +219,409 @@ async function treeEntry(git: GitInspection, repo: string, parent: string, path:
   return { mode, type, oid, size };
 }
 
+function subPath(dir: string, name: string): string {
+  return dir === "/" ? "/" + name : dir + "/" + name;
+}
+
+function isAbsent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+function isNoFollowDir(path: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, dirOpenFlags);
+    return fstatSync(fd).isDirectory();
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function readRegularNoFollow(path: string, limitBytes: number): Buffer | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, fileReadFlags);
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.size < 0 || opened.size > limitBytes) return undefined;
+    const expected = opened.size;
+    const buf = Buffer.alloc(expected);
+    for (let offset = 0; offset < expected;) {
+      const n = readSync(fd, buf, offset, expected - offset, null);
+      if (n <= 0) return undefined;
+      offset += n;
+    }
+    if (readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0) return undefined;
+    const after = fstatSync(fd);
+    if (after.dev !== opened.dev || after.ino !== opened.ino || after.size !== opened.size)
+      return undefined;
+    return buf;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function isSimpleRefSegment(value: string): boolean {
+  if (
+    value.length === 0 ||
+    value.length > 255 ||
+    value.startsWith("-") ||
+    value.startsWith("/") ||
+    value.startsWith(".") ||
+    value.endsWith("/") ||
+    value.endsWith(".") ||
+    value.endsWith(".lock") ||
+    value.includes("..") ||
+    value.includes("//") ||
+    value.includes("@{") ||
+    !simpleBranchPattern.test(value)
+  )
+    return false;
+  for (const segment of value.split("/")) {
+    if (
+      segment.length === 0 ||
+      segment.startsWith(".") ||
+      segment.endsWith(".") ||
+      segment.endsWith(".lock")
+    )
+      return false;
+  }
+  return true;
+}
+
+interface FastConfigSelection {
+  readonly remote: string | null;
+  readonly oidLen: 40 | 64;
+}
+
+// Parse <common>/config strictly when standard files layout is active and no
+// [include]/[includeIf] or worktreeConfig extension is configured. Any ambiguity,
+// unsupported syntax, or error returns undefined so callers fall back to Git.
+function readSimpleRemoteSelection(
+  common: string,
+  trustedRemotes?: ReadonlyMap<string, string>,
+): FastConfigSelection | undefined {
+  if (!common.startsWith("/") || !isNoFollowDir(common)) return undefined;
+  if (!isAbsent(subPath(common, "reftable")) || !isAbsent(subPath(common, "config.worktree")))
+    return undefined;
+  const raw = readRegularNoFollow(subPath(common, "config"), maxGitConfigBytes);
+  if (raw === undefined || raw.includes(0)) return undefined;
+  let text: string;
+  try {
+    text = utf8.decode(raw);
+    if (!Buffer.from(text, "utf8").equals(raw)) return undefined;
+  } catch {
+    return undefined;
+  }
+  if (text.includes("\\")) return undefined;
+  let section = "";
+  let subsection: string | undefined;
+  let oidLen: 40 | 64 = 40;
+  const remotes = new Set<string>();
+  for (const rawLine of text.split("\n")) {
+    const trimmed = rawLine.replace(/\r$/u, "").trimStart();
+    if (trimmed === "" || trimmed.startsWith("#") || trimmed.startsWith(";")) continue;
+    let inQuote = false;
+    let commentAt = -1;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (ch === '"') inQuote = !inQuote;
+      else if (!inQuote && (ch === "#" || ch === ";")) {
+        commentAt = i;
+        break;
+      }
+    }
+    if (inQuote) return undefined;
+    const line = (commentAt >= 0 ? trimmed.slice(0, commentAt) : trimmed).trim();
+    if (line === "") continue;
+    if (line.startsWith("[")) {
+      const match = /^\[([A-Za-z0-9-]+)(?:\s+"([^"\\]*)")?\]$/u.exec(line);
+      if (match === null) return undefined;
+      section = (match[1] ?? "").toLowerCase();
+      subsection = match[2];
+      if (section === "include" || section === "includeif") return undefined;
+      continue;
+    }
+    if (section === "core" || section === "extensions" || section === "remote") {
+      const eq = line.indexOf("=");
+      if (eq <= 0) return undefined;
+      const key = line.slice(0, eq).trim().toLowerCase();
+      const val = line.slice(eq + 1).trim();
+      if (section === "core") {
+        if (key === "repositoryformatversion") {
+          if (val !== "0" && val !== "1") return undefined;
+        }
+      } else if (section === "extensions") {
+        if (val.includes('"')) return undefined;
+        const lower = val.toLowerCase();
+        if (key === "objectformat") {
+          if (lower === "sha1") oidLen = 40;
+          else if (lower === "sha256") oidLen = 64;
+          else return undefined;
+        } else if (key === "refstorage") {
+          if (lower !== "files") return undefined;
+        } else if (key === "relativeworktrees") {
+          if (lower !== "true" && lower !== "false") return undefined;
+        } else {
+          // Including worktreeconfig or any unknown extension: fall back to Git.
+          return undefined;
+        }
+      } else if (key === "promisor" || key === "partialclonefilter") {
+        return undefined;
+      } else if (key === "url" && subsection !== undefined) {
+        if (
+          subsection === "" ||
+          subsection.startsWith("-") ||
+          !validRepoBranchName("remote/" + subsection)
+        )
+          return undefined;
+        remotes.add(subsection);
+      }
+    }
+  }
+  if (remotes.size === 0) return { remote: null, oidLen };
+  if (remotes.has("origin")) return { remote: "origin", oidLen };
+  if (trustedRemotes !== undefined && trustedRemotes.size > 0) {
+    if (trustedRemotes.size === 1) {
+      for (const name of remotes) if (trustedRemotes.has(name)) return { remote: name, oidLen };
+    }
+    return undefined;
+  }
+  return remotes.size === 1 ? { remote: [...remotes][0] as string, oidLen } : undefined;
+}
+
+function walkExistingNonSymlinkParents(
+  common: string,
+  dirSegments: readonly string[],
+): "present" | "missing" | "fallback" {
+  let cur = common;
+  for (const seg of dirSegments) {
+    cur = subPath(cur, seg);
+    if (isNoFollowDir(cur)) continue;
+    if (isAbsent(cur)) return "missing";
+    return "fallback";
+  }
+  return "present";
+}
+
+function readLooseDirectOid(
+  common: string,
+  ref: string,
+  oidLen: 40 | 64,
+): { readonly status: "oid"; readonly oid: string } | { readonly status: "missing" | "fallback" } {
+  const parts = ref.split("/");
+  const leaf = parts[parts.length - 1];
+  if (leaf === undefined || parts.length < 3) return { status: "fallback" };
+  const parentStatus = walkExistingNonSymlinkParents(common, parts.slice(0, -1));
+  if (parentStatus !== "present") return { status: parentStatus };
+  const full = subPath(common, ref);
+  if (isAbsent(full)) return { status: "missing" };
+  const raw = readRegularNoFollow(full, oidLen + 1);
+  if (raw === undefined || raw.length !== oidLen + 1 || raw[oidLen] !== 10)
+    return { status: "fallback" };
+  let allZero = true;
+  for (let i = 0; i < oidLen; i++) {
+    const b = raw[i] ?? 0;
+    const isDigit = b >= 0x30 && b <= 0x39;
+    const isLowerHex = b >= 0x61 && b <= 0x66;
+    if (!isDigit && !isLowerHex) return { status: "fallback" };
+    if (b !== 0x30) allZero = false;
+  }
+  if (allZero) return { status: "fallback" };
+  return { status: "oid", oid: raw.subarray(0, oidLen).toString("latin1") };
+}
+
+function readPackedRefOid(common: string, ref: string, oidLen: 40 | 64): string | undefined {
+  const raw = readRegularNoFollow(subPath(common, "packed-refs"), maxPackedRefsBytes);
+  if (raw === undefined || raw.includes(0)) return undefined;
+  let text: string;
+  try {
+    text = utf8.decode(raw);
+    if (!Buffer.from(text, "utf8").equals(raw)) return undefined;
+  } catch {
+    return undefined;
+  }
+  if (text.length === 0 || !text.endsWith("\n") || text.includes("\r")) return undefined;
+  const lines = text.slice(0, -1).split("\n");
+  let sorted = false;
+  let start = 0;
+  const firstLine = lines[0];
+  if (firstLine !== undefined && firstLine.startsWith("#")) {
+    const headerPrefix = "# pack-refs with: ";
+    if (!firstLine.startsWith(headerPrefix)) return undefined;
+    const traits = firstLine.slice(headerPrefix.length).split(" ");
+    sorted = traits.includes("sorted");
+    start = 1;
+  }
+  let found: string | undefined;
+  let prevRefBuf: Buffer | undefined;
+  let allowPeeled = false;
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i] as string;
+    if (line === "" || line.startsWith("#")) return undefined;
+    if (line.startsWith("^")) {
+      if (!allowPeeled) return undefined;
+      const peeled = line.slice(1);
+      if (peeled.length !== oidLen || !oidPattern.test(peeled)) return undefined;
+      allowPeeled = false;
+      continue;
+    }
+    const space = line.indexOf(" ");
+    if (space !== oidLen) return undefined;
+    const oid = line.slice(0, space);
+    if (!oidPattern.test(oid) || oid.length !== oidLen || /^0+$/u.test(oid)) return undefined;
+    const name = line.slice(space + 1);
+    if (name.length === 0) return undefined;
+    if (sorted) {
+      const nameBuf = Buffer.from(name, "utf8");
+      if (prevRefBuf !== undefined && Buffer.compare(prevRefBuf, nameBuf) >= 0) return undefined;
+      prevRefBuf = nameBuf;
+    }
+    allowPeeled = true;
+    if (name === ref) {
+      if (found !== undefined) return undefined;
+      found = oid;
+    }
+  }
+  return found;
+}
+
+// Parse exact binary `git cat-file --batch` output for `<commitOid>\n<commitOid>^{tree}\n`.
+// Declare "absent" only when the commit object and its root tree object are both read
+// cleanly and the verified root tree contains no `.swarmready` entry.
+function parseBatchCommitAndRootTree(
+  batchRaw: Buffer,
+  commitOid: string,
+  oidLen: 40 | 64,
+): "absent" | "present" | "fallback" {
+  const nl1 = batchRaw.indexOf(0x0a);
+  if (nl1 <= 0) return "fallback";
+  const header1 = batchRaw.subarray(0, nl1).toString("latin1");
+  const prefix1 = commitOid + " commit ";
+  if (!header1.startsWith(prefix1)) return "fallback";
+  const size1Text = header1.slice(prefix1.length);
+  if (!/^\d+$/u.test(size1Text)) return "fallback";
+  const size1 = Number(size1Text);
+  if (!Number.isSafeInteger(size1) || size1 <= 0) return "fallback";
+  const body1Start = nl1 + 1;
+  const body1End = body1Start + size1;
+  if (body1End >= batchRaw.length || batchRaw[body1End] !== 0x0a) return "fallback";
+
+  const commitTreeNl = batchRaw.indexOf(0x0a, body1Start);
+  if (commitTreeNl < 0 || commitTreeNl > body1End) return "fallback";
+  const firstCommitLine = batchRaw.subarray(body1Start, commitTreeNl).toString("latin1");
+  if (!firstCommitLine.startsWith("tree ")) return "fallback";
+  const treeOid = firstCommitLine.slice("tree ".length);
+  if (treeOid.length !== oidLen || !oidPattern.test(treeOid)) return "fallback";
+
+  const rec2Start = body1End + 1;
+  const nl2 = batchRaw.indexOf(0x0a, rec2Start);
+  if (nl2 <= rec2Start) return "fallback";
+  const header2 = batchRaw.subarray(rec2Start, nl2).toString("latin1");
+  const prefix2 = treeOid + " tree ";
+  if (!header2.startsWith(prefix2)) return "fallback";
+  const size2Text = header2.slice(prefix2.length);
+  if (!/^\d+$/u.test(size2Text)) return "fallback";
+  const size2 = Number(size2Text);
+  if (!Number.isSafeInteger(size2)) return "fallback";
+  const body2Start = nl2 + 1;
+  const body2End = body2Start + size2;
+  if (body2End + 1 !== batchRaw.length || batchRaw[body2End] !== 0x0a) return "fallback";
+
+  const hashBytes = oidLen / 2;
+  let pos = body2Start;
+  while (pos < body2End) {
+    const sp = batchRaw.indexOf(0x20, pos);
+    if (sp <= pos || sp >= body2End) return "fallback";
+    const modeLen = sp - pos;
+    if (modeLen < 5 || modeLen > 6) return "fallback";
+    for (let i = pos; i < sp; i++) {
+      const b = batchRaw[i] ?? 0;
+      if (b < 0x30 || b > 0x37) return "fallback";
+    }
+    const nul = batchRaw.indexOf(0x00, sp + 1);
+    if (nul <= sp + 1 || nul + 1 + hashBytes > body2End) return "fallback";
+    if (batchRaw.subarray(sp + 1, nul).equals(swarmreadyTreeName)) return "present";
+    pos = nul + 1 + hashBytes;
+  }
+  return pos === body2End ? "absent" : "fallback";
+}
+
+function readFastRefTarget(
+  common: string,
+  selection: FastConfigSelection,
+  defaultBranch: string | undefined,
+):
+  | { readonly branch: string; readonly ref: string; readonly commitOid: string | undefined }
+  | undefined {
+  const { remote, oidLen } = selection;
+  const prefix = remote === null ? "refs/heads/" : "refs/remotes/" + remote + "/";
+  let branch = defaultBranch;
+  if (branch === undefined) {
+    if (remote === null || remote.includes("/") || !isSimpleRefSegment(remote)) return undefined;
+    const headRef = prefix + "HEAD";
+    const headParts = headRef.split("/");
+    if (walkExistingNonSymlinkParents(common, headParts.slice(0, -1)) !== "present")
+      return undefined;
+    const rawHead = readRegularNoFollow(subPath(common, headRef), maxSimpleRefBytes);
+    if (rawHead === undefined || rawHead.includes(0)) return undefined;
+    let headLine: string;
+    try {
+      headLine = utf8.decode(rawHead);
+    } catch {
+      return undefined;
+    }
+    if (!headLine.endsWith("\n")) return undefined;
+    headLine = headLine.slice(0, -1);
+    const expectedPrefix = "ref: " + prefix;
+    if (!headLine.startsWith(expectedPrefix)) return undefined;
+    branch = headLine.slice(expectedPrefix.length);
+    if (branch === "HEAD" || !validRepoBranchName(branch) || !isSimpleRefSegment(branch))
+      return undefined;
+  } else {
+    if (
+      (remote !== null && (remote.includes("/") || !isSimpleRefSegment(remote))) ||
+      !isSimpleRefSegment(branch)
+    )
+      return undefined;
+  }
+  const ref = prefix + branch;
+  const loose = readLooseDirectOid(common, ref, oidLen);
+  if (loose.status === "oid") return { branch, ref, commitOid: loose.oid };
+  if (loose.status === "missing") {
+    const packed = readPackedRefOid(common, ref, oidLen);
+    if (packed !== undefined) return { branch, ref, commitOid: packed };
+  }
+  if (defaultBranch === undefined) return undefined;
+  return { branch, ref, commitOid: undefined };
+}
+
+export type GitInputInspection = (
+  cwd: string,
+  args: string[],
+  input: string | Buffer,
+) => Promise<Buffer>;
+
 type RepoConfigSource = Pick<Options, "repo" | "defaultBranch" | "trustedRemotes"> & {
   git: GitInspection;
+  common?: string | undefined;
+  gitInput?: GitInputInspection | undefined;
 };
 export async function readRepoWorktreeConfig({
   repo,
   defaultBranch,
   trustedRemotes,
   git,
+  common,
+  gitInput,
 }: RepoConfigSource): Promise<RepoWorktreeConfigResult> {
   if (defaultBranch !== undefined && !validRepoBranchName(defaultBranch))
     return { status: "unresolved", detail: "invalid --default-branch" };
@@ -223,50 +630,124 @@ export async function readRepoWorktreeConfig({
   let shortSha: string | undefined;
   let failure = "could not read configured remotes";
   try {
-    const remote = selectRemote(
-      await git(repo, ["config", "--null", "--name-only", "--list"]),
-      trustedRemotes,
-    );
-    if (remote === undefined)
-      return {
-        status: "unresolved",
-        detail: "select a single configured --trusted-remote when origin is absent",
-      };
-    selectedRemote = remote ?? undefined;
-    const prefix = remote === null ? "refs/heads/" : "refs/remotes/" + remote + "/";
-    let branch = defaultBranch;
-    if (branch === undefined) {
-      if (remote === null)
-        return { status: "unresolved", detail: "no remote and no --default-branch" };
-      ref = prefix + "HEAD";
-      failure = "could not read remote HEAD";
-      const target = (await exactRef(git, repo, ref))?.[3];
-      branch = target?.startsWith(prefix) === true ? target.slice(prefix.length) : undefined;
-      if (branch === undefined || branch === "HEAD" || !validRepoBranchName(branch))
-        return {
-          status: "unresolved",
-          detail: diagnostic(ref + " is unset and --default-branch was omitted"),
-        };
+    const fastSelection =
+      common === undefined ? undefined : readSimpleRemoteSelection(common, trustedRemotes);
+    const fastTarget =
+      fastSelection === undefined || common === undefined
+        ? undefined
+        : readFastRefTarget(common, fastSelection, defaultBranch);
+    let remote: string | null | undefined;
+    let branch: string | undefined;
+    let commitOid: string | undefined;
+    let skipDirectDirProbe = false;
+
+    // Fast path: when <common>/config has no [include]/worktreeConfig/promisor
+    // and the ref resolves to a loose/packed OID, coalesce commit verification
+    // and root-tree inspection into a single `cat-file --batch` call. Declare
+    // `absent` only after verifying both the commit and its full root tree.
+    if (
+      fastSelection !== undefined &&
+      fastTarget !== undefined &&
+      fastTarget.commitOid !== undefined &&
+      gitInput !== undefined
+    ) {
+      let batchRaw: Buffer | undefined;
+      try {
+        batchRaw = await gitInput(
+          repo,
+          ["-c", "core.commitGraph=false", "cat-file", "--batch"],
+          fastTarget.commitOid + "\n" + fastTarget.commitOid + "^{tree}\n",
+        );
+      } catch (error) {
+        if (error instanceof InspectionTimeoutError || error instanceof StalledWitnessError)
+          throw error;
+        // Fall back to the exact Git sequence on any unexpected batch failure.
+      }
+      if (batchRaw !== undefined) {
+        const treeProbe = parseBatchCommitAndRootTree(
+          batchRaw,
+          fastTarget.commitOid,
+          fastSelection.oidLen,
+        );
+        if (treeProbe === "absent" || treeProbe === "present") {
+          remote = fastSelection.remote;
+          selectedRemote = remote ?? undefined;
+          branch = fastTarget.branch;
+          ref = fastTarget.ref;
+          commitOid = fastTarget.commitOid;
+          shortSha = commitOid.slice(0, 12);
+          if (treeProbe === "absent") {
+            return {
+              status: "absent",
+              commitOid,
+              shortSha,
+              ref,
+              branch,
+              remote: selectedRemote,
+            };
+          }
+          // .swarmready exists in the verified root tree: continue into exact treeEntry/cat-file validation.
+          skipDirectDirProbe = true;
+        }
+      }
     }
-    ref = prefix + branch;
-    failure = "could not resolve ref";
-    const source = { ref, branch, remote: remote ?? undefined };
-    const fields = await exactRef(git, repo, ref);
-    if (fields === undefined) return { status: "missing-ref", ...source };
-    const [, type, commitOid, symref] = fields;
-    if (commitOid !== undefined && oidPattern.test(commitOid)) shortSha = commitOid.slice(0, 12);
-    if (symref !== "" || type !== "commit" || commitOid === undefined || shortSha === undefined)
-      throw new RepoConfigError("ref must point directly to a commit");
+
+    if (!skipDirectDirProbe) {
+      if (fastSelection !== undefined && fastTarget !== undefined) {
+        remote = fastSelection.remote;
+        selectedRemote = remote ?? undefined;
+        branch = fastTarget.branch;
+        ref = fastTarget.ref;
+      } else {
+        remote = selectRemote(
+          await git(repo, ["config", "--null", "--name-only", "--list"]),
+          trustedRemotes,
+        );
+        if (remote === undefined)
+          return {
+            status: "unresolved",
+            detail: "select a single configured --trusted-remote when origin is absent",
+          };
+        selectedRemote = remote ?? undefined;
+        const prefix = remote === null ? "refs/heads/" : "refs/remotes/" + remote + "/";
+        branch = defaultBranch;
+        if (branch === undefined) {
+          if (remote === null)
+            return { status: "unresolved", detail: "no remote and no --default-branch" };
+          ref = prefix + "HEAD";
+          failure = "could not read remote HEAD";
+          const target = (await exactRef(git, repo, ref))?.[3];
+          branch = target?.startsWith(prefix) === true ? target.slice(prefix.length) : undefined;
+          if (branch === undefined || branch === "HEAD" || !validRepoBranchName(branch))
+            return {
+              status: "unresolved",
+              detail: diagnostic(ref + " is unset and --default-branch was omitted"),
+            };
+        }
+        ref = prefix + branch;
+      }
+      failure = "could not resolve ref";
+      const source = { ref, branch, remote: remote ?? undefined };
+      const fields = await exactRef(git, repo, ref);
+      if (fields === undefined) return { status: "missing-ref", ...source };
+      const [, type, resolvedOid, symref] = fields;
+      if (resolvedOid !== undefined && oidPattern.test(resolvedOid))
+        shortSha = resolvedOid.slice(0, 12);
+      if (symref !== "" || type !== "commit" || resolvedOid === undefined || shortSha === undefined)
+        throw new RepoConfigError("ref must point directly to a commit");
+      commitOid = resolvedOid;
+    }
+
     const absent: Extract<RepoWorktreeConfigResult, { status: "absent" }> = {
       status: "absent",
-      commitOid,
-      shortSha,
-      ref,
-      branch,
+      commitOid: commitOid as string,
+      shortSha: shortSha as string,
+      ref: ref as string,
+      branch: branch as string,
       remote: selectedRemote,
     };
     failure = "could not inspect .swarmready";
-    const dir = await treeEntry(git, repo, commitOid, ".swarmready");
+    const dir = await treeEntry(git, repo, absent.commitOid, ".swarmready");
     if (dir === undefined) return absent;
     if (dir.mode !== "040000" || dir.type !== "tree")
       throw new RepoConfigError(".swarmready must be a directory");
@@ -288,10 +769,10 @@ export async function readRepoWorktreeConfig({
       status: "ok",
       blobOid: blob.oid,
       config,
-      commitOid,
-      shortSha,
-      ref,
-      branch,
+      commitOid: absent.commitOid,
+      shortSha: absent.shortSha,
+      ref: absent.ref,
+      branch: absent.branch,
       remote: selectedRemote,
     };
   } catch (error) {

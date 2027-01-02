@@ -6,9 +6,10 @@ import {
   checkoutCeiling,
   discoverGit,
   inspectGit,
+  inspectGitInput,
   InspectionTimeoutError,
   inspectionTimeout,
-  outside,
+  outsideBatch,
   peerGitSnapshot,
   type DiscoveryQuery,
   type GitInspection,
@@ -199,9 +200,16 @@ export interface PeerGitBaseline {
   readonly adminFingerprints?: readonly (string | undefined)[];
 }
 
+export interface PreDiscoveredRepo {
+  readonly entries: readonly Registration[];
+  readonly common: string;
+  readonly cwd: string;
+}
+
 export interface EligibilityOptions extends Options {
   readonly expectedRepoConfig?: RepoConfigPin | undefined;
   readonly onRepoConfigInvalid?: "keep" | undefined;
+  readonly preDiscovered?: PreDiscoveredRepo | undefined;
   readonly previewFilter?: ((context: Context) => boolean) | undefined;
   readonly selectedTarget?: string | undefined;
   readonly selectedTargets?: ReadonlySet<string> | undefined;
@@ -327,6 +335,15 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         return Promise.reject(new InspectionTimeoutError("Eligibility pass exceeded deadline"));
       return inspectGit(requireProgram(program), cwd, args, ceiling, cap);
     });
+  const gitInput =
+    options.runner !== undefined || program === undefined
+      ? undefined
+      : (cwd: string, args: string[], input: string | Buffer) => {
+          const cap = remainingTimeout();
+          if (cap <= 0)
+            return Promise.reject(new InspectionTimeoutError("Eligibility pass exceeded deadline"));
+          return inspectGitInput(requireProgram(program), cwd, args, input, undefined, cap);
+        };
   const witnessDir = defaultWitnessDir(options.lockDir);
   const witness: StallWitnessProvider =
     options.stallWitness ?? createLinuxStallWitness(witnessDir === undefined ? {} : { witnessDir });
@@ -349,20 +366,31 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
   let entries!: Registration[];
   let common!: string;
   let cwd!: string;
-  await witness.wrapHelper<void>(discoverWitnessScope(repo), async () => {
-    const discoveredEntries = registrations(await discover("registrations"));
-    const output = await discover("common-dir");
-    if (output[output.length - 1] !== 10) throw new Error("Incomplete Git common directory");
-    const cap = remainingTimeout();
-    if (cap <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
-    const discoveredCommon = await outside("real", utf8.decode(output.subarray(0, -1)), "", cap);
-    const cwdCap = remainingTimeout();
-    if (cwdCap <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
-    const discoveredCwd = await outside("real", options.cwd, "", cwdCap);
-    entries = discoveredEntries;
-    common = discoveredCommon;
-    cwd = discoveredCwd;
-  });
+  if (options.preDiscovered !== undefined) {
+    entries = [...options.preDiscovered.entries];
+    common = options.preDiscovered.common;
+    cwd = options.preDiscovered.cwd;
+  } else {
+    await witness.wrapHelper<void>(discoverWitnessScope(repo), async () => {
+      const discoveredEntries = registrations(await discover("registrations"));
+      const output = await discover("common-dir");
+      if (output[output.length - 1] !== 10) throw new Error("Incomplete Git common directory");
+      const cap = remainingTimeout();
+      if (cap <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
+      const [discoveredCommon, discoveredCwd] = await outsideBatch(
+        "paths",
+        [utf8.decode(output.subarray(0, -1)), options.cwd],
+        cap,
+      );
+      if (discoveredCommon === null || discoveredCommon === undefined)
+        throw new Error("Could not resolve Git common directory");
+      if (discoveredCwd === null || discoveredCwd === undefined)
+        throw new Error("Could not resolve working directory");
+      entries = discoveredEntries;
+      common = discoveredCommon;
+      cwd = discoveredCwd;
+    });
+  }
 
   const repoScope = repoWitnessScope(common);
   let mountTable: Table | undefined = options.mountTable;
@@ -448,7 +476,14 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     let repoConfig: RepoWorktreeConfigResult | undefined;
     try {
       repoConfig = await loadRepoWorktreeConfig(
-        { repo, git, defaultBranch: options.defaultBranch, trustedRemotes: options.trustedRemotes },
+        {
+          repo,
+          common,
+          git,
+          gitInput,
+          defaultBranch: options.defaultBranch,
+          trustedRemotes: options.trustedRemotes,
+        },
         options.onRepoConfigInvalid,
       );
     } catch (error) {
@@ -477,7 +512,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         ? { code: "repo-config-invalid", message: repoConfig.detail + ". " + configFix }
         : merged.warning;
     effectiveOptions = effective;
-    if (program === undefined || !(await validPolicy(effective, git)))
+    if (program === undefined || !(await validPolicy(effective, git, common)))
       effective.defaultBranch = undefined;
     const effectiveRetry = policyRetry(effective);
     effective.ignored = merged.ignored;
