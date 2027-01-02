@@ -18,8 +18,11 @@ const config = parseRunnerPoolConfig({
   repos: [selfRepo, peer].map((repo) => ({ repo, weight: 0.5 })),
 });
 const options = { selfRepo, apiBaseUrl: "https://example.org/api/v3", token: "private-value" };
-function runs(ids: number[], total_count = ids.length) {
-  return Response.json({ total_count, workflow_runs: ids.map((id) => ({ id })) });
+function runs(ids: number[], total_count = ids.length, link?: string) {
+  return Response.json(
+    { total_count, workflow_runs: ids.map((id) => ({ id })) },
+    link === undefined ? undefined : { headers: { Link: link } },
+  );
 }
 function jobs(statuses: string[], total_count = statuses.length) {
   return Response.json({
@@ -123,7 +126,13 @@ void test("preserves observed demand on truncated runs and jobs", async () => {
                 101,
               );
         if (url.includes("status=queued")) return runs([]);
-        return own ? runs([1, 2], 3) : runs([2]);
+        return own
+          ? runs(
+              [1, 2],
+              3,
+              '<https://example.org/api/v3/repos/example/a/actions/runs?status=in_progress&per_page=30&page=2>; rel="next"',
+            )
+          : runs([2]);
       },
     },
   );
@@ -321,4 +330,151 @@ void test("recognizes rate limits on forbidden responses without retrying", asyn
     assert.equal(snapshot.selfFailure.httpStatus, 403);
     assert.equal(snapshot.restCalls, 4);
   }
+});
+
+void test("ignores total_count overestimation on short terminal runs pages", async () => {
+  for (const [maxRunsPerRepo, expectedPerPage, inProgressIds, queuedIds, link] of [
+    [60, 60, [1, 2, 3], [4], undefined],
+    [
+      15,
+      30,
+      [1, 2],
+      [],
+      '<https://example.org/p1>; rel="prev", <https://example.org/p1>; rel="first"',
+    ],
+    [15, 30, [], [], undefined],
+    [15, 30, [1], [], '<https://example.org/a,b;rel="next">; rel="prev"'],
+    [15, 30, [1], [], '<https://example.org/p1>; title="foo; rel=\\"next\\""; rel="prev"'],
+    [15, 30, [1], [], '<https://example.org/p1>; title="a\\"; rel=\\"next\\""; rel="prev"'],
+    [15, 30, [1], [], '<https://example.org/p1>; rel="prev"; title="after rel=next"'],
+    [15, 30, [1], [], '<https://example.org/p1>; rel="nextprev"'],
+    [15, 30, [1], [], "<https://example.org/p1>; rel*=\"UTF-8''next\""],
+    [15, 30, [1], [], '<https://example.org/p1>; rel="\\\\next"'],
+    [15, 30, [1], [], '<https://example.org/p1>; rel=""'],
+    [15, 30, [1], [], "   "],
+  ] as const) {
+    const requestedPerPages: string[] = [];
+    const snapshot = await measureRunnerPool(
+      { ...config, maxRunsPerRepo },
+      {
+        ...options,
+        fetch: async (url) => {
+          if (url.includes("/jobs?")) return jobs(["in_progress"]);
+          const parsed = new URL(url);
+          if (url.includes(selfRepo))
+            requestedPerPages.push(parsed.searchParams.get("per_page") ?? "");
+          const ids = parsed.searchParams.get("status") === "queued" ? queuedIds : inProgressIds;
+          return runs([...ids], ids.length + 1, link);
+        },
+      },
+    );
+    assert.deepEqual(requestedPerPages, [String(expectedPerPage), String(expectedPerPage)]);
+    assert.equal(snapshot.selfReadOk, true, `link=${String(link)}`);
+    assert.equal(snapshot.peerReadOk, true, `link=${String(link)}`);
+    assert.equal(snapshot.repos[0]?.omittedRuns, 0);
+    assert.equal(snapshot.repos[0].truncated, false);
+    assert.equal(snapshot.ownDemand, new Set([...inProgressIds, ...queuedIds]).size);
+  }
+
+  // Exact full page with matching total_count and no next link is complete when within maxRunsPerRepo.
+  const exactIds = Array.from({ length: 30 }, (_, index) => index + 1);
+  const exact = await measureRunnerPool(
+    { ...config, maxRunsPerRepo: 30 },
+    {
+      ...options,
+      fetch: async (url) => {
+        if (url.includes("/jobs?")) return jobs(["in_progress"]);
+        return url.includes("status=queued") ? runs([]) : runs(exactIds, 30);
+      },
+    },
+  );
+  assert.equal(exact.selfReadOk, true);
+  assert.equal(exact.repos[0]?.omittedRuns, 0);
+  assert.equal(exact.ownDemand, 30);
+});
+
+void test("fails closed on next links, malformed Link headers, full-page overcounts, and run overflow", async () => {
+  for (const link of [
+    '<https://example.org/p2>; rel="next"',
+    '<https://example.org/p2>; rel="next", <https://example.org/p5>; rel="last"',
+    "<https://example.org/p2>; rel=next",
+    '<https://example.org/p2>; REL="NEXT"',
+    '<https://example.org/p2> ; rel = " next "',
+    "<https://example.org/p2>;\tRel=Next",
+    '<https://example.org/p2>; rel="first next"',
+    '<https://example.org/p2>; title="a\\"b"; rel="next"',
+    '<https://example.org/p1>; rel="prev", <https://example.org/p2>; rel="next"',
+    '<https://example.org/p1>, <https://example.org/p2>; rel="next"',
+    '<https://example.org/p2>; foo; rel="next"',
+    '<https://example.org/p1>; title="a=b"; rel="next"',
+    '<https://example.org/p1>; rel="prev"; rel="next"',
+    '<https://example.org/p2>; rel="\\next"',
+    'not-a-link; rel="prev"',
+    "<https://example.org/unclosed",
+    '<https://example.org/p1>; rel="unclosed',
+    '<https://example.org/p1>; rel="prev"garbage',
+  ]) {
+    const snapshot = await measureRunnerPool(config, {
+      ...options,
+      fetch: async (url) => {
+        if (url.includes("/jobs?")) return jobs(["in_progress"]);
+        if (url.includes(selfRepo) && url.includes("status=in_progress"))
+          return runs([1, 2], 2, link);
+        return runs([]);
+      },
+    });
+    assert.equal(snapshot.selfReadOk, false, `expected fail-closed for Link: ${link}`);
+    assert.equal(snapshot.selfFailure?.reason, "runs-truncated", `Link: ${link}`);
+    assert.ok((snapshot.repos[0]?.omittedRuns ?? 0) >= 1, `Link: ${link}`);
+  }
+
+  // Short overcount on in_progress does not mask real truncation on queued.
+  const mixed = await measureRunnerPool(config, {
+    ...options,
+    fetch: async (url) => {
+      if (url.includes("/jobs?")) return jobs(["in_progress"]);
+      if (url.includes(selfRepo) && url.includes("status=in_progress")) return runs([1], 2);
+      if (url.includes(selfRepo) && url.includes("status=queued"))
+        return runs([2], 3, '<https://example.org/p2>; rel="next"');
+      return runs([]);
+    },
+  });
+  assert.equal(mixed.selfReadOk, false);
+  assert.equal(mixed.selfFailure?.reason, "runs-truncated");
+  assert.equal(mixed.repos[0]?.omittedRuns, 2);
+
+  // Full page without Link header still fails closed when total_count exceeds rows.length.
+  const fullPageIds = Array.from({ length: 30 }, (_, index) => index + 1);
+  const fullPage = await measureRunnerPool(
+    { ...config, maxRunsPerRepo: 30 },
+    {
+      ...options,
+      fetch: async (url) => {
+        if (url.includes("/jobs?")) return jobs(["in_progress"]);
+        if (url.includes(selfRepo) && url.includes("status=in_progress"))
+          return runs(fullPageIds, 31);
+        return runs([]);
+      },
+    },
+  );
+  assert.equal(fullPage.selfReadOk, false);
+  assert.equal(fullPage.selfFailure?.reason, "runs-truncated");
+  assert.equal(fullPage.repos[0]?.omittedRuns, 1);
+
+  // Short overcounted pages still fail closed when deduplicated ids exceed maxRunsPerRepo.
+  const overflow = await measureRunnerPool(
+    { ...config, maxRunsPerRepo: 5 },
+    {
+      ...options,
+      fetch: async (url) => {
+        if (url.includes("/jobs?")) return jobs(["in_progress"]);
+        if (url.includes(selfRepo) && url.includes("status=in_progress")) return runs([1, 2, 3], 4);
+        if (url.includes(selfRepo) && url.includes("status=queued")) return runs([4, 5, 6], 4);
+        return runs([]);
+      },
+    },
+  );
+  assert.equal(overflow.selfReadOk, false);
+  assert.equal(overflow.selfFailure?.reason, "runs-truncated");
+  assert.equal(overflow.repos[0]?.omittedRuns, 1);
 });
