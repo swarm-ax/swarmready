@@ -5,7 +5,7 @@ import { shellQuote } from "../shared/output.ts";
 import type { ResolvedPull } from "./forge.ts";
 import type { Options, Context } from "./gate.ts";
 import { requireProgram, resolveProgram } from "./git-program.ts";
-import { adapter, outside } from "./git.ts";
+import { adapter, outside, outsideBatch } from "./git.ts";
 import type { CheckoutPins, InodePin } from "./journal.ts";
 import type { StallWitnessProvider } from "./platform.ts";
 import { configWitnessScope } from "./stall-witness.ts";
@@ -25,6 +25,7 @@ const PIN_KEYS = ["target", "git_file", "admin"];
 const INODE_PIN_KEYS = ["dev", "ino", "birthtime_ns"];
 const NON_NEG_INT = /^(?:0|[1-9][0-9]*)$/u;
 const POS_INT = /^[1-9][0-9]*$/u;
+const PATH_BATCH_BYTES = 64 * 1024;
 type RecordValue = Record<string, unknown>;
 function record(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -122,11 +123,31 @@ function matchCheckoutPin(
   }
   return mismatch ? "mismatch" : "match";
 }
-async function validClaim(
-  value: unknown,
-  length: number,
-  realPath: (path: string) => Promise<string>,
-) {
+function chunkPaths(paths: readonly string[]): string[][] {
+  const chunks: string[][] = [];
+  let chunk: string[] = [];
+  let bytes = 2;
+  for (const path of paths) {
+    const encoded = Buffer.byteLength(JSON.stringify(path), "utf8");
+    const added = encoded + (chunk.length > 0 ? 1 : 0);
+    if (chunk.length > 0 && bytes + added > PATH_BATCH_BYTES) {
+      chunks.push(chunk);
+      chunk = [path];
+      bytes = 2 + encoded;
+    } else {
+      chunk.push(path);
+      bytes += added;
+    }
+  }
+  if (chunk.length > 0) chunks.push(chunk);
+  return chunks;
+}
+function pushClaim(index: Map<string, Claim[]>, key: string, claim: Claim): void {
+  const list = index.get(key);
+  if (list === undefined) index.set(key, [claim]);
+  else list.push(claim);
+}
+function validClaimSyntax(value: unknown, length: number): value is Claim {
   if (
     !record(value) ||
     !text(value.owner_ref) ||
@@ -141,8 +162,8 @@ async function validClaim(
   if (key === undefined) return false;
   if (value.checkout_pin !== undefined && !validCheckoutPin(value.checkout_pin, key)) return false;
   if (key === "path" || key === "admin_dir") {
-    const path = value[key];
-    return text(path) && (await realPath(path)) === path;
+    const fsPath = value[key];
+    return text(fsPath) && Buffer.byteLength(JSON.stringify([fsPath]), "utf8") <= PATH_BATCH_BYTES;
   }
   if (key === "branch") {
     if (!text(value.branch) || !value.branch.startsWith("refs/heads/")) return false;
@@ -180,7 +201,7 @@ async function validate(
   repo: string,
   required: string[],
   length: number,
-  realPath: (path: string) => Promise<string>,
+  realPaths: (paths: string[]) => Promise<(string | null)[]>,
 ) {
   if (
     !record(data) ||
@@ -211,18 +232,30 @@ async function validate(
   const unclaimed: "clear" | "unknown" = data.unclaimed === "unknown" ? "unknown" : "clear";
   const requireClearPin = data.require_clear_pin === true;
   const claims: Claim[] = [];
+  const seenPaths = new Set<string>();
+  const uniquePaths: string[] = [];
   for (const claim of data.claims) {
-    if (!(await validClaim(claim, length, realPath))) return;
-    const valid = claim as Claim;
+    if (!validClaimSyntax(claim, length)) return;
     // Open world: only a physical checkout identity can grant clearance.
     if (
       unclaimed === "unknown" &&
-      valid.state === "clear" &&
-      (valid.branch !== undefined || valid.pr !== undefined)
+      claim.state === "clear" &&
+      (claim.branch !== undefined || claim.pr !== undefined)
     )
       return;
-    if (requireClearPin && valid.state === "clear" && valid.checkout_pin === undefined) return;
-    claims.push(valid);
+    if (requireClearPin && claim.state === "clear" && claim.checkout_pin === undefined) return;
+    claims.push(claim);
+    const fsPath = claim.path ?? claim.admin_dir;
+    if (fsPath !== undefined && !seenPaths.has(fsPath)) {
+      seenPaths.add(fsPath);
+      uniquePaths.push(fsPath);
+    }
+  }
+  for (const chunk of chunkPaths(uniquePaths)) {
+    const resolved = await realPaths(chunk);
+    for (let i = 0; i < chunk.length; i++) {
+      if (resolved[i] !== chunk[i]) return;
+    }
   }
   return {
     claims,
@@ -275,10 +308,10 @@ export async function ownershipPass(
     witness === undefined
       ? read(path)
       : witness.wrapHelper(configWitnessScope(path), () => read(path));
-  const resolveClaimPath = (path: string) =>
+  const resolveClaimPaths = (paths: string[]) =>
     witness === undefined
-      ? outside("real", path)
-      : witness.wrapHelper(claimScope, () => outside("real", path));
+      ? outsideBatch("paths", paths)
+      : witness.wrapHelper(claimScope, () => outsideBatch("paths", paths));
   const resolveAdapter = (commandName: string) => {
     const scope = commandName.includes("/") ? configWitnessScope(commandName) : claimScope;
     return witness === undefined
@@ -315,7 +348,7 @@ export async function ownershipPass(
       const program = requireProgram(await resolveAdapter(argv[0] ?? ""));
       data = await adapter(program, argv.slice(1), timeoutMs);
     } else return unknown();
-    const snapshot = await validate(data, repo, requiredSources, length, resolveClaimPath);
+    const snapshot = await validate(data, repo, requiredSources, length, resolveClaimPaths);
     if (!snapshot) return unknown();
     const { claims, observed, until, unclaimed } = snapshot;
     const clock = options.now ?? Date.now;
@@ -401,6 +434,50 @@ export async function ownershipPass(
     const mismatchClearNext =
       query + " # checkout_pin mismatch; attribute live checkout generation";
     const mismatchOtherNext = query + " # checkout_pin mismatch; verify checkout generation";
+    const repoLower = repo.toLowerCase();
+    const byExactPath = new Map<string, Claim[]>();
+    const activeByAncestor = new Map<string, Claim[]>();
+    const byAdminDir = new Map<string, Claim[]>();
+    const byBranch = new Map<string, Claim[]>();
+    const byPrHeadSha = new Map<string, Claim[]>();
+    const pendingPulls: {
+      readonly claim: Claim;
+      readonly head: string;
+      readonly branch: string;
+    }[] = [];
+    let hasAdminClaims = false;
+    for (const claim of claims) {
+      if (claim.path !== undefined) {
+        pushClaim(byExactPath, claim.path, claim);
+        // A clear claim names one checkout; a nested one never frees its parent.
+        // A pinned path claim matches only the exact checkout root.
+        if (claim.state !== "clear" && claim.checkout_pin === undefined) {
+          let slash = claim.path.lastIndexOf("/");
+          while (slash > 0) {
+            pushClaim(activeByAncestor, claim.path.slice(0, slash), claim);
+            slash = claim.path.lastIndexOf("/", slash - 1);
+          }
+        }
+      } else if (claim.admin_dir !== undefined) {
+        hasAdminClaims = true;
+        pushClaim(byAdminDir, claim.admin_dir, claim);
+      } else if (claim.branch !== undefined) {
+        pushClaim(byBranch, claim.branch, claim);
+      } else if (claim.pr !== undefined && claim.pr.repo.toLowerCase() === repoLower) {
+        if (claim.pr.head_sha !== undefined) {
+          pushClaim(byPrHeadSha, claim.pr.head_sha.toLowerCase(), claim);
+        } else {
+          const pull = resolved?.get(Number(claim.pr.id));
+          if (pull !== undefined) {
+            pendingPulls.push({
+              claim,
+              head: pull.head.toLowerCase(),
+              branch: pull.branch,
+            });
+          }
+        }
+      }
+    }
     const inspect = ({
       entry,
       target,
@@ -412,46 +489,47 @@ export async function ownershipPass(
       const result = (state: OwnershipState) => ({ state, next: query });
       const checkedAt = clock();
       if (!fresh(checkedAt) || !freshPulls(checkedAt)) return result("unknown");
+      if (hasAdminClaims && admin === undefined) return result("unknown");
+      const matchedLists: (Claim[] | undefined)[] = [];
+      if (target !== undefined) {
+        matchedLists.push(byExactPath.get(target), activeByAncestor.get(target));
+      }
+      if (admin !== undefined) matchedLists.push(byAdminDir.get(admin));
+      if (entry.branch !== null) matchedLists.push(byBranch.get("refs/heads/" + entry.branch));
+      matchedLists.push(byPrHeadSha.get(entry.head));
+      if (pendingPulls.length > 0) {
+        const pullMatches: Claim[] = [];
+        for (const pendingPull of pendingPulls) {
+          if (pendingPull.head === entry.head || pendingPull.branch === entry.branch) {
+            pullMatches.push(pendingPull.claim);
+          }
+        }
+        if (pullMatches.length > 0) matchedLists.push(pullMatches);
+      }
       let state: Claim["state"] | undefined;
       let conflict = false;
       let pinnedClearMatched = false;
       let unpinnedClearMatched = false;
       let mismatchedClear = false;
       let mismatchedOther = false;
-      for (const claim of claims) {
-        if (claim.admin_dir !== undefined && admin === undefined) return result("unknown");
-        const pr = claim.pr?.repo.toLowerCase() === repo.toLowerCase() ? claim.pr : undefined;
-        const pull =
-          pr !== undefined && pr.head_sha === undefined ? resolved?.get(Number(pr.id)) : undefined;
-        if (!(
-          (target !== undefined &&
-            (claim.path === target ||
-              // A clear claim names one checkout; a nested one never frees its parent.
-              // A pinned path claim matches only the exact checkout root.
-              (claim.state !== "clear" &&
-                claim.checkout_pin === undefined &&
-                claim.path?.startsWith(target + "/") === true))) ||
-          (admin !== undefined && claim.admin_dir === admin) ||
-          (entry.branch !== null && claim.branch === "refs/heads/" + entry.branch) ||
-          (pr?.head_sha !== undefined && pr.head_sha.toLowerCase() === entry.head) ||
-          (pull !== undefined &&
-            (pull.head.toLowerCase() === entry.head || pull.branch === entry.branch))
-        ))
-          continue;
-        if (claim.checkout_pin !== undefined) {
-          const pinOutcome = matchCheckoutPin(claim.checkout_pin, pins, targetPin, gitFilePin);
-          if (pinOutcome === "missing") return result("unknown");
-          if (pinOutcome === "mismatch") {
-            if (claim.state === "clear") mismatchedClear = true;
-            else mismatchedOther = true;
-            continue;
+      for (const list of matchedLists) {
+        if (list === undefined) continue;
+        for (const claim of list) {
+          if (claim.checkout_pin !== undefined) {
+            const pinOutcome = matchCheckoutPin(claim.checkout_pin, pins, targetPin, gitFilePin);
+            if (pinOutcome === "missing") return result("unknown");
+            if (pinOutcome === "mismatch") {
+              if (claim.state === "clear") mismatchedClear = true;
+              else mismatchedOther = true;
+              continue;
+            }
+            if (claim.state === "clear") pinnedClearMatched = true;
+          } else if (claim.state === "clear") {
+            unpinnedClearMatched = true;
           }
-          if (claim.state === "clear") pinnedClearMatched = true;
-        } else if (claim.state === "clear") {
-          unpinnedClearMatched = true;
+          if (state !== undefined && state !== claim.state) conflict = true;
+          state = claim.state;
         }
-        if (state !== undefined && state !== claim.state) conflict = true;
-        state = claim.state;
       }
       if (mismatchedOther) return { state: "unknown", next: mismatchOtherNext };
       if (conflict) return result("unknown");
