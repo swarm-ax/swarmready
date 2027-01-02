@@ -284,6 +284,7 @@ export interface Pass {
   githubOrigins?: Map<string, Promise<string | undefined>>;
   originPublication?: OriginPublicationEntry[];
   branchLookups?: BranchLookupEntry[];
+  sharedTreeConfig?: Map<string, Promise<import("./tree-config.ts").SharedTreeConfigResult>>;
 }
 export interface Failure {
   reason: string;
