@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 import { isTimestamp } from "../shared/files.ts";
-import { InspectionTimeoutError, outsideLstatBatch } from "./git.ts";
+import { InspectionTimeoutError, outsideLstatBatch, type PathStatResult } from "./git.ts";
 import {
   sessionObservation,
   sessionPathBatches,
@@ -120,6 +120,25 @@ function generationPairBatches(roots: Iterable<string>): { roots: string[]; buff
   return batches;
 }
 
+export function checkoutBirthFloorMs(
+  targetStat: PathStatResult,
+  gitStat: PathStatResult,
+): number | undefined {
+  if (
+    targetStat.status !== "present" ||
+    targetStat.kind !== "dir" ||
+    gitStat.status !== "present" ||
+    gitStat.kind !== "file" ||
+    targetStat.birthtimeNs === "0" ||
+    gitStat.birthtimeNs === "0"
+  )
+    return undefined;
+  const targetBirth = BigInt(targetStat.birthtimeNs);
+  const gitBirth = BigInt(gitStat.birthtimeNs);
+  const newest = targetBirth > gitBirth ? targetBirth : gitBirth;
+  return Number(newest / 1_000_000n);
+}
+
 // Return the millisecond floor from max(target.birthtimeNs, .git.birthtimeNs).
 // Missing or non-regular entries leave no floor; stat errors fail closed.
 async function checkoutBirthFloors(
@@ -141,19 +160,8 @@ async function checkoutBirthFloors(
         (targetStat.status === "present" && targetStat.kind === "dir" && gitStat.status === "error")
       )
         throw new SessionStoreError("Could not inspect linked checkout generation.");
-      if (
-        targetStat.status === "present" &&
-        targetStat.kind === "dir" &&
-        gitStat.status === "present" &&
-        gitStat.kind === "file" &&
-        targetStat.birthtimeNs !== "0" &&
-        gitStat.birthtimeNs !== "0"
-      ) {
-        const targetBirth = BigInt(targetStat.birthtimeNs);
-        const gitBirth = BigInt(gitStat.birthtimeNs);
-        const newest = targetBirth > gitBirth ? targetBirth : gitBirth;
-        floors.set(root, Number(newest / 1_000_000n));
-      }
+      const floor = checkoutBirthFloorMs(targetStat, gitStat);
+      if (floor !== undefined) floors.set(root, floor);
     }
   }
   return floors;

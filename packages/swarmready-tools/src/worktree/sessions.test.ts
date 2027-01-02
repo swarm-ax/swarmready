@@ -17,8 +17,13 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 
-import { openT3State, t3Sessions } from "./sessions-t3.ts";
-import { sessionObservation, sessionRepo } from "./sessions.ts";
+import { checkoutBirthFloorMs, openT3State, t3Sessions } from "./sessions-t3.ts";
+import {
+  sessionObservation,
+  sessionRepo,
+  type SessionCheckoutPin,
+  type SessionRecord,
+} from "./sessions.ts";
 
 const now = Date.parse("2026-01-01T00:00:00Z");
 const old = "2025-01-01T00:00:00.000Z";
@@ -561,4 +566,152 @@ void test("stale closed rows before a live linked checkout birth floor emit chec
       chmodSync(linked, 0o700);
     }
   }
+});
+
+void test("SessionRecord restricts checkout_pin to locator rows", () => {
+  const base = {
+    id: "s1",
+    state: "completed" as const,
+    settled: true,
+    resumable: false,
+    retry: false,
+  };
+  const pin: SessionCheckoutPin = {
+    target: { dev: "1", ino: "2", birthtime_ns: "3" },
+    git_file: { dev: "1", ino: "4", birthtime_ns: "5" },
+  };
+  const validRecords: SessionRecord[] = [
+    { ...base, checkout: "none" },
+    { ...base },
+    { ...base, branch: "refs/heads/topic" },
+    { ...base, pr: { forge: "github", repo: "example/repo", id: 1 } },
+    { ...base, path: "/worktree" },
+    { ...base, path: "/worktree", checkout_pin: pin },
+    { ...base, admin_dir: "/repo/.git/worktrees/w", checkout_pin: pin },
+    { ...base, path: "/worktree", admin_dir: "/repo/.git/worktrees/w", checkout_pin: pin },
+  ];
+  assert.equal(validRecords.length, 8);
+  // @ts-expect-error -- checkout_pin requires path or admin_dir
+  const _pinNoLocator: SessionRecord = { ...base, checkout_pin: pin };
+  // @ts-expect-error -- checkout_pin cannot appear with branch only
+  const _pinBranchOnly: SessionRecord = { ...base, branch: "refs/heads/topic", checkout_pin: pin };
+  // @ts-expect-error -- checkout_pin cannot appear with pr only
+  const _pinPrOnly: SessionRecord = {
+    ...base,
+    pr: { forge: "github", repo: "example/repo", id: 1 },
+    checkout_pin: pin,
+  };
+  // @ts-expect-error -- checkout_pin cannot appear with checkout: "none"
+  const _pinWithNone: SessionRecord = { ...base, checkout: "none", checkout_pin: pin };
+  assert.equal([_pinNoLocator, _pinBranchOnly, _pinPrOnly, _pinWithNone].length, 4);
+});
+
+void test("checkoutBirthFloorMs rejects zero birthtimeNs and non-matching kinds", () => {
+  const dir = { status: "present" as const, kind: "dir" as const, dev: "1", ino: "2" };
+  const file = { status: "present" as const, kind: "file" as const, dev: "1", ino: "3" };
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "0" }, { ...file, birthtimeNs: "5000000" }),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "5000000" }, { ...file, birthtimeNs: "0" }),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "0" }, { ...file, birthtimeNs: "0" }),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs(
+      { ...dir, kind: "symlink", birthtimeNs: "5000000" },
+      { ...file, birthtimeNs: "6000000" },
+    ),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs(
+      { ...dir, birthtimeNs: "5000000" },
+      { ...file, kind: "dir", birthtimeNs: "6000000" },
+    ),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ status: "missing" }, { ...file, birthtimeNs: "6000000" }),
+    undefined,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "10000000" }, { ...file, birthtimeNs: "12999999" }),
+    12,
+  );
+  assert.equal(
+    checkoutBirthFloorMs({ ...dir, birthtimeNs: "15999999" }, { ...file, birthtimeNs: "12000000" }),
+    15,
+  );
+});
+
+void test("invalid closing ISO timestamps are ignored rather than causing false stale exclusions", async (t) => {
+  const { writer, linked, input } = fixture(t);
+  writeFileSync(join(linked, ".git"), "gitdir: /nonexistent\n");
+  const after = new Date(
+    Math.max(
+      Date.now(),
+      Number(lstatSync(join(linked, ".git"), { bigint: true }).birthtimeNs / 1_000_000n),
+    ),
+  ).toISOString();
+  const insert = writer.prepare(
+    `INSERT INTO ${prefix}threads VALUES (?, 'repo', ?, ?, ?, 'private')`,
+  );
+  const payload = (extra: object) =>
+    JSON.stringify({ worktreePath: linked, branch: "topic", ...extra });
+
+  // Only invalid timestamps: effectiveClosedMs is undefined -> keep path (fail-closed).
+  insert.run(
+    "onlyInvalid",
+    "closed",
+    "2025-02-30T00:00:00.000Z",
+    payload({
+      settledAt: "not-a-timestamp",
+      archivedAt: "2025-01-01T00:00:00Z",
+      deletedAt: "2025-01-01 00:00:00.000Z",
+    }),
+  );
+  // Invalid settledAt plus valid old archived_at -> valid old timestamp still marks stale.
+  insert.run("invalidSettledValidOldArchive", old, null, payload({ settledAt: "bad-date" }));
+  // Valid current settledAt plus invalid deleted_at -> invalid value ignored, keeps path.
+  insert.run(
+    "validCurrentInvalidDelete",
+    null,
+    "2025-02-30T00:00:00.000Z",
+    payload({ settledAt: after }),
+  );
+
+  const result = await t3Sessions.read({ ...input, now: Date.now() });
+  assert.equal(result.complete, true);
+  const rows = new Map(result.sessions.map((row) => [row.id, row]));
+  assert.deepEqual(rows.get("onlyInvalid"), {
+    id: "onlyInvalid",
+    state: "closed",
+    settled: true,
+    resumable: false,
+    retry: false,
+    path: linked,
+    branch: "refs/heads/topic",
+  });
+  assert.deepEqual(rows.get("invalidSettledValidOldArchive"), {
+    id: "invalidSettledValidOldArchive",
+    state: "closed",
+    settled: true,
+    resumable: false,
+    retry: false,
+    checkout: "none",
+  });
+  assert.deepEqual(rows.get("validCurrentInvalidDelete"), {
+    id: "validCurrentInvalidDelete",
+    state: "closed",
+    settled: true,
+    resumable: false,
+    retry: false,
+    path: linked,
+    branch: "refs/heads/topic",
+  });
 });

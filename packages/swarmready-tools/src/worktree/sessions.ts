@@ -35,7 +35,23 @@ export type SessionRecord = {
       admin_dir?: string;
       branch?: string;
       pr?: SessionPull;
-      checkout_pin?: SessionCheckoutPin;
+      checkout_pin?: never;
+    }
+  | {
+      checkout?: never;
+      path: string;
+      admin_dir?: string;
+      branch?: string;
+      pr?: SessionPull;
+      checkout_pin: SessionCheckoutPin;
+    }
+  | {
+      checkout?: never;
+      path?: string;
+      admin_dir: string;
+      branch?: string;
+      pr?: SessionPull;
+      checkout_pin: SessionCheckoutPin;
     }
 );
 
