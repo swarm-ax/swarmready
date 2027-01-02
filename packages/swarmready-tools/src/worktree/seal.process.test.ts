@@ -46,8 +46,14 @@ import {
   validateRecoveryRecord,
 } from "./recovery-record.ts";
 import { captureCheckoutPins } from "./recovery.ts";
+import { retire, retireEnvironment } from "./retire.ts";
 import { defaultSealBudgetMs, revalidateCandidates } from "./revalidation.ts";
-import { hashIndexSnapshot, sealCandidate, type SealCandidateResult } from "./seal.ts";
+import {
+  effectiveSealBudgetMs,
+  hashIndexSnapshot,
+  sealCandidate,
+  type SealCandidateResult,
+} from "./seal.ts";
 import { createLinuxStallWitness } from "./stall-witness.ts";
 
 const baseEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
@@ -2398,7 +2404,169 @@ void test("Step 6.3 peerCap and hasMountExceptions D_seal headroom: 1,073-peer 2
     );
     assert.equal(noHeadroom.ok, false);
     assert.equal(noHeadroom.reason, "inspection-timeout");
+
+    // 6. F1: explicit non-default tight sealBudgetMs (500ms) with hasMountExceptions: true and
+    //    processScanBudgetMs: 4000 must honor 500ms verbatim (never inflate to 4,500ms).
+    assert.equal(effectiveSealBudgetMs(true, 500, 4000), 500);
+    assert.equal(effectiveSealBudgetMs(true, undefined, 4000), defaultSealBudgetMs + 4000);
+    assert.equal(
+      effectiveSealBudgetMs(true, defaultSealBudgetMs, 4000),
+      defaultSealBudgetMs + 4000,
+    );
+    assert.equal(
+      effectiveSealBudgetMs(true, undefined, undefined),
+      defaultSealBudgetMs + defaultProcessScanBudgetMs,
+    );
+    assert.equal(
+      effectiveSealBudgetMs(true, defaultSealBudgetMs, undefined),
+      defaultSealBudgetMs + defaultProcessScanBudgetMs,
+    );
+    assert.equal(effectiveSealBudgetMs(false, undefined, 4000), defaultSealBudgetMs);
+    assert.equal(effectiveSealBudgetMs(false, defaultSealBudgetMs, 4000), defaultSealBudgetMs);
+    clock = 1000;
+    let tightScanDeadline: number | undefined;
+    const baseProvider6 = makeCleanProcMount(baseMount);
+    const tightBudgetRes = await withGitSelection(() =>
+      sealCandidate({
+        candidateIndex: 0,
+        repo,
+        common,
+        candidate: cand,
+        pins: pinned.pins,
+        baselineMountTable: parseMounts(baseMount),
+        processScanObservedAt: 1000,
+        peerGitBaseline: baseline1073,
+        releasedAt,
+        admission,
+        hold,
+        processMount: {
+          ...baseProvider6,
+          hasMountExceptions: true,
+          scanBatchWithSnapshot: async (candidates, allowlist, scanOptions) => {
+            tightScanDeadline = scanOptions?.deadlineMs;
+            clock += 600;
+            return baseProvider6.scanBatchWithSnapshot(candidates, allowlist, scanOptions);
+          },
+        },
+        journalDir,
+        userConfigPath: cfgPath,
+        sealBudgetMs: 500,
+        processScanBudgetMs: 4000,
+        monotonic: () => clock,
+        now,
+        peerSnapshot: makePeerSnapshot(100),
+        retryCommand: "R",
+        recoveryCommand: "H",
+        exportCommand: "E",
+      }),
+    );
+    assert.equal(
+      tightScanDeadline,
+      1500,
+      "explicit tight sealBudgetMs=500 must not be inflated by processScanBudgetMs",
+    );
+    assert.equal(tightBudgetRes.ok, false);
+    assert.equal(tightBudgetRes.reason, "inspection-timeout");
   } finally {
     process.env.PATH = savedPath;
   }
+});
+
+void test("F2: retire-run seal timeout diagnostic reports effective seal budget (9,000ms) when hasMountExceptions is true", async (t) => {
+  const { root, repo, lockDir, journalDir, git, witness } = makeFixture(t);
+  const remote = join(root, "origin.git");
+  git(root, "init", "--bare", "-q", "-b", "main", remote);
+  git(repo, "remote", "add", "origin", remote);
+  git(repo, "push", "-q", "-u", "origin", "main");
+  const wt = join(root, "wt-f2-diag");
+  git(repo, "worktree", "add", "-q", "--detach", wt, "HEAD");
+  const realWt = realpathSync(wt);
+  const admin = realpathSync(git(realWt, "rev-parse", "--absolute-git-dir"));
+  agedTree(realWt);
+  agedTree(admin);
+
+  const excCfgPath = join(root, "config", "worktree-exceptions.json");
+  writeFileSync(
+    excCfgPath,
+    JSON.stringify({
+      retire: "advise",
+      containerMountAllowlist: [
+        {
+          source: "/",
+          destination: "/host",
+          readOnly: true,
+          image: "prom/node-exporter",
+          name: "/exporter",
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+
+  const baseMount = [
+    "20 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+    "21 20 0:4 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw",
+    "",
+  ].join("\n");
+  const expectedBudget = defaultSealBudgetMs + defaultProcessScanBudgetMs;
+  const elapsedMs = expectedBudget + 500;
+  let clock = 1000;
+
+  const res = await retire(
+    [
+      "--repo-dir",
+      repo,
+      "--default-branch",
+      "main",
+      "--ownership",
+      "none",
+      "--min-idle-hours",
+      "1",
+      "--remote-reachability",
+      "local-tracking",
+      "--unknown-ignored-bytes",
+      "1024",
+      "--classify-command",
+      "echo classify",
+      "--export-command",
+      "echo export",
+      "--user-config",
+      excCfgPath,
+      "--apply",
+      "--path",
+      realWt,
+    ],
+    true,
+    {
+      ...retireEnvironment(),
+      cwd: repo,
+      platform: "linux",
+      env: { ...baseEnv, AGENT_EVIDENCE_ROOT_WITHIN: root },
+    },
+    {
+      journalDir,
+      lockDir,
+      stallWitness: witness,
+      processMount: createLinuxProcessMountProvider({
+        readMountinfo: () => baseMount,
+        processSource: () => ({
+          paths: [],
+          complete: true,
+          partial: false,
+          match: () => ({ active: false, exposed: false }),
+        }),
+        witness,
+        monotonic: () => clock,
+      }),
+      monotonic: () => clock,
+      onSealEvent: (event) => {
+        if (event === "diff:6.0a") clock += elapsedMs;
+      },
+    },
+  );
+  const row = res.rows[0];
+  assert.ok(row !== undefined);
+  assert.equal(row.verdict, "keep");
+  assert.equal(row.reason, "inspection-timeout");
+  assert.equal(row.diagnostic, `timeout: step6.0-seal (${elapsedMs}ms/${expectedBudget}ms)`);
 });

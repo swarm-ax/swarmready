@@ -783,6 +783,21 @@ function hasAttributesFile(paths: readonly string[]): boolean | undefined {
   return false;
 }
 
+export function effectiveSealBudgetMs(
+  hasMountExceptions: boolean,
+  sealBudgetMs?: number,
+  processScanBudgetMs?: number,
+): number {
+  if (sealBudgetMs !== undefined && sealBudgetMs !== defaultSealBudgetMs) return sealBudgetMs;
+  if (!hasMountExceptions) return defaultSealBudgetMs;
+  const rawProcessScanBudgetMs = processScanBudgetMs ?? defaultProcessScanBudgetMs;
+  const headroomMs =
+    Number.isFinite(rawProcessScanBudgetMs) && rawProcessScanBudgetMs > 0
+      ? rawProcessScanBudgetMs
+      : 0;
+  return defaultSealBudgetMs + headroomMs;
+}
+
 // Step 6: seal the final observation per candidate within D_seal (5,000 ms).
 // Covers 6.0a, 6.0b (F21 + F28), 6.1 (F9), 6.2 (nsec index + O3 hash-object + F15),
 // 6.3 (F5 + O9 + F29 diff-immediately-before-read), 6.4 (F11 + O10 compact record),
@@ -790,18 +805,11 @@ function hasAttributesFile(paths: readonly string[]): boolean | undefined {
 export async function sealCandidate(options: SealCandidateOptions): Promise<SealCandidateResult> {
   const monotonic = options.monotonic ?? (() => performance.now());
   const now = options.now ?? Date.now;
-  const baseSealBudgetMs = options.sealBudgetMs ?? defaultSealBudgetMs;
-  const rawProcessScanBudgetMs = options.processScanBudgetMs ?? defaultProcessScanBudgetMs;
-  const processScanHeadroomMs =
-    options.processMount.hasMountExceptions === true &&
-    Number.isFinite(rawProcessScanBudgetMs) &&
-    rawProcessScanBudgetMs > 0 &&
-    (options.sealBudgetMs === undefined ||
-      options.sealBudgetMs === defaultSealBudgetMs ||
-      options.processScanBudgetMs !== undefined)
-      ? rawProcessScanBudgetMs
-      : 0;
-  const sealBudgetMs = baseSealBudgetMs + processScanHeadroomMs;
+  const sealBudgetMs = effectiveSealBudgetMs(
+    options.processMount.hasMountExceptions === true,
+    options.sealBudgetMs,
+    options.processScanBudgetMs,
+  );
   const commitBudgetMs = options.commitBudgetMs ?? defaultCommitBudgetMs;
   const deadlineMs = monotonic() + sealBudgetMs;
   const remainingCap = () =>

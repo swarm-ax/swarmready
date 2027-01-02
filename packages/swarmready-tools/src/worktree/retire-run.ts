@@ -119,6 +119,7 @@ import {
   revalidateCandidates,
 } from "./revalidation.ts";
 import {
+  effectiveSealBudgetMs,
   hashIndexSnapshot,
   linuxVisibilityConsentNext,
   sealCandidate,
@@ -3267,7 +3268,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
               ? formatTimeoutDiagnostic(
                   sealRes.detail.includes("6.3") ? "step6.3-peer-drift" : sealStage,
                   monotonic() - sealStart,
-                  sealBudgetMs,
+                  effectiveSealBudgetMs(processMount.hasMountExceptions === true, sealBudgetMs),
                 )
               : undefined;
           finalRows.push({
