@@ -278,10 +278,16 @@ export async function executeManualEvidenceDiscard(
       };
     }
     if (match.uncertain !== undefined || scan.view.partial !== false) {
+      const suffix =
+        match.uncertain !== undefined
+          ? " # " + JSON.stringify(match.uncertain)
+          : scan.view.partialReason === undefined
+            ? ""
+            : " # " + scan.view.partialReason;
       return {
         ok: false,
         reason: "unknown-checkout-process",
-        next: procNext,
+        next: procNext + suffix,
         mutated: false,
         detail: "incomplete process scan before discard",
       };
@@ -290,7 +296,8 @@ export async function executeManualEvidenceDiscard(
     return {
       ok: false,
       reason: "unknown-checkout-process",
-      next: procNext,
+      next:
+        procNext + (scan.view.partialReason === undefined ? "" : " # " + scan.view.partialReason),
       mutated: false,
       detail: "incomplete process scan before discard",
     };

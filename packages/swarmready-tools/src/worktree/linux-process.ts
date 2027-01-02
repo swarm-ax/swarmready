@@ -205,27 +205,89 @@ export function canonicalPath(path: string): string {
   const raw = Buffer.from(path).toString("latin1");
   return canonical(proc, new Map(), "", raw) ?? lexical(raw) ?? raw;
 }
-function parseStarttime(raw: string): string | undefined {
+interface TaskStat {
+  state: string;
+  threads: number;
+  start: string;
+}
+type TaskLiveness = "live" | "exited" | "reused" | "surviving-threads" | "unreadable";
+
+function parseTaskStat(raw: string): TaskStat | undefined {
   const end = raw.lastIndexOf(") ");
   if (end < 0) return undefined;
-  const value = raw
+  const fields = raw
     .slice(end + 2)
     .trim()
-    .split(/\s+/u)[19];
-  return value !== undefined && /^\d+$/u.test(value) ? value : undefined;
-}
-function starttime(fs: Proc, dir: string): string | undefined {
-  try {
-    return parseStarttime(fs.read(dir + "/stat"));
-  } catch {
+    .split(/\s+/u);
+  const state = fields[0];
+  const threadsRaw = fields[17];
+  const start = fields[19];
+  if (
+    state === undefined ||
+    state.length !== 1 ||
+    threadsRaw === undefined ||
+    !/^\d+$/u.test(threadsRaw) ||
+    start === undefined ||
+    !/^\d+$/u.test(start)
+  )
     return undefined;
+  return { state, threads: Number(threadsRaw), start };
+}
+
+function isDeadState(state: string): boolean {
+  return state === "Z" || state === "X" || state === "x";
+}
+
+function classifyTask(
+  fs: Proc,
+  dir: string,
+  expectedStart: string,
+  requireWholeProcessDead: boolean,
+): TaskLiveness {
+  let raw: string;
+  try {
+    raw = fs.read(dir + "/stat");
+  } catch (error) {
+    if (!gone(error)) return "unreadable";
+    if (!requireWholeProcessDead) return "exited";
+    const base = dir.split("/task/")[0] ?? dir;
+    if (dir === base) return "exited";
+    let tids: string[];
+    try {
+      tids = fs.list(base + "/task");
+    } catch (taskError) {
+      return gone(taskError) ? "exited" : "unreadable";
+    }
+    if (tids.length === 0) return "exited";
+    const pid = base.slice("/proc/".length);
+    if (tids.length === 1 && tids[0] === pid) {
+      let leaderRaw: string;
+      try {
+        leaderRaw = fs.read(base + "/stat");
+      } catch (leaderError) {
+        return gone(leaderError) ? "exited" : "unreadable";
+      }
+      const leaderStat = parseTaskStat(leaderRaw);
+      if (leaderStat === undefined) return "unreadable";
+      if (isDeadState(leaderStat.state) && leaderStat.threads === 1) return "exited";
+    }
+    return "surviving-threads";
   }
+  const stat = parseTaskStat(raw);
+  if (stat === undefined) return "unreadable";
+  if (stat.start !== expectedStart) return "reused";
+  if (isDeadState(stat.state))
+    return !requireWholeProcessDead || stat.threads === 1 ? "exited" : "surviving-threads";
+  return "live";
 }
 interface Reader {
   dir: string;
   root: string;
+  start: bigint;
 }
-interface Task extends Reader {
+interface Task {
+  dir: string;
+  root: string;
   ns: string;
   start: string;
   files: boolean;
@@ -263,17 +325,25 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   const pids = fs.list("/proc");
   const info = fs.read("/proc/self/mountinfo");
   const own = parseMounts(info);
-  let complete = fullView(fs, pids, info) && own.some((m) => m.point === "/");
+  const scanState: { incompleteReason?: string; changedReason?: string } = {};
+  function markIncomplete(tag: string) {
+    scanState.incompleteReason ??= tag;
+  }
+  function markChanged(tag: string) {
+    scanState.changedReason ??= tag;
+  }
+  if (!fullView(fs, pids, info) || !own.some((m) => m.point === "/"))
+    markIncomplete("procfs-incomplete");
   // A chrooted inspector sees only part of its namespace.
   try {
-    if (!same(fs.stat("/proc/1/root"), fs.stat("/"))) complete = false;
+    if (!same(fs.stat("/proc/1/root"), fs.stat("/"))) markIncomplete("inspector-chrooted");
   } catch {
     // Without privileges PID 1 is an unreadable process and keeps the checkout.
   }
   // A chrooted reader sees only part of its namespace. Prefer a live task at /.
   const readers = new Map<string, Reader>();
   const self = fs.link("/proc/self/ns/mnt");
-  readers.set(self, { dir: "/proc/self", root: "/" });
+  readers.set(self, { dir: "/proc/self", root: "/", start: 0n });
   const tasks: Task[] = [];
   const denied = new Map<string, Permission>();
   const paths = new Set<string>();
@@ -283,7 +353,6 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   const tables: Table[] = [own];
   // Where to follow links for each table. A chrooted reader's table uses text only.
   const prefixes: (string | undefined)[] = [""];
-  let changed = false;
   const snapshots = new Map<string, string>([["/proc/self/mountinfo", info]]);
   const scoped = options.visibility === "same-uid-visible";
   const unreadable = new Map<string, Map<string, string>>();
@@ -294,29 +363,45 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   >();
   let otherUidSkipped = 0;
   function checkStart(dir: string, expected: string): boolean {
-    try {
-      const current = parseStarttime(fs.read(dir + "/stat"));
-      if (current === undefined) complete = false;
-      else if (current !== expected) changed = true;
-    } catch (error) {
-      if (gone(error)) return false;
-      complete = false;
-    }
+    const status = classifyTask(fs, dir, expected, false);
+    if (status === "exited") return false;
+    if (status === "reused") markChanged("task-pid-reused");
+    else if (status === "unreadable") markIncomplete("task-stat-unreadable");
     return true;
+  }
+  function dropUnreadable(dir: string) {
+    const base = dir.split("/task/")[0] ?? dir;
+    const dirs = unreadable.get(base);
+    dirs?.delete(dir);
+    if (dirs !== undefined && dirs.size === 0) unreadable.delete(base);
   }
   function failure(
     dir: string,
     error: unknown,
     expectedNs: string | undefined,
     expectedStart: string,
-  ) {
-    if (gone(error)) return;
-    if (
-      (error as NodeJS.ErrnoException).code !== "EACCES" &&
-      (error as NodeJS.ErrnoException).code !== "EPERM"
-    ) {
-      complete = false;
-      return;
+    files: boolean,
+  ): boolean {
+    if (gone(error)) return false;
+    const errCode = code(error);
+    if (errCode !== "EACCES" && errCode !== "EPERM") {
+      markIncomplete("proc-read-error");
+      return false;
+    }
+    const status = classifyTask(fs, dir, expectedStart, files);
+    if (status === "exited") return false;
+    if (status === "surviving-threads") {
+      markChanged("task-files-surviving-threads");
+      return false;
+    }
+    if (status === "reused") {
+      if (scoped) markChanged("denied-task-pid-reused");
+      else markIncomplete("denied-task-pid-reused");
+      return false;
+    }
+    if (status === "unreadable") {
+      markIncomplete("denied-task-stat-unreadable");
+      return false;
     }
     try {
       if (scoped) {
@@ -324,22 +409,58 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
         const dirs = unreadable.get(base) ?? new Map<string, string>();
         dirs.set(dir, expectedStart);
         unreadable.set(base, dirs);
-        if (
-          checkStart(dir, expectedStart) &&
-          expectedNs !== undefined &&
-          fs.link(dir + "/ns/mnt") !== expectedNs
-        )
-          changed = true;
-        return;
+        if (expectedNs !== undefined && fs.link(dir + "/ns/mnt") !== expectedNs)
+          markChanged("denied-task-ns-changed");
+        return true;
       }
       if (!denied.has(dir)) denied.set(dir, permission(fs, dir));
-      if (
-        (expectedNs !== undefined && fs.link(dir + "/ns/mnt") !== expectedNs) ||
-        starttime(fs, dir) !== expectedStart
-      )
-        complete = false;
-    } catch (error) {
-      if (!scoped || !gone(error)) complete = false;
+      if (expectedNs !== undefined && fs.link(dir + "/ns/mnt") !== expectedNs) {
+        markIncomplete("denied-task-ns-changed");
+        return false;
+      }
+      const recheck = classifyTask(fs, dir, expectedStart, files);
+      if (recheck === "exited") {
+        denied.delete(dir);
+        return false;
+      }
+      if (recheck === "surviving-threads") {
+        denied.delete(dir);
+        markChanged("task-files-surviving-threads");
+        return false;
+      }
+      if (recheck === "reused") {
+        markIncomplete("denied-task-pid-reused");
+        return false;
+      }
+      if (recheck === "unreadable") {
+        markIncomplete("denied-task-stat-unreadable");
+        return false;
+      }
+      return true;
+    } catch (err) {
+      if (gone(err)) {
+        const after = classifyTask(fs, dir, expectedStart, files);
+        if (after === "exited") {
+          if (scoped) dropUnreadable(dir);
+          else denied.delete(dir);
+          return false;
+        }
+        if (after === "surviving-threads") {
+          if (scoped) dropUnreadable(dir);
+          else denied.delete(dir);
+          markChanged("task-files-surviving-threads");
+          return false;
+        }
+        if (after === "reused") {
+          if (scoped) markChanged("denied-task-pid-reused");
+          else markIncomplete("denied-task-pid-reused");
+          return false;
+        }
+        markIncomplete("denied-task-ns-gone");
+        return false;
+      }
+      markIncomplete("denied-task-verify-failed");
+      return false;
     }
   }
   for (const pid of pids) {
@@ -348,22 +469,22 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
     const base = "/proc/" + pid;
     if (scoped) {
       try {
-        const start = parseStarttime(fs.read(base + "/stat"));
+        const baseStat = parseTaskStat(fs.read(base + "/stat"));
         const status = fs.read(base + "/status");
         const uids = /^Uid:[ \t]*(\d+(?:[ \t]+\d+)*)[ \t]*$/mu.exec(status)?.[1]?.split(/[ \t]+/u);
         const selfUid = process.getuid?.();
-        if (uids === undefined || selfUid === undefined || start === undefined) {
-          complete = false;
+        if (uids === undefined || selfUid === undefined || baseStat === undefined) {
+          markIncomplete("process-stat-unreadable");
           continue;
         }
         if (!uids.includes(String(selfUid))) {
           otherUidSkipped++;
-          checkStart(base, start);
+          checkStart(base, baseStat.start);
           continue;
         }
-        processStarts.set(base, start);
+        processStarts.set(base, baseStat.start);
       } catch (error) {
-        if (!gone(error)) complete = false;
+        if (!gone(error)) markIncomplete("process-stat-unreadable");
         continue;
       }
     }
@@ -372,8 +493,8 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       tids = fs.list(base + "/task");
     } catch (error) {
       const start = processStarts.get(base);
-      if (start !== undefined) failure(base, error, undefined, start);
-      else if (!gone(error)) complete = false;
+      if (start !== undefined) failure(base, error, undefined, start, true);
+      else if (!gone(error)) markIncomplete("task-list-unreadable");
       continue;
     }
     let live = false;
@@ -381,31 +502,30 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
     for (const tid of [pid, ...tids.filter((t) => t !== pid)]) {
       if (tid === pid && !tids.includes(pid)) continue;
       const dir = base + "/task/" + tid;
-      let start: string | undefined;
+      let taskStat: TaskStat | undefined;
       try {
-        start = parseStarttime(fs.read(dir + "/stat"));
+        taskStat = parseTaskStat(fs.read(dir + "/stat"));
       } catch (error) {
-        if (gone(error)) {
-          if (!scoped) changed = true;
-          continue;
-        }
-        complete = false;
+        if (gone(error)) continue;
+        markIncomplete("task-stat-unreadable");
         break;
       }
-      if (start === undefined) {
-        complete = false;
+      if (taskStat === undefined) {
+        markIncomplete("task-stat-invalid");
         break;
       }
+      if (isDeadState(taskStat.state)) continue;
+      const start = taskStat.start;
       let ns: string;
       try {
         ns = fs.link(dir + "/ns/mnt");
       } catch (error) {
         if (scoped) {
-          failure(dir, error, undefined, start);
+          failure(dir, error, undefined, start, tid === pid || !live);
           continue;
         }
         if (!gone(error)) {
-          complete = false;
+          markIncomplete("task-ns-unreadable");
           break;
         }
         continue;
@@ -424,8 +544,14 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
         const cwd = fs.link(dir + "/cwd");
         const task: Task = { dir, cwd, root, ns, start, files: tid === pid || !live };
         tasks.push(task);
+        const startTick = BigInt(start);
         const previous = readers.get(ns);
-        if (!previous || (previous.root !== "/" && root === "/")) readers.set(ns, { dir, root });
+        if (
+          !previous ||
+          (previous.root !== "/" && root === "/") ||
+          (previous.root === root && startTick < previous.start)
+        )
+          readers.set(ns, { dir, root, start: startTick });
         if (scoped) live = true;
         if (tid !== pid) continue;
         live = true;
@@ -436,17 +562,20 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
           // Inspection retries the links and records the failure.
         }
       } catch (error) {
-        if (!scoped && readers.get(ns)?.root !== "/" && !gone(error)) complete = false;
-        failure(dir, error, ns, start);
-        // Threads share the leader's credentials. The process is already recorded as unreadable.
-        if (!scoped && tid === pid && (code(error) === "EACCES" || code(error) === "EPERM")) break;
+        const liveDenied = failure(dir, error, ns, start, tid === pid || !live);
+        if (liveDenied) {
+          if (!scoped && readers.get(ns)?.root !== "/")
+            markIncomplete("foreign-ns-root-unreadable");
+          // Threads share the leader's credentials. The process is already recorded as unreadable.
+          if (!scoped && tid === pid) break;
+        }
       }
     }
   }
   for (const [ns, reader] of Array.from(readers)) {
     if (ns === self) continue;
     // A chrooted reader omits mounts outside its root and never gives full coverage.
-    if (reader.root !== "/") complete = false;
+    if (reader.root !== "/") markIncomplete("foreign-ns-chrooted");
     const path = reader.dir + "/mountinfo";
     try {
       const raw = fs.read(path);
@@ -455,8 +584,9 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
       namespaces.set(ns, table);
       prefixes.push(reader.root === "/" ? reader.dir + "/root" : undefined);
       snapshots.set(path, raw);
-    } catch {
-      complete = false;
+    } catch (error) {
+      if (gone(error)) markChanged("foreign-ns-reader-exited");
+      else markIncomplete("foreign-mountinfo-unreadable");
     }
   }
   function add(name: string) {
@@ -472,13 +602,14 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
     dir: string,
     ns: string,
     start: string,
+    files: boolean,
     link: string,
     first?: string,
     known?: Identity,
   ) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const path = attempt === 0 && first !== undefined ? first : fs.link(link);
+        let path = attempt === 0 && first !== undefined ? first : fs.link(link);
         if (nonPath(path)) return;
         add(path);
         if (path.endsWith(deleted)) return;
@@ -487,10 +618,60 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
           ref = attempt === 0 && known !== undefined ? known : fs.stat(link);
         } catch (error) {
           if (gone(error)) {
-            if (attempt === 1) complete = false;
-            continue;
+            if (attempt === 0) continue;
+            if (link.includes("/fd/") && code(error) !== "EINVAL") {
+              let nextPath: string;
+              try {
+                nextPath = fs.link(link);
+              } catch (linkError) {
+                const linkCode = code(linkError);
+                if (linkCode === "ENOENT" || linkCode === "ESRCH") return;
+                failure(dir, linkError, ns, start, files);
+                return;
+              }
+              if (nonPath(nextPath)) return;
+              add(nextPath);
+              if (nextPath.endsWith(deleted)) return;
+              path = nextPath;
+              try {
+                ref = fs.stat(link);
+              } catch (statError) {
+                const statCode = code(statError);
+                if (statCode === "ENOENT" || statCode === "ESRCH") {
+                  try {
+                    fs.link(link);
+                    markIncomplete("inspect-fd-stat-gone");
+                  } catch (probeError) {
+                    const probeCode = code(probeError);
+                    if (probeCode === "ENOENT" || probeCode === "ESRCH") return;
+                    failure(dir, probeError, ns, start, files);
+                  }
+                  return;
+                }
+                if (statCode === "EINVAL") {
+                  markIncomplete("inspect-fd-stat-gone");
+                  return;
+                }
+                failure(dir, statError, ns, start, files);
+                return;
+              }
+            } else {
+              const status = classifyTask(fs, dir, start, files);
+              if (status === "exited") return;
+              if (status === "reused") {
+                markChanged("task-pid-reused");
+                return;
+              }
+              if (status === "surviving-threads") {
+                markChanged("task-files-surviving-threads");
+                return;
+              }
+              markIncomplete("inspect-link-stat-gone");
+              return;
+            }
+          } else {
+            throw error;
           }
-          throw error;
         }
         let resolvedName = false;
         for (const candidate of [path, dir + "/root" + path]) {
@@ -527,20 +708,20 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
           }
         }
       } catch (error) {
-        if (!gone(error)) failure(dir, error, ns, start);
+        if (!gone(error)) failure(dir, error, ns, start, files);
         return;
       }
     }
   }
   for (const { dir, root, cwd, ns, start, files, links } of tasks) {
-    inspect(dir, ns, start, dir + "/root", root, links?.root);
-    inspect(dir, ns, start, dir + "/cwd", cwd, links?.cwd);
+    inspect(dir, ns, start, files, dir + "/root", root, links?.root);
+    inspect(dir, ns, start, files, dir + "/cwd", cwd, links?.cwd);
     if (!files) continue;
-    inspect(dir, ns, start, dir + "/exe");
+    inspect(dir, ns, start, true, dir + "/exe");
     try {
-      for (const fd of fs.list(dir + "/fd")) inspect(dir, ns, start, dir + "/fd/" + fd);
+      for (const fd of fs.list(dir + "/fd")) inspect(dir, ns, start, true, dir + "/fd/" + fd);
     } catch (error) {
-      failure(dir, error, ns, start);
+      failure(dir, error, ns, start, true);
     }
     try {
       for (const line of fs.read(dir + "/maps").split("\n")) {
@@ -551,35 +732,36 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
         if (path.includes("\\012")) add(path.replaceAll("\\012", "\n"));
       }
     } catch (error) {
-      failure(dir, error, ns, start);
+      failure(dir, error, ns, start, true);
     }
   }
-  for (const { dir, ns, start } of tasks) {
-    if (scoped) {
-      if (checkStart(dir, start)) {
-        try {
-          if (fs.link(dir + "/ns/mnt") !== ns) changed = true;
-        } catch (error) {
-          if (!gone(error)) complete = false;
-        }
-      }
+  for (const { dir, ns, start, files } of tasks) {
+    const status = classifyTask(fs, dir, start, files);
+    if (status === "exited") continue;
+    if (status === "reused") {
+      markChanged("task-pid-reused");
+      continue;
+    }
+    if (status === "surviving-threads") {
+      markChanged("task-files-surviving-threads");
+      continue;
+    }
+    if (status === "unreadable") {
+      markIncomplete("task-recheck-stat-unreadable");
       continue;
     }
     try {
-      const currentStart = starttime(fs, dir);
-      if (currentStart === undefined) {
-        try {
-          fs.link(dir + "/ns/mnt");
-          changed = true;
-        } catch (error) {
-          if (!gone(error)) complete = false;
-        }
-      } else if (currentStart !== start || fs.link(dir + "/ns/mnt") !== ns) {
-        changed = true;
-      }
+      if (fs.link(dir + "/ns/mnt") !== ns) markChanged("task-ns-changed");
     } catch (error) {
-      if (!gone(error)) complete = false;
-      else changed = true;
+      if (!gone(error)) {
+        markIncomplete("task-ns-recheck-unreadable");
+      } else {
+        const after = classifyTask(fs, dir, start, files);
+        if (after === "exited") continue;
+        if (after === "reused") markChanged("task-pid-reused");
+        else if (after === "surviving-threads") markChanged("task-files-surviving-threads");
+        else markIncomplete("task-ns-gone-while-live");
+      }
     }
   }
   const cache: CanonicalCache = new Map();
@@ -656,9 +838,9 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   for (const [file, raw] of Array.from(snapshots)) {
     if (proofSnapshots.has(file)) continue;
     try {
-      if (fs.read(file) !== raw) changed = true;
+      if (fs.read(file) !== raw) markChanged("mountinfo-snapshot-changed");
     } catch {
-      changed = true;
+      markChanged("mountinfo-snapshot-changed");
     }
   }
   for (const [base, start] of Array.from(processStarts)) {
@@ -666,11 +848,12 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
   }
   for (const [file, { dir, raw, start, denied }] of Array.from(proofSnapshots)) {
     try {
-      if (fs.read(file) !== raw) changed = true;
-      if (denied && !rootIsDenied(fs, dir) && checkStart(dir, start)) changed = true;
+      if (fs.read(file) !== raw) markChanged("proof-mountinfo-changed");
+      if (denied && !rootIsDenied(fs, dir) && checkStart(dir, start))
+        markChanged("proof-root-changed");
     } catch (error) {
-      if (snapshots.has(file)) changed = true;
-      if (!gone(error) || checkStart(dir, start)) complete = false;
+      if (snapshots.has(file)) markChanged("mountinfo-snapshot-changed");
+      if (!gone(error) || checkStart(dir, start)) markIncomplete("proof-mountinfo-unreadable");
     }
   }
   for (const dirs of unreadable.values()) {
@@ -773,25 +956,65 @@ function scan(fs: Proc, inspector: number | undefined, options: ScanOptions) {
     }
     return verdict;
   }
+  const scanComplete = scanState.incompleteReason === undefined;
+  const changed = scanState.changedReason !== undefined;
   return {
     paths: [...paths],
-    complete: complete && !changed && denied.size === 0 && unreadable.size === 0,
+    complete: scanComplete && !changed && denied.size === 0 && unreadable.size === 0,
+    scanComplete,
     changed,
+    incompleteReason: scanState.incompleteReason,
+    changedReason: scanState.changedReason,
     match,
-    partial: !complete || changed,
+    partial: !scanComplete || changed,
   };
 }
+const maxScanAttempts = 3;
+const retryBudgetMs = 1200;
+
 export function linuxPaths(fs: Proc = proc, inspector?: number, options: ScanOptions = {}): View {
+  const startedAt = performance.now();
   try {
-    const view = scan(fs, inspector, options);
-    const chosen = view.changed ? scan(fs, inspector, options) : view;
+    let attempts = 1;
+    let chosen = scan(fs, inspector, options);
+    let budgetCapped = false;
+    while (chosen.changed && chosen.scanComplete && attempts < maxScanAttempts) {
+      if (performance.now() - startedAt >= retryBudgetMs) {
+        budgetCapped = true;
+        break;
+      }
+      attempts++;
+      chosen = scan(fs, inspector, options);
+    }
+    let partialReason: string | undefined;
+    if (chosen.partial) {
+      if (!chosen.scanComplete) {
+        partialReason = "incomplete:" + (chosen.incompleteReason ?? "unknown");
+      } else {
+        partialReason =
+          "changed:" +
+          (chosen.changedReason ?? "unknown") +
+          " (attempts=" +
+          String(attempts) +
+          "/" +
+          String(maxScanAttempts) +
+          (budgetCapped ? ", budget-capped" : "") +
+          ")";
+      }
+    }
     return {
       paths: chosen.paths,
       complete: chosen.complete,
       partial: chosen.partial,
+      ...(partialReason === undefined ? {} : { partialReason }),
       match: chosen.match,
     };
   } catch {
-    return { paths: [], complete: false };
+    return {
+      paths: [],
+      complete: false,
+      partial: true,
+      partialReason: "incomplete:scan-exception",
+    };
   }
 }

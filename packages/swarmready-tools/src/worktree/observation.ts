@@ -15,6 +15,7 @@ export interface View {
   paths: string[];
   complete: boolean;
   partial?: boolean;
+  partialReason?: string;
   failure?: string;
   containerWarning?: "container mounts not inspected";
   match?: (target: string, allow?: string[], admin?: string) => Match;
@@ -136,6 +137,7 @@ export async function scanBatch(
     ...(inspection.absent ? { containerWarning: "container mounts not inspected" as const } : {}),
     complete: overlaps !== undefined && view.complete,
     partial: overlaps === undefined || (view.partial ?? !view.complete),
+    ...(view.partialReason === undefined ? {} : { partialReason: view.partialReason }),
     matches,
   };
 }
@@ -251,6 +253,7 @@ export function restoreScan(targets: string[], { matches, ...view }: Scan): View
     paths: view.paths,
     complete: view.complete,
     ...(view.partial === undefined ? {} : { partial: view.partial }),
+    ...(view.partialReason === undefined ? {} : { partialReason: view.partialReason }),
     ...(view.containerWarning === undefined ? {} : { containerWarning: view.containerWarning }),
   };
   if (!matches) return resultView;
