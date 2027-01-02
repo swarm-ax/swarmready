@@ -33,7 +33,13 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
   void test(signal + " stops the compiler group and removes partial IR", async (t) => {
     const root = temporary(t);
     const dir = join(root, "packages", "tools");
-    for (const file of ["check-native.ts", "native/map-iteration.ts", "../../tools/git.ts"])
+    for (const file of [
+      "check-native.ts",
+      "native/check-ir.ts",
+      "native/map-iteration.ts",
+      "native/union-retype.ts",
+      "../../tools/git.ts",
+    ])
       write(
         join(dir, file),
         readFileSync(join(import.meta.dirname, "../packages/swarmready-tools", file), "utf8"),

@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 
 import { killActiveCommandGroups, runCommandAsync } from "../../tools/git.ts";
-import { checkMapIteration } from "./native/map-iteration.ts";
+import { checkNativeIr } from "./native/check-ir.ts";
 
 function targets(value: unknown): string[] {
   if (typeof value === "string") return [value];
@@ -134,16 +134,16 @@ if (import.meta.main) {
           dir,
           600_000,
         );
-        const loops =
+        const irProblems =
           !cancelled && result.status === 0 && selected.has(entry)
-            ? await checkMapIteration(compiler, dir, entry, flags, sources)
+            ? await checkNativeIr(compiler, dir, entry, flags, sources)
             : [];
-        return { result, loops };
+        return { result, irProblems };
       }),
     );
-    for (const [index, { result, loops }] of results.entries()) {
+    for (const [index, { result, irProblems }] of results.entries()) {
       if (process.exitCode === 130 || process.exitCode === 143) break;
-      problems.push(...loops);
+      problems.push(...irProblems);
       if (result.status === 0) continue;
       const entry = entries[index] ?? "";
       const output = (result.stdout + result.stderr).trim().split("\n");
