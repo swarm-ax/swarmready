@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -17,15 +18,24 @@ import { test } from "node:test";
 
 import { shellQuote } from "../shared/output.ts";
 import { ageTree, first, idleProcessMount, makeFixture } from "../test/retire-e2e-fixture.ts";
-import { execFileSync, testGitPath, withTestGit } from "../test/worktree-process.ts";
+import {
+  execFileSync,
+  lockFixtureRoot,
+  testGitPath,
+  withTestGit,
+} from "../test/worktree-process.ts";
 import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
+import { evaluateEligibility } from "./eligibility.ts";
+import { emptyOptions } from "./gate.ts";
 import { gitProgram, withGitSelection } from "./git-program.ts";
 import { peerGitSnapshot } from "./git.ts";
 import {
   capturePeerAdminFingerprint,
+  classifyAll,
   lookupIdentities,
   parseBatch,
   resolveIdentities,
+  type Lookup,
 } from "./identity-batch.ts";
 import { inventory } from "./inventory.ts";
 import { latin1PathBytes, utf8PathBytes } from "./journal.ts";
@@ -1780,4 +1790,589 @@ void test("N1: adminFingerprints are bound to verification (Step 5 process-scan 
       });
     },
   );
+});
+
+void test("PR-23a (1): 130-entry full-fleet preview skips git rev-parse on all healthy linked worktrees (<= 1 git call for primary)", async (t) => {
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+  const fx = makeFixture(t);
+  const head = runGit(fx.repo, "rev-parse", "HEAD").toString("utf8").trim();
+  const wtRoot = join(fx.root, "fleet-wts");
+  const adminsRoot = join(fx.common, "worktrees");
+  mkdirSync(wtRoot, { recursive: true });
+  mkdirSync(adminsRoot, { recursive: true });
+
+  const linkedTargets: string[] = [];
+  for (let i = 0; i < 129; i++) {
+    const name = "wt-full-" + String(i).padStart(3, "0");
+    const wt = join(wtRoot, name);
+    const admin = join(adminsRoot, name);
+    mkdirSync(wt);
+    mkdirSync(admin);
+    writeFileSync(join(wt, ".git"), "gitdir: " + admin + "\n");
+    writeFileSync(join(admin, "HEAD"), head + "\n");
+    writeFileSync(join(admin, "commondir"), "../..\n");
+    writeFileSync(join(admin, "gitdir"), join(wt, ".git") + "\n");
+    linkedTargets.push(wt);
+  }
+
+  const logPath = join(fx.root, "pr23a-full-preview.log");
+  const { binDir, readLog } = makeGitCounterBin(fx.root, realGit, logPath);
+  const flags = fx.baseFlags(["--remote-reachability", "local-tracking"]);
+  const ti = flags.indexOf("--trusted-remote");
+  if (ti >= 0) flags.splice(ti, 2);
+
+  await withPathPrefix(binDir, async () => {
+    const res = await retire(flags, true, fx.env, fx.baseOverrides());
+    assert.equal(res.rows.length, 130, "expected 1 primary + 129 linked worktrees in full preview");
+    const revParses = readLog().filter((line) => line.includes("rev-parse --absolute-git-dir"));
+    assert.ok(
+      revParses.length <= 1,
+      "130-entry full preview must run <= 1 Phase-A git rev-parse (primary only), got " +
+        String(revParses.length),
+    );
+    assert.equal(revParses.length, 1, "primary checkout must still run real git rev-parse");
+    assert.equal(
+      revParses[0]?.startsWith(fx.repo + "\t"),
+      true,
+      "the single git rev-parse must be for the primary checkout, got: " + String(revParses[0]),
+    );
+    for (const wt of linkedTargets) {
+      assert.equal(
+        revParses.some((line) => line.startsWith(wt + "\t")),
+        false,
+        "healthy linked worktree must skip git rev-parse in full preview: " + wt,
+      );
+    }
+    const timeoutRows = res.rows.filter((r) => r.reason === "inspection-timeout");
+    assert.equal(timeoutRows.length, 0);
+    const unreadableRows = res.rows.filter((r) => r.reason === "unreadable-git-identity");
+    assert.equal(unreadableRows.length, 0);
+  });
+});
+
+void test("PR-23a (2): non-standard linked worktrees (config.worktree, reftable, [include], symlinked worktree, broken HEAD, mismatched gitdir) unconditionally fall back to git rev-parse in full preview", async (t) => {
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+
+  const runFallbackCase = async (
+    label: string,
+    opts: {
+      reftable?: boolean;
+      mutate: (ctx: {
+        root: string;
+        repo: string;
+        common: string;
+        target: string;
+        targetAdmin: string;
+        healthy: string;
+      }) => {
+        expectedFallbackPaths: string[];
+        expectHealthySkip: boolean;
+        expectFailClosed?: boolean;
+      };
+    },
+  ) => {
+    await t.test(label, async (st) => {
+      const root = realpathSync(mkdtempSync(join(lockFixtureRoot(), "pr23a-fb-")));
+      st.after(() => rmSync(root, { recursive: true, force: true }));
+      const repo = join(root, "repo");
+      if (opts.reftable === true) {
+        runGit(root, "init", "-q", "--ref-format=reftable", "-b", "main", repo);
+      } else {
+        runGit(root, "init", "-q", "-b", "main", repo);
+      }
+      runGit(repo, "commit", "-q", "--allow-empty", "-m", "init");
+      const target = join(root, "wt-target");
+      const healthy = join(root, "wt-healthy");
+      runGit(repo, "worktree", "add", "-q", "--detach", target);
+      runGit(repo, "worktree", "add", "-q", "--detach", healthy);
+      const common = realpathSync(join(repo, ".git"));
+      const targetAdmin = join(common, "worktrees", "wt-target");
+
+      const cfg = opts.mutate({ root, repo, common, target, targetAdmin, healthy });
+      const logPath = join(root, "fb-git.log");
+      const { binDir, readLog } = makeGitCounterBin(root, realGit, logPath);
+      const witnessDir = join(root, "witness");
+      mkdirSync(witnessDir, { mode: 0o700 });
+      const witness = createLinuxStallWitness({ witnessDir });
+
+      await withPathPrefix(binDir, () =>
+        withGitSelection(async () => {
+          const elig = await evaluateEligibility({
+            ...emptyOptions(repo, repo),
+            defaultBranch: "main",
+            ownership: "none",
+            remoteReachability: "local-tracking",
+            stallWitness: witness,
+            processMount: idleProcessMount(),
+          });
+          const revParses = readLog().filter((line) =>
+            line.includes("rev-parse --absolute-git-dir"),
+          );
+          assert.ok(
+            revParses.some((line) => line.startsWith(repo + "\t")),
+            label + ": primary checkout must always run git rev-parse",
+          );
+          for (const expectedPath of cfg.expectedFallbackPaths) {
+            assert.ok(
+              revParses.some((line) => line.startsWith(expectedPath + "\t")),
+              label +
+                ": expected git rev-parse fallback for " +
+                expectedPath +
+                ", log=" +
+                revParses.join("; "),
+            );
+          }
+          if (cfg.expectHealthySkip) {
+            assert.equal(
+              revParses.some((line) => line.startsWith(healthy + "\t")),
+              false,
+              label + ": healthy sibling linked worktree must skip git rev-parse",
+            );
+          }
+          if (cfg.expectFailClosed === true) {
+            for (const c of elig.candidates) {
+              assert.equal(c.decision.verdict, "keep", label + ": broken entry must fail closed");
+            }
+          }
+        }),
+      );
+    });
+  };
+
+  await runFallbackCase("config.worktree", {
+    mutate: ({ target, targetAdmin }) => {
+      writeFileSync(join(targetAdmin, "config.worktree"), "[core]\n\tbare = false\n");
+      return { expectedFallbackPaths: [target], expectHealthySkip: true };
+    },
+  });
+
+  await runFallbackCase("reftable repository", {
+    reftable: true,
+    mutate: ({ target, healthy }) => ({
+      expectedFallbackPaths: [target, healthy],
+      expectHealthySkip: false,
+    }),
+  });
+
+  await runFallbackCase("[include] in common config", {
+    mutate: ({ common, target, healthy }) => {
+      const cfgPath = join(common, "config");
+      writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") + "\n[include]\n\tpath = /dev/null\n");
+      return { expectedFallbackPaths: [target, healthy], expectHealthySkip: false };
+    },
+  });
+
+  await runFallbackCase("symlinked worktree root", {
+    mutate: ({ root, target }) => {
+      const realMoved = join(root, "wt-target-real");
+      renameSync(target, realMoved);
+      symlinkSync(realMoved, target);
+      return { expectedFallbackPaths: [realMoved], expectHealthySkip: true };
+    },
+  });
+
+  await runFallbackCase("broken HEAD", {
+    mutate: ({ target, targetAdmin }) => {
+      writeFileSync(join(targetAdmin, "HEAD"), "not-a-valid-head\n");
+      return { expectedFallbackPaths: [target], expectHealthySkip: true, expectFailClosed: true };
+    },
+  });
+
+  await runFallbackCase("mismatched admin/gitdir back-pointer", {
+    mutate: ({ common, target }) => {
+      // Point target/.git at healthy's admin so forward pointer resolves to an admin
+      // whose admin/gitdir back-pointer names healthy/.git rather than target/.git.
+      const healthyAdmin = join(common, "worktrees", "wt-healthy");
+      writeFileSync(join(target, ".git"), "gitdir: " + healthyAdmin + "\n");
+      return { expectedFallbackPaths: [target], expectHealthySkip: true };
+    },
+  });
+
+  await t.test(
+    "direct mismatched admin/gitdir without collision falls back to git rev-parse (Node + native parity)",
+    async (st) => {
+      const root = realpathSync(mkdtempSync(join(lockFixtureRoot(), "pr23a-gitdir-direct-")));
+      st.after(() => rmSync(root, { recursive: true, force: true }));
+      const repo = join(root, "repo");
+      runGit(root, "init", "-q", "-b", "main", repo);
+      runGit(repo, "commit", "-q", "--allow-empty", "-m", "init");
+      const target = join(root, "wt-target");
+      const healthy = join(root, "wt-healthy");
+      runGit(repo, "worktree", "add", "-q", "--detach", target);
+      runGit(repo, "worktree", "add", "-q", "--detach", healthy);
+      const common = realpathSync(join(repo, ".git"));
+      const entries = registrations(runGit(repo, "worktree", "list", "--porcelain", "-z"));
+      // Mutate target's own admin/gitdir back-pointer after listing so there is NO admin collision.
+      writeFileSync(join(common, "worktrees", "wt-target", "gitdir"), join(healthy, ".git") + "\n");
+
+      const logPath = join(root, "direct-gitdir.log");
+      const { binDir, readLog } = makeGitCounterBin(root, realGit, logPath);
+      const primaryIndices = new Set<number>([0]);
+      await withPathPrefix(binDir, () =>
+        withGitSelection(async () => {
+          const program = gitProgram() ?? null;
+          assert.ok(program !== null);
+          const res = await resolveIdentities(
+            entries,
+            common,
+            "git -C " + shellQuote(repo),
+            (data) => lookupIdentities(data, program),
+            { selectedIndices: primaryIndices, capturePeerGit: true },
+          );
+          const revParses = readLog().filter((line) =>
+            line.includes("rev-parse --absolute-git-dir"),
+          );
+          assert.ok(
+            revParses.some((line) => line.startsWith(repo + "\t")),
+            "primary must run git rev-parse",
+          );
+          assert.ok(
+            revParses.some((line) => line.startsWith(target + "\t")),
+            "mismatched admin/gitdir must unconditionally fall back to git rev-parse",
+          );
+          assert.equal(
+            revParses.some((line) => line.startsWith(healthy + "\t")),
+            false,
+            "healthy linked peer must skip git rev-parse",
+          );
+          assert.equal(res.identities.filter((id) => id.candidate !== undefined).length, 3);
+
+          // Verify byte-for-byte parity between Node worker and native writeIdentityBatch.
+          const hex = (v: string) => Buffer.from(v, "latin1").toString("hex");
+          const data = [
+            hex(common),
+            "peer-git",
+            ...entries.map((e, i) => (primaryIndices.has(i) ? hex(e.raw) : "p:" + hex(e.raw))),
+          ];
+          const nodeTransport = await lookupIdentities(data, program);
+          const nativeOut = execFileSync(
+            process.execPath,
+            [
+              "--input-type=module",
+              "-e",
+              "const { writeNativeIdentity } = await import(process.argv[1]); writeNativeIdentity(process.argv.slice(2));",
+              new URL("./git.ts", import.meta.url).href,
+              hex(join(binDir, "git")),
+              ...data,
+            ],
+            { timeout: 10000 },
+          );
+          assert.equal(nativeOut.toString("latin1"), nodeTransport.stdout.toString("latin1"));
+        }),
+      );
+    },
+  );
+});
+
+void test("PR-23a (3): 4-wide concurrent classifyAll preserves listing order, stops scheduling on failure, reports lowest failing at, and fails closed globally on cross-batch admin collision + batch-2 timeout", async () => {
+  const common = "/repo/.git";
+  const hex = (value: string) => Buffer.from(value, "latin1").toString("hex");
+  const head = "a".repeat(40);
+  const makeEntry = (index: number): Registration => {
+    const path = "/worktrees/wt-" + String(index).padStart(3, "0");
+    return {
+      id: "wt-" + String(index).padStart(3, "0"),
+      path,
+      raw: path,
+      branch: null,
+      head,
+      primary: index === 0,
+      pathValid: true,
+      valid: true,
+      locked: false,
+      prunable: false,
+    };
+  };
+  const okBatch = (data: string[], startIndex: number, includePeer: boolean) => {
+    const headerCount = data[1] === "peer-git" ? 2 : 1;
+    const tokens = data.slice(headerCount);
+    const lines: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i] as string;
+      const pHex = token.startsWith("p:") ? token.slice(2) : token;
+      const globalIdx = startIndex + i;
+      const adminPath = common + "/worktrees/wt-" + String(globalIdx).padStart(3, "0");
+      lines.push("SR1 BEGIN " + String(i));
+      lines.push(
+        "SR1 FOUND " +
+          String(i) +
+          " " +
+          pHex +
+          " " +
+          hex(adminPath) +
+          " 100 " +
+          String(1000 + globalIdx),
+      );
+      if (includePeer) {
+        lines.push("SR1 PEER " + String(i) + " missing");
+        lines.push("SR1 FP " + String(i) + " " + String(globalIdx).padStart(64, "0"));
+      }
+    }
+    lines.push("SR1 END " + String(tokens.length));
+    return {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: Buffer.from(lines.join("\n") + "\n", "latin1"),
+      stderr: Buffer.alloc(0),
+    };
+  };
+  const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  // (a) 6 async batches (384 paths): proves 4-wide concurrency and strict listing-order assembly.
+  const paths384 = Array.from(
+    { length: 384 },
+    (_, i) => "/worktrees/wt-" + String(i).padStart(3, "0"),
+  );
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let dispatched = 0;
+  const concurrentLookup: Lookup = async (data) => {
+    const batchIdx = dispatched++;
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    // Reverse completion order within the first 4-wide wave to prove listing-order assembly.
+    await delay(batchIdx < 4 ? (4 - batchIdx) * 10 : 5);
+    inFlight--;
+    return okBatch(data, batchIdx * 64, true);
+  };
+  const allOk = await classifyAll(paths384, common, concurrentLookup, {
+    selectedIndices: new Set([0]),
+    capturePeerGit: true,
+  });
+  assert.equal(allOk.failed, false);
+  assert.equal(allOk.rows.length, 384);
+  assert.equal(maxInFlight, 4, "classifyAll must run up to 4 concurrent batches");
+  assert.equal(allOk.peerGitEntries?.length, 384);
+  assert.ok(allOk.adminFingerprints !== undefined);
+  assert.equal(allOk.adminFingerprints.length, 384);
+  for (let i = 0; i < 384; i++) {
+    const row = allOk.rows[i];
+    assert.equal(row?.kind, "found");
+    assert.equal(row.target, paths384[i]);
+    assert.equal(allOk.adminFingerprints[i], String(i).padStart(64, "0"));
+  }
+
+  // (b) Stop scheduling on first failure and report the LOWEST failing registration index `at`
+  //     across out-of-order in-flight batches (batch 2 fails first at 131, batch 1 fails later at 71).
+  const launchedBatches: number[] = [];
+  let failDispatch = 0;
+  const outOfOrderFailureLookup: Lookup = async (data) => {
+    const batchIdx = failDispatch++;
+    launchedBatches.push(batchIdx);
+    const tokens = data.slice(1);
+    if (batchIdx === 2) {
+      await delay(5);
+      const lines: string[] = [];
+      for (let i = 0; i < 3; i++) {
+        lines.push("SR1 BEGIN " + String(i));
+        lines.push("SR1 ABSENT " + String(i) + " ROOT ENOENT -");
+      }
+      lines.push("SR1 BEGIN 3");
+      lines.push("SR1 TIMEOUT 3 " + (tokens[3] as string).replace(/^p:/u, ""));
+      lines.push("SR1 END 4");
+      return {
+        status: 0,
+        signal: null,
+        error: undefined,
+        stdout: Buffer.from(lines.join("\n") + "\n", "latin1"),
+        stderr: Buffer.alloc(0),
+      };
+    }
+    if (batchIdx === 3) {
+      await delay(10);
+      return {
+        status: 0,
+        signal: null,
+        error: undefined,
+        stdout: Buffer.from(
+          "SR1 BEGIN 0\nSR1 ABSENT 0 ROOT ENOENT -\nSR1 BEGIN 1\nSR1 UNKNOWN 1 -\nSR1 END 2\n",
+          "latin1",
+        ),
+        stderr: Buffer.alloc(0),
+      };
+    }
+    if (batchIdx === 0) {
+      await delay(20);
+      return okBatch(data, 0, false);
+    }
+    // batchIdx === 1 finishes LAST (35 ms) with UNKNOWN at local index 7 => global index 71.
+    await delay(35);
+    const lines: string[] = [];
+    for (let i = 0; i < 7; i++) {
+      lines.push("SR1 BEGIN " + String(i));
+      lines.push("SR1 ABSENT " + String(i) + " ROOT ENOENT -");
+    }
+    lines.push("SR1 BEGIN 7");
+    lines.push("SR1 UNKNOWN 7 -");
+    lines.push("SR1 END 8");
+    return {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: Buffer.from(lines.join("\n") + "\n", "latin1"),
+      stderr: Buffer.alloc(0),
+    };
+  };
+  const lowestAtRes = await classifyAll(paths384, common, outOfOrderFailureLookup);
+  assert.deepEqual(
+    launchedBatches,
+    [0, 1, 2, 3],
+    "classifyAll must stop scheduling batches 4 and 5 after in-flight failure",
+  );
+  assert.equal(lowestAtRes.failed, true);
+  assert.equal(
+    lowestAtRes.at,
+    71,
+    "must report lowest failing registration index across in-flight batches",
+  );
+  assert.equal(lowestAtRes.rows.length, 72);
+
+  // (c) Cross-batch admin collision (entry 5 in batch 0 <-> entry 70 in batch 1) +
+  //     timeout on batch 2 (entry 130) + faster timeout on batch 3 (entry 192):
+  //     all 200 entries fail closed globally with lowest `at = 130`.
+  const entries200 = Array.from({ length: 200 }, (_, i) => makeEntry(i));
+  const sharedAdminHex = hex(common + "/worktrees/wt-005");
+  let collisionDispatch = 0;
+  const crossBatchCollisionOnlyLookup: Lookup = async (data) => {
+    const batchIdx = collisionDispatch++;
+    await delay((4 - batchIdx) * 8);
+    const tokens = data.slice(1);
+    const lines: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const globalIdx = batchIdx * 64 + i;
+      const pHex = (tokens[i] as string).replace(/^p:/u, "");
+      const isColliding = globalIdx === 5 || globalIdx === 70;
+      const adminHex = isColliding
+        ? sharedAdminHex
+        : hex(common + "/worktrees/wt-" + String(globalIdx).padStart(3, "0"));
+      const ino = isColliding ? "9999" : String(1000 + globalIdx);
+      lines.push("SR1 BEGIN " + String(i));
+      lines.push("SR1 FOUND " + String(i) + " " + pHex + " " + adminHex + " 100 " + ino);
+    }
+    lines.push("SR1 END " + String(tokens.length));
+    return {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: Buffer.from(lines.join("\n") + "\n", "latin1"),
+      stderr: Buffer.alloc(0),
+    };
+  };
+  const collisionOnly = await resolveIdentities(
+    entries200,
+    common,
+    "git -C /repo",
+    crossBatchCollisionOnlyLookup,
+    { selectedIndices: new Set([0]) },
+  );
+  assert.equal(
+    collisionOnly.identities[5]?.candidate,
+    undefined,
+    "batch-0 colliding entry blocked",
+  );
+  assert.equal(
+    collisionOnly.identities[70]?.candidate,
+    undefined,
+    "batch-1 colliding entry blocked",
+  );
+  assert.ok(collisionOnly.identities[0]?.candidate !== undefined, "non-colliding entry passes");
+  assert.ok(collisionOnly.identities[199]?.candidate !== undefined, "non-colliding entry passes");
+
+  let collisionTimeoutDispatch = 0;
+  const crossBatchCollisionPlusTimeoutLookup: Lookup = async (data) => {
+    const batchIdx = collisionTimeoutDispatch++;
+    const tokens = data.slice(1);
+    if (batchIdx === 3) {
+      // Finishes faster than batch 2 with TIMEOUT at global index 192.
+      await delay(5);
+      return {
+        status: 0,
+        signal: null,
+        error: undefined,
+        stdout: Buffer.from(
+          "SR1 BEGIN 0\nSR1 TIMEOUT 0 " +
+            (tokens[0] as string).replace(/^p:/u, "") +
+            "\nSR1 END 1\n",
+          "latin1",
+        ),
+        stderr: Buffer.alloc(0),
+      };
+    }
+    if (batchIdx === 2) {
+      // Finishes later than batch 3 with TIMEOUT at global index 130 (lower `at`!).
+      await delay(25);
+      const lines: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        const globalIdx = 128 + i;
+        const pHex = (tokens[i] as string).replace(/^p:/u, "");
+        lines.push("SR1 BEGIN " + String(i));
+        lines.push(
+          "SR1 FOUND " +
+            String(i) +
+            " " +
+            pHex +
+            " " +
+            hex(common + "/worktrees/wt-" + String(globalIdx).padStart(3, "0")) +
+            " 100 " +
+            String(1000 + globalIdx),
+        );
+      }
+      lines.push("SR1 BEGIN 2");
+      lines.push("SR1 TIMEOUT 2 " + (tokens[2] as string).replace(/^p:/u, ""));
+      lines.push("SR1 END 3");
+      return {
+        status: 0,
+        signal: null,
+        error: undefined,
+        stdout: Buffer.from(lines.join("\n") + "\n", "latin1"),
+        stderr: Buffer.alloc(0),
+      };
+    }
+    // Batches 0 and 1 succeed with cross-batch admin collision (5 <-> 70).
+    await delay(15);
+    const lines: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const globalIdx = batchIdx * 64 + i;
+      const pHex = (tokens[i] as string).replace(/^p:/u, "");
+      const isColliding = globalIdx === 5 || globalIdx === 70;
+      const adminHex = isColliding
+        ? sharedAdminHex
+        : hex(common + "/worktrees/wt-" + String(globalIdx).padStart(3, "0"));
+      const ino = isColliding ? "9999" : String(1000 + globalIdx);
+      lines.push("SR1 BEGIN " + String(i));
+      lines.push("SR1 FOUND " + String(i) + " " + pHex + " " + adminHex + " 100 " + ino);
+    }
+    lines.push("SR1 END " + String(tokens.length));
+    return {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: Buffer.from(lines.join("\n") + "\n", "latin1"),
+      stderr: Buffer.alloc(0),
+    };
+  };
+  const globalFail = await resolveIdentities(
+    entries200,
+    common,
+    "git -C /repo",
+    crossBatchCollisionPlusTimeoutLookup,
+    { selectedIndices: new Set([0]) },
+  );
+  assert.equal(globalFail.identities.length, 200);
+  const expectedNext =
+    "git -C " + shellQuote(entries200[130]?.path ?? "") + " rev-parse --absolute-git-dir";
+  for (let i = 0; i < 200; i++) {
+    assert.equal(
+      globalFail.identities[i]?.candidate,
+      undefined,
+      "entry " + i + " must fail closed",
+    );
+    assert.equal(globalFail.identities[i]?.timedOut, true, "entry " + i + " must carry timedOut");
+    assert.equal(
+      globalFail.identities[i]?.next,
+      expectedNext,
+      "entry " + i + " must point to lowest failing index 130, not 192",
+    );
+  }
 });

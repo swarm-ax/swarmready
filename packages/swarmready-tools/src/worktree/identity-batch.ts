@@ -26,7 +26,9 @@ export type Lookup = (data: string[]) => Transport | Promise<Transport>;
 export interface ClassifyOptions {
   readonly selectedIndices?: ReadonlySet<number> | undefined;
   readonly capturePeerGit?: boolean | undefined;
+  readonly concurrency?: number | undefined;
 }
+export const identityBatchConcurrency = 4;
 // Only a candidate reaches verification. next names the command that shows
 // why a registration without a candidate failed the identity gate.
 export interface Candidate {
@@ -456,8 +458,67 @@ export function identitySupervisorBudgetMs(
   return total;
 }
 
+type BatchOutcome =
+  | {
+      readonly ok: true;
+      readonly rows: Answer[];
+      readonly peerEntries?: PeerGitEntry[];
+      readonly adminFingerprints?: (string | undefined)[];
+    }
+  | {
+      readonly ok: false;
+      readonly rows: Answer[];
+      readonly at: number | undefined;
+      readonly timedOut?: true;
+    };
+
+function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+function interpretBatchResult(chunk: IdentityBatchChunk, transport: Transport): BatchOutcome {
+  const batch = parseBatch(transport, chunk.entryCount);
+  if (!batch.ok) {
+    return {
+      ok: false,
+      rows: [],
+      at: batch.open === undefined ? undefined : chunk.start + batch.open,
+    };
+  }
+  const last = batch.rows[batch.rows.length - 1];
+  if (last?.kind === "unknown") {
+    return {
+      ok: false,
+      rows: batch.rows,
+      at: chunk.start + batch.rows.length - 1,
+      ...(last.timedOut ? { timedOut: true } : {}),
+    };
+  }
+  return {
+    ok: true,
+    rows: batch.rows,
+    ...(batch.peerEntries === undefined ? {} : { peerEntries: batch.peerEntries }),
+    ...(batch.adminFingerprints === undefined
+      ? {}
+      : { adminFingerprints: batch.adminFingerprints }),
+  };
+}
+
+function interpretBatchError(error: unknown): BatchOutcome {
+  if (isInspectionTimeout(error)) {
+    return { ok: false, rows: [], at: undefined, timedOut: true };
+  }
+  return { ok: false, rows: [], at: undefined };
+}
+
 // Classify every registration in listing order, in batches of at most 64
-// paths and 64 KiB of hex data. Stop at the first failure or unknown answer.
+// paths and 64 KiB of hex data, running up to 4 async batches concurrently.
+// Stop scheduling on the first failed/unknown batch and report the lowest
+// failing registration index across in-flight batches in strict listing order.
 export async function classifyAll(
   raw: readonly string[],
   common: string,
@@ -476,31 +537,79 @@ export async function classifyAll(
   let capturedPeers: PeerGitEntry[] | undefined = capturePeerGit ? [] : undefined;
   let capturedFingerprints: (string | undefined)[] | undefined = capturePeerGit ? [] : undefined;
   const { chunks, oversizedAt } = partitionIdentityBatches(raw, common, options);
-  for (const chunk of chunks) {
-    let batch: ReturnType<typeof parseBatch>;
-    try {
-      batch = parseBatch(await lookup(chunk.data), chunk.entryCount);
-    } catch (error) {
-      if (isInspectionTimeout(error))
-        return { rows: classified, failed: true, at: undefined, timedOut: true };
+  const outcomes: (BatchOutcome | undefined)[] = Array.from({ length: chunks.length });
+  const rawConcurrency = options?.concurrency;
+  const maxConcurrency =
+    rawConcurrency === undefined
+      ? identityBatchConcurrency
+      : Number.isFinite(rawConcurrency) && rawConcurrency >= 1
+        ? Math.floor(rawConcurrency)
+        : 1;
+  let nextChunk = 0;
+  let stopScheduling = false;
+
+  if (chunks.length > 0) {
+    const workerCount = Math.min(maxConcurrency, chunks.length);
+    const workers: Promise<void>[] = [];
+    for (let slot = 0; slot < workerCount; slot++) {
+      const workerLoop = async (): Promise<void> => {
+        while (!stopScheduling && nextChunk < chunks.length) {
+          const idx = nextChunk++;
+          const chunk = chunks[idx] as IdentityBatchChunk;
+          let pending: Transport | Promise<Transport>;
+          try {
+            pending = lookup(chunk.data);
+          } catch (error) {
+            outcomes[idx] = interpretBatchError(error);
+            stopScheduling = true;
+            return;
+          }
+          if (!isPromiseLike(pending)) {
+            const outcome = interpretBatchResult(chunk, pending);
+            outcomes[idx] = outcome;
+            if (!outcome.ok) stopScheduling = true;
+            continue;
+          }
+          try {
+            const transport = await pending;
+            const outcome = interpretBatchResult(chunk, transport);
+            outcomes[idx] = outcome;
+            if (!outcome.ok) stopScheduling = true;
+          } catch (error) {
+            outcomes[idx] = interpretBatchError(error);
+            stopScheduling = true;
+          }
+        }
+      };
+      workers.push(workerLoop());
+    }
+    await Promise.all(workers);
+  }
+
+  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+    const outcome = outcomes[chunkIndex];
+    if (outcome === undefined) {
       return { rows: classified, failed: true, at: undefined };
     }
-    if (!batch.ok)
+    if (!outcome.ok) {
+      classified.push(...outcome.rows);
       return {
         rows: classified,
         failed: true,
-        at: batch.open === undefined ? undefined : chunk.start + batch.open,
+        at: outcome.at,
+        ...(outcome.timedOut ? { timedOut: true } : {}),
       };
-    classified.push(...batch.rows);
+    }
+    classified.push(...outcome.rows);
     if (capturedPeers !== undefined) {
-      if (batch.peerEntries !== undefined && batch.peerEntries.length === batch.rows.length) {
-        capturedPeers.push(...batch.peerEntries);
+      if (outcome.peerEntries !== undefined && outcome.peerEntries.length === outcome.rows.length) {
+        capturedPeers.push(...outcome.peerEntries);
         if (capturedFingerprints !== undefined) {
           if (
-            batch.adminFingerprints !== undefined &&
-            batch.adminFingerprints.length === batch.rows.length
+            outcome.adminFingerprints !== undefined &&
+            outcome.adminFingerprints.length === outcome.rows.length
           )
-            capturedFingerprints.push(...batch.adminFingerprints);
+            capturedFingerprints.push(...outcome.adminFingerprints);
           else capturedFingerprints = undefined;
         }
       } else {
@@ -508,14 +617,6 @@ export async function classifyAll(
         capturedFingerprints = undefined;
       }
     }
-    const last = classified[classified.length - 1];
-    if (last?.kind === "unknown")
-      return {
-        rows: classified,
-        failed: true,
-        at: classified.length - 1,
-        ...(last.timedOut ? { timedOut: true } : {}),
-      };
   }
   // A registration that does not fit alone is unknown, never truncated.
   if (oversizedAt !== undefined) return { rows: classified, failed: true, at: oversizedAt };

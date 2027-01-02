@@ -245,45 +245,14 @@ function scopedGit(
   };
 }
 
-function selectIdentityIndices(
-  entries: readonly Registration[],
-  options: EligibilityOptions,
-): Set<number> | undefined {
-  const hasExplicitScope =
-    options.selectedTarget !== undefined ||
-    options.selectedTargets !== undefined ||
-    options.selectedRegistration !== undefined ||
-    options.selectedRegistrations !== undefined ||
-    options.identityScopePaths !== undefined ||
-    options.identityScopeBranch !== undefined;
-  if (!hasExplicitScope && options.detached !== true) return undefined;
-  const childTargets = new Set<string>();
-  if (options.validationChildren !== undefined) {
-    for (const children of options.validationChildren.values()) {
-      for (const child of children) childTargets.add(child);
-    }
-  }
+// Keep primary checkouts on direct `git rev-parse` while every linked worktree
+// uses the `p:` fast-identity allowlist (which falls back unconditionally to
+// `git rev-parse --absolute-git-dir` on any non-standard layout, symlink,
+// config.worktree, reftable, [include], or broken metadata).
+function selectIdentityIndices(entries: readonly Registration[]): Set<number> {
   const selected = new Set<number>();
   for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    if (entry === undefined) continue;
-    if (hasExplicitScope) {
-      if (
-        (options.selectedRegistration !== undefined &&
-          entry.raw === options.selectedRegistration) ||
-        options.selectedRegistrations?.has(entry.raw) === true ||
-        (entry.pathValid &&
-          ((options.selectedTarget !== undefined && entry.path === options.selectedTarget) ||
-            options.selectedTargets?.has(entry.path) === true ||
-            options.identityScopePaths?.has(entry.path) === true ||
-            childTargets.has(entry.path))) ||
-        (options.identityScopeBranch !== undefined && entry.branch === options.identityScopeBranch)
-      ) {
-        selected.add(i);
-      }
-    } else if (options.detached === true && isDetachedLinked(entry)) {
-      selected.add(i);
-    }
+    if (entries[i]?.primary === true) selected.add(i);
   }
   return selected;
 }
@@ -514,16 +483,11 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     effective.ignored = merged.ignored;
     effective.branchPublication = merged.branchPublication;
     const rawEntries = entries.map((entry) => entry.raw);
-    const selectedIdentityIndices = selectIdentityIndices(entries, options);
-    const classifyOptions: ClassifyOptions | undefined =
-      selectedIdentityIndices === undefined && options.capturePeerGitBaseline !== true
-        ? undefined
-        : {
-            ...(selectedIdentityIndices === undefined
-              ? {}
-              : { selectedIndices: selectedIdentityIndices }),
-            ...(options.capturePeerGitBaseline === true ? { capturePeerGit: true } : {}),
-          };
+    const selectedIdentityIndices = selectIdentityIndices(entries);
+    const classifyOptions: ClassifyOptions = {
+      selectedIndices: selectedIdentityIndices,
+      ...(options.capturePeerGitBaseline === true ? { capturePeerGit: true } : {}),
+    };
     const identityBatches = identityBatchCount(rawEntries, common, classifyOptions);
     const identityBudgetMs = identitySupervisorBudgetMs(rawEntries, common, classifyOptions);
     if (explicitDeadline === undefined) {
