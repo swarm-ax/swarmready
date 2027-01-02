@@ -222,7 +222,8 @@ function decodeGraphqlUpstream(
   if (ref === null) return "deleted";
   if (
     record(ref) &&
-    ref.name === "refs/heads/" + branch &&
+    ref.prefix === "refs/heads/" &&
+    ref.name === branch &&
     record(ref.target) &&
     ref.target.__typename === "Commit" &&
     typeof ref.target.oid === "string" &&
@@ -447,7 +448,11 @@ export function github(
             varDefs.push("$r" + i + ": String!");
             args.push("-f", "r" + i + "=refs/heads/" + branch);
             fields.push(
-              "r" + i + ": ref(qualifiedName: $r" + i + ") { name target { __typename oid } }",
+              "r" +
+                i +
+                ": ref(qualifiedName: $r" +
+                i +
+                ") { prefix name target { __typename oid } }",
             );
           }
         }

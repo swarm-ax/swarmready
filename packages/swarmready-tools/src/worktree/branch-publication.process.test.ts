@@ -1318,7 +1318,8 @@ void test("P5 batches exact-pr multi-branch lookups via GraphQL and uses REST on
           repoData["r" + i] =
             branch === "ex-present"
               ? {
-                  name: "refs/heads/" + branch,
+                  prefix: "refs/heads/",
+                  name: branch,
                   target: { __typename: "Commit", oid: present.head },
                 }
               : null;

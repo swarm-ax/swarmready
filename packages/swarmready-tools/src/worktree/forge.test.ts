@@ -220,7 +220,11 @@ void test("lookupBranches passes special branch names via GraphQL variables with
         data: {
           repository: {
             b0: { pageInfo: { hasNextPage: false }, nodes: [graphqlPullNode(tricky)] },
-            r0: { name: "refs/heads/" + tricky, target: { __typename: "Commit", oid: branchSha } },
+            r0: {
+              prefix: "refs/heads/",
+              name: tricky,
+              target: { __typename: "Commit", oid: branchSha },
+            },
           },
         },
       });
@@ -230,7 +234,10 @@ void test("lookupBranches passes special branch names via GraphQL variables with
   assert.equal(seenVar, tricky);
   assert.equal(seenRef, "refs/heads/" + tricky);
   assert.match(seenQuery, /b0: pullRequests\(headRefName: \$b0,/u);
-  assert.match(seenQuery, /r0: ref\(qualifiedName: \$r0\)/u);
+  assert.match(
+    seenQuery,
+    /r0: ref\(qualifiedName: \$r0\) \{ prefix name target \{ __typename oid \} \}/u,
+  );
   assert.equal(seenQuery.includes(tricky), false);
   assert.equal(result.get(tricky)?.complete, true);
   assert.equal(result.get(tricky)?.upstream, "present");
@@ -289,15 +296,34 @@ void test("lookupBranches resolves upstream via GraphQL and falls back to REST o
               nodes: [graphqlPullNode("present-branch", { number: 11 })],
             },
             r5: {
-              name: "refs/heads/present-branch",
+              prefix: "refs/heads/",
+              name: "present-branch",
               target: { __typename: "Commit", oid: branchSha },
             },
             b6: {
               pageInfo: { hasNextPage: false },
-              nodes: [graphqlPullNode("wrong-ref-type", { number: 18 })],
+              nodes: [graphqlPullNode("wrong-ref-namespace", { number: 19 })],
             },
             r6: {
-              name: "refs/heads/wrong-ref-type",
+              prefix: "refs/tags/",
+              name: "wrong-ref-namespace",
+              target: { __typename: "Commit", oid: branchSha },
+            },
+            b7: {
+              pageInfo: { hasNextPage: false },
+              nodes: [graphqlPullNode("wrong-ref-prefix", { number: 20 })],
+            },
+            r7: {
+              name: "refs/heads/wrong-ref-prefix",
+              target: { __typename: "Commit", oid: branchSha },
+            },
+            b8: {
+              pageInfo: { hasNextPage: false },
+              nodes: [graphqlPullNode("wrong-ref-type", { number: 18 })],
+            },
+            r8: {
+              prefix: "refs/heads/",
+              name: "wrong-ref-type",
               target: { __typename: "Tag", oid: branchSha },
             },
           },
@@ -312,6 +338,8 @@ void test("lookupBranches resolves upstream via GraphQL and falls back to REST o
     "deleted-error",
     "deleted-multi",
     "deleted-open",
+    "wrong-ref-namespace",
+    "wrong-ref-prefix",
     "wrong-ref-type",
   ]);
   assert.deepEqual(restCalls, [
@@ -327,6 +355,8 @@ void test("lookupBranches resolves upstream via GraphQL and falls back to REST o
   assert.equal(result.get("deleted-multi")?.upstream, "deleted");
   assert.equal(result.get("deleted-open")?.upstream, "deleted");
   assert.equal(result.get("missing-ref")?.upstream, "unknown");
+  assert.equal(result.get("wrong-ref-namespace")?.upstream, "unknown");
+  assert.equal(result.get("wrong-ref-prefix")?.upstream, "unknown");
   assert.equal(result.get("wrong-ref-type")?.upstream, "unknown");
 });
 
