@@ -3,10 +3,17 @@ import { dirname, isAbsolute, join } from "node:path";
 
 import { readOptional } from "../shared/files.ts";
 import type { Context } from "./gate.ts";
-import { isInspectionTimeout, outsideBatch, outsideLstatBatch, type GitInspection } from "./git.ts";
+import {
+  inspectionTimeout,
+  isInspectionTimeout,
+  outsideBatch,
+  outsideLstatBatch,
+  type GitInspection,
+} from "./git.ts";
 import type { Candidate } from "./identity-batch.ts";
 import type { CheckoutPins, InodePin } from "./journal.ts";
 import type { Registration } from "./registrations.ts";
+import { StalledWitnessError } from "./witness-context.ts";
 
 // Resolve the way Git does: a relative path joins the physical directory
 // before symlinks are resolved, so link/.. follows the link.
@@ -58,7 +65,14 @@ async function matches(
   return actual.equals(Buffer.from([target, admin, common, entry.head, ref, ""].join("\n")));
 }
 
-type Input = Pick<Context, "entry" | "candidate" | "common" | "git">;
+type Input = Pick<Context, "entry" | "candidate" | "common" | "git"> & {
+  readonly options?: Pick<Context["options"], "deadlineMs" | "monotonic"> | undefined;
+};
+
+const maxVerifyHelperMs = 10_000;
+function verifyHelperTimeoutMs(pathCount: number): number {
+  return Math.min(maxVerifyHelperMs, Math.max(inspectionTimeout, 1500 + pathCount * 75));
+}
 
 export type VerifyOutcome =
   | { readonly kind: "verified"; readonly admin: string; readonly pins: CheckoutPins }
@@ -69,8 +83,35 @@ export type VerifyOutcome =
 // target, .git pointer, and admin pins after Git, never from the earlier path snapshot.
 export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T, VerifyOutcome>> {
   const outcomes = new Map<T, VerifyOutcome>();
-  for (const context of contexts) outcomes.set(context, { kind: "unreadable" });
+  let deadlineMs: number | undefined;
+  let monotonic: (() => number) | undefined;
+  for (const context of contexts) {
+    outcomes.set(context, { kind: "unreadable" });
+    if (deadlineMs === undefined && context.options?.deadlineMs !== undefined)
+      deadlineMs = context.options.deadlineMs;
+    if (monotonic === undefined && context.options?.monotonic !== undefined)
+      monotonic = context.options.monotonic;
+  }
+  const now = monotonic ?? (() => performance.now());
+  const markRemainingTimeouts = (fromIndex: number): void => {
+    for (let k = fromIndex; k < contexts.length; k++) {
+      const ctx = contexts[k];
+      if (ctx !== undefined && ctx.candidate !== undefined) outcomes.set(ctx, { kind: "timeout" });
+    }
+  };
+  const computeHelperBudget = (pathCount: number): number | undefined => {
+    const scaled = verifyHelperTimeoutMs(pathCount);
+    if (deadlineMs === undefined) return scaled;
+    const remaining = Math.floor(deadlineMs - now());
+    if (!(remaining > 0)) return undefined;
+    return Math.min(scaled, remaining);
+  };
+
   for (let start = 0; start < contexts.length; start += 32) {
+    if (deadlineMs !== undefined && !(Math.floor(deadlineMs - now()) > 0)) {
+      markRemainingTimeouts(start);
+      break;
+    }
     const rows = contexts.slice(start, start + 32).flatMap((context) => {
       const { candidate, entry, common } = context;
       if (!candidate) return [];
@@ -84,30 +125,70 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
       }
     });
     if (!rows.length) continue;
-    const resolved = await outsideBatch(
-      "paths",
-      rows.flatMap((row) => row.paths),
-    );
+    const paths = rows.flatMap((row) => row.paths);
+    const pathsBudget = computeHelperBudget(paths.length);
+    if (pathsBudget === undefined) {
+      for (const row of rows) outcomes.set(row.context, { kind: "timeout" });
+      markRemainingTimeouts(start + 32);
+      break;
+    }
+    let resolved: (string | null)[];
+    try {
+      resolved = await outsideBatch("paths", paths, pathsBudget);
+    } catch (error) {
+      if (error instanceof StalledWitnessError && error.witnessPath !== undefined) {
+        for (const row of rows) outcomes.set(row.context, { kind: "timeout" });
+        markRemainingTimeouts(start + 32);
+        break;
+      }
+      if (isInspectionTimeout(error)) {
+        for (const row of rows) outcomes.set(row.context, { kind: "timeout" });
+      }
+      continue;
+    }
     const matched: typeof rows = [];
+    let stalled = false;
     for (let i = 0; i < rows.length; i += 5) {
-      await Promise.all(
-        rows.slice(i, i + 5).map(async (row, j) => {
+      const groupStalled = await Promise.all(
+        rows.slice(i, i + 5).map(async (row, j): Promise<boolean> => {
           const { candidate, context } = row;
           const index = 2 * (i + j);
           if (
             resolved[index] !== candidate.admin ||
             resolved[index + 1] !== join(candidate.target, ".git")
           )
-            return;
+            return false;
           try {
             if (await matches(context.entry, candidate, context.common, context.git))
               matched.push(row);
           } catch (error) {
+            if (error instanceof StalledWitnessError && error.witnessPath !== undefined) {
+              outcomes.set(context, { kind: "timeout" });
+              return true;
+            }
             if (isInspectionTimeout(error)) outcomes.set(context, { kind: "timeout" });
           }
+          return false;
         }),
       );
+      if (groupStalled.includes(true)) {
+        stalled = true;
+        for (const row of matched) outcomes.set(row.context, { kind: "timeout" });
+        for (let r = i + 5; r < rows.length; r++) {
+          const row = rows[r];
+          if (row === undefined) continue;
+          const index = 2 * r;
+          if (
+            resolved[index] === row.candidate.admin &&
+            resolved[index + 1] === join(row.candidate.target, ".git")
+          )
+            outcomes.set(row.context, { kind: "timeout" });
+        }
+        markRemainingTimeouts(start + 32);
+        break;
+      }
     }
+    if (stalled) break;
     if (!matched.length) continue;
     const statPaths: Buffer[] = [];
     for (const { candidate } of matched) {
@@ -117,7 +198,26 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
         Buffer.from(candidate.admin, "utf8"),
       );
     }
-    const stats = await outsideLstatBatch(statPaths);
+    const lstatBudget = computeHelperBudget(statPaths.length);
+    if (lstatBudget === undefined) {
+      for (const row of matched) outcomes.set(row.context, { kind: "timeout" });
+      markRemainingTimeouts(start + 32);
+      break;
+    }
+    let stats: Awaited<ReturnType<typeof outsideLstatBatch>>;
+    try {
+      stats = await outsideLstatBatch(statPaths, lstatBudget);
+    } catch (error) {
+      if (error instanceof StalledWitnessError && error.witnessPath !== undefined) {
+        for (const row of matched) outcomes.set(row.context, { kind: "timeout" });
+        markRemainingTimeouts(start + 32);
+        break;
+      }
+      if (isInspectionTimeout(error)) {
+        for (const row of matched) outcomes.set(row.context, { kind: "timeout" });
+      }
+      continue;
+    }
     matched.forEach(({ candidate, context, gitPin }, i) => {
       const targetStat = stats[3 * i];
       const gitStat = stats[3 * i + 1];

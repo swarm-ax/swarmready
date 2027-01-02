@@ -877,8 +877,9 @@ export async function evidenceProofQuery(
 export async function outsideBatch(
   op: "paths" | "inodes",
   paths: string[],
+  timeoutMs = inspectionTimeout,
 ): Promise<(string | null)[]> {
-  const result: unknown = JSON.parse(await outside(op, JSON.stringify(paths)));
+  const result: unknown = JSON.parse(await outside(op, JSON.stringify(paths), "", timeoutMs));
   if (
     !Array.isArray(result) ||
     result.length !== paths.length ||

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 
+import { shellQuote } from "../shared/output.ts";
 import {
   childProcess,
   execFileSync,
@@ -47,6 +48,7 @@ import {
   writeDispatchRecord,
 } from "./journal.ts";
 import { isTmpPath } from "./lock-dir.ts";
+import { nestedMountNext } from "./mounts.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { removeCandidate } from "./remove.ts";
@@ -3001,4 +3003,282 @@ void test("WL-process-container-mount before Git starts keeps the checkout with 
   assert.equal(res.exitCode, 0);
   assert.equal(res.mutated, false);
   assert.ok(existsSync(target));
+});
+
+void test("T7: pre-removal mount-exception scan disambiguates every non-container failure with exitCode 0 and preserves remove-failed on payload error", async (t) => {
+  const { root, repo, common, head, lockDir, journalDir, git } = makeFixture(t);
+  const wt = join(root, "wt-pre-removal");
+  git(repo, "worktree", "add", "--detach", wt, "HEAD");
+  const target = realpathSync(wt);
+  const admin = realpathSync(git(wt, "rev-parse", "--absolute-git-dir"));
+  const pinRes = await captureCheckoutPins(utf8PathBytes(target), utf8PathBytes(admin));
+  assert.equal(pinRes.ok, true);
+
+  const procNext = "lsof -nP +D " + shellQuote(target);
+  const nestedPath = join(target, "submount");
+  const uncertainValue = { reason: "container-probe-failed" };
+
+  interface PreRemovalCase {
+    readonly name: string;
+    readonly scan: () => Promise<{
+      readonly view: {
+        readonly paths: string[];
+        readonly complete: boolean;
+        readonly partial?: boolean;
+        readonly failure?: string;
+        readonly match?: () => {
+          readonly active: boolean;
+          readonly exposed: boolean;
+          readonly container?: boolean;
+          readonly nested?: string;
+          readonly uncertain?: unknown;
+        };
+      };
+      readonly observedAt: number;
+      readonly mountTable:
+        | ReturnType<ReturnType<typeof createLinuxProcessMountProvider>["readMountSnapshot"]>
+        | undefined;
+    }>;
+    readonly expectedReason: "nested-mount" | "checkout-process" | "unknown-checkout-process";
+    readonly expectedNext: string;
+    readonly expectedDetail: string;
+  }
+
+  const baseProvider = createLinuxProcessMountProvider({
+    readMountinfo: () => baseMountinfo,
+    processSource: () => ({ paths: [], complete: true, partial: false }),
+  });
+  const baseline = baseProvider.readMountSnapshot();
+
+  const cases: readonly PreRemovalCase[] = [
+    {
+      name: "mountTable === undefined",
+      scan: () =>
+        Promise.resolve({
+          view: {
+            paths: [],
+            complete: true,
+            partial: false,
+            match: () => ({ active: false, exposed: false }),
+          },
+          observedAt: performance.now(),
+          mountTable: undefined,
+        }),
+      expectedReason: "unknown-checkout-process",
+      expectedNext: procNext + " # Unreadable or invalid /proc/self/mountinfo",
+      expectedDetail: "Pre-removal mountinfo snapshot unavailable.",
+    },
+    {
+      name: "view.failure !== undefined",
+      scan: () =>
+        Promise.resolve({
+          view: { paths: [], complete: false, partial: true, failure: "procfs unreadable" },
+          observedAt: performance.now(),
+          mountTable: baseline,
+        }),
+      expectedReason: "unknown-checkout-process",
+      expectedNext: procNext + " # procfs unreadable",
+      expectedDetail: "Pre-removal process scan failed: procfs unreadable",
+    },
+    {
+      name: "match === undefined",
+      scan: () =>
+        Promise.resolve({
+          view: { paths: [], complete: true, partial: false },
+          observedAt: performance.now(),
+          mountTable: baseline,
+        }),
+      expectedReason: "unknown-checkout-process",
+      expectedNext: procNext + " # missing process scan match",
+      expectedDetail: "Pre-removal process scan returned no match.",
+    },
+    {
+      name: "match.nested !== undefined",
+      scan: () =>
+        Promise.resolve({
+          view: {
+            paths: [],
+            complete: true,
+            partial: false,
+            match: () => ({ active: false, exposed: false, nested: nestedPath }),
+          },
+          observedAt: performance.now(),
+          mountTable: baseline,
+        }),
+      expectedReason: "nested-mount",
+      expectedNext: nestedMountNext(nestedPath),
+      expectedDetail: "Nested mount before removal.",
+    },
+    {
+      name: "match.active === true",
+      scan: () =>
+        Promise.resolve({
+          view: {
+            paths: [],
+            complete: true,
+            partial: false,
+            match: () => ({ active: true, exposed: false }),
+          },
+          observedAt: performance.now(),
+          mountTable: baseline,
+        }),
+      expectedReason: "checkout-process",
+      expectedNext: procNext,
+      expectedDetail: "Active process holds checkout before removal.",
+    },
+    {
+      name: "match.uncertain !== undefined",
+      scan: () =>
+        Promise.resolve({
+          view: {
+            paths: [],
+            complete: true,
+            partial: false,
+            match: () => ({ active: false, exposed: false, uncertain: uncertainValue }),
+          },
+          observedAt: performance.now(),
+          mountTable: baseline,
+        }),
+      expectedReason: "unknown-checkout-process",
+      expectedNext: procNext + " # " + JSON.stringify(uncertainValue),
+      expectedDetail: "Uncertain process or container mount before removal.",
+    },
+    {
+      name: "view.partial === true",
+      scan: () =>
+        Promise.resolve({
+          view: {
+            paths: [],
+            complete: false,
+            partial: true,
+            match: () => ({ active: false, exposed: false }),
+          },
+          observedAt: performance.now(),
+          mountTable: baseline,
+        }),
+      expectedReason: "unknown-checkout-process",
+      expectedNext: procNext,
+      expectedDetail: "Incomplete process scan before removal.",
+    },
+    {
+      name: "scanBatchWithSnapshot throws",
+      scan: () => Promise.reject(new Error("SECRET_RAW_SCAN_MESSAGE")),
+      expectedReason: "unknown-checkout-process",
+      expectedNext: procNext + " # pre-removal process scan failed",
+      expectedDetail: "Pre-removal process scan threw before removal.",
+    },
+    {
+      name: "view.match throws",
+      scan: () =>
+        Promise.resolve({
+          view: {
+            paths: [],
+            complete: true,
+            partial: false,
+            match: () => {
+              throw new Error("SECRET_RAW_MATCH_MESSAGE");
+            },
+          },
+          observedAt: performance.now(),
+          mountTable: baseline,
+        }),
+      expectedReason: "unknown-checkout-process",
+      expectedNext: procNext + " # pre-removal process scan failed",
+      expectedDetail: "Pre-removal process scan threw before removal.",
+    },
+  ];
+
+  const admission = createLinuxAdmissionProvider({ lockDir });
+
+  for (let i = 0; i < cases.length; i++) {
+    const tc = cases[i] as PreRemovalCase;
+    const caseJournal = join(journalDir, "case-" + String(i));
+    mkdirSync(caseJournal, { mode: 0o700 });
+    const hold = await admission.acquire(
+      [pathAdmissionKey(common, target), adminAdmissionKey(common, admin)],
+      "exclusive",
+      performance.now() + 2000,
+    );
+    assert.ok(hold, tc.name);
+    const { payload, dispatch } = makePayloadAndDispatch({
+      common,
+      target,
+      admin,
+      head,
+      branch: null,
+      pins: pinRes.pins,
+      lockFds: admission.mutatorFds(hold),
+      lockFiles: admission.lockPaths(hold),
+      journalDir: caseJournal,
+    });
+
+    const res = await withGitSelection(async () =>
+      removeCandidate({
+        repo,
+        common,
+        program: requireProgram(gitProgram()),
+        payload,
+        dispatchRecord: dispatch,
+        baselineMountTable: baseline,
+        admission,
+        hold,
+        processMount: {
+          ...baseProvider,
+          hasMountExceptions: true,
+          scanBatchWithSnapshot: tc.scan as typeof baseProvider.scanBatchWithSnapshot,
+        },
+        journalDir: caseJournal,
+        retryCommand: "R-T7",
+      }),
+    );
+
+    assert.equal(res.ok, false, tc.name);
+    assert.equal(res.reason, tc.expectedReason, tc.name);
+    assert.equal(res.next, tc.expectedNext, tc.name);
+    assert.equal(res.detail, tc.expectedDetail, tc.name);
+    assert.equal(res.exitCode, 0, tc.name);
+    assert.equal(res.mutated, false, tc.name);
+    assert.equal(res.next.includes("SECRET_RAW_"), false, tc.name);
+    assert.ok(existsSync(target), tc.name);
+  }
+
+  // True pre-spawn payload error still returns remove-failed with exitCode 1.
+  const badJournal = join(journalDir, "case-bad-payload");
+  mkdirSync(badJournal, { mode: 0o700 });
+  const badHold = await admission.acquire(
+    [pathAdmissionKey(common, target), adminAdmissionKey(common, admin)],
+    "exclusive",
+    performance.now() + 2000,
+  );
+  assert.ok(badHold);
+  const { payload: badPayload, dispatch: badDispatch } = makePayloadAndDispatch({
+    common,
+    target,
+    admin,
+    head,
+    branch: null,
+    pins: pinRes.pins,
+    lockFds: admission.mutatorFds(badHold),
+    lockFiles: admission.lockPaths(badHold),
+    journalDir: badJournal,
+  });
+  const badRes = await withGitSelection(async () =>
+    removeCandidate({
+      repo,
+      common,
+      program: requireProgram(gitProgram()),
+      payload: { ...badPayload, cwd: "/nonexistent-cwd" },
+      dispatchRecord: badDispatch,
+      baselineMountTable: baseline,
+      admission,
+      hold: badHold,
+      processMount: { ...baseProvider, hasMountExceptions: true },
+      journalDir: badJournal,
+      retryCommand: "R-T7-BAD",
+    }),
+  );
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.reason, "remove-failed");
+  assert.equal(badRes.exitCode, 1);
+  assert.equal(badRes.mutated, false);
 });
