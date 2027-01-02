@@ -22,6 +22,7 @@ import {
   identityWorkerArgs,
   lookupIdentities,
   parseBatch,
+  resolveIdentities,
   type Candidate,
 } from "./identity-batch.ts";
 import { worker, writeIdentityBatch } from "./identity-worker.ts";
@@ -1104,4 +1105,520 @@ void test("two-level budget: invalid call:<ms> tokens and deterministic per-call
   assert.equal(parsedNative.rows[0]?.kind, "found");
   assert.equal(parsedNative.rows[1]?.kind, "found");
   assert.deepEqual(JSON.parse(fs.readFileSync(nativeRecordPath, "utf8")), [5000, 3200]);
+});
+
+function fastMatchingGit(entry: Registration, candidate: Candidate, common: string): GitInspection {
+  const ref = entry.branch === null ? "HEAD" : "refs/heads/" + entry.branch;
+  const payload = Buffer.from(
+    [candidate.target, candidate.admin, common, entry.head, ref, ""].join("\n"),
+  );
+  return () => Promise.resolve(payload);
+}
+
+function isPathsHelperArgv(argv: readonly string[] | undefined): boolean {
+  return Array.isArray(argv) && argv.includes("paths");
+}
+
+function isLstatHelperArgv(argv: readonly string[] | undefined): boolean {
+  return (
+    Array.isArray(argv) &&
+    (argv.includes("lstat-batch") ||
+      argv.some((item) => typeof item === "string" && item.includes("lstatSync(raw")))
+  );
+}
+
+void test("T1: verifyBatch isolates chunk 0 outsideBatch(paths) timeout so healthy chunk 1 still verifies", async (t) => {
+  const fixture = makeFixture(t);
+  await withGitSelection(async () => {
+    const program = requireProgram(gitProgram());
+    const chunk0 = Array.from({ length: 32 }, () =>
+      makeContext(
+        fixture,
+        fixture.firstEntry,
+        fixture.firstCandidate,
+        fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+      ),
+    );
+    const chunk1 = makeContext(fixture, fixture.secondEntry, fixture.secondCandidate, (cwd, args) =>
+      inspectGit(program, cwd, args, checkoutCeiling(fixture.second), 2000),
+    );
+    const all = [...chunk0, chunk1];
+
+    let clock = 1000;
+    let pathsSpawns = 0;
+    const realSpawn = childProcess.spawn.bind(childProcess);
+    t.mock.method(performance, "now", () => clock);
+    t.mock.method(childProcess, "spawn", (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
+      const child = realSpawn(...spawnArgs);
+      if (isPathsHelperArgv(spawnArgs[1])) {
+        pathsSpawns++;
+        if (pathsSpawns === 1) clock += 15_000;
+      }
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      const outcomes = await verifyBatch(all);
+      assert.equal(pathsSpawns, 2);
+      for (const ctx of chunk0) assert.deepEqual(outcomes.get(ctx), { kind: "timeout" });
+      const chunk1Outcome = outcomes.get(chunk1);
+      assert.equal(chunk1Outcome?.kind, "verified");
+      assert.equal(chunk1Outcome.admin, fixture.secondCandidate.admin);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+});
+
+void test("T2: verifyBatch isolates chunk 0 outsideLstatBatch timeout while preserving unreadable rows and verifying chunk 1", async (t) => {
+  const fixture = makeFixture(t);
+  await withGitSelection(async () => {
+    const program = requireProgram(gitProgram());
+    // Row 0 fails links() (admin outside <common>/worktrees); row 1 fails matches() (bad output).
+    const linksFail = makeContext(
+      fixture,
+      fixture.firstEntry,
+      { ...fixture.firstCandidate, admin: join(fixture.root, "not-in-worktrees") },
+      fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+    );
+    const matchesFail = makeContext(fixture, fixture.firstEntry, fixture.firstCandidate, () =>
+      Promise.resolve(Buffer.from("wrong-output\n")),
+    );
+    const matchedChunk0 = Array.from({ length: 30 }, () =>
+      makeContext(
+        fixture,
+        fixture.firstEntry,
+        fixture.firstCandidate,
+        fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+      ),
+    );
+    const chunk1 = makeContext(fixture, fixture.secondEntry, fixture.secondCandidate, (cwd, args) =>
+      inspectGit(program, cwd, args, checkoutCeiling(fixture.second), 2000),
+    );
+    const all = [linksFail, matchesFail, ...matchedChunk0, chunk1];
+
+    let clock = 1000;
+    let lstatSpawns = 0;
+    const realSpawn = childProcess.spawn.bind(childProcess);
+    t.mock.method(performance, "now", () => clock);
+    t.mock.method(childProcess, "spawn", (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
+      const child = realSpawn(...spawnArgs);
+      if (isLstatHelperArgv(spawnArgs[1])) {
+        lstatSpawns++;
+        if (lstatSpawns === 1) clock += 15_000;
+      }
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      const outcomes = await verifyBatch(all);
+      assert.equal(lstatSpawns, 2);
+      assert.deepEqual(outcomes.get(linksFail), { kind: "unreadable" });
+      assert.deepEqual(outcomes.get(matchesFail), { kind: "unreadable" });
+      for (const ctx of matchedChunk0) assert.deepEqual(outcomes.get(ctx), { kind: "timeout" });
+      const chunk1Outcome = outcomes.get(chunk1);
+      assert.equal(chunk1Outcome?.kind, "verified");
+      assert.equal(chunk1Outcome.admin, fixture.secondCandidate.admin);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+});
+
+void test("T3: verifyBatch scales helper timeouts by path count, preserves 2 s small-batch bound, and clamps to options.deadlineMs", async (t) => {
+  const fixture = makeFixture(t);
+  await withGitSelection(async () => {
+    const make32 = (deadlineMs?: number, monotonic?: () => number) =>
+      Array.from({ length: 32 }, () => {
+        const ctx = makeContext(
+          fixture,
+          fixture.firstEntry,
+          fixture.firstCandidate,
+          fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+        );
+        if (deadlineMs !== undefined) ctx.options.deadlineMs = deadlineMs;
+        if (monotonic !== undefined) ctx.options.monotonic = monotonic;
+        return ctx;
+      });
+
+    // 1. Direct outsideBatch optional timeoutMs honors caller budget past 2,000 ms.
+    let clock = 1000;
+    const realSpawn = childProcess.spawn.bind(childProcess);
+    t.mock.method(performance, "now", () => clock);
+    let pathsDelta = 2500;
+    let lstatDelta = 0;
+    let helperSpawns = 0;
+    t.mock.method(childProcess, "spawn", (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
+      const child = realSpawn(...spawnArgs);
+      if (isPathsHelperArgv(spawnArgs[1])) {
+        helperSpawns++;
+        clock += pathsDelta;
+      } else if (isLstatHelperArgv(spawnArgs[1])) {
+        helperSpawns++;
+        clock += lstatDelta;
+      }
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      const resolved = await outsideBatch("paths", [fixture.first], 4000);
+      assert.deepEqual(resolved, [fixture.first]);
+
+      // 2. 32-row chunk: 64-path outsideBatch gets 6,300 ms and 96-path outsideLstatBatch gets 8,700 ms.
+      pathsDelta = 2500; // > 2000, < 6300
+      lstatDelta = 7000; // > 2000, < 8700
+      const fullChunk = make32();
+      const fullOutcomes = await verifyBatch(fullChunk);
+      for (const ctx of fullChunk) assert.equal(fullOutcomes.get(ctx)?.kind, "verified");
+
+      // 3. Exceeding scaled cap (6,400 ms > 6,300 ms for 64 paths) times out.
+      pathsDelta = 6400;
+      lstatDelta = 0;
+      const cappedPaths = make32();
+      const cappedPathsOut = await verifyBatch(cappedPaths);
+      for (const ctx of cappedPaths) assert.deepEqual(cappedPathsOut.get(ctx), { kind: "timeout" });
+
+      // 4. Exceeding scaled lstat cap (8,800 ms > 8,700 ms for 96 paths) times out.
+      pathsDelta = 0;
+      lstatDelta = 8800;
+      const cappedLstat = make32();
+      const cappedLstatOut = await verifyBatch(cappedLstat);
+      for (const ctx of cappedLstat) assert.deepEqual(cappedLstatOut.get(ctx), { kind: "timeout" });
+
+      // 5. Small 2-row batch (4 paths / 6 lstat paths) stays tightly capped at 2,000 ms.
+      pathsDelta = 2100;
+      lstatDelta = 0;
+      const smallTwo = [
+        makeContext(
+          fixture,
+          fixture.firstEntry,
+          fixture.firstCandidate,
+          fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+        ),
+        makeContext(
+          fixture,
+          fixture.secondEntry,
+          fixture.secondCandidate,
+          fastMatchingGit(fixture.secondEntry, fixture.secondCandidate, fixture.common),
+        ),
+      ];
+      const smallOut = await verifyBatch(smallTwo);
+      for (const ctx of smallTwo) assert.deepEqual(smallOut.get(ctx), { kind: "timeout" });
+
+      // 6. Pass deadline clamping: remaining = 1,200 ms clamps chunk 0 below 6,300 ms and
+      //    skips chunk 1 with 0 helper spawns once expired.
+      clock = 10_000;
+      pathsDelta = 1300;
+      lstatDelta = 0;
+      helperSpawns = 0;
+      const deadline = clock + 1200;
+      const clampedChunk0 = make32(deadline, () => clock);
+      const clampedChunk1 = makeContext(
+        fixture,
+        fixture.secondEntry,
+        fixture.secondCandidate,
+        fastMatchingGit(fixture.secondEntry, fixture.secondCandidate, fixture.common),
+      );
+      clampedChunk1.options.deadlineMs = deadline;
+      clampedChunk1.options.monotonic = () => clock;
+      const clampedOut = await verifyBatch([...clampedChunk0, clampedChunk1]);
+      assert.equal(helperSpawns, 1, "expired deadline must not spawn chunk 1 helpers");
+      for (const ctx of clampedChunk0) assert.deepEqual(clampedOut.get(ctx), { kind: "timeout" });
+      assert.deepEqual(clampedOut.get(clampedChunk1), { kind: "timeout" });
+
+      // 7. Already-expired deadline spawns 0 helpers and marks only candidate-bearing rows timeout.
+      helperSpawns = 0;
+      const expiredCand = makeContext(
+        fixture,
+        fixture.firstEntry,
+        fixture.firstCandidate,
+        fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+      );
+      expiredCand.options.deadlineMs = clock;
+      expiredCand.options.monotonic = () => clock;
+      const expiredNoCand: Context = {
+        ...makeContext(
+          fixture,
+          fixture.secondEntry,
+          fixture.secondCandidate,
+          fastMatchingGit(fixture.secondEntry, fixture.secondCandidate, fixture.common),
+        ),
+        candidate: undefined,
+      };
+      expiredNoCand.options.deadlineMs = clock;
+      expiredNoCand.options.monotonic = () => clock;
+      const expiredOut = await verifyBatch([expiredCand, expiredNoCand]);
+      assert.equal(helperSpawns, 0);
+      assert.deepEqual(expiredOut.get(expiredCand), { kind: "timeout" });
+      assert.deepEqual(expiredOut.get(expiredNoCand), { kind: "unreadable" });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+});
+
+for (const phase of ["paths", "lstat"] as const)
+  void test(
+    "T4: verifyBatch isolates chunk 0 non-timeout " +
+      (phase === "paths" ? "Incomplete path inspection" : "Incomplete lstat inspection") +
+      " as unreadable while verifying chunk 1",
+    async (t) => {
+      const fixture = makeFixture(t);
+      await withGitSelection(async () => {
+        const program = requireProgram(gitProgram());
+        const chunk0 = Array.from({ length: 32 }, () =>
+          makeContext(
+            fixture,
+            fixture.firstEntry,
+            fixture.firstCandidate,
+            fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+          ),
+        );
+        const chunk1 = makeContext(
+          fixture,
+          fixture.secondEntry,
+          fixture.secondCandidate,
+          (cwd, args) => inspectGit(program, cwd, args, checkoutCeiling(fixture.second), 2000),
+        );
+
+        let targetSpawns = 0;
+        const realSpawn = childProcess.spawn.bind(childProcess);
+        t.mock.method(
+          childProcess,
+          "spawn",
+          (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
+            const isTarget =
+              phase === "paths" ? isPathsHelperArgv(spawnArgs[1]) : isLstatHelperArgv(spawnArgs[1]);
+            if (isTarget) {
+              targetSpawns++;
+              if (targetSpawns === 1) {
+                const payload =
+                  phase === "paths"
+                    ? 'process.stdout.write(JSON.stringify("[]"))'
+                    : 'process.stdout.write("[]")';
+                return realSpawn(process.execPath, ["-e", payload], spawnArgs[2]);
+              }
+            }
+            return realSpawn(...spawnArgs);
+          },
+        );
+        syncBuiltinESMExports();
+        try {
+          const outcomes = await verifyBatch([...chunk0, chunk1]);
+          assert.equal(targetSpawns, 2);
+          for (const ctx of chunk0) assert.deepEqual(outcomes.get(ctx), { kind: "unreadable" });
+          const chunk1Outcome = outcomes.get(chunk1);
+          assert.equal(chunk1Outcome?.kind, "verified");
+          assert.equal(chunk1Outcome.admin, fixture.secondCandidate.admin);
+        } finally {
+          t.mock.restoreAll();
+          syncBuiltinESMExports();
+        }
+      });
+    },
+  );
+
+void test("T5 (adversarial): Phase A resolveIdentities stays globally fail-closed across batches on batch-2 SR1 TIMEOUT", async () => {
+  const common = "/repo/.git";
+  const hex = (value: string) => Buffer.from(value).toString("hex");
+  const head = "a".repeat(40);
+  const entries: Registration[] = Array.from({ length: 65 }, (_, index) => {
+    const path = "/worktrees/wt-" + String(index);
+    return {
+      id: "wt-" + String(index),
+      path,
+      raw: path,
+      branch: null,
+      head,
+      primary: index === 0,
+      pathValid: true,
+      valid: true,
+      locked: false,
+      prunable: false,
+    };
+  });
+
+  let batchCalls = 0;
+  const resolved = await resolveIdentities(entries, common, "git -C /repo", (data) => {
+    batchCalls++;
+    const items = data.slice(1);
+    if (batchCalls === 1) {
+      assert.equal(items.length, 64);
+      const lines: string[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const wtPath = "/worktrees/wt-" + String(i);
+        const adminPath = common + "/worktrees/wt-" + String(i);
+        lines.push("SR1 BEGIN " + String(i));
+        lines.push(
+          "SR1 FOUND " +
+            String(i) +
+            " " +
+            hex(wtPath) +
+            " " +
+            hex(adminPath) +
+            " 100 " +
+            String(1000 + i),
+        );
+      }
+      lines.push("SR1 END " + String(items.length));
+      return {
+        status: 0,
+        signal: null,
+        error: undefined,
+        stdout: Buffer.from(lines.join("\n") + "\n", "latin1"),
+        stderr: Buffer.alloc(0),
+      };
+    }
+    // Batch 2 (entry 64, potentially sharing admin or aliasing entry 0) hits SR1 TIMEOUT.
+    assert.equal(items.length, 1);
+    return {
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: Buffer.from(
+        "SR1 BEGIN 0\nSR1 TIMEOUT 0 " + hex("/worktrees/wt-64") + "\nSR1 END 1\n",
+        "latin1",
+      ),
+      stderr: Buffer.alloc(0),
+    };
+  });
+
+  assert.equal(batchCalls, 2);
+  assert.equal(resolved.identities.length, 65);
+  assert.equal(
+    resolved.identities.every((id) => id.candidate === undefined && id.timedOut === true),
+    true,
+  );
+});
+
+for (const phase of ["paths", "lstat"] as const)
+  void test(
+    "T6 (adversarial WL-stalled-fuse): repo-scoped StalledWitnessError on chunk 0 " +
+      phase +
+      " short-circuits chunk 1 with 0 additional helper spawns",
+    async (t) => {
+      const fixture = makeFixture(t);
+      await withGitSelection(async () => {
+        const chunk0 = Array.from({ length: 32 }, () =>
+          makeContext(
+            fixture,
+            fixture.firstEntry,
+            fixture.firstCandidate,
+            fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+          ),
+        );
+        const chunk1 = makeContext(
+          fixture,
+          fixture.secondEntry,
+          fixture.secondCandidate,
+          fastMatchingGit(fixture.secondEntry, fixture.secondCandidate, fixture.common),
+        );
+        const all = [...chunk0, chunk1];
+
+        let prepareCalls = 0;
+        let spawnCalls = 0;
+        const realSpawn = childProcess.spawn.bind(childProcess);
+        t.mock.method(
+          childProcess,
+          "spawn",
+          (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
+            if (isPathsHelperArgv(spawnArgs[1]) || isLstatHelperArgv(spawnArgs[1])) spawnCalls++;
+            return realSpawn(...spawnArgs);
+          },
+        );
+        syncBuiltinESMExports();
+        try {
+          const pass: Pass = { candidates: all };
+          const results = await runWithWitnessContext(
+            {
+              scope: "repo-stalled",
+              prepareHelper: () => {
+                prepareCalls++;
+                if (phase === "paths" || prepareCalls >= 2)
+                  return Promise.resolve({
+                    action: "blocked",
+                    witnessPath: "/var/lock/stalled.lock",
+                    diagnostic: "fuser -v /var/lock/stalled.lock",
+                  });
+                return Promise.resolve({ action: "bypass" });
+              },
+              finishHelper: () => Promise.resolve(),
+            },
+            () => Promise.all(all.map((ctx) => Promise.resolve(gitIdentityGate.check(ctx, pass)))),
+          );
+
+          assert.equal(prepareCalls, phase === "paths" ? 1 : 2);
+          assert.equal(spawnCalls, phase === "paths" ? 0 : 1);
+          for (let i = 0; i < all.length; i++) {
+            const ctx = all[i] as Context;
+            assert.deepEqual(results[i], { reason: "inspection-timeout", next: ctx.retry });
+            assert.equal(ctx.admin, undefined);
+          }
+        } finally {
+          t.mock.restoreAll();
+          syncBuiltinESMExports();
+        }
+      });
+    },
+  );
+
+void test("T6b: verifyBatch resolves repo-scoped StalledWitnessError short-circuit while preserving unreadable rows and skipping chunk 1", async (t) => {
+  const fixture = makeFixture(t);
+  await withGitSelection(async () => {
+    const linksFail = makeContext(
+      fixture,
+      fixture.firstEntry,
+      { ...fixture.firstCandidate, admin: join(fixture.root, "not-in-worktrees") },
+      fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+    );
+    const chunk0Active = Array.from({ length: 31 }, () =>
+      makeContext(
+        fixture,
+        fixture.firstEntry,
+        fixture.firstCandidate,
+        fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common),
+      ),
+    );
+    const chunk1Active = makeContext(
+      fixture,
+      fixture.secondEntry,
+      fixture.secondCandidate,
+      fastMatchingGit(fixture.secondEntry, fixture.secondCandidate, fixture.common),
+    );
+    const chunk1NoCand: Context = {
+      ...makeContext(
+        fixture,
+        fixture.secondEntry,
+        fixture.secondCandidate,
+        fastMatchingGit(fixture.secondEntry, fixture.secondCandidate, fixture.common),
+      ),
+      candidate: undefined,
+    };
+
+    let prepareCalls = 0;
+    const outcomes = await runWithWitnessContext(
+      {
+        scope: "repo-stalled",
+        prepareHelper: () => {
+          prepareCalls++;
+          return Promise.resolve({
+            action: "blocked",
+            witnessPath: "/var/lock/stalled.lock",
+            diagnostic: "fuser -v /var/lock/stalled.lock",
+          });
+        },
+        finishHelper: () => Promise.resolve(),
+      },
+      () => verifyBatch([linksFail, ...chunk0Active, chunk1Active, chunk1NoCand]),
+    );
+
+    assert.equal(prepareCalls, 1);
+    assert.deepEqual(outcomes.get(linksFail), { kind: "unreadable" });
+    for (const ctx of chunk0Active) assert.deepEqual(outcomes.get(ctx), { kind: "timeout" });
+    assert.deepEqual(outcomes.get(chunk1Active), { kind: "timeout" });
+    assert.deepEqual(outcomes.get(chunk1NoCand), { kind: "unreadable" });
+  });
 });

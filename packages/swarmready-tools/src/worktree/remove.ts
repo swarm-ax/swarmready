@@ -35,7 +35,7 @@ import {
   type RecoveryBranchKey,
 } from "./journal.ts";
 import { closeOnExec, type DirectoryCheckOptions } from "./lock-dir.ts";
-import type { Table } from "./mounts.ts";
+import { nestedMountNext, type Table } from "./mounts.ts";
 import type { AdmissionHold } from "./platform.ts";
 import type { LinuxProcessMountProvider } from "./process-mount.ts";
 import { classifyDispatchState } from "./recovery.ts";
@@ -87,7 +87,13 @@ export type RemoveCandidateResult =
   | {
       readonly ok: false;
       readonly verdict: "keep";
-      readonly reason: "remove-failed" | "record-failed" | "container-mount";
+      readonly reason:
+        | "remove-failed"
+        | "record-failed"
+        | "container-mount"
+        | "nested-mount"
+        | "checkout-process"
+        | "unknown-checkout-process";
       readonly next: string;
       readonly exitCode: 0 | 1;
       readonly mutated: boolean;
@@ -534,7 +540,16 @@ export async function removeCandidate(
   const abortPreSpawn = async (
     recordReason: string,
     failureDetail: string,
-    mountNext?: string,
+    outcome?: {
+      readonly reason:
+        | "remove-failed"
+        | "container-mount"
+        | "nested-mount"
+        | "checkout-process"
+        | "unknown-checkout-process";
+      readonly next: string;
+      readonly exitCode: 0 | 1;
+    },
   ): Promise<RemoveCandidateResult> => {
     if (journalBase === undefined) {
       await options.admission.release(options.hold);
@@ -570,9 +585,9 @@ export async function removeCandidate(
     return {
       ok: false,
       verdict: "keep",
-      reason: mountNext === undefined ? "remove-failed" : "container-mount",
-      next: mountNext ?? safeRetryNext,
-      exitCode: mountNext === undefined ? 1 : 0,
+      reason: outcome?.reason ?? "remove-failed",
+      next: outcome?.next ?? safeRetryNext,
+      exitCode: outcome?.exitCode ?? 1,
       mutated: false,
       detail: failureDetail,
     };
@@ -602,34 +617,94 @@ export async function removeCandidate(
   // A bind can change after seal without changing host mountinfo.
   if (options.processMount.hasMountExceptions === true) {
     const { canonicalTarget: target, canonicalAdmin: admin } = payload;
-    const failure = "Could not confirm container mount exceptions before removal.";
-    let blocked: string | undefined;
+    const procNext = "lsof -nP +D " + shellQuote(target);
+    const scanThrew = () => {
+      const detail = "Pre-removal process scan threw before removal.";
+      return abortPreSpawn(detail, detail, {
+        reason: "unknown-checkout-process",
+        next: procNext + " # pre-removal process scan failed",
+        exitCode: 0,
+      });
+    };
+    let scan: Awaited<ReturnType<typeof options.processMount.scanBatchWithSnapshot>>;
     try {
-      const { view, mountTable } = await options.processMount.scanBatchWithSnapshot(
+      scan = await options.processMount.scanBatchWithSnapshot(
         [{ target, admin }],
         options.processAllowlist,
       );
-      const match = view.match?.(target, options.processAllowlist, admin);
-      if (match?.container === true) blocked = containerNext(match.containerMounts);
-      else if (
-        mountTable === undefined ||
-        view.failure !== undefined ||
-        match === undefined ||
-        match.active ||
-        match.nested !== undefined ||
-        match.uncertain !== undefined ||
-        view.partial !== false
-      )
-        throw new Error(failure);
     } catch {
-      return abortPreSpawn(failure, failure);
+      return scanThrew();
     }
-    if (blocked !== undefined)
-      return abortPreSpawn(
-        "Container mount before removal.",
-        "Container mount before removal.",
-        blocked,
-      );
+    if (scan.mountTable === undefined) {
+      const detail = "Pre-removal mountinfo snapshot unavailable.";
+      return abortPreSpawn(detail, detail, {
+        reason: "unknown-checkout-process",
+        next: procNext + " # Unreadable or invalid /proc/self/mountinfo",
+        exitCode: 0,
+      });
+    }
+    if (scan.view.failure !== undefined) {
+      const detail = "Pre-removal process scan failed: " + scan.view.failure;
+      return abortPreSpawn(detail, detail, {
+        reason: "unknown-checkout-process",
+        next: procNext + " # " + scan.view.failure,
+        exitCode: 0,
+      });
+    }
+    let match: ReturnType<NonNullable<typeof scan.view.match>> | undefined;
+    try {
+      match = scan.view.match?.(target, options.processAllowlist, admin);
+    } catch {
+      return scanThrew();
+    }
+    if (match === undefined) {
+      const detail = "Pre-removal process scan returned no match.";
+      return abortPreSpawn(detail, detail, {
+        reason: "unknown-checkout-process",
+        next: procNext + " # missing process scan match",
+        exitCode: 0,
+      });
+    }
+    if (match.nested !== undefined) {
+      const detail = "Nested mount before removal.";
+      return abortPreSpawn(detail, detail, {
+        reason: "nested-mount",
+        next: nestedMountNext(match.nested),
+        exitCode: 0,
+      });
+    }
+    if (match.container === true) {
+      const detail = "Container mount before removal.";
+      return abortPreSpawn(detail, detail, {
+        reason: "container-mount",
+        next: containerNext(match.containerMounts),
+        exitCode: 0,
+      });
+    }
+    if (match.active === true) {
+      const detail = "Active process holds checkout before removal.";
+      return abortPreSpawn(detail, detail, {
+        reason: "checkout-process",
+        next: procNext,
+        exitCode: 0,
+      });
+    }
+    if (match.uncertain !== undefined) {
+      const detail = "Uncertain process or container mount before removal.";
+      return abortPreSpawn(detail, detail, {
+        reason: "unknown-checkout-process",
+        next: procNext + " # " + JSON.stringify(match.uncertain),
+        exitCode: 0,
+      });
+    }
+    if (scan.view.partial !== false) {
+      const detail = "Incomplete process scan before removal.";
+      return abortPreSpawn(detail, detail, {
+        reason: "unknown-checkout-process",
+        next: procNext,
+        exitCode: 0,
+      });
+    }
   }
   // Step 7.1: Launch unforced `git worktree remove` under superviseMutator.
   const commitDeadline = monotonic() + commitBudgetMs;
