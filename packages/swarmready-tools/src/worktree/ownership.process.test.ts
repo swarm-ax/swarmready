@@ -1994,7 +1994,11 @@ void test(
     const uniqueAdmins = [admin(topic), admin(detached)];
     const claims200 = Array.from({ length: 200 }, (_, i) =>
       i % 10 === 0
-        ? { ...active, owner_ref: "admin-" + String(i), admin_dir: uniqueAdmins[i % 2] }
+        ? {
+            ...active,
+            owner_ref: "admin-" + String(i),
+            admin_dir: uniqueAdmins[Math.floor(i / 10) % uniqueAdmins.length],
+          }
         : {
             ...active,
             owner_ref: "path-" + String(i),
@@ -2004,12 +2008,18 @@ void test(
 
     let realSpawns = 0;
     let pathsSpawns = 0;
+    let batchedPaths: string[][] = [];
     const realSpawn = childProcess.spawn.bind(childProcess);
     t.mock.method(childProcess, "spawn", (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
       const argv = spawnArgs[1];
       if (Array.isArray(argv)) {
         if (argv.includes("real")) realSpawns++;
-        if (argv.includes("paths")) pathsSpawns++;
+        const pathsIdx = argv.indexOf("paths");
+        if (pathsIdx !== -1) {
+          pathsSpawns++;
+          const payload: unknown = argv[pathsIdx + 1];
+          if (typeof payload === "string") batchedPaths.push(JSON.parse(payload) as string[]);
+        }
       }
       return realSpawn(...spawnArgs);
     });
@@ -2035,8 +2045,9 @@ void test(
       assert.equal(realSpawns, 0);
       assert.ok(pathsSpawns >= 1 && pathsSpawns <= 2, "pathsSpawns=" + String(pathsSpawns));
       assert.equal(witnessScopes.filter((s) => s === repo).length, pathsSpawns);
+      assert.deepEqual(batchedPaths.flat().sort(), [...uniquePaths, ...uniqueAdmins].sort());
 
-      // 2. Syntactic pre-validation rejects in RAM with 0 path-resolution spawns.
+      // 2. Syntactic pre-validation rejects in RAM with 0 path-resolution spawns (including >64 KiB single path).
       for (const badSnapshot of [
         {
           ...snapshot,
@@ -2047,14 +2058,20 @@ void test(
           require_clear_pin: true,
           claims: [...claims200.slice(0, 50), { ...clear, path: topic }],
         },
+        {
+          ...snapshot,
+          claims: [{ ...active, path: "/" + "a".repeat(65535) }],
+        },
       ]) {
         realSpawns = 0;
         pathsSpawns = 0;
+        batchedPaths = [];
         writeFileSync(file, JSON.stringify(badSnapshot));
         const rejected = await ownershipPass(options, head.length, witness, repo);
         assert.equal(rejected.mode, "unknown");
         assert.equal(realSpawns, 0);
         assert.equal(pathsSpawns, 0);
+        assert.deepEqual(batchedPaths, []);
       }
 
       // 3. Single non-canonical or missing path among 200 claims rejects the whole snapshot.

@@ -161,7 +161,10 @@ function validClaimSyntax(value: unknown, length: number): value is Claim {
   const [key] = keys;
   if (key === undefined) return false;
   if (value.checkout_pin !== undefined && !validCheckoutPin(value.checkout_pin, key)) return false;
-  if (key === "path" || key === "admin_dir") return text(value[key]);
+  if (key === "path" || key === "admin_dir") {
+    const fsPath = value[key];
+    return text(fsPath) && Buffer.byteLength(JSON.stringify([fsPath]), "utf8") <= PATH_BATCH_BYTES;
+  }
   if (key === "branch") {
     if (!text(value.branch) || !value.branch.startsWith("refs/heads/")) return false;
     const ref = value.branch;
