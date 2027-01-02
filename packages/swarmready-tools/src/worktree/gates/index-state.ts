@@ -10,15 +10,18 @@ import { treeGate } from "../tree.ts";
 
 const maxIndexBytes = 64 * 1024 * 1024;
 const knownOptionalExtensions = new Set(["TREE", "REUC", "UNTR", "FSMN", "EOIE", "IEOT"]);
+// Git's CE_EXTENDED_FLAGS on disk: CE_INTENT_TO_ADD (0x2000) | CE_SKIP_WORKTREE (0x4000).
+const knownExtendedFlagsMask = 0x6000;
 
 interface FastIndexCheck {
   readonly handled: boolean;
   readonly failure: Failure | undefined;
 }
 
-// Verify every trailing index extension is in the known optional set.
-// Any unknown or mandatory (lowercase) extension fails closed to git ls-files.
-function hasOnlyKnownExtensions(data: Buffer, oidByteLength: 20 | 32): boolean {
+// Verify every entry uses only known v3/v4 extended flag bits and every trailing
+// index extension is in the known optional set. Any unknown extended flag or
+// unknown/mandatory extension fails closed to git ls-files.
+function hasSupportedIndexLayout(data: Buffer, oidByteLength: 20 | 32): boolean {
   const version = data.readUInt32BE(4);
   const entryCount = data.readUInt32BE(8);
   const bodyEnd = data.length - oidByteLength;
@@ -28,7 +31,12 @@ function hasOnlyKnownExtensions(data: Buffer, oidByteLength: 20 | 32): boolean {
     const entryStart = offset;
     const flags = data.readUInt16BE(offset + 40 + oidByteLength);
     offset += fixedSize;
-    if ((flags & 0x4000) !== 0) offset += 2;
+    if ((flags & 0x4000) !== 0) {
+      if (version < 3 || offset + 2 > bodyEnd) return false;
+      const extFlags = data.readUInt16BE(offset);
+      if ((extFlags & ~knownExtendedFlagsMask) !== 0) return false;
+      offset += 2;
+    }
     if (version === 4) {
       let byte = data[offset++] ?? 0;
       while ((byte & 0x80) !== 0) byte = data[offset++] ?? 0;
@@ -56,7 +64,7 @@ function hasOnlyKnownExtensions(data: Buffer, oidByteLength: 20 | 32): boolean {
 }
 
 // Parse <admin>/index in memory when supported and free of skip-worktree entries.
-// Any unsupported format, unknown extension, parse error, or skip-worktree entry falls back to git ls-files.
+// Any unsupported format, unknown extension/flag, parse error, or skip-worktree entry falls back to git ls-files.
 function checkIndexInMemory(
   admin: string,
   head: string,
@@ -74,7 +82,7 @@ function checkIndexInMemory(
   }
   const oidByteLength: 20 | 32 = head.length === 64 ? 32 : 20;
   const parsed = parseGitIndex(raw, oidByteLength);
-  if (!parsed.ok || !hasOnlyKnownExtensions(raw, oidByteLength))
+  if (!parsed.ok || !hasSupportedIndexLayout(raw, oidByteLength))
     return { handled: false, failure: undefined };
   for (const idxEntry of parsed.entries) {
     if ((idxEntry.mode & 0o170000) === 0o160000) {

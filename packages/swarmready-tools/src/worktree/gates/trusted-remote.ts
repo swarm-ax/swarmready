@@ -404,6 +404,7 @@ async function verifyMode(contexts: Context[]) {
   if (allShas.size > 0) {
     const tipRowsBySha = new Map<string, string[]>();
     const refTipByName = new Map<string, string>();
+    let hasReachableRemoteRef = false;
     let remoteRefsOk = false;
     try {
       const remoteRows = lines(
@@ -411,28 +412,39 @@ async function verifyMode(contexts: Context[]) {
           "-c",
           "core.commitGraph=false",
           "for-each-ref",
-          "--format=%(refname)%09%(objectname)%09%(objecttype)",
+          "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(*objecttype)",
           "refs/remotes/",
         ]),
       );
       remoteRefsOk = true;
       for (const rawRow of remoteRows) {
         const parts = rawRow.split("\t");
-        if (parts.length !== 3 || parts[2] !== "commit") continue;
+        if (parts.length !== 5) continue;
         const ref = parts[0] ?? "";
         const tip = parts[1] ?? "";
+        const objectType = parts[2] ?? "";
+        const peeledOid = parts[3] ?? "";
+        const peeledType = parts[4] ?? "";
         const row = ref + "\t" + tip;
         if (!remoteRowPattern.test(row)) continue;
-        refTipByName.set(ref, tip);
-        const list = tipRowsBySha.get(tip);
-        if (list !== undefined) list.push(row);
-        else tipRowsBySha.set(tip, [row]);
+        if (objectType === "commit") {
+          hasReachableRemoteRef = true;
+          refTipByName.set(ref, tip);
+          const list = tipRowsBySha.get(tip);
+          if (list !== undefined) list.push(row);
+          else tipRowsBySha.set(tip, [row]);
+        } else if (objectType === "tag" && peeledType === "commit" && shaPattern.test(peeledOid)) {
+          hasReachableRemoteRef = true;
+          const list = tipRowsBySha.get(peeledOid);
+          if (list !== undefined) list.push(row);
+          else tipRowsBySha.set(peeledOid, [row]);
+        }
       }
     } catch {
       remoteRefsOk = false;
     }
 
-    if (remoteRefsOk && refTipByName.size > 0) {
+    if (remoteRefsOk && hasReachableRemoteRef) {
       if (remoteReachability === "local-tracking") {
         const reachable = new Set<string>();
         const remaining: string[] = [];

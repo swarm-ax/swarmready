@@ -230,3 +230,46 @@ void test("index-state falls back to git ls-files on unknown mandatory extension
   );
   assert.equal(lsFilesStage.length, 1);
 });
+
+void test("index-state falls back to git ls-files on v3 index with unknown extended flag 0x0001", async (t) => {
+  const f = setupWorktrees(t, 1);
+  const wt0 = f.trees[0] ?? "";
+  // Create a v3 index via `git add -N` (sets CE_EXTENDED + CE_INTENT_TO_ADD = 0x2000).
+  writeFileSync(join(wt0, "intent.txt"), "new\n");
+  f.git("-C", wt0, "add", "-N", "intent.txt");
+  const admin0 = f.git("-C", wt0, "rev-parse", "--absolute-git-dir");
+  const idxPath = join(admin0, "index");
+  const raw = Buffer.from(readFileSync(idxPath));
+  assert.equal(raw.readUInt32BE(4), 3);
+
+  // Locate the extended entry and set unknown extended flag bit 0x0001 with a valid SHA-1 checksum.
+  const entryCount = raw.readUInt32BE(8);
+  const bodyEnd = raw.length - 20;
+  let offset = 12;
+  let patched = false;
+  for (let i = 0; i < entryCount; i++) {
+    const entryStart = offset;
+    const flags = raw.readUInt16BE(offset + 60);
+    offset += 62;
+    if ((flags & 0x4000) !== 0) {
+      raw.writeUInt16BE(0x0001, offset);
+      patched = true;
+      offset += 2;
+    }
+    const nul = raw.indexOf(0, offset);
+    assert.ok(nul >= 0 && nul < bodyEnd);
+    offset = nul + 1;
+    offset += (8 - ((offset - entryStart) % 8)) % 8;
+  }
+  assert.equal(patched, true);
+  createHash("sha1").update(raw.subarray(0, bodyEnd)).digest().copy(raw, bodyEnd);
+  writeFileSync(idxPath, raw);
+
+  const { rows, commands } = await f.runInventory();
+  // Git rejects unknown extended flag 0x0001 with `unknown index entry format` => inspection-incomplete.
+  assert.equal(rows.find((r) => r.path === wt0)?.reason, "inspection-incomplete");
+  const lsFilesStage = commands.filter(
+    ({ args }) => args.includes("ls-files") && args.includes("--stage"),
+  );
+  assert.equal(lsFilesStage.length, 1);
+});

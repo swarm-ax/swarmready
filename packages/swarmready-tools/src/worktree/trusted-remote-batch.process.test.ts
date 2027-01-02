@@ -250,3 +250,48 @@ void test("trusted-remote rejects non-commit blob SHA in refs/worktree/ in both 
     );
   }
 });
+
+void test("trusted-remote handles annotated tag refs under refs/remotes/ (tag-only and mixed)", async (t) => {
+  const f = setupMultiWorktreeFixture(t);
+  // Create an annotated tag pointing to featureTip, push it to origin, and map it under refs/remotes/origin-tags/.
+  f.main("tag", "-a", "v-annotated", "-m", "annotated tag", f.featureTip);
+  f.main("push", "origin", "refs/tags/v-annotated");
+  f.main("config", "--add", "remote.origin.fetch", "+refs/tags/*:refs/remotes/origin-tags/*");
+  const tagOid = f.main("rev-parse", "v-annotated");
+  f.main("update-ref", "refs/remotes/origin-tags/v-annotated", tagOid);
+
+  // Case 1: mixed (annotated tag alongside normal branch refs) — featureTip and featureAncestor reachable.
+  for (const mode of ["local-tracking", "trusted-remote"] as const) {
+    const { rows } = await f.runInventory({ remoteReachability: mode });
+    assert.equal(rows.find((r) => r.path === f.wtTip)?.reason, "inspection-incomplete");
+    assert.equal(rows.find((r) => r.path === f.wtResidual)?.reason, "inspection-incomplete");
+    assert.equal(rows.find((r) => r.path === f.wtUnpushed)?.reason, "unpublished-commit");
+  }
+
+  // Case 2: tag-only (remove all commit branch refs under refs/remotes/, leaving ONLY the annotated tag).
+  f.main("update-ref", "-d", "refs/remotes/origin/main");
+  f.main("update-ref", "-d", "refs/remotes/origin/feature");
+  for (const mode of ["local-tracking", "trusted-remote"] as const) {
+    const { rows } = await f.runInventory({ remoteReachability: mode });
+    assert.equal(
+      rows.find((r) => r.path === f.wtTip)?.reason,
+      "inspection-incomplete",
+      "tag-peeled tip must pass in " + mode,
+    );
+    assert.equal(
+      rows.find((r) => r.path === f.wtResidual)?.reason,
+      "inspection-incomplete",
+      "ancestor of annotated tag must pass in " + mode,
+    );
+    assert.equal(
+      rows.find((r) => r.path === f.wtMainAnc)?.reason,
+      "inspection-incomplete",
+      "base ancestor of annotated tag must pass in " + mode,
+    );
+    assert.equal(
+      rows.find((r) => r.path === f.wtUnpushed)?.reason,
+      "unpublished-commit",
+      "unpushed commit must still be rejected in " + mode,
+    );
+  }
+});
