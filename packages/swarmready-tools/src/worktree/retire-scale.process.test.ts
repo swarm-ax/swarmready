@@ -6,7 +6,12 @@ import { test } from "node:test";
 import { createEvidenceStore } from "../evidence/create.ts";
 import { ageTree, first, idleProcessMount, makeFixture } from "../test/retire-e2e-fixture.ts";
 import { childProcess, withTestGit } from "../test/worktree-process.ts";
-import { adaptivePassBudgetMs, defaultPassBudgetMs, evaluateEligibility } from "./eligibility.ts";
+import {
+  adaptivePassBudgetMs,
+  defaultPassBudgetMs,
+  defaultProcessScanBudgetMs,
+  evaluateEligibility,
+} from "./eligibility.ts";
 import { gitProgram } from "./git-program.ts";
 import { inspectionTimeout } from "./git.ts";
 import { identityBatchCount, lookupIdentities } from "./identity-batch.ts";
@@ -57,15 +62,20 @@ void test("identityBatchCount and adaptivePassBudgetMs scale with registrations,
   });
   assert.equal(
     singleOnLargeRepo,
-    defaultPassBudgetMs + 14 * inspectionTimeout + 2 * inspectionTimeout + 240_000 + 60_000,
+    defaultPassBudgetMs +
+      14 * inspectionTimeout +
+      defaultProcessScanBudgetMs +
+      2 * inspectionTimeout +
+      240_000 +
+      60_000,
   );
 
   const capped = adaptivePassBudgetMs({
     identityBatches: 100,
-    activeCount: 10_000,
+    activeCount: 100_000,
     walkBudgetMs: 540_000,
     hasForge: true,
-    uniqueAttachedBranches: 10_000,
+    uniqueAttachedBranches: 100_000,
     trustedRemoteCount: 10,
     lookupTimeoutMs: 60_000,
   });
