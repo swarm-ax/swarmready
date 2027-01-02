@@ -541,3 +541,36 @@ void test("WL-recent-activity recentActivityNext redacts userinfo, escapes line 
   execFileSync("sh", ["-c", injected], { encoding: "utf8" });
   assert.throws(() => lstatSync(sentinel));
 });
+
+void test("WL-recent-activity symlinked recent admin/index does not short-circuit denied readdir", async (t) => {
+  const { root, admin, index, ageAll, checkTree } = fixture(t);
+  ageAll(48);
+  const realIndex = join(root, "real-index");
+  writeFileSync(realIndex, readFileSync(index));
+  rmSync(index);
+  symlinkSync(realIndex, index);
+  assert.equal(lstatSync(index).isSymbolicLink(), true);
+
+  const realReaddir = fs.readdirSync;
+  let deniedAdminRead = false;
+  t.mock.method(fs, "readdirSync", (...args: Parameters<typeof realReaddir>) => {
+    if (args[0] === admin) {
+      deniedAdminRead = true;
+      const err = new Error("EACCES: permission denied, scandir '" + admin + "'") as Error & {
+        code: string;
+      };
+      err.code = "EACCES";
+      throw err;
+    }
+    return realReaddir(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const result = await checkTree();
+  assert.equal(deniedAdminRead, true, "tree-walk must fall through and call readdirSync(admin)");
+  assert.equal(result?.reason, "inspection-incomplete");
+});
