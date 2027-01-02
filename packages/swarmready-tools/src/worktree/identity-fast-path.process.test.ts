@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -288,6 +289,13 @@ void test("fast peer-health worker matches full git rev-parse with 0 diffs acros
   await runMatrixCase("colliding admin_dir (peer0 points to peer1 admin)", ({ peers, common }) => {
     const p1Admin = join(common, "worktrees", "wt-peer-1");
     writeFileSync(join(peers[0] as string, ".git"), "gitdir: " + p1Admin + "\n");
+  });
+
+  await runMatrixCase("hardlinked .git between two peers", ({ peers }) => {
+    const p0Git = join(peers[0] as string, ".git");
+    const p1Git = join(peers[1] as string, ".git");
+    rmSync(p1Git);
+    linkSync(p0Git, p1Git);
   });
 
   await runMatrixCase("malformed HEAD in peer admin", ({ common }) => {
@@ -993,6 +1001,302 @@ void test("1,024 linked worktrees complete with 0 inspection-timeout on --path a
         res.identities.every((id) => id.timedOut === true),
         true,
       );
+    }),
+  );
+});
+
+void test("Step 6.3 fails closed on corrupted unchanged peer HEAD (dangling symlink, malformed, unreadable) and preserves relative gitdir / broken .git / hardlinked .git parity", async (t) => {
+  const runRetireCase = async (
+    label: string,
+    setup: (fx: ReturnType<typeof makeFixture>) => {
+      targets: string[];
+      onBeforeSeal?: (ev: { candidateIndex: number }) => void;
+      cleanup?: () => void;
+    },
+    check: (rows: Awaited<ReturnType<typeof retire>>["rows"], targets: string[]) => void,
+  ) => {
+    await t.test(label, async (st) => {
+      const fx = makeFixture(st);
+      const cfg = setup(fx);
+      if (cfg.cleanup !== undefined) st.after(cfg.cleanup);
+      const flags = fx.baseFlags([
+        "--apply",
+        ...cfg.targets.flatMap((p) => ["--path", p]),
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+      const res = await retire(
+        flags,
+        true,
+        fx.env,
+        fx.baseOverrides(cfg.onBeforeSeal === undefined ? {} : { onBeforeSeal: cfg.onBeforeSeal }),
+      );
+      check(res.rows, cfg.targets);
+    });
+  };
+
+  await runRetireCase(
+    "corrupted peer HEAD (dangling symlink) + concurrent peer drift before seal fails closed",
+    (fx) => {
+      const { target: cand } = fx.addDetached("wt-cand");
+      const { admin: peer1Admin } = fx.addDetached("wt-peer1");
+      const peer2 = join(fx.root, "wt-peer2-new");
+      return {
+        targets: [cand],
+        onBeforeSeal: () => {
+          const headPath = join(peer1Admin, "HEAD");
+          rmSync(headPath);
+          symlinkSync("/nonexistent-head-target", headPath);
+          runGit(fx.repo, "worktree", "add", "-q", "--detach", peer2);
+        },
+      };
+    },
+    (rows, targets) => {
+      assert.equal(rows.length, 1);
+      assert.equal(first(rows).verdict, "keep");
+      assert.equal(first(rows).reason, "unreadable-git-identity");
+      assert.equal(existsSync(targets[0] as string), true);
+    },
+  );
+
+  await runRetireCase(
+    "corrupted peer HEAD (malformed) + concurrent peer drift before seal fails closed",
+    (fx) => {
+      const { target: cand } = fx.addDetached("wt-cand");
+      const { admin: peer1Admin } = fx.addDetached("wt-peer1");
+      const peer2 = join(fx.root, "wt-peer2-new");
+      return {
+        targets: [cand],
+        onBeforeSeal: () => {
+          writeFileSync(join(peer1Admin, "HEAD"), "not-a-valid-head\n");
+          runGit(fx.repo, "worktree", "add", "-q", "--detach", peer2);
+        },
+      };
+    },
+    (rows, targets) => {
+      assert.equal(rows.length, 1);
+      assert.equal(first(rows).verdict, "keep");
+      assert.equal(first(rows).reason, "unreadable-git-identity");
+      assert.equal(existsSync(targets[0] as string), true);
+    },
+  );
+
+  if (process.getuid?.() !== 0) {
+    await runRetireCase(
+      "corrupted peer HEAD (unreadable chmod 000) + concurrent peer drift before seal fails closed",
+      (fx) => {
+        const { target: cand } = fx.addDetached("wt-cand");
+        const { admin: peer1Admin } = fx.addDetached("wt-peer1");
+        const headPath = join(peer1Admin, "HEAD");
+        const peer2 = join(fx.root, "wt-peer2-new");
+        return {
+          targets: [cand],
+          onBeforeSeal: () => {
+            chmodSync(headPath, 0o000);
+            runGit(fx.repo, "worktree", "add", "-q", "--detach", peer2);
+          },
+          cleanup: () => {
+            try {
+              chmodSync(headPath, 0o644);
+            } catch {
+              // Best-effort restore for cleanup.
+            }
+          },
+        };
+      },
+      (rows, targets) => {
+        assert.equal(rows.length, 1);
+        assert.equal(first(rows).verdict, "keep");
+        assert.equal(first(rows).reason, "unreadable-git-identity");
+        assert.equal(existsSync(targets[0] as string), true);
+      },
+    );
+  }
+
+  await runRetireCase(
+    "corrupted peer HEAD alone (dangling symlink, no other peer .git drift) before seal fails closed",
+    (fx) => {
+      const { target: cand } = fx.addDetached("wt-cand");
+      const { admin: peer1Admin } = fx.addDetached("wt-peer1");
+      return {
+        targets: [cand],
+        onBeforeSeal: () => {
+          const headPath = join(peer1Admin, "HEAD");
+          rmSync(headPath);
+          symlinkSync("/nonexistent-head-target", headPath);
+        },
+      };
+    },
+    (rows, targets) => {
+      assert.equal(rows.length, 1);
+      assert.equal(first(rows).verdict, "keep");
+      assert.equal(first(rows).reason, "unreadable-git-identity");
+      assert.equal(existsSync(targets[0] as string), true);
+    },
+  );
+
+  await runRetireCase(
+    "valid relative gitdir on unchanged peer + concurrent peer drift before seal still retires cleanly",
+    (fx) => {
+      const { target: cand } = fx.addDetached("wt-cand");
+      const { target: peer1 } = fx.addDetached("wt-peer1");
+      writeFileSync(join(peer1, ".git"), "gitdir: ../repo/.git/worktrees/wt-peer1\n");
+      const peer2 = join(fx.root, "wt-peer2-new");
+      return {
+        targets: [cand],
+        onBeforeSeal: () => {
+          runGit(fx.repo, "worktree", "add", "-q", "--detach", peer2);
+        },
+      };
+    },
+    (rows, targets) => {
+      assert.equal(rows.length, 1);
+      assert.equal(first(rows).verdict, "retired", first(rows).reason);
+      assert.equal(existsSync(targets[0] as string), false);
+    },
+  );
+
+  await runRetireCase(
+    "broken peer .git at Step 6.3 fails closed",
+    (fx) => {
+      const { target: cand } = fx.addDetached("wt-cand");
+      const { target: peer1 } = fx.addDetached("wt-peer1");
+      return {
+        targets: [cand],
+        onBeforeSeal: () => {
+          writeFileSync(join(peer1, ".git"), "broken-not-gitdir\n");
+        },
+      };
+    },
+    (rows, targets) => {
+      assert.equal(rows.length, 1);
+      assert.equal(first(rows).verdict, "keep");
+      assert.equal(first(rows).reason, "unreadable-git-identity");
+      assert.equal(existsSync(targets[0] as string), true);
+    },
+  );
+
+  await runRetireCase(
+    "hardlinked peer .git at Step 6.3 fails closed",
+    (fx) => {
+      const { target: cand } = fx.addDetached("wt-cand");
+      const { target: peer1 } = fx.addDetached("wt-peer1");
+      const { target: peer2 } = fx.addDetached("wt-peer2");
+      return {
+        targets: [cand],
+        onBeforeSeal: () => {
+          rmSync(join(peer2, ".git"));
+          linkSync(join(peer1, ".git"), join(peer2, ".git"));
+        },
+      };
+    },
+    (rows, targets) => {
+      assert.equal(rows.length, 1);
+      assert.equal(first(rows).verdict, "keep");
+      assert.equal(first(rows).reason, "unreadable-git-identity");
+      assert.equal(existsSync(targets[0] as string), true);
+    },
+  );
+});
+
+void test("Step 6.4 falls back to git for-each-ref when <common>/packed-refs exists and records refs/worktree entries from it", async (t) => {
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+  const fx = makeFixture(t);
+  const { target: cand, admin } = fx.addDetached("wt-common-packed");
+  const head = runGit(cand, "rev-parse", "HEAD").toString("utf8").trim();
+
+  // Put a refs/worktree/* entry in <common>/packed-refs while <admin>/refs/worktree
+  // and <admin>/packed-refs are both ENOENT.
+  writeFileSync(
+    join(fx.common, "packed-refs"),
+    "# pack-refs with: peeled fully-peeled sorted \n" + head + " refs/worktree/common-packed\n",
+  );
+  assert.equal(existsSync(join(admin, "packed-refs")), false);
+  assert.equal(existsSync(join(admin, "refs", "worktree")), false);
+  ageTree(cand, admin);
+
+  const pinned = await captureCheckoutPins(utf8PathBytes(cand), utf8PathBytes(admin));
+  assert.equal(pinned.ok, true);
+  const admission = createLinuxAdmissionProvider({ lockDir: fx.lockDir });
+  const hold = await admission.acquire(
+    [pathAdmissionKey(fx.common, cand), adminAdmissionKey(fx.common, admin)],
+    "exclusive",
+    performance.now() + 2000,
+  );
+  assert.ok(hold);
+  t.after(() => admission.release(hold));
+
+  const witnessDir = join(fx.root, "common-packed-witness");
+  mkdirSync(witnessDir, { mode: 0o700 });
+  const witness = createLinuxStallWitness({ witnessDir });
+  const userCfgPath = join(fx.configDir, "worktree.json");
+  writeFileSync(userCfgPath, "{}", { mode: 0o600 });
+  const releasedAt = Date.now() - 2000;
+  const now = () => releasedAt + 500;
+
+  const reval = await withTestGit(() =>
+    revalidateCandidates({
+      repo: fx.repo,
+      cwd: fx.repo,
+      defaultBranch: "main",
+      refs: [],
+      patterns: [],
+      ownership: "none",
+      minIdleHours: 1,
+      remoteReachability: "local-tracking",
+      releasedAt,
+      now,
+      stallWitness: witness,
+      processMount: idleProcessMount(),
+      expectedPinsByTarget: new Map([[cand, pinned.pins]]),
+    }),
+  );
+  const candElig = reval.candidates.find((c) => c.target === cand);
+  assert.ok(candElig !== undefined && candElig.decision.verdict === "pass");
+  const baseline = reval.peerGitBaseline;
+  const mountTable = reval.mountTable;
+  assert.ok(baseline !== undefined);
+  assert.ok(mountTable !== undefined);
+
+  const logPath = join(fx.root, "common-packed-git.log");
+  const { binDir, readLog } = makeGitCounterBin(fx.root, realGit, logPath);
+  await withPathPrefix(binDir, () =>
+    withGitSelection(async () => {
+      const sealed = await sealCandidate({
+        candidateIndex: 0,
+        repo: fx.repo,
+        common: fx.common,
+        candidate: candElig,
+        pins: pinned.pins,
+        baselineMountTable: mountTable,
+        processScanObservedAt: reval.processScanObservedAt,
+        peerGitBaseline: baseline,
+        releasedAt,
+        admission,
+        hold,
+        processMount: idleProcessMount(),
+        journalDir: fx.journalDir,
+        userConfigPath: userCfgPath,
+        now,
+        retryCommand: "R",
+        recoveryCommand: "H",
+        exportCommand: "E",
+      });
+      assert.equal(sealed.ok, true, sealed.ok ? "" : sealed.reason + ": " + sealed.detail);
+      const wtRefCalls = readLog().filter(
+        (line) => line.includes("for-each-ref") && line.includes("refs/worktree/"),
+      );
+      assert.equal(
+        wtRefCalls.length,
+        1,
+        "Step 6.4 must fall back to git for-each-ref when <common>/packed-refs exists",
+      );
+      const rec = JSON.parse(readFileSync(sealed.recoveryRecordPath, "utf8")) as {
+        checksAttested: { worktreeRefOids: string[] };
+      };
+      assert.deepEqual(rec.checksAttested.worktreeRefOids, [head]);
     }),
   );
 });

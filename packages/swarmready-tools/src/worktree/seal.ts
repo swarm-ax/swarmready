@@ -444,15 +444,133 @@ function isEnoent(path: string): boolean {
   }
 }
 
+function strictSingleLineSeal(data: Buffer): string | undefined {
+  if (data.includes(0) || data.includes(13)) return undefined;
+  let text: string;
+  try {
+    text = utf8.decode(data);
+  } catch {
+    return undefined;
+  }
+  const line = text.endsWith("\n") ? text.slice(0, -1) : text;
+  if (line.length === 0 || line.includes("\n")) return undefined;
+  return line;
+}
+
+function isValidFastHeadRef(data: Buffer, oidLen: number): boolean {
+  const line = strictSingleLineSeal(data);
+  if (line === undefined) return false;
+  if (line.length === oidLen && /^[0-9a-f]+$/u.test(line)) return true;
+  if (!line.startsWith("ref: ")) return false;
+  const ref = line.slice(5);
+  if (!/^refs\/[A-Za-z0-9._/@+-]+$/u.test(ref)) return false;
+  if (
+    ref.includes("..") ||
+    ref.includes("//") ||
+    ref.includes("/.") ||
+    ref.includes(".lock/") ||
+    ref.includes("@{") ||
+    ref.endsWith("/") ||
+    ref.endsWith(".") ||
+    ref.endsWith(".lock")
+  )
+    return false;
+  return true;
+}
+
+function isUnchangedLinkedPeerAdminHealthy(
+  common: string,
+  peerTarget: string,
+  peerAdmin: string,
+  oidLen: number,
+  monotonic: () => number,
+  deadlineMs: number,
+): boolean {
+  if (monotonic() >= deadlineMs) return false;
+  try {
+    const adminSt = lstatSync(peerAdmin, { bigint: true });
+    if (!adminSt.isDirectory()) return false;
+    const headRead = readRegularBounded(
+      join(peerAdmin, "HEAD"),
+      1024 * 1024,
+      monotonic,
+      deadlineMs,
+    );
+    if (!headRead.ok || headRead.data.length === 0 || !isValidFastHeadRef(headRead.data, oidLen))
+      return false;
+    const commonRead = readRegularBounded(
+      join(peerAdmin, "commondir"),
+      1024 * 1024,
+      monotonic,
+      deadlineMs,
+    );
+    if (!commonRead.ok || commonRead.data.length === 0) return false;
+    const rawCommon = strictSingleLineSeal(commonRead.data);
+    if (rawCommon === undefined) return false;
+    const resolvedCommon = isAbsolute(rawCommon) ? rawCommon : join(peerAdmin, rawCommon);
+    if (resolvedCommon !== common) return false;
+    const gitdirRead = readRegularBounded(
+      join(peerAdmin, "gitdir"),
+      1024 * 1024,
+      monotonic,
+      deadlineMs,
+    );
+    if (!gitdirRead.ok || gitdirRead.data.length === 0) return false;
+    const rawGitdir = strictSingleLineSeal(gitdirRead.data);
+    if (rawGitdir === undefined || rawGitdir !== join(peerTarget, ".git")) return false;
+    if (!isEnoent(join(peerAdmin, "config.worktree"))) return false;
+    if (!isEnoent(join(peerAdmin, "reftable"))) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isUnchangedPrimaryHealthy(
+  common: string,
+  oidLen: number,
+  monotonic: () => number,
+  deadlineMs: number,
+): boolean {
+  if (monotonic() >= deadlineMs) return false;
+  try {
+    if (!lstatSync(join(common, "objects"), { bigint: true }).isDirectory()) return false;
+    if (!lstatSync(join(common, "refs"), { bigint: true }).isDirectory()) return false;
+    if (!isEnoent(join(common, "reftable"))) return false;
+    const headRead = readRegularBounded(join(common, "HEAD"), 1024 * 1024, monotonic, deadlineMs);
+    return headRead.ok && headRead.data.length > 0 && isValidFastHeadRef(headRead.data, oidLen);
+  } catch {
+    return false;
+  }
+}
+
+function parseLinkedGitdirRelative(
+  contentHex: string,
+  peerTarget: string,
+  common: string,
+): string | undefined {
+  const data = Buffer.from(contentHex, "hex");
+  const line = strictSingleLineSeal(data);
+  if (line === undefined || !line.startsWith("gitdir: ")) return undefined;
+  const rawDest = line.slice(8);
+  const dest = isAbsolute(rawDest) ? rawDest : join(peerTarget, rawDest);
+  const prefix = common + "/worktrees/";
+  if (!dest.startsWith(prefix)) return undefined;
+  const name = dest.slice(prefix.length);
+  if (name === "" || name === "." || name === ".." || name.includes("/")) return undefined;
+  return dest;
+}
+
 // Fast-path for Step 6.4 refs/worktree/: skip git for-each-ref only when
-// refStorage === "files" (<common>/refs is a dir, reftable absent) and both
-// <admin>/refs/worktree and <admin>/packed-refs return ENOENT.
+// refStorage === "files" (<common>/refs is a dir, reftable absent) and
+// <common>/packed-refs, <admin>/packed-refs, and <admin>/refs/worktree all return ENOENT.
 function canSkipWorktreeRefsLookup(common: string, admin: string): boolean {
   try {
     const commonRefs = lstatSync(join(common, "refs"), { bigint: true });
     if (!commonRefs.isDirectory()) return false;
     if (!isEnoent(join(common, "reftable"))) return false;
     if (!isEnoent(join(admin, "reftable"))) return false;
+    if (!isEnoent(join(common, "packed-refs"))) return false;
     if (!isEnoent(join(admin, "packed-refs"))) return false;
     const adminRefsPath = join(admin, "refs");
     let adminRefs: BigIntStats;
@@ -1594,6 +1712,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
     if (rawP !== undefined && ent !== undefined) baselineByHex.set(rawP.toString("hex"), ent);
   }
   const selfIdx = currentEntries.findIndex((e) => e.raw === entry.raw);
+  const peerOidLen = entry.head.length === 64 ? 64 : 40;
   const deltaIndices: number[] = [];
   const extraCheckIndices: number[] = [];
   const unchangedAdmins = new Set<string>();
@@ -1622,16 +1741,67 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       deltaIndices.push(i);
       continue;
     }
-    unchangedPaths.add(currentItem.path);
     if (peerStat.status === "missing") {
       // Prunable/absent peer unchanged since Step 5.
+      unchangedPaths.add(currentItem.path);
     } else if (peerStat.status === "dir") {
-      if (currentItem.primary) unchangedAdmins.add(options.common);
-      else extraCheckIndices.push(i);
+      if (
+        currentItem.primary &&
+        !unchangedAdmins.has(options.common) &&
+        !unchangedPaths.has(currentItem.path) &&
+        isUnchangedPrimaryHealthy(options.common, peerOidLen, monotonic, deadlineMs)
+      ) {
+        unchangedPaths.add(currentItem.path);
+        unchangedAdmins.add(options.common);
+      } else {
+        peerDrift = true;
+        deltaIndices.push(i);
+      }
     } else if (peerStat.status === "file") {
       const peerAdmin = parseCanonicalLinkedGitdir(peerStat.contentHex, options.common);
-      if (peerAdmin !== undefined) unchangedAdmins.add(peerAdmin);
-      else extraCheckIndices.push(i);
+      if (peerAdmin !== undefined) {
+        if (
+          !unchangedAdmins.has(peerAdmin) &&
+          !unchangedPaths.has(currentItem.path) &&
+          isUnchangedLinkedPeerAdminHealthy(
+            options.common,
+            currentItem.path,
+            peerAdmin,
+            peerOidLen,
+            monotonic,
+            deadlineMs,
+          )
+        ) {
+          unchangedPaths.add(currentItem.path);
+          unchangedAdmins.add(peerAdmin);
+        } else {
+          peerDrift = true;
+          deltaIndices.push(i);
+        }
+      } else {
+        // Non-canonical (e.g. relative) gitdir: never add to unchangedPaths/unchangedAdmins
+        // so it will not self-collide if included in deltaEntries, and still escalate
+        // immediately if its resolved <peerAdmin> metadata is corrupted.
+        extraCheckIndices.push(i);
+        const relAdmin = parseLinkedGitdirRelative(
+          peerStat.contentHex,
+          currentItem.path,
+          options.common,
+        );
+        if (
+          relAdmin !== undefined &&
+          !isUnchangedLinkedPeerAdminHealthy(
+            options.common,
+            currentItem.path,
+            relAdmin,
+            peerOidLen,
+            monotonic,
+            deadlineMs,
+          )
+        ) {
+          peerDrift = true;
+        }
+      }
     } else {
       extraCheckIndices.push(i);
     }
