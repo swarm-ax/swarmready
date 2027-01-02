@@ -108,6 +108,18 @@ function isAsciiSpace(ch: string): boolean {
   return ch === " " || ch === "\t";
 }
 
+function isTokenChar(ch: string): boolean {
+  if (ch.length !== 1) return false;
+  const code = ch.charCodeAt(0);
+  if (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a)
+  )
+    return true;
+  return "!#$%&'*+-.^_`|~".includes(ch);
+}
+
 // RFC 8288 Link parser for rel="next". Fails closed (returns true) on malformed headers.
 function hasNextLink(header: string | null): boolean {
   if (header === null) return false;
@@ -119,6 +131,7 @@ function hasNextLink(header: string | null): boolean {
     if (header.charAt(i) !== "<") return true;
     const close = header.indexOf(">", i + 1);
     if (close === -1) return true;
+    if (header.slice(i + 1, close).includes("<")) return true;
     i = close + 1;
     while (i < len) {
       while (i < len && isAsciiSpace(header.charAt(i))) i++;
@@ -132,20 +145,20 @@ function hasNextLink(header: string | null): boolean {
       i++;
       while (i < len && isAsciiSpace(header.charAt(i))) i++;
       const nameStart = i;
-      while (
-        i < len &&
-        header.charAt(i) !== "=" &&
-        header.charAt(i) !== ";" &&
-        header.charAt(i) !== ","
-      )
-        i++;
-      const name = header.slice(nameStart, i).trim().toLowerCase();
+      while (i < len && isTokenChar(header.charAt(i))) i++;
+      if (i === nameStart) return true;
+      const name = header.slice(nameStart, i).toLowerCase();
       while (i < len && isAsciiSpace(header.charAt(i))) i++;
-      if (i >= len || header.charAt(i) !== "=") continue;
+      if (i >= len || header.charAt(i) === ";" || header.charAt(i) === ",") {
+        if (name === "rel") return true;
+        continue;
+      }
+      if (header.charAt(i) !== "=") return true;
       i++;
       while (i < len && isAsciiSpace(header.charAt(i))) i++;
+      if (i >= len || header.charAt(i) === ";" || header.charAt(i) === ",") return true;
       let value = "";
-      if (i < len && header.charAt(i) === '"') {
+      if (header.charAt(i) === '"') {
         i++;
         while (i < len && header.charAt(i) !== '"') {
           if (header.charAt(i) === "\\") {
@@ -161,8 +174,11 @@ function hasNextLink(header: string | null): boolean {
         if (i < len && header.charAt(i) !== ";" && header.charAt(i) !== ",") return true;
       } else {
         const valueStart = i;
-        while (i < len && header.charAt(i) !== ";" && header.charAt(i) !== ",") i++;
-        value = header.slice(valueStart, i).trim();
+        while (i < len && isTokenChar(header.charAt(i))) i++;
+        if (i === valueStart) return true;
+        value = header.slice(valueStart, i);
+        while (i < len && isAsciiSpace(header.charAt(i))) i++;
+        if (i < len && header.charAt(i) !== ";" && header.charAt(i) !== ",") return true;
       }
       if (name === "rel") {
         for (const token of value.split(/[ \t]+/u)) {
