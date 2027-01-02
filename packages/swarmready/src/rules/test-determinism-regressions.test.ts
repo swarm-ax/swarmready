@@ -394,6 +394,23 @@ skip.valid(
   test('const-arrow', runArrow);
   invoke(unrelated);`,
 );
+skip.invalid(
+  "rejects t.todo when a module-local function declaration shadows its own name inside its body",
+  "import test from 'node:test'; function run(t) { const run = 1; t.todo('later'); } test('self-shadow', run);",
+  'Todo test "self-shadow" needs a tracked reason',
+);
+skip.valid(
+  "allows a reassigned function declaration and a shadowed outer callback",
+  `import test from 'node:test';
+  function reassigned(t) { t.todo('later'); }
+  reassigned = () => {};
+  test('reassigned', reassigned);
+  function outer(t) { t.todo('later'); }
+  {
+    const outer = () => {};
+    test('shadowed', outer);
+  }`,
+);
 wall.valid(
   "retains controlled-clock relative deadlines",
   "import test from 'node:test'; test('deadline', (t) => { t.mock.timers.enable({ apis: ['Date'] }); const t0 = Date.now(); t.mock.timers.tick(50); assert.ok(Date.now() < t0 + 100); });",

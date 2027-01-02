@@ -135,6 +135,18 @@ function moduleName(source: Source, node: Node): string | undefined {
   return undefined;
 }
 
+function declaredVariable(source: Source, id: Identifier): Variable | undefined {
+  for (
+    let scope: ReturnType<Source["getScope"]> | null = source.getScope(id);
+    scope !== null;
+    scope = scope.upper
+  ) {
+    const binding = scope.set.get(id.name);
+    if (binding !== undefined && binding.defs.some((def) => def.name === id)) return binding;
+  }
+  return undefined;
+}
+
 function testCallForCallback(
   source: Source,
   callback: Node,
@@ -153,8 +165,13 @@ function testCallForCallback(
         ? parent.id
         : null;
   if (bindingId === null) return undefined;
-  const binding = variable(source, bindingId);
-  if (binding === undefined) return undefined;
+  const binding = declaredVariable(source, bindingId);
+  if (
+    binding === undefined ||
+    binding.defs.length !== 1 ||
+    binding.references.some((ref) => !ref.init && ref.isWrite())
+  )
+    return undefined;
   for (const ref of binding.references) {
     if (ref.init) continue;
     const call = ref.identifier.parent;
