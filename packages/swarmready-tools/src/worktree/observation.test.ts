@@ -204,8 +204,9 @@ void test(busy + "same-UID scan retries a recycled PID and rejects an unstable s
     undefined,
     { ...scoped, containerInspectionComplete: true },
   );
-  assert.equal(reads, 4);
+  assert.equal(reads, 6);
   assert.equal(view.partial, true);
+  assert.equal(view.partialReason, "changed:task-pid-reused (attempts=3/3)");
 });
 
 for (const pid of ["1", other]) {
@@ -437,8 +438,9 @@ void test(busy + "a root becoming traversable invalidates a cached denial", () =
     undefined,
     { ...scoped, containerInspectionComplete: true },
   );
-  assert.equal(probes, 4);
+  assert.equal(probes, 6);
   assert.equal(view.partial, true);
+  assert.equal(view.partialReason, "changed:proof-root-changed (attempts=3/3)");
 });
 
 void test(busy + "a readable namespace and a child proof share the same task snapshot", () => {
@@ -478,8 +480,9 @@ void test(busy + "a duplicate thread table changing mid-scan still invalidates t
     undefined,
     { ...scoped, containerInspectionComplete: true },
   );
-  assert.equal(reads, 4);
+  assert.equal(reads, 6);
   assert.equal(view.partial, true);
+  assert.equal(view.partialReason, "changed:proof-mountinfo-changed (attempts=3/3)");
 });
 
 void test(
@@ -590,4 +593,20 @@ void test(busy + "writeProcessScan rejects mismatched --mounts admin count (F4)"
       ]),
     SyntaxError,
   );
+});
+
+void test(busy + "restoreScan preserves partialReason across JSON serialization", () => {
+  const payload = JSON.parse(
+    JSON.stringify({
+      paths: [],
+      complete: false,
+      partial: true,
+      partialReason: "changed:mountinfo-snapshot-changed (attempts=3/3)",
+      matches: [{ active: false, exposed: false }],
+    }),
+  ) as Parameters<typeof observation.restoreScan>[1];
+  const restored = observation.restoreScan(["/checkout"], payload);
+  assert.equal(restored.partial, true);
+  assert.equal(restored.partialReason, "changed:mountinfo-snapshot-changed (attempts=3/3)");
+  assert.deepEqual(restored.match?.("/checkout"), { active: false, exposed: false });
 });

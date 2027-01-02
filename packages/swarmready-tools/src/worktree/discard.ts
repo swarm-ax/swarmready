@@ -27,6 +27,7 @@ import {
 } from "./journal.ts";
 import { closeOnExec, currentUid, type DirectoryCheckOptions } from "./lock-dir.ts";
 import { nestedMountNext, resolveMountForPath } from "./mounts.ts";
+import { uncertainTag } from "./observation.ts";
 import type { AdmissionHold, AdmissionLockProvider } from "./platform.ts";
 import type { LinuxProcessMountProvider } from "./process-mount.ts";
 import { defaultReleaseBudgetMs } from "./release.ts";
@@ -278,10 +279,16 @@ export async function executeManualEvidenceDiscard(
       };
     }
     if (match.uncertain !== undefined || scan.view.partial !== false) {
+      const suffix =
+        match.uncertain !== undefined
+          ? " # " + uncertainTag(match)
+          : scan.view.partialReason === undefined
+            ? ""
+            : " # " + scan.view.partialReason;
       return {
         ok: false,
         reason: "unknown-checkout-process",
-        next: procNext,
+        next: procNext + suffix,
         mutated: false,
         detail: "incomplete process scan before discard",
       };
@@ -290,7 +297,8 @@ export async function executeManualEvidenceDiscard(
     return {
       ok: false,
       reason: "unknown-checkout-process",
-      next: procNext,
+      next:
+        procNext + (scan.view.partialReason === undefined ? "" : " # " + scan.view.partialReason),
       mutated: false,
       detail: "incomplete process scan before discard",
     };

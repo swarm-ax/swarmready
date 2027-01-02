@@ -35,7 +35,10 @@ export const gate: Gate = {
         }
         if (view.partial === false) return undefined;
         context.processScanAllowsSecondary = true;
-        return { reason: "unknown-checkout-process", next };
+        return {
+          reason: "unknown-checkout-process",
+          next: view.partialReason === undefined ? next : next + " # " + view.partialReason,
+        };
       } catch {
         return { reason: "unknown-checkout-process", next };
       }
@@ -45,6 +48,9 @@ export const gate: Gate = {
     // Allow secondary working-tree reason only when mountinfo did not fail
     // (for example macOS or an incomplete non-nested process view, #584).
     context.processScanAllowsSecondary = true;
-    return { reason: "unknown-checkout-process", next };
+    return {
+      reason: "unknown-checkout-process",
+      next: view.partialReason === undefined ? next : next + " # " + view.partialReason,
+    };
   },
 };
