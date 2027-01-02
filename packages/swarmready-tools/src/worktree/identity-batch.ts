@@ -296,6 +296,18 @@ function countBatchEntries(data: readonly string[]): { gitCount: number; peerCou
   return { gitCount, peerCount };
 }
 
+export function identityBatchBudgetMs(gitCount: number, peerCount = 0): number {
+  const workerMs = Math.min(
+    maxBatchWorkerBudgetMs,
+    Math.max(
+      minBatchWorkerBudgetMs,
+      Math.max(0, gitCount) * perGitEntryBatchBudgetMs +
+        Math.max(0, peerCount) * perPeerEntryBatchBudgetMs,
+    ),
+  );
+  return workerMs + defaultSupervisorHeadroomMs;
+}
+
 export function identityWorkerArgs(
   data: readonly string[],
   timeoutMs?: number,
@@ -306,20 +318,15 @@ export function identityWorkerArgs(
   effectiveCallMs: number;
 } {
   const { gitCount, peerCount } = countBatchEntries(data);
-  const recommendedWorkerMs = Math.min(
-    maxBatchWorkerBudgetMs,
-    Math.max(
-      minBatchWorkerBudgetMs,
-      gitCount * perGitEntryBatchBudgetMs + peerCount * perPeerEntryBatchBudgetMs,
-    ),
-  );
+  const recommendedSupervisorMs = identityBatchBudgetMs(gitCount, peerCount);
+  const recommendedWorkerMs = recommendedSupervisorMs - defaultSupervisorHeadroomMs;
   const headroom =
     timeoutMs === undefined
       ? defaultSupervisorHeadroomMs
       : Math.max(0, Math.min(defaultSupervisorHeadroomMs, Math.floor(timeoutMs / 4)));
   const effectiveTimeoutMs =
     timeoutMs === undefined
-      ? recommendedWorkerMs + defaultSupervisorHeadroomMs
+      ? recommendedSupervisorMs
       : Math.min(timeoutMs, recommendedWorkerMs + headroom);
   const effectiveWorkerMs = Math.min(
     recommendedWorkerMs,
@@ -370,26 +377,83 @@ export async function lookupIdentities(
   };
 }
 
-// Count the exact number of lookup batches classifyAll will execute for `raw`.
-export function identityBatchCount(raw: readonly string[], common: string): number {
-  const rootLength = Buffer.from(common).length * 2;
-  let batches = 0;
+interface IdentityBatchChunk {
+  readonly start: number;
+  readonly data: string[];
+  readonly entryCount: number;
+  readonly gitCount: number;
+  readonly peerCount: number;
+}
+
+interface IdentityBatchPartition {
+  readonly chunks: IdentityBatchChunk[];
+  readonly oversizedAt: number | undefined;
+}
+
+// Shared chunk partitioner used by classifyAll, identityBatchCount, and
+// identitySupervisorBudgetMs so byte caps (including the 9-byte peer-git
+// header and 2-byte p: peer prefixes) stay identical across execution and budgeting.
+function partitionIdentityBatches(
+  raw: readonly string[],
+  common: string,
+  options?: ClassifyOptions,
+): IdentityBatchPartition {
+  const capturePeerGit = options?.capturePeerGit === true;
+  const selectedIndices = options?.selectedIndices;
+  const root = Buffer.from(common).toString("hex");
+  const headerBytes = root.length + 1 + (capturePeerGit ? "peer-git".length + 1 : 0);
+  const chunks: IdentityBatchChunk[] = [];
   let index = 0;
   while (index < raw.length) {
-    let used = rootLength + 1;
-    let count = 0;
+    const data = capturePeerGit ? [root, "peer-git"] : [root];
+    let used = headerBytes;
+    let gitCount = 0;
+    let peerCount = 0;
     const end = Math.min(raw.length, index + rows);
     for (let i = index; i < end; i++) {
-      const hexLength = (raw[i] as string).length * 2;
-      used += hexLength + 1;
+      const value = raw[i] as string;
+      const hex = Buffer.from(value, "latin1").toString("hex");
+      const isPeer = selectedIndices !== undefined && !selectedIndices.has(i);
+      const token = isPeer ? "p:" + hex : hex;
+      used += token.length + 1;
       if (used > bytes) break;
-      count++;
+      data.push(token);
+      if (isPeer) peerCount++;
+      else gitCount++;
     }
-    if (count === 0) return batches + 1;
-    batches++;
-    index += count;
+    const entryCount = gitCount + peerCount;
+    if (entryCount === 0) return { chunks, oversizedAt: index };
+    chunks.push({ start: index, data, entryCount, gitCount, peerCount });
+    index += entryCount;
   }
-  return batches;
+  return { chunks, oversizedAt: undefined };
+}
+
+// Count the exact number of lookup batches classifyAll will execute for `raw`.
+export function identityBatchCount(
+  raw: readonly string[],
+  common: string,
+  options?: ClassifyOptions,
+): number {
+  const { chunks, oversizedAt } = partitionIdentityBatches(raw, common, options);
+  return oversizedAt === undefined ? chunks.length : chunks.length + 1;
+}
+
+// Sum the exact per-batch supervisor budgets classifyAll will dispatch for `raw`.
+export function identitySupervisorBudgetMs(
+  raw: readonly string[],
+  common: string,
+  options?: ClassifyOptions,
+): number {
+  const { chunks, oversizedAt } = partitionIdentityBatches(raw, common, options);
+  let total = 0;
+  for (const chunk of chunks) {
+    total += identityBatchBudgetMs(chunk.gitCount, chunk.peerCount);
+  }
+  if (oversizedAt !== undefined) {
+    total += identityBatchBudgetMs(1, 0);
+  }
+  return total;
 }
 
 // Classify every registration in listing order, in batches of at most 64
@@ -409,30 +473,13 @@ export async function classifyAll(
 }> {
   const classified: Answer[] = [];
   const capturePeerGit = options?.capturePeerGit === true;
-  const selectedIndices = options?.selectedIndices;
   let capturedPeers: PeerGitEntry[] | undefined = capturePeerGit ? [] : undefined;
   let capturedFingerprints: (string | undefined)[] | undefined = capturePeerGit ? [] : undefined;
-  const root = Buffer.from(common).toString("hex");
-  while (classified.length < raw.length) {
-    const start = classified.length;
-    const data = capturePeerGit ? [root, "peer-git"] : [root];
-    const headerCount = data.length;
-    let used = root.length + 1 + (capturePeerGit ? "peer-git".length + 1 : 0);
-    const slice = raw.slice(start, start + rows);
-    for (let offset = 0; offset < slice.length; offset++) {
-      const value = slice[offset] as string;
-      const hex = Buffer.from(value, "latin1").toString("hex");
-      const token =
-        selectedIndices !== undefined && !selectedIndices.has(start + offset) ? "p:" + hex : hex;
-      used += token.length + 1;
-      if (used > bytes) break;
-      data.push(token);
-    }
-    // A registration that does not fit alone is unknown, never truncated.
-    if (data.length === headerCount) return { rows: classified, failed: true, at: start };
+  const { chunks, oversizedAt } = partitionIdentityBatches(raw, common, options);
+  for (const chunk of chunks) {
     let batch: ReturnType<typeof parseBatch>;
     try {
-      batch = parseBatch(await lookup(data), data.length - headerCount);
+      batch = parseBatch(await lookup(chunk.data), chunk.entryCount);
     } catch (error) {
       if (isInspectionTimeout(error))
         return { rows: classified, failed: true, at: undefined, timedOut: true };
@@ -442,7 +489,7 @@ export async function classifyAll(
       return {
         rows: classified,
         failed: true,
-        at: batch.open === undefined ? undefined : start + batch.open,
+        at: batch.open === undefined ? undefined : chunk.start + batch.open,
       };
     classified.push(...batch.rows);
     if (capturedPeers !== undefined) {
@@ -470,6 +517,8 @@ export async function classifyAll(
         ...(last.timedOut ? { timedOut: true } : {}),
       };
   }
+  // A registration that does not fit alone is unknown, never truncated.
+  if (oversizedAt !== undefined) return { rows: classified, failed: true, at: oversizedAt };
   return {
     rows: classified,
     ...(capturedPeers !== undefined && capturedPeers.length === raw.length

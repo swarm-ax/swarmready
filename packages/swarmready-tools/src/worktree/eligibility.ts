@@ -15,12 +15,15 @@ import {
   type PeerGitEntry,
 } from "./git.ts";
 import {
+  identityBatchBudgetMs,
   identityBatchCount,
+  identitySupervisorBudgetMs,
   lookupIdentities,
   resolveIdentities,
+  type ClassifyOptions,
   type Identity,
 } from "./identity-batch.ts";
-import { checkIndex, gateVerdicts } from "./inventory.ts";
+import { checkIndex, gateVerdicts, gateWaveSize } from "./inventory.ts";
 import { latin1PathBytes } from "./journal.ts";
 import { defaultWitnessDir } from "./lock-dir.ts";
 import type { Table } from "./mounts.ts";
@@ -49,24 +52,38 @@ import {
 
 // Default base monotonic local inspection budget for Step 3 (D_pass) and Step 5 (D_final).
 export const defaultPassBudgetMs = 5000;
+export const defaultProcessScanBudgetMs = 4000;
 
 const maxAdaptiveBudgetMs = 2_147_483_647;
-const gateWaveSize = 5;
+const forgeBatchSize = 25;
+const forgeFallbackWaveSize = 5;
+const prLookupBatchSize = 50;
 const defaultWalkBudgetMs = 1000;
 const defaultLookupTimeoutMs = 15_000;
 
 function addCapped(base: number, extra: number): number {
-  if (!Number.isFinite(extra) || extra <= 0) return base;
+  if (Number.isNaN(extra) || extra <= 0) return base;
+  if (!Number.isFinite(extra)) return maxAdaptiveBudgetMs;
   const total = base + extra;
-  return total > maxAdaptiveBudgetMs ? maxAdaptiveBudgetMs : total;
+  return !Number.isFinite(total) || total > maxAdaptiveBudgetMs ? maxAdaptiveBudgetMs : total;
 }
 
 export interface AdaptivePassBudgetInput {
   readonly identityBatches: number;
+  readonly identityEntries?: number | undefined;
+  readonly identityBudgetMs?: number | undefined;
+  readonly identityBatchTimeoutMs?: number | undefined;
+  readonly identityConcurrency?: number | undefined;
+  readonly ownershipMode?: "none" | "file" | "command" | undefined;
+  readonly ownershipTimeoutMs?: number | undefined;
+  readonly ownershipHasPendingPrs?: boolean | undefined;
+  readonly ownershipPendingPrCount?: number | undefined;
+  readonly processScanBudgetMs?: number | undefined;
   readonly activeCount: number;
   readonly walkBudgetMs?: number | undefined;
   readonly proofTimeoutMs?: number | undefined;
   readonly hasForge: boolean;
+  readonly forgeHasBatchLookup?: boolean | undefined;
   readonly uniqueAttachedBranches: number;
   readonly trustedRemoteCount: number;
   readonly remoteReachability?: Options["remoteReachability"];
@@ -74,26 +91,75 @@ export interface AdaptivePassBudgetInput {
   readonly lookupTimeoutMs?: number | undefined;
 }
 
-// Scale the default monotonic pass budget to registration batches, active
-// candidate waves, and configured tree-walk / lookup budgets. Explicit
+// Scale the default monotonic pass budget explicitly across each inspection
+// stage (base, identity batches, ownership adapter + PR lookups, process scan,
+// gate waves, GraphQL forge batches, and remote lookups). Explicit programmatic
 // passBudgetMs or deadlineMs overrides bypass this calculation.
 export function adaptivePassBudgetMs(input: AdaptivePassBudgetInput): number {
   let budget = defaultPassBudgetMs;
-  budget = addCapped(budget, Math.max(0, input.identityBatches) * inspectionTimeout);
+  const batches = Math.max(0, input.identityBatches);
+  if (input.identityBudgetMs !== undefined) {
+    budget = addCapped(budget, input.identityBudgetMs);
+  } else if (batches > 0) {
+    const concurrency =
+      input.identityConcurrency !== undefined && input.identityConcurrency > 0
+        ? Math.floor(input.identityConcurrency)
+        : 1;
+    let batchTimeoutMs: number;
+    if (input.identityBatchTimeoutMs !== undefined) {
+      batchTimeoutMs = Math.max(0, input.identityBatchTimeoutMs);
+    } else if (input.identityEntries !== undefined && input.identityEntries > 0) {
+      const entriesPerBatch = Math.ceil(input.identityEntries / batches);
+      batchTimeoutMs = identityBatchBudgetMs(entriesPerBatch);
+    } else {
+      batchTimeoutMs = inspectionTimeout;
+    }
+    budget = addCapped(budget, Math.ceil(batches / concurrency) * batchTimeoutMs);
+  }
+  const lookupMs =
+    input.lookupTimeoutMs === undefined || Number.isNaN(input.lookupTimeoutMs)
+      ? defaultLookupTimeoutMs
+      : Math.max(0, input.lookupTimeoutMs);
+  if (input.ownershipMode === "command") {
+    budget = addCapped(budget, Math.max(0, input.ownershipTimeoutMs ?? inspectionTimeout));
+  } else if (input.ownershipMode === "file") {
+    budget = addCapped(budget, inspectionTimeout);
+  } else if (input.ownershipTimeoutMs !== undefined) {
+    budget = addCapped(budget, Math.max(0, input.ownershipTimeoutMs));
+  }
+  const pendingPrCount =
+    input.ownershipPendingPrCount !== undefined
+      ? Math.max(0, input.ownershipPendingPrCount)
+      : input.ownershipHasPendingPrs === true
+        ? 1
+        : 0;
+  if (pendingPrCount > 0) {
+    budget = addCapped(budget, Math.ceil(pendingPrCount / prLookupBatchSize) * lookupMs);
+  }
   const active = Math.max(0, input.activeCount);
   if (active > 0) {
+    const processScanMs = input.processScanBudgetMs ?? defaultProcessScanBudgetMs;
+    budget = addCapped(budget, Math.max(0, processScanMs));
     const waves = Math.ceil(active / gateWaveSize);
     budget = addCapped(budget, waves * (2 * inspectionTimeout));
-    const walkMs = input.walkBudgetMs ?? defaultWalkBudgetMs;
+    const walkMs =
+      input.walkBudgetMs === undefined || Number.isNaN(input.walkBudgetMs)
+        ? defaultWalkBudgetMs
+        : Math.max(0, input.walkBudgetMs);
     budget = addCapped(budget, active * walkMs);
     if (input.proofTimeoutMs !== undefined)
       budget = addCapped(budget, waves * input.proofTimeoutMs);
-    const lookupMs = input.lookupTimeoutMs ?? defaultLookupTimeoutMs;
-    if (input.hasForge && input.uniqueAttachedBranches > 0)
-      budget = addCapped(budget, Math.ceil(input.uniqueAttachedBranches / gateWaveSize) * lookupMs);
+    if (input.hasForge && input.uniqueAttachedBranches > 0) {
+      const forgeGroupSize =
+        input.forgeHasBatchLookup === true ? forgeBatchSize : forgeFallbackWaveSize;
+      budget = addCapped(
+        budget,
+        Math.ceil(input.uniqueAttachedBranches / forgeGroupSize) * lookupMs,
+      );
+    }
     if (input.remoteReachability !== "local-tracking") {
       const remoteLookups =
-        input.trustedRemoteCount +
+        Math.max(0, input.trustedRemoteCount) +
         (input.hasForge && input.branchPublication === "remote-reachable" ? 1 : 0);
       if (remoteLookups > 0) budget = addCapped(budget, remoteLookups * lookupMs);
     }
@@ -427,15 +493,25 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     const effectiveRetry = policyRetry(effective);
     effective.ignored = merged.ignored;
     effective.branchPublication = merged.branchPublication;
-    const identityBatches = identityBatchCount(
-      entries.map((entry) => entry.raw),
-      common,
-    );
+    const rawEntries = entries.map((entry) => entry.raw);
+    const selectedIdentityIndices = selectIdentityIndices(entries, options);
+    const classifyOptions: ClassifyOptions | undefined =
+      selectedIdentityIndices === undefined && options.capturePeerGitBaseline !== true
+        ? undefined
+        : {
+            ...(selectedIdentityIndices === undefined
+              ? {}
+              : { selectedIndices: selectedIdentityIndices }),
+            ...(options.capturePeerGitBaseline === true ? { capturePeerGit: true } : {}),
+          };
+    const identityBatches = identityBatchCount(rawEntries, common, classifyOptions);
+    const identityBudgetMs = identitySupervisorBudgetMs(rawEntries, common, classifyOptions);
     if (explicitDeadline === undefined) {
       deadlineMs =
         passStart +
         adaptivePassBudgetMs({
           identityBatches,
+          identityBudgetMs,
           activeCount: 0,
           hasForge: false,
           uniqueAttachedBranches: 0,
@@ -449,21 +525,13 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         throw new InspectionTimeoutError("Eligibility pass exceeded monotonic deadline");
       return lookupIdentities(data, program ?? null, cap);
     };
-    const selectedIdentityIndices = selectIdentityIndices(entries, options);
     const { targets, shared, identities, peerGitEntries, adminFingerprints } =
       await resolveIdentities(
         entries,
         common,
         gitRepo,
         program === undefined ? lookup : (options.identityLookup ?? lookup),
-        selectedIdentityIndices === undefined && options.capturePeerGitBaseline !== true
-          ? undefined
-          : {
-              ...(selectedIdentityIndices === undefined
-                ? {}
-                : { selectedIndices: selectedIdentityIndices }),
-              ...(options.capturePeerGitBaseline === true ? { capturePeerGit: true } : {}),
-            },
+        classifyOptions,
       );
 
     const verifiedExcluded = verifyValidationSubtrees(
@@ -555,14 +623,25 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       for (const context of activeContexts) {
         if (context.entry.branch !== null) attachedBranches.add(context.entry.branch);
       }
+      const ownBudget = ownership.budget;
+      const ownershipMode =
+        ownBudget?.mode === "command" || ownBudget?.mode === "file" || ownBudget?.mode === "none"
+          ? ownBudget.mode
+          : undefined;
       deadlineMs =
         passStart +
         adaptivePassBudgetMs({
           identityBatches,
+          identityBudgetMs,
+          ownershipMode,
+          ownershipTimeoutMs: ownBudget?.timeoutMs,
+          ownershipHasPendingPrs: ownBudget?.hasPendingPrs,
+          ownershipPendingPrCount: ownBudget?.pendingPrCount,
           activeCount: activeContexts.length,
           walkBudgetMs: options.walkBudgetMs,
           proofTimeoutMs: options.proof?.timeoutMs,
           hasForge: options.forge !== undefined,
+          forgeHasBatchLookup: options.forge?.lookupBranches !== undefined,
           uniqueAttachedBranches: attachedBranches.size,
           trustedRemoteCount: options.trustedRemotes?.size ?? 0,
           remoteReachability: options.remoteReachability,

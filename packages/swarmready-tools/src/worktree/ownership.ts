@@ -273,12 +273,20 @@ type Inspected = Pick<Context, "entry" | "target"> & {
   gitFilePin?: InodePin | undefined;
 };
 
+export interface OwnershipBudgetInfo {
+  readonly mode: "none" | "file" | "command" | "unknown";
+  readonly timeoutMs?: number;
+  readonly hasPendingPrs?: boolean;
+  readonly pendingPrCount?: number;
+}
+
 export interface Ownership {
   mode: "none" | "snapshot" | "unknown";
   next: string;
   check(context: Inspected): OwnershipState;
   // One flat shape for every outcome keeps scriptc narrowing safe.
   inspect(context: Inspected): { readonly state: OwnershipState; readonly next: string };
+  budget?: OwnershipBudgetInfo;
 }
 
 export async function ownershipPass(
@@ -294,13 +302,25 @@ export async function ownershipPass(
       next: "",
       check: () => "clear",
       inspect: () => ({ state: "clear", next: "" }),
+      budget: { mode: "none" },
     };
+  let sourceMode: "file" | "command" | "unknown" = "unknown";
+  let sourceTimeoutMs: number | undefined;
+  let hasPendingPrs = false;
+  let pendingPrCount = 0;
+  const buildBudget = (): OwnershipBudgetInfo => ({
+    mode: sourceMode,
+    ...(sourceTimeoutMs === undefined ? {} : { timeoutMs: sourceTimeoutMs }),
+    ...(hasPendingPrs ? { hasPendingPrs: true } : {}),
+    ...(pendingPrCount > 0 ? { pendingPrCount } : {}),
+  });
   let next = "swarmready help worktree";
   const unknown = (): Ownership => ({
     mode: "unknown",
     next,
     check: () => "unknown",
     inspect: () => ({ state: "unknown", next }),
+    budget: buildBudget(),
   });
   if (ownership === undefined) return unknown();
   const claimScope = repoScope ?? configWitnessScope(ownership);
@@ -333,6 +353,7 @@ export async function ownershipPass(
       return unknown();
     let data: unknown;
     if (text(file) && command === undefined) {
+      sourceMode = "file";
       const path = resolve(file);
       next = "cat " + shellQuote(path);
       data = await readConfig(path);
@@ -343,6 +364,8 @@ export async function ownershipPass(
       command.every(text) &&
       positive(timeoutMs)
     ) {
+      sourceMode = "command";
+      sourceTimeoutMs = timeoutMs;
       const argv = command.map((arg) => (arg === "{repo-dir}" ? options.repo : arg));
       next = argv.map(shellQuote).join(" ");
       const program = requireProgram(await resolveAdapter(argv[0] ?? ""));
@@ -386,6 +409,9 @@ export async function ownershipPass(
           return unknown();
         }
       }
+      const uniquePendingIds = [...new Set(pending.map(({ id }) => id))];
+      hasPendingPrs = true;
+      pendingPrCount = uniquePendingIds.length;
       if (forge?.lookupPulls === undefined || forge.repository.toLowerCase() !== slug) {
         next =
           describe(first) +
@@ -403,7 +429,7 @@ export async function ownershipPass(
         " for the first listed PR and repeat for the other listed numbers. Correct any invalid claims in the ownership producer and regenerate the snapshot.";
       const retry = next;
       next = lookupFailure([first]);
-      const batch = await forge.lookupPulls([...new Set(pending.map(({ id }) => id))]);
+      const batch = await forge.lookupPulls(uniquePendingIds);
       const maxPullAge = forge.maxAgeMs;
       freshPulls = (now) =>
         batch.observedAt >= (options.releasedAt ?? -Infinity) &&
@@ -548,6 +574,7 @@ export async function ownershipPass(
       next: query,
       check: (context) => inspect(context).state,
       inspect,
+      budget: buildBudget(),
     };
   } catch {
     return unknown();
