@@ -1739,17 +1739,29 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       admissionProbe,
       ...(options.journalLstat === undefined ? {} : { lstatBatch: options.journalLstat }),
     });
+    const overrideKeepRow = (existing: RetireRow, reason: string, next: string): RetireRow => ({
+      ...(existing.id === undefined ? {} : { id: existing.id }),
+      ...(existing.path === undefined ? {} : { path: existing.path }),
+      ...(existing.branch === undefined ? {} : { branch: existing.branch }),
+      ...(existing.head === undefined ? {} : { head: existing.head }),
+      ...(existing.ownership === undefined ? {} : { ownership: existing.ownership }),
+      verdict: "keep",
+      reason,
+      next,
+      ...(existing.container_inspection === undefined
+        ? {}
+        : { container_inspection: existing.container_inspection }),
+    });
     for (const finding of orphanScan.findings) {
       if (finding.kind === "recovery-required") {
         if (finding.registeredIndex !== undefined) {
           const existing = rows[finding.registeredIndex];
           if (existing !== undefined) {
-            rows[finding.registeredIndex] = {
-              ...existing,
-              verdict: "keep",
-              reason: "recovery-required",
-              next: safeNext(finding.next),
-            };
+            rows[finding.registeredIndex] = overrideKeepRow(
+              existing,
+              "recovery-required",
+              safeNext(finding.next),
+            );
           }
         } else {
           rows.push({
@@ -1767,12 +1779,11 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         if (finding.registeredIndex !== undefined) {
           const existing = rows[finding.registeredIndex];
           if (existing !== undefined) {
-            rows[finding.registeredIndex] = {
-              ...existing,
-              verdict: "keep",
-              reason: finding.reason,
-              next: safeNext(finding.next),
-            };
+            rows[finding.registeredIndex] = overrideKeepRow(
+              existing,
+              finding.reason,
+              safeNext(finding.next),
+            );
           }
         } else {
           rows.push({
@@ -1789,12 +1800,11 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
       } else if (finding.kind === "admin-unverified") {
         const existing = rows[finding.registeredIndex];
         if (existing !== undefined && existing.verdict === "retire") {
-          rows[finding.registeredIndex] = {
-            ...existing,
-            verdict: "keep",
-            reason: "inspection-incomplete",
-            next: safeNext(finding.next),
-          };
+          rows[finding.registeredIndex] = overrideKeepRow(
+            existing,
+            "inspection-incomplete",
+            safeNext(finding.next),
+          );
         }
       } else if (finding.kind === "branch-1-intact" || finding.kind === "superseded") {
         // Intact Branch 1 and superseded checkouts are reconciled cleanly in Step 2.5

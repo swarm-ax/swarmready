@@ -85,7 +85,6 @@ export const timeoutStages = [
   "repo-config",
   "identity-batch",
   "ownership-adapter",
-  "ownership-realpath",
   "ownership-pr-lookup",
   "process-scan",
   "gate-40-git-identity",
@@ -837,9 +836,15 @@ async function inspectInventoryBody(
             const existing = rows[rowIndex];
             if (existing !== undefined)
               rows[rowIndex] = {
-                ...existing,
+                id: existing.id,
+                path: existing.path,
+                head: existing.head,
+                branch: existing.branch,
+                ownership: existing.ownership,
+                verdict: "keep",
                 reason: finding.reason,
                 next: safeNext,
+                ...(existing.secondary === undefined ? {} : { secondary: existing.secondary }),
               };
           } else {
             rows.push({
@@ -860,9 +865,15 @@ async function inspectInventoryBody(
             const existing = rows[rowIndex];
             if (existing !== undefined)
               rows[rowIndex] = {
-                ...existing,
+                id: existing.id,
+                path: existing.path,
+                head: existing.head,
+                branch: existing.branch,
+                ownership: existing.ownership,
+                verdict: "keep",
                 reason: "recovery-required",
                 next: safeNext,
+                ...(existing.secondary === undefined ? {} : { secondary: existing.secondary }),
               };
           } else {
             rows.push({

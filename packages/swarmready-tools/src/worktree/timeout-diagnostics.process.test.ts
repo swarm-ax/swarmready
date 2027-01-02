@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -19,6 +20,7 @@ import {
   withTestGit,
 } from "../test/worktree-process.ts";
 import { schema as worktreeSchema } from "../tools/worktree.ts";
+import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { contract } from "./contract.ts";
 import { evaluateEligibility } from "./eligibility.ts";
 import { github } from "./forge.ts";
@@ -33,7 +35,7 @@ import {
   timeoutStages,
   type TimeoutStage,
 } from "./inventory.ts";
-import { utf8PathBytes } from "./journal.ts";
+import { createDispatchRecord, utf8PathBytes, writeDispatchRecord } from "./journal.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { formatRetireRowHuman, type RetireRuntimeOverrides } from "./retire-run.ts";
@@ -184,6 +186,8 @@ function makeFixture(t: TestContext, userConfig: Record<string, unknown> = {}) {
     repo,
     common,
     head,
+    journalDir,
+    lockDir,
     fixtureEnv,
     witness,
     processMount,
@@ -361,7 +365,21 @@ void test("worktree.schema stays 1,015 / 1,024 B, contract().reasons stays close
   assert.ok(schemaBytes <= 1024, "worktree.schema must stay <= 1024 B, got " + String(schemaBytes));
   assert.equal(schemaBytes, 1015);
 
-  assert.equal(timeoutStages.length, 15);
+  assert.equal(timeoutStages.length, 14);
+  assert.equal(timeoutStages.includes("ownership-realpath" as TimeoutStage), false);
+  const docsText = readFileSync(
+    join(import.meta.dirname, "../../../../docs/worktree-lifecycle-cases.md"),
+    "utf8",
+  );
+  const catalogLine = docsText
+    .split("\n")
+    .find((line) => line.includes("The closed stage catalog is "));
+  assert.ok(catalogLine !== undefined, "expected closed stage catalog sentence in docs");
+  const catalogMatches = catalogLine.match(/The closed stage catalog is ([^.]+(?:\.[^.]+)*?)\. /u);
+  assert.ok(catalogMatches?.[1] !== undefined, "expected stage list in catalog sentence");
+  const docStages = [...catalogMatches[1].matchAll(/`([^`]+)`/gu)].map((m) => m[1]);
+  assert.deepEqual(docStages, [...timeoutStages]);
+
   const c = contract();
   assert.ok(c.reasons.includes("inspection-timeout"));
   for (const stage of timeoutStages) {
@@ -844,4 +862,161 @@ void test("closed-catalog stage diagnostics cover inventory, eligibility, revali
     assert.equal(row41.reason, "inspection-timeout");
     assert.equal(row41.diagnostic, "timeout: identity-batch (2345ms/12500ms)");
   }
+});
+
+void test("F1: overriding inspection-timeout rows to recovery-required or in-progress drops stale diagnostic in inventory and retire", async (t) => {
+  const fx = makeFixture(t, { containers: "none" });
+  const wt = fx.addDetached("wt-f1");
+  const commonBytes = utf8PathBytes(fx.common);
+  const targetBytes = utf8PathBytes(wt.target);
+  const adminBytes = utf8PathBytes(wt.admin);
+  const captured = await captureCheckoutPins(targetBytes, adminBytes);
+  assert.equal(captured.ok, true);
+
+  // Write a Branch-4 mismatched dispatch record (stale gitFile inode) so free admission ->
+  // recovery-required and held admission -> in-progress.
+  const dispatch = createDispatchRecord({
+    commonBytes,
+    canonicalTargetBytes: targetBytes,
+    rawTargetBytes: targetBytes,
+    canonicalAdminBytes: adminBytes,
+    branch: null,
+    headOid: fx.head,
+    pins: {
+      target: captured.pins.target,
+      gitFile: { ...captured.pins.gitFile, ino: "999999999" },
+      admin: captured.pins.admin,
+    },
+  });
+  const written = writeDispatchRecord(fx.journalDir, dispatch);
+  assert.equal(written.ok, true);
+
+  // 1. Free admission -> recovery-required drops stale identity-batch diagnostic.
+  {
+    const invRows = await inventory({
+      ...emptyOptions(fx.repo, fx.repo),
+      defaultBranch: "main",
+      ownership: "none",
+      journalDir: fx.journalDir,
+      lockDir: fx.lockDir,
+      admissionProbe: () => Promise.resolve("free"),
+      processes: () => ({ paths: [], complete: true, partial: false }),
+      identityLookup: () => Promise.reject(new InspectionTimeoutError("identity timeout")),
+    });
+    const invRow = invRows.find((r) => r.path === wt.target);
+    assert.ok(invRow !== undefined);
+    assert.equal(invRow.reason, "recovery-required");
+    assert.equal(Object.hasOwn(invRow, "diagnostic"), false);
+
+    const retireRes = await retire(
+      fx.baseFlags(["--path", wt.target]),
+      true,
+      fx.env,
+      fx.baseOverrides({
+        identityLookup: () => Promise.reject(new InspectionTimeoutError("identity timeout")),
+      }),
+    );
+    const retireRow = first(retireRes.rows, "F1 retire recovery-required row");
+    assert.equal(retireRow.reason, "recovery-required");
+    assert.equal(retireRow.container_inspection, "skipped-by-config");
+    assert.equal(Object.hasOwn(retireRow, "diagnostic"), false);
+  }
+
+  // 2. Held admission -> in-progress drops stale identity-batch diagnostic.
+  {
+    const admission = createLinuxAdmissionProvider({ lockDir: fx.lockDir });
+    const hold = await admission.acquire(
+      [pathAdmissionKey(commonBytes, targetBytes), adminAdmissionKey(commonBytes, adminBytes)],
+      "exclusive",
+      performance.now() + 5000,
+    );
+    assert.ok(hold !== undefined, "expected exclusive admission hold");
+    try {
+      const invRows = await inventory({
+        ...emptyOptions(fx.repo, fx.repo),
+        defaultBranch: "main",
+        ownership: "none",
+        journalDir: fx.journalDir,
+        lockDir: fx.lockDir,
+        admissionProbe: () => Promise.resolve("busy"),
+        processes: () => ({ paths: [], complete: true, partial: false }),
+        identityLookup: () => Promise.reject(new InspectionTimeoutError("identity timeout")),
+      });
+      const invRow = invRows.find((r) => r.path === wt.target);
+      assert.ok(invRow !== undefined);
+      assert.equal(invRow.reason, "retirement-in-progress");
+      assert.equal(Object.hasOwn(invRow, "diagnostic"), false);
+
+      const retireRes = await retire(
+        fx.baseFlags(["--path", wt.target]),
+        true,
+        fx.env,
+        fx.baseOverrides({
+          identityLookup: () => Promise.reject(new InspectionTimeoutError("identity timeout")),
+        }),
+      );
+      const retireRow = first(retireRes.rows, "F1 retire in-progress row");
+      assert.equal(retireRow.reason, "retirement-in-progress");
+      assert.equal(retireRow.container_inspection, "skipped-by-config");
+      assert.equal(Object.hasOwn(retireRow, "diagnostic"), false);
+    } finally {
+      await admission.release(hold);
+    }
+  }
+});
+
+void test("F3: ownership timeout without pending PRs emits ownership-adapter from the 14-stage catalog", async (t) => {
+  const fx = makeFixture(t);
+  const wt = fx.addDetached("wt-f3-own");
+  const now = Date.now();
+  const snapPath = join(fx.root, "own-snap.json");
+  const cfgPath = join(fx.root, "own-cfg.json");
+  writeFileSync(
+    snapPath,
+    JSON.stringify({
+      repo: "github.com/org/f3-own",
+      observed_at: new Date(now).toISOString(),
+      valid_until: new Date(now + 600_000).toISOString(),
+      complete: true,
+      sources: [{ id: "harness", status: "ok" }],
+      claims: [{ owner_ref: "agent-1", state: "active", path: wt.target }],
+    }),
+  );
+  writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      repo: "github.com/org/f3-own",
+      requiredSources: ["harness"],
+      maxAgeMs: 600_000,
+      file: snapPath,
+    }),
+  );
+
+  // Advance the monotonic clock during ownershipPass (after resolveIdentities succeeds)
+  // so ownershipTimedOut triggers without pending PRs -> ownership-adapter.
+  let clock = 1000;
+  let ownershipChecked = false;
+
+  await withTestGit(async () => {
+    const elig = await evaluateEligibility({
+      ...emptyOptions(fx.repo, fx.repo),
+      defaultBranch: "main",
+      ownership: cfgPath,
+      passBudgetMs: 5000,
+      now: () => {
+        ownershipChecked = true;
+        clock = 8000;
+        return now;
+      },
+      monotonic: () => clock,
+      stallWitness: fx.witness,
+      processMount: fx.processMount,
+      selectedTarget: wt.target,
+    });
+    assert.equal(ownershipChecked, true);
+    const cand = elig.candidates.find((c) => c.target === wt.target);
+    assert.ok(cand !== undefined && cand.decision.verdict === "keep");
+    assert.equal(cand.decision.reason, "inspection-timeout");
+    assert.equal(cand.decision.diagnostic, "timeout: ownership-adapter (7000ms/5000ms)");
+  });
 });
