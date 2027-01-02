@@ -352,8 +352,7 @@ void test("ignores total_count overestimation on short terminal runs pages", asy
     [15, 30, [1], [], '<https://example.org/p1>; rel="last"'],
     [15, 30, [1], [], "<https://example.org/p1>; rel=last"],
     [15, 30, [1], [], "<https://example.org/p1>; rel=prev"],
-    [15, 30, [1], [], '<https://example.org/p1>; rel="\\\\next"'],
-    [15, 30, [1], [], '<https://example.org/p1>; rel=""'],
+    [15, 30, [1], [], '<https://example.org/p1>; rel="prev last"'],
     [15, 30, [1], [], "   "],
   ] as const) {
     const requestedPerPages: string[] = [];
@@ -426,6 +425,11 @@ void test("fails closed on next links, malformed Link headers, full-page overcou
     '<p2>; foo bar; rel="prev"',
     '<p2>; rel="prev";',
     '<<p2>; rel="next">',
+    '<https://example.org/p1>; rel="\\\\next"',
+    '<p2>; rel="next,"',
+    '<p2>; rel="prev,next"',
+    '<p2>; rel=""',
+    '<p2>; rel="   "',
   ]) {
     const snapshot = await measureRunnerPool(config, {
       ...options,

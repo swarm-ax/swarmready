@@ -181,8 +181,11 @@ function hasNextLink(header: string | null): boolean {
         if (i < len && header.charAt(i) !== ";" && header.charAt(i) !== ",") return true;
       }
       if (name === "rel") {
-        for (const token of value.split(/[ \t]+/u)) {
-          if (token.toLowerCase() === "next") return true;
+        const trimmed = value.trim();
+        if (trimmed === "") return true;
+        for (const token of trimmed.split(/\s+/u)) {
+          const rel = token.toLowerCase();
+          if (rel === "next" || !/^[a-z][a-z0-9.-]*$/u.test(rel)) return true;
         }
       }
     }
