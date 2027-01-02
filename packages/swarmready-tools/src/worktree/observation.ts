@@ -41,6 +41,33 @@ export function resolveScanBudget(
   return { effectiveBudgetMs, retryBudgetMs: Math.floor(effectiveBudgetMs * 0.6) };
 }
 
+const maxRetrySuffixBytes = 48;
+
+export function prepareScanRequestBuffer(request: {
+  readonly allow: string[] | null;
+  readonly admins: (string | null)[];
+  readonly sockets: string[];
+  readonly rules: readonly ContainerMountRule[];
+  readonly visibility: LinuxProcessVisibility;
+  readonly targets: string[];
+}): { readonly buffer: Buffer; readonly prefixLength: number } {
+  const prefix = JSON.stringify(request).slice(0, -1);
+  const prefixLength = Buffer.byteLength(prefix, "utf8");
+  const buffer = Buffer.alloc(prefixLength + maxRetrySuffixBytes);
+  buffer.write(prefix, 0, prefixLength);
+  return { buffer, prefixLength };
+}
+
+export function finalizeScanRequestBuffer(
+  prepared: { readonly buffer: Buffer; readonly prefixLength: number },
+  retryBudgetMs: number,
+): Buffer {
+  const suffix = ',"retryBudgetMs":' + String(retryBudgetMs) + "}";
+  const suffixLength = Buffer.byteLength(suffix, "utf8");
+  prepared.buffer.write(suffix, prepared.prefixLength, suffixLength);
+  return prepared.buffer.subarray(0, prepared.prefixLength + suffixLength);
+}
+
 export function countProcEntries(list?: (path: string) => string[]): number {
   if (process.platform !== "linux" && list === undefined) return 0;
   try {
@@ -433,12 +460,36 @@ async function batch(
     };
   }
   const sockets: string[] = containersConfig === "none" ? [] : runtimeSockets(process.env);
+  const prepared = prepareScanRequestBuffer({
+    allow: allow ?? null,
+    admins,
+    sockets,
+    rules,
+    visibility,
+    targets,
+  });
+  const afterPrepare = resolveScanBudget(baseBudgetMs, deadlineMs, monotonic());
+  if (afterPrepare === undefined) {
+    const elapsedMs = Math.max(0, Math.round(monotonic() - startedAt));
+    return {
+      paths: [],
+      complete: false,
+      failure:
+        "Process scan exceeded 0 ms (elapsed=" +
+        String(elapsedMs) +
+        "ms, procs=" +
+        String(procCount) +
+        ", targets=" +
+        String(targets.length) +
+        ")",
+    };
+  }
   // Native builds re-enter their CLI. Node can load the worker module directly.
   const args =
     process.argv[0] === "scriptc"
       ? [scanFlag, "--stdin"]
       : ["-e", nodeWorker, "--", import.meta.url, "--stdin"];
-  let effectiveBudgetMs = initial.effectiveBudgetMs;
+  let effectiveBudgetMs = afterPrepare.effectiveBudgetMs;
   let result: SuperviseResult;
   try {
     const launch = (): Promise<SuperviseResult> => {
@@ -448,17 +499,7 @@ async function batch(
         return Promise.resolve({ ok: false, kind: "timeout" });
       }
       effectiveBudgetMs = current.effectiveBudgetMs;
-      const input = Buffer.from(
-        JSON.stringify({
-          allow: allow ?? null,
-          admins,
-          sockets,
-          rules,
-          visibility,
-          targets,
-          retryBudgetMs: current.retryBudgetMs,
-        }),
-      );
+      const input = finalizeScanRequestBuffer(prepared, current.retryBudgetMs);
       return superviseProcessResult(runtimeProgram(), args, effectiveBudgetMs, undefined, {
         input,
         keepLockEnv: true,

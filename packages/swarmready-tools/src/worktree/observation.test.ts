@@ -894,6 +894,89 @@ void test(
       narrowedDuringWrap.failure ?? "",
       /^(?:Process scan failed \(elapsed=\d+ms, budget=1500ms|Process scan exceeded 1500 ms \(elapsed=\d+ms), procs=\d+, targets=1\)$/u,
     );
+
+    // Round 2 F2: clock advancing past deadlineMs during stdin JSON serialization -> 0 spawns & immediate exceeded.
+    let serNow = 1000;
+    let wrapCalls = 0;
+    const slowRule = {
+      source: "/src",
+      destination: "/dst",
+      readOnly: true as const,
+      get image(): string {
+        serNow += 5000;
+        return "fixture/img";
+      },
+    };
+    const expiredDuringSerialize = await observation.processObservation(
+      undefined,
+      {
+        wrapHelper: async (_scope: string, run: () => Promise<unknown>) => {
+          wrapCalls++;
+          return run();
+        },
+      } as never,
+      "none",
+      [slowRule],
+      "strict",
+      1500,
+      () => serNow,
+    )([{ target: "/invalid\0argument" }]);
+    assert.equal(expiredDuringSerialize.complete, false);
+    assert.equal(wrapCalls, 0);
+    assert.match(
+      expiredDuringSerialize.failure ?? "",
+      /^Process scan exceeded 0 ms \(elapsed=5000ms, procs=\d+, targets=1\)$/u,
+    );
+
+    // Verify pre-serialized stdin buffer appends narrowed retryBudgetMs with valid UTF-8 JSON.
+    const prepared = observation.prepareScanRequestBuffer({
+      allow: null,
+      admins: [null],
+      sockets: [],
+      rules: [],
+      visibility: "same-uid-visible",
+      targets: ["/tmp/café-worktree"],
+    });
+    const budgetBefore = observation.resolveScanBudget(6000, 3000, 1000);
+    const budgetAfter = observation.resolveScanBudget(6000, 3000, 1800);
+    assert.deepEqual(budgetBefore, { effectiveBudgetMs: 2000, retryBudgetMs: 1200 });
+    assert.deepEqual(budgetAfter, { effectiveBudgetMs: 1200, retryBudgetMs: 720 });
+    const finalized = observation.finalizeScanRequestBuffer(prepared, budgetAfter.retryBudgetMs);
+    assert.deepEqual(JSON.parse(finalized.toString("utf8")), {
+      allow: null,
+      admins: [null],
+      sockets: [],
+      rules: [],
+      visibility: "same-uid-visible",
+      targets: ["/tmp/café-worktree"],
+      retryBudgetMs: 720,
+    });
+
+    // Round 2 F2: partial clock advance during serialization narrows effectiveBudgetMs from 2000 ms to 1200 ms.
+    let partialSerNow = 1000;
+    const partialRule = {
+      source: "/src",
+      destination: "/dst",
+      readOnly: true as const,
+      get image(): string {
+        partialSerNow += 800;
+        return "fixture/img";
+      },
+    };
+    const narrowedDuringSerialize = await observation.processObservation(
+      undefined,
+      undefined,
+      "none",
+      [partialRule],
+      "strict",
+      3000,
+      () => partialSerNow,
+    )([{ target: "/invalid\0argument" }]);
+    assert.equal(narrowedDuringSerialize.complete, false);
+    assert.match(
+      narrowedDuringSerialize.failure ?? "",
+      /^(?:Process scan failed \(elapsed=\d+ms, budget=1200ms|Process scan exceeded 1200 ms \(elapsed=\d+ms), procs=\d+, targets=1\)$/u,
+    );
   },
 );
 
