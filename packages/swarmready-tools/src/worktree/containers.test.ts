@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import {
   chmodSync,
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
@@ -1333,4 +1335,142 @@ void test("WL-process-container-mount inspects containers with bounded concurren
   volumeCalls.clear();
   await assert.rejects(containerMounts([sock]), /HTTP status 500/u);
   assert.equal(volumeCalls.get("/volumes/broken"), 1);
+});
+
+void test("WL-process-container-mount deduplicates scanRealpath per call across 20 containers without cross-call caching", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rt-realpath-dedup-")));
+  const targetA = join(root, "target-a");
+  const targetB = join(root, "target-b");
+  const uniqueDir = join(root, "unique");
+  const dataRoot = join(root, "docker-data");
+  const alias = join(root, "shared-alias");
+  mkdirSync(targetA);
+  mkdirSync(targetB);
+  mkdirSync(uniqueDir);
+  mkdirSync(dataRoot);
+  symlinkSync(targetA, alias);
+  let localtimeSource = "/etc/localtime";
+  if (!existsSync(localtimeSource)) {
+    const tzFile = join(root, "utc");
+    writeFileSync(tzFile, "UTC\n");
+    localtimeSource = join(root, "localtime");
+    symlinkSync(tzFile, localtimeSource);
+  }
+
+  const sock = join(root, "docker.sock");
+  const containerIds = Array.from({ length: 20 }, (_, i) => "c" + String(i).padStart(2, "0"));
+  const server = createServer((req, res) => {
+    const url = req.url ?? "";
+    if (url === "/containers/json") {
+      res.end(
+        JSON.stringify(
+          containerIds.map((id) => ({
+            Id: id,
+            Names: ["/" + id],
+            Image: "alpine:3.20",
+          })),
+        ),
+      );
+      return;
+    }
+    if (url === "/volumes/shared-vol") {
+      res.end(JSON.stringify({ Driver: "local", Options: null }));
+      return;
+    }
+    if (url === "/info") {
+      res.end(JSON.stringify({ DockerRootDir: dataRoot }));
+      return;
+    }
+    const match = /^\/containers\/(c\d\d)\/json$/u.exec(url);
+    if (match !== null) {
+      const id = match[1];
+      const mountsList: Record<string, unknown>[] = [
+        { Type: "bind", Source: "/", Destination: "/host", RW: false },
+        { Type: "bind", Source: localtimeSource, Destination: "/etc/localtime", RW: false },
+      ];
+      if (id === "c00" || id === "c01")
+        mountsList.push({ Type: "bind", Source: alias, Destination: "/shared", RW: false });
+      if (id === "c02" || id === "c03")
+        mountsList.push({ Type: "volume", Name: "shared-vol", Source: "/unreadable" });
+      if (id === "c19")
+        mountsList.push({ Type: "bind", Source: uniqueDir, Destination: "/unique", RW: true });
+      res.end(JSON.stringify({ Id: id, Name: "/" + id, Mounts: mountsList }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  server.listen(sock);
+  await once(server, "listening");
+
+  const { containerMounts } = await import("./containers.ts");
+  const { scanRealpath } = await import("./git.ts");
+
+  const calls = new Map<string, number>();
+  const spy = (path: string): string => {
+    calls.set(path, (calls.get(path) ?? 0) + 1);
+    return scanRealpath(path);
+  };
+
+  const mounts = await containerMounts([sock], undefined, [], spy);
+  const reference = await containerMounts([sock]);
+
+  assert.equal(calls.get("/"), 1, "shared '/' bind must invoke scanRealpath once per call");
+  assert.equal(
+    calls.get(localtimeSource),
+    1,
+    "shared '/etc/localtime' bind must invoke scanRealpath once per call",
+  );
+  assert.equal(calls.get(alias), 1, "shared symlink source must invoke scanRealpath once per call");
+  assert.equal(calls.get(uniqueDir), 1, "unique bind source must invoke scanRealpath once");
+  assert.equal(calls.get(dataRoot), 1, "shared DockerRootDir must invoke scanRealpath once");
+  assert.equal(calls.size, 5);
+
+  for (const probe of [targetA, targetB, uniqueDir, dataRoot, root]) {
+    assert.deepEqual(mounts.matches([probe]), reference.matches([probe]));
+  }
+  assert.deepEqual(
+    mounts
+      .matches([targetA])
+      .filter((m) => m.destination === "/shared")
+      .map((m) => ({ id: m.id, source: m.source })),
+    [
+      { id: "c00", source: targetA },
+      { id: "c01", source: targetA },
+    ],
+  );
+
+  // Per-call ONLY: retargeting a symlink between calls must re-resolve fresh on the next call.
+  rmSync(alias);
+  symlinkSync(targetB, alias);
+  calls.clear();
+
+  const second = await containerMounts([sock], undefined, [], spy);
+  assert.equal(calls.get("/"), 1, "second call must not reuse cross-call cache for '/'");
+  assert.equal(
+    calls.get(localtimeSource),
+    1,
+    "second call must not reuse cross-call cache for '/etc/localtime'",
+  );
+  assert.equal(calls.get(alias), 1, "second call must re-resolve retargeted symlink");
+  assert.deepEqual(
+    second
+      .matches([targetB])
+      .filter((m) => m.destination === "/shared")
+      .map((m) => ({ id: m.id, source: m.source })),
+    [
+      { id: "c00", source: targetB },
+      { id: "c01", source: targetB },
+    ],
+  );
+  assert.deepEqual(
+    second.matches([targetA]).filter((m) => m.destination === "/shared"),
+    [],
+  );
 });

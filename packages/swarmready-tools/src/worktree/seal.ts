@@ -15,7 +15,11 @@ import { isAbsolute, join } from "node:path";
 import { shellQuote } from "../shared/output.ts";
 import { holdId, type LinuxAdmissionLockProvider } from "./admission.ts";
 import { containerNext } from "./containers.ts";
-import type { CandidateEligibility, PeerGitBaseline } from "./eligibility.ts";
+import {
+  defaultProcessScanBudgetMs,
+  type CandidateEligibility,
+  type PeerGitBaseline,
+} from "./eligibility.ts";
 import {
   exported,
   exportedSet,
@@ -70,6 +74,7 @@ import { StalledWitnessError } from "./stall-witness.ts";
 import { readUserRetireConfig } from "./user-config.ts";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const maxPeerSnapshotCapMs = 5000;
 
 export interface Step7LaunchPayload {
   readonly cwd: string;
@@ -110,7 +115,12 @@ export interface SealCandidateOptions {
   readonly preferenceCommand?: string;
   readonly automatic?: boolean;
   readonly sealBudgetMs?: number;
+  readonly processScanBudgetMs?: number;
   readonly commitBudgetMs?: number;
+  readonly peerSnapshot?: (
+    rawPaths: readonly Buffer[],
+    timeoutMs: number,
+  ) => Promise<PeerGitEntry[]>;
   readonly monotonic?: () => number;
   readonly now?: () => number;
   readonly retryCommand: string;
@@ -773,6 +783,21 @@ function hasAttributesFile(paths: readonly string[]): boolean | undefined {
   return false;
 }
 
+export function effectiveSealBudgetMs(
+  hasMountExceptions: boolean,
+  sealBudgetMs?: number,
+  processScanBudgetMs?: number,
+): number {
+  if (sealBudgetMs !== undefined && sealBudgetMs !== defaultSealBudgetMs) return sealBudgetMs;
+  if (!hasMountExceptions) return defaultSealBudgetMs;
+  const rawProcessScanBudgetMs = processScanBudgetMs ?? defaultProcessScanBudgetMs;
+  const headroomMs =
+    Number.isFinite(rawProcessScanBudgetMs) && rawProcessScanBudgetMs > 0
+      ? rawProcessScanBudgetMs
+      : 0;
+  return defaultSealBudgetMs + headroomMs;
+}
+
 // Step 6: seal the final observation per candidate within D_seal (5,000 ms).
 // Covers 6.0a, 6.0b (F21 + F28), 6.1 (F9), 6.2 (nsec index + O3 hash-object + F15),
 // 6.3 (F5 + O9 + F29 diff-immediately-before-read), 6.4 (F11 + O10 compact record),
@@ -780,7 +805,11 @@ function hasAttributesFile(paths: readonly string[]): boolean | undefined {
 export async function sealCandidate(options: SealCandidateOptions): Promise<SealCandidateResult> {
   const monotonic = options.monotonic ?? (() => performance.now());
   const now = options.now ?? Date.now;
-  const sealBudgetMs = options.sealBudgetMs ?? defaultSealBudgetMs;
+  const sealBudgetMs = effectiveSealBudgetMs(
+    options.processMount.hasMountExceptions === true,
+    options.sealBudgetMs,
+    options.processScanBudgetMs,
+  );
   const commitBudgetMs = options.commitBudgetMs ?? defaultCommitBudgetMs;
   const deadlineMs = monotonic() + sealBudgetMs;
   const remainingCap = () =>
@@ -1664,7 +1693,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   }
 
   // O9 + F5: Batched peer .git swap check via one bounded Node helper.
-  const peerCap = remainingCap();
+  const peerCap = Math.min(maxPeerSnapshotCapMs, Math.max(0, Math.floor(deadlineMs - monotonic())));
   if (peerCap <= 0) {
     return {
       ok: false,
@@ -1676,12 +1705,14 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
   options.onEvent?.("helper:6.3-peers");
   const peerStart = monotonic();
   const currentRawPaths = currentEntries.map((e) => latin1PathBytes(e.raw));
+  const snapshotPeers = options.peerSnapshot ?? peerGitSnapshot;
   let currentPeerEntries: PeerGitEntry[];
   try {
-    currentPeerEntries = await peerGitSnapshot(currentRawPaths, peerCap);
+    currentPeerEntries = await snapshotPeers(currentRawPaths, peerCap);
   } catch (error) {
     if (
       error instanceof StalledWitnessError ||
+      error instanceof InspectionTimeoutError ||
       monotonic() >= deadlineMs ||
       monotonic() - peerStart >= peerCap - 10
     ) {
