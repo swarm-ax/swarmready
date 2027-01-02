@@ -152,7 +152,7 @@ for (const stage of [1, 2, 3]) {
       execFileSync("git", ["-C", wt0, "update-index", "--index-info"], {
         input: "100644 " + blobOid + " " + String(stage) + "\tfile.txt\n",
         encoding: "utf8",
-        env: f.env,
+        env: { ...f.env, AGENT_EVIDENCE_ROOT_WITHIN: f.root },
         stdio: ["pipe", "pipe", "pipe"],
       });
       const lsOut = f.git(
