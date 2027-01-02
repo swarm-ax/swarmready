@@ -680,6 +680,7 @@ void test("PR-23c F1/F3/F4: fail-closed parity on missing trees, treeless partia
   let repoCounter = 0;
   const gitEnv = {
     ...pinnedGitEnvironment(),
+    AGENT_EVIDENCE_ROOT_WITHIN: root,
     GIT_AUTHOR_NAME: "Test",
     GIT_AUTHOR_EMAIL: "test@localhost",
     GIT_COMMITTER_NAME: "Test",
@@ -688,7 +689,7 @@ void test("PR-23c F1/F3/F4: fail-closed parity on missing trees, treeless partia
   const runGit = (cwd: string, ...args: string[]) =>
     execFileSync("git", args, {
       cwd,
-      env: gitEnv,
+      env: { ...gitEnv, AGENT_EVIDENCE_ROOT_WITHIN: root },
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
@@ -763,7 +764,7 @@ void test("PR-23c F1/F3/F4: fail-closed parity on missing trees, treeless partia
       delete cloneEnv.GIT_NO_LAZY_FETCH;
       delete cloneEnv.GIT_GRAFT_FILE;
       execFileSync("git", ["clone", "-q", "--filter=tree:0", "file://" + src, cloneDir], {
-        env: cloneEnv,
+        env: { ...cloneEnv, AGENT_EVIDENCE_ROOT_WITHIN: root },
         stdio: "pipe",
       });
       writeFileSync(join(src, "extra.txt"), "new commit");
