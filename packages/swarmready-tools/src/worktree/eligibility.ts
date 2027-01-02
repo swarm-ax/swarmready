@@ -15,7 +15,6 @@ import {
   type PeerGitEntry,
 } from "./git.ts";
 import {
-  capturePeerAdminFingerprint,
   identityBatchCount,
   lookupIdentities,
   resolveIdentities,
@@ -451,20 +450,21 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       return lookupIdentities(data, program ?? null, cap);
     };
     const selectedIdentityIndices = selectIdentityIndices(entries, options);
-    const { targets, shared, identities, peerGitEntries } = await resolveIdentities(
-      entries,
-      common,
-      gitRepo,
-      program === undefined ? lookup : (options.identityLookup ?? lookup),
-      selectedIdentityIndices === undefined && options.capturePeerGitBaseline !== true
-        ? undefined
-        : {
-            ...(selectedIdentityIndices === undefined
-              ? {}
-              : { selectedIndices: selectedIdentityIndices }),
-            ...(options.capturePeerGitBaseline === true ? { capturePeerGit: true } : {}),
-          },
-    );
+    const { targets, shared, identities, peerGitEntries, adminFingerprints } =
+      await resolveIdentities(
+        entries,
+        common,
+        gitRepo,
+        program === undefined ? lookup : (options.identityLookup ?? lookup),
+        selectedIdentityIndices === undefined && options.capturePeerGitBaseline !== true
+          ? undefined
+          : {
+              ...(selectedIdentityIndices === undefined
+                ? {}
+                : { selectedIndices: selectedIdentityIndices }),
+              ...(options.capturePeerGitBaseline === true ? { capturePeerGit: true } : {}),
+            },
+      );
 
     const verifiedExcluded = verifyValidationSubtrees(
       options.validationChildren,
@@ -683,26 +683,19 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         const peerEntries = canReusePeerEntries
           ? peerGitEntries
           : await peerGitSnapshot(rawPaths, cap);
-        const adminFingerprints = entries.map((_, index) => {
-          const candAdmin = identities[index]?.candidate?.admin;
-          return candAdmin === undefined
-            ? undefined
-            : capturePeerAdminFingerprint(candAdmin, common, monotonic, deadlineMs);
-        });
-        if (monotonic() >= deadlineMs) {
-          for (const context of activeContexts) {
-            if (decisions.get(context)?.verdict === "pass") {
-              const retryNext = options.singlePathRetry?.(context) ?? context.retry;
-              decisions.set(context, {
-                verdict: "keep",
-                reason: "inspection-timeout",
-                next: hasUserinfo(retryNext) ? "swarmready help worktree" : retryNext,
-              });
-            }
-          }
-        } else {
-          peerGitBaseline = { rawPaths, entries: peerEntries, adminFingerprints };
-        }
+        const verifiedFingerprints =
+          canReusePeerEntries &&
+          adminFingerprints !== undefined &&
+          adminFingerprints.length === rawPaths.length
+            ? adminFingerprints
+            : undefined;
+        peerGitBaseline = {
+          rawPaths,
+          entries: peerEntries,
+          ...(verifiedFingerprints === undefined
+            ? {}
+            : { adminFingerprints: verifiedFingerprints }),
+        };
       }
     }
 

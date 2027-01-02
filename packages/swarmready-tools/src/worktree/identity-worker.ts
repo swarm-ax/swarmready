@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -8,8 +9,10 @@ import {
   writeSync,
   type BigIntStats,
 } from "node:fs";
+import { join } from "node:path";
 
 import type { PeerGitEntry } from "./git.ts";
+import { closeOnExec } from "./lock-dir.ts";
 
 // Fixed CommonJS text that the supervised child runs with `node -e`. Only argv
 // carries data: the absolute Git executable, the common directory, then each
@@ -26,6 +29,8 @@ import type { PeerGitEntry } from "./git.ts";
 //   SR1 ABSENT i DOT C T        lstat of <path>/.git failed with C, and no
 //                               .git or HEAD is in or above T or <path>
 //   SR1 PEER i ...              optional peer .git snapshot when "peer-git" mode is active
+//   SR1 FP i H                  optional 64-hex SHA-256 admin metadata fingerprint bound to
+//                               verification (captured before and confirmed unchanged after)
 //   SR1 TIMEOUT i T             Git exceeded the batch deadline. Ends the batch.
 //   SR1 UNKNOWN i H             anything else; H is T or "-". Ends the batch.
 //   SR1 END n                   n answers were written
@@ -38,6 +43,16 @@ function gitLauncher(program) {
 const fs = require("node:fs");
 const big = { bigint: true };
 const limit = 1048576n;
+const adminReadFlags =
+  fs.constants.O_RDONLY |
+  fs.constants.O_NOFOLLOW |
+  fs.constants.O_NONBLOCK |
+  (fs.constants.O_CLOEXEC || 0);
+let cachedCreateHash;
+function newSha256() {
+  if (cachedCreateHash === undefined) cachedCreateHash = require("node:crypto").createHash;
+  return cachedCreateHash("sha256");
+}
 // Git answers within this per-call budget, and the whole batch stays within
 // its monotonic budget before the supervisor's deadline ends this process.
 const perCallBudgetNs = 1500000000n;
@@ -67,6 +82,131 @@ function same(a, b) {
 function unchanged(a, b) {
   same(a, b);
   check(a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs);
+}
+function sameRegularStat(a, b) {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs
+  );
+}
+function subPath(dir, name) {
+  return dir === "/" ? "/" + name : dir + "/" + name;
+}
+function hashRegularAdminFile(hash, label, filePath, allowEmpty) {
+  if (process.hrtime.bigint() >= batchDeadlineNs) return false;
+  let fd;
+  try {
+    fd = fs.openSync(filePath, adminReadFlags);
+  } catch {
+    return false;
+  }
+  try {
+    const opened = fs.fstatSync(fd, big);
+    if (!opened.isFile() || (!allowEmpty && opened.size === 0n) || opened.size > limit)
+      return false;
+    const expectedSize = Number(opened.size);
+    const data = Buffer.alloc(expectedSize);
+    for (let offset = 0; offset < expectedSize; ) {
+      if (process.hrtime.bigint() >= batchDeadlineNs) return false;
+      const count = fs.readSync(fd, data, offset, expectedSize - offset, null);
+      if (count <= 0) return false;
+      offset += count;
+    }
+    if (fs.readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0) return false;
+    if (!sameRegularStat(opened, fs.fstatSync(fd, big))) return false;
+    hash.update(
+      label +
+        "\0file\0" +
+        String(opened.dev) +
+        ":" +
+        String(opened.ino) +
+        ":" +
+        String(opened.size) +
+        ":" +
+        String(opened.mtimeNs) +
+        ":" +
+        String(opened.ctimeNs) +
+        "\0",
+    );
+    hash.update(data);
+    hash.update("\0");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+function hashOptionalAdminFile(hash, label, filePath) {
+  try {
+    const st = fs.lstatSync(filePath, big);
+    if (!st.isFile()) return false;
+  } catch (error) {
+    if (typeof error === "object" && error !== null && error.code === "ENOENT") {
+      hash.update(label + "\0absent\0");
+      return true;
+    }
+    return false;
+  }
+  return hashRegularAdminFile(hash, label, filePath, true);
+}
+function hashOptionalAdminDir(hash, label, dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath, big);
+    if (!st.isDirectory()) return false;
+    hash.update(label + "\0dir\0" + String(st.dev) + ":" + String(st.ino) + "\0");
+    return true;
+  } catch (error) {
+    if (typeof error === "object" && error !== null && error.code === "ENOENT") {
+      hash.update(label + "\0absent\0");
+      return true;
+    }
+    return false;
+  }
+}
+function captureAdminFingerprint(admin, common) {
+  if (process.hrtime.bigint() >= batchDeadlineNs) return undefined;
+  let adminSt;
+  try {
+    adminSt = fs.lstatSync(admin, big);
+  } catch {
+    return undefined;
+  }
+  if (!adminSt.isDirectory()) return undefined;
+  let hash;
+  try {
+    hash = newSha256();
+  } catch {
+    return undefined;
+  }
+  hash.update("admin\0" + String(adminSt.dev) + ":" + String(adminSt.ino) + "\0");
+  if (admin === common) {
+    try {
+      const objSt = fs.lstatSync(subPath(common, "objects"), big);
+      if (!objSt.isDirectory()) return undefined;
+      hash.update("objects\0" + String(objSt.dev) + ":" + String(objSt.ino) + "\0");
+    } catch {
+      return undefined;
+    }
+    if (!hashOptionalAdminDir(hash, "refs", subPath(common, "refs"))) return undefined;
+    if (!hashOptionalAdminDir(hash, "reftable", subPath(common, "reftable"))) return undefined;
+    if (!hashRegularAdminFile(hash, "HEAD", subPath(common, "HEAD"), false)) return undefined;
+    if (!hashRegularAdminFile(hash, "config", subPath(common, "config"), true)) return undefined;
+    if (!hashOptionalAdminFile(hash, "config.worktree", subPath(common, "config.worktree")))
+      return undefined;
+    return hash.digest("hex");
+  }
+  if (!hashRegularAdminFile(hash, "HEAD", subPath(admin, "HEAD"), false)) return undefined;
+  if (!hashRegularAdminFile(hash, "commondir", subPath(admin, "commondir"), false))
+    return undefined;
+  if (!hashRegularAdminFile(hash, "gitdir", subPath(admin, "gitdir"), false)) return undefined;
+  if (!hashOptionalAdminFile(hash, "config.worktree", subPath(admin, "config.worktree")))
+    return undefined;
+  if (!hashOptionalAdminDir(hash, "reftable", subPath(admin, "reftable"))) return undefined;
+  return hash.digest("hex");
 }
 function ownedAndDir(st) {
   return st.isDirectory() && (st.mode & 0o500n) === 0o500n && (myUid === undefined || st.uid === myUid);
@@ -406,6 +546,9 @@ function classify(arg, common, runGit, state) {
           name !== ".." &&
           !name.includes("/")),
     );
+    // Capture admin metadata fingerprint before verification and confirm unchanged
+    // after so Step 6.3 never trusts a fingerprint recorded after post-verify drift.
+    const fpBefore = state.capturePeerGit ? captureAdminFingerprint(admin, common) : undefined;
     // An empty or foreign directory is not an admin. Never follow a special HEAD.
     const head = admin + "/HEAD";
     const headStat = fs.lstatSync(head, big);
@@ -427,7 +570,8 @@ function classify(arg, common, runGit, state) {
       );
     if (!fastVerified) {
       const used = resolve(runGit, target);
-      if (used === undefined) return { answer: ["TIMEOUT", hex(target)], peer: undefined };
+      if (used === undefined)
+        return { answer: ["TIMEOUT", hex(target)], peer: undefined, fp: undefined };
       check(used.path === admin);
       same(resolved, used.stat);
     }
@@ -435,6 +579,11 @@ function classify(arg, common, runGit, state) {
     else unchanged(kind, fs.statSync(dot, big));
     same(resolved, fs.statSync(source, big));
     same(checkout, fs.statSync(raw, big));
+    const fpAfter =
+      state.capturePeerGit && fpBefore !== undefined
+        ? captureAdminFingerprint(admin, common)
+        : undefined;
+    const fp = fpBefore !== undefined && fpAfter === fpBefore ? fpBefore : undefined;
     state.seenTargets.add(physical);
     state.seenAdminPaths.add(admin);
     state.seenAdminIds.add(String(resolved.dev) + ":" + String(resolved.ino));
@@ -443,9 +592,14 @@ function classify(arg, common, runGit, state) {
       peer: state.capturePeerGit
         ? peerFieldsFromStat(pointer.stat, pointer.stat.isSymbolicLink() ? undefined : dotData)
         : undefined,
+      fp,
     };
   } catch {
-    return { answer: ["UNKNOWN", target === undefined ? "-" : hex(target)], peer: undefined };
+    return {
+      answer: ["UNKNOWN", target === undefined ? "-" : hex(target)],
+      peer: undefined,
+      fp: undefined,
+    };
   }
 }
 function emit(...fields) {
@@ -489,9 +643,10 @@ const state = {
 let count = 0;
 for (const value of paths) {
   emit("BEGIN", count);
-  const { answer, peer } = classify(value, common, runGit, state);
+  const { answer, peer, fp } = classify(value, common, runGit, state);
   emit(answer[0], count, ...answer.slice(1));
   if (capturePeerGit && peer !== undefined) emit("PEER", count, ...peer);
+  if (capturePeerGit && fp !== undefined) emit("FP", count, fp);
   count++;
   if (answer[0] === "UNKNOWN" || answer[0] === "TIMEOUT") break;
 }
@@ -616,6 +771,208 @@ interface NativeBatchState {
 interface NativeClassifyResult {
   readonly answer: string[];
   readonly peer: string[] | undefined;
+  readonly fp: string | undefined;
+}
+
+const adminFileReadFlags =
+  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec;
+
+function sameRegularAdminStat(a: BigIntStats, b: BigIntStats): boolean {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs
+  );
+}
+
+function hashRegularAdminFileNative(
+  hash: ReturnType<typeof createHash>,
+  label: string,
+  filePath: string,
+  allowEmpty: boolean,
+  monotonic?: () => number,
+  deadlineMs?: number,
+): boolean {
+  if (monotonic !== undefined && deadlineMs !== undefined && monotonic() >= deadlineMs)
+    return false;
+  let fd: number;
+  try {
+    fd = openSync(filePath, adminFileReadFlags);
+  } catch {
+    return false;
+  }
+  try {
+    const opened = fstatSync(fd, big);
+    if (
+      !opened.isFile() ||
+      (!allowEmpty && opened.size === 0n) ||
+      opened.size > BigInt(workerFileLimit)
+    )
+      return false;
+    const expectedSize = Number(opened.size);
+    const data = Buffer.alloc(expectedSize);
+    for (let offset = 0; offset < expectedSize;) {
+      if (monotonic !== undefined && deadlineMs !== undefined && monotonic() >= deadlineMs)
+        return false;
+      const count = readSync(fd, data, offset, expectedSize - offset, null);
+      if (count <= 0) return false;
+      offset += count;
+    }
+    if (readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0) return false;
+    if (!sameRegularAdminStat(opened, fstatSync(fd, big))) return false;
+    hash.update(
+      label +
+        "\0file\0" +
+        String(opened.dev) +
+        ":" +
+        String(opened.ino) +
+        ":" +
+        String(opened.size) +
+        ":" +
+        String(opened.mtimeNs) +
+        ":" +
+        String(opened.ctimeNs) +
+        "\0",
+    );
+    hash.update(data);
+    hash.update("\0");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function hashOptionalAdminFileNative(
+  hash: ReturnType<typeof createHash>,
+  label: string,
+  filePath: string,
+  monotonic?: () => number,
+  deadlineMs?: number,
+): boolean {
+  try {
+    const st = lstatSync(filePath, big);
+    if (!st.isFile()) return false;
+  } catch (error) {
+    if (errno(error) === "ENOENT") {
+      hash.update(label + "\0absent\0");
+      return true;
+    }
+    return false;
+  }
+  return hashRegularAdminFileNative(hash, label, filePath, true, monotonic, deadlineMs);
+}
+
+function hashOptionalAdminDirNative(
+  hash: ReturnType<typeof createHash>,
+  label: string,
+  dirPath: string,
+): boolean {
+  try {
+    const st = lstatSync(dirPath, big);
+    if (!st.isDirectory()) return false;
+    hash.update(label + "\0dir\0" + String(st.dev) + ":" + String(st.ino) + "\0");
+    return true;
+  } catch (error) {
+    if (errno(error) === "ENOENT") {
+      hash.update(label + "\0absent\0");
+      return true;
+    }
+    return false;
+  }
+}
+
+// Capture a bounded, symlink-refusing SHA-256 fingerprint of a verified peer
+// admin directory's identity metadata (HEAD, commondir, gitdir, config.worktree,
+// reftable; plus objects/refs/config/config.worktree for primary) so Step 6.3
+// can confirm unchanged non-standard peers in memory without re-spawning git
+// rev-parse while still escalating any mutation.
+export function capturePeerAdminFingerprint(
+  admin: string,
+  common: string,
+  monotonic?: () => number,
+  deadlineMs?: number,
+): string | undefined {
+  if (monotonic !== undefined && deadlineMs !== undefined && monotonic() >= deadlineMs)
+    return undefined;
+  let adminSt: BigIntStats;
+  try {
+    adminSt = lstatSync(admin, big);
+  } catch {
+    return undefined;
+  }
+  if (!adminSt.isDirectory()) return undefined;
+  const hash = createHash("sha256");
+  hash.update("admin\0" + String(adminSt.dev) + ":" + String(adminSt.ino) + "\0");
+  if (admin === common) {
+    try {
+      const objSt = lstatSync(join(common, "objects"), big);
+      if (!objSt.isDirectory()) return undefined;
+      hash.update("objects\0" + String(objSt.dev) + ":" + String(objSt.ino) + "\0");
+    } catch {
+      return undefined;
+    }
+    if (!hashOptionalAdminDirNative(hash, "refs", join(common, "refs"))) return undefined;
+    if (!hashOptionalAdminDirNative(hash, "reftable", join(common, "reftable"))) return undefined;
+    if (
+      !hashRegularAdminFileNative(hash, "HEAD", join(common, "HEAD"), false, monotonic, deadlineMs)
+    )
+      return undefined;
+    if (
+      !hashRegularAdminFileNative(
+        hash,
+        "config",
+        join(common, "config"),
+        true,
+        monotonic,
+        deadlineMs,
+      )
+    )
+      return undefined;
+    if (
+      !hashOptionalAdminFileNative(
+        hash,
+        "config.worktree",
+        join(common, "config.worktree"),
+        monotonic,
+        deadlineMs,
+      )
+    )
+      return undefined;
+    return hash.digest("hex");
+  }
+  if (!hashRegularAdminFileNative(hash, "HEAD", join(admin, "HEAD"), false, monotonic, deadlineMs))
+    return undefined;
+  if (
+    !hashRegularAdminFileNative(
+      hash,
+      "commondir",
+      join(admin, "commondir"),
+      false,
+      monotonic,
+      deadlineMs,
+    )
+  )
+    return undefined;
+  if (
+    !hashRegularAdminFileNative(hash, "gitdir", join(admin, "gitdir"), false, monotonic, deadlineMs)
+  )
+    return undefined;
+  if (
+    !hashOptionalAdminFileNative(
+      hash,
+      "config.worktree",
+      join(admin, "config.worktree"),
+      monotonic,
+      deadlineMs,
+    )
+  )
+    return undefined;
+  if (!hashOptionalAdminDirNative(hash, "reftable", join(admin, "reftable"))) return undefined;
+  return hash.digest("hex");
 }
 
 function ownedNativeDir(st: BigIntStats, myUid: bigint | undefined): boolean {
@@ -836,6 +1193,7 @@ function classifyNative(
       return {
         answer: ["ABSENT", "ROOT", root, "-"],
         peer: root === "ENOENT" ? ["missing"] : ["error", root],
+        fp: undefined,
       };
     }
     const checkout = root.isSymbolicLink() ? queries.stat(registered) : root;
@@ -852,6 +1210,7 @@ function classifyNative(
       return {
         answer: ["ABSENT", "DOT", pointer, pathHex(physical)],
         peer: pointer === "ENOENT" ? ["missing"] : ["error", pointer],
+        fp: undefined,
       };
     }
     const kind = pointer.isSymbolicLink() ? queries.stat(dot) : pointer;
@@ -876,6 +1235,10 @@ function classifyNative(
           name !== ".." &&
           !name.includes("/")),
     );
+    const nowMs = () => performance.now();
+    const fpBefore = state.capturePeerGit
+      ? capturePeerAdminFingerprint(admin, common, nowMs, deadline)
+      : undefined;
     const head = admin + "/HEAD";
     const headStat = lstatSync(head, big);
     checkIdentity(headStat.size > 0n);
@@ -902,7 +1265,8 @@ function classifyNative(
       const remaining = Math.floor(deadline - performance.now());
       const left = Math.min(1500, remaining);
       const output = left > 0 ? queries.gitAdmin(program, physical, left) : undefined;
-      if (output === undefined) return { answer: ["TIMEOUT", pathHex(physical)], peer: undefined };
+      if (output === undefined)
+        return { answer: ["TIMEOUT", pathHex(physical)], peer: undefined, fp: undefined };
       const reported = absolutePath(output);
       checkIdentity(absolutePath(queries.realpath(reported)) === admin);
       checkIdentity(sameInode(resolved, queries.stat(reported)));
@@ -911,6 +1275,11 @@ function classifyNative(
     checkIdentity(kind.isDirectory() ? sameInode(kind, current) : unchanged(kind, current));
     checkIdentity(sameInode(resolved, queries.stat(source)));
     checkIdentity(sameInode(checkout, queries.stat(registered)));
+    const fpAfter =
+      state.capturePeerGit && fpBefore !== undefined
+        ? capturePeerAdminFingerprint(admin, common, nowMs, deadline)
+        : undefined;
+    const fp = fpBefore !== undefined && fpAfter === fpBefore ? fpBefore : undefined;
     state.seenTargets.add(physical);
     state.seenAdminPaths.add(admin);
     state.seenAdminIds.add(String(resolved.dev) + ":" + String(resolved.ino));
@@ -925,11 +1294,13 @@ function classifyNative(
       peer: state.capturePeerGit
         ? peerFieldsFromNativeStat(pointer, pointer.isSymbolicLink() ? undefined : dotData)
         : undefined,
+      fp,
     };
   } catch {
     return {
       answer: ["UNKNOWN", target === undefined ? "-" : pathHex(target)],
       peer: undefined,
+      fp: undefined,
     };
   }
 }
@@ -984,11 +1355,13 @@ export function writeIdentityBatch(
   let count = 0;
   for (const path of paths) {
     writeRecord("SR1 BEGIN " + count + "\n");
-    const { answer, peer } = classifyNative(path, common, program, deadline, queries, state);
+    const { answer, peer, fp } = classifyNative(path, common, program, deadline, queries, state);
     const [kind = "UNKNOWN", ...fields] = answer;
     writeRecord(["SR1", kind, String(count), ...fields].join(" ") + "\n");
     if (capturePeerGit && peer !== undefined)
       writeRecord(["SR1", "PEER", String(count), ...peer].join(" ") + "\n");
+    if (capturePeerGit && fp !== undefined)
+      writeRecord(["SR1", "FP", String(count), fp].join(" ") + "\n");
     count++;
     if (kind === "UNKNOWN" || kind === "TIMEOUT") break;
   }

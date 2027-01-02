@@ -21,9 +21,15 @@ import { execFileSync, testGitPath, withTestGit } from "../test/worktree-process
 import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { gitProgram, withGitSelection } from "./git-program.ts";
 import { peerGitSnapshot } from "./git.ts";
-import { lookupIdentities, parseBatch, resolveIdentities } from "./identity-batch.ts";
+import {
+  capturePeerAdminFingerprint,
+  lookupIdentities,
+  parseBatch,
+  resolveIdentities,
+} from "./identity-batch.ts";
 import { inventory } from "./inventory.ts";
 import { latin1PathBytes, utf8PathBytes } from "./journal.ts";
+import { createLinuxProcessMountProvider } from "./process-mount.ts";
 import { captureCheckoutPins } from "./recovery.ts";
 import { registrations, type Registration } from "./registrations.ts";
 import { retire } from "./retire.ts";
@@ -1566,6 +1572,212 @@ void test("R2: healthy non-standard peers (config.worktree, fix#12, Unicode bran
       assert.equal(first(res.rows).verdict, "keep");
       assert.equal(first(res.rows).reason, "unreadable-git-identity");
       assert.equal(existsSync(cand), true);
+    },
+  );
+});
+
+void test("N1: adminFingerprints are bound to verification (Step 5 process-scan corruption, Step 6.3 delta-pass corruption, and primary config.worktree)", async (t) => {
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+  const baseMountinfo = [
+    "20 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+    "21 20 0:4 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw",
+  ].join("\n");
+
+  await t.test(
+    "corrupting peer HEAD during Step 5 process scan (+ concurrent drift before seal) fails closed",
+    async (st) => {
+      const fx = makeFixture(st);
+      const { target: cand } = fx.addDetached("wt-cand");
+      const { admin: peer1Admin } = fx.addDetached("wt-peer1");
+      const peer2 = join(fx.root, "wt-peer2-new");
+      let processScanCalls = 0;
+      const processMount = createLinuxProcessMountProvider({
+        readMountinfo: () => baseMountinfo,
+        processSource: () => {
+          processScanCalls++;
+          // Call 1 = Step 3, Call 2 = Step 5 (after Step 5 resolveIdentities).
+          if (processScanCalls === 2) {
+            writeFileSync(join(peer1Admin, "HEAD"), "not-a-valid-head\n");
+          }
+          return {
+            paths: [],
+            complete: true,
+            partial: false,
+            match: () => ({ active: false, exposed: false }),
+          };
+        },
+      });
+      const flags = fx.baseFlags([
+        "--apply",
+        "--path",
+        cand,
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+
+      const res = await retire(
+        flags,
+        true,
+        fx.env,
+        fx.baseOverrides({
+          processMount,
+          onBeforeSeal: () => {
+            runGit(fx.repo, "worktree", "add", "-q", "--detach", peer2);
+          },
+        }),
+      );
+      assert.ok(processScanCalls >= 2, "expected Step 3 and Step 5 process scans");
+      assert.equal(res.rows.length, 1);
+      assert.equal(first(res.rows).verdict, "keep");
+      assert.equal(first(res.rows).reason, "unreadable-git-identity");
+      assert.equal(existsSync(cand), true);
+    },
+  );
+
+  await t.test(
+    "corrupting delta peer HEAD during Step 6.3 rev-parse does not poison updatedPeerGitBaseline for next candidate",
+    async (st) => {
+      const fx = makeFixture(st);
+      const { target: cand1 } = fx.addDetached("wt-cand-1");
+      const { target: cand2 } = fx.addDetached("wt-cand-2");
+      const driftPeer = join(fx.root, "wt-drift-peer");
+      const driftAdmin = join(fx.common, "worktrees", "wt-drift-peer");
+      const markerFile = join(fx.root, "mutated-during-delta");
+
+      // Wrapper runs real git, and the first time rev-parse --absolute-git-dir runs
+      // inside driftPeer (during cand1's Step 6.3 delta pass), corrupts driftAdmin/HEAD
+      // right after rev-parse succeeds.
+      const binDir = join(fx.root, "delta-race-bin");
+      mkdirSync(binDir, { mode: 0o700 });
+      writeFileSync(
+        join(binDir, "git"),
+        [
+          "#!/bin/sh",
+          shellQuote(realGit) + ' "$@"',
+          "rc=$?",
+          'if [ "$rc" -eq 0 ] && [ "$PWD" = ' +
+            shellQuote(driftPeer) +
+            ' ] && [ "$3" = "--absolute-git-dir" ] && [ ! -f ' +
+            shellQuote(markerFile) +
+            " ]; then",
+          "  : > " + shellQuote(markerFile),
+          '  printf "not-a-valid-head\\n" > ' + shellQuote(join(driftAdmin, "HEAD")),
+          "fi",
+          "exit $rc",
+          "",
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+
+      const flags = fx.baseFlags([
+        "--apply",
+        "--path",
+        cand1,
+        "--path",
+        cand2,
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+
+      let sealedCount = 0;
+      await withPathPrefix(binDir, async () => {
+        const res = await retire(
+          flags,
+          true,
+          fx.env,
+          fx.baseOverrides({
+            onBeforeSeal: () => {
+              sealedCount++;
+              if (sealedCount === 1) {
+                runGit(fx.repo, "worktree", "add", "-q", "--detach", driftPeer);
+              }
+            },
+          }),
+        );
+        assert.equal(existsSync(markerFile), true, "expected delta rev-parse race hook to fire");
+        assert.equal(res.rows.length, 2);
+        const row2 = res.rows.find((r) => r.path === cand2);
+        assert.ok(row2 !== undefined);
+        assert.equal(
+          row2.verdict,
+          "keep",
+          "cand2 must not trust a fingerprint captured after delta-pass corruption",
+        );
+        assert.equal(row2.reason, "unreadable-git-identity");
+        assert.equal(existsSync(cand2), true);
+      });
+    },
+  );
+
+  await t.test(
+    "primary fingerprint covers <common>/config.worktree and escalates Step 6.3 when it changes",
+    async (st) => {
+      const fx = makeFixture(st);
+      runGit(fx.repo, "config", "extensions.worktreeConfig", "true");
+      const { target: cand } = fx.addDetached("wt-cand");
+      const cfgPath = join(fx.common, "config.worktree");
+
+      // Direct fingerprint sensitivity check: absent vs present vs modified vs symlink.
+      const fpAbsent = capturePeerAdminFingerprint(fx.common, fx.common);
+      assert.ok(fpAbsent !== undefined);
+      writeFileSync(cfgPath, "[core]\n\tbare = false\n");
+      const fpPresent = capturePeerAdminFingerprint(fx.common, fx.common);
+      assert.ok(fpPresent !== undefined && fpPresent !== fpAbsent);
+      writeFileSync(cfgPath, "[core]\n\tbare = false\n\tfileMode = true\n");
+      const fpModified = capturePeerAdminFingerprint(fx.common, fx.common);
+      assert.ok(fpModified !== undefined && fpModified !== fpPresent);
+      rmSync(cfgPath);
+      symlinkSync("/nonexistent-config-worktree", cfgPath);
+      assert.equal(capturePeerAdminFingerprint(fx.common, fx.common), undefined);
+      rmSync(cfgPath);
+      assert.equal(capturePeerAdminFingerprint(fx.common, fx.common), fpAbsent);
+
+      // Live retire --apply: adding <common>/config.worktree between Step 5 and Step 6.3
+      // must change the primary fingerprint and escalate primary to git rev-parse in Step 6.3.
+      const logPath = join(fx.root, "primary-cfg-drift.log");
+      const { binDir, readLog } = makeGitCounterBin(fx.root, realGit, logPath);
+      const flags = fx.baseFlags([
+        "--apply",
+        "--path",
+        cand,
+        "--remote-reachability",
+        "local-tracking",
+      ]);
+      const ti = flags.indexOf("--trusted-remote");
+      if (ti >= 0) flags.splice(ti, 2);
+
+      await withPathPrefix(binDir, async () => {
+        const res = await retire(
+          flags,
+          true,
+          fx.env,
+          fx.baseOverrides({
+            onBeforeSeal: () => {
+              rmSync(logPath, { force: true });
+              writeFileSync(cfgPath, "[core]\n\tbare = false\n");
+            },
+          }),
+        );
+        assert.equal(res.rows.length, 1);
+        assert.equal(
+          first(res.rows).verdict,
+          "retired",
+          first(res.rows).reason + ": " + (first(res.rows).message ?? ""),
+        );
+        const primaryRevParses = readLog().filter(
+          (line) =>
+            line.startsWith(fx.repo + "\t") && line.includes("rev-parse --absolute-git-dir"),
+        );
+        assert.equal(
+          primaryRevParses.length,
+          1,
+          "Step 6.3 must escalate primary to git rev-parse when <common>/config.worktree changes",
+        );
+      });
     },
   );
 });

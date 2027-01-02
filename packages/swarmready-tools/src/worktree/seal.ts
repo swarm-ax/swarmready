@@ -530,6 +530,7 @@ function isUnchangedPrimaryHealthy(
     if (!lstatSync(join(common, "objects"), { bigint: true }).isDirectory()) return false;
     if (!lstatSync(join(common, "refs"), { bigint: true }).isDirectory()) return false;
     if (!isEnoent(join(common, "reftable"))) return false;
+    if (!isEnoent(join(common, "config.worktree"))) return false;
     const headRead = readRegularBounded(join(common, "HEAD"), 1024 * 1024, monotonic, deadlineMs);
     return headRead.ok && headRead.data.length > 0 && isValidFastHeadRef(headRead.data, oidLen);
   } catch {
@@ -1861,6 +1862,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       options.common,
       "git -C " + shellQuote(options.repo),
       lookup,
+      { capturePeerGit: true },
     );
     if (
       monotonic() >= deadlineMs ||
@@ -1932,13 +1934,21 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
         }
       }
       const origIdx = deltaOriginalIndices[j];
-      if (origIdx !== undefined)
-        currentAdminFingerprints[origIdx] = capturePeerAdminFingerprint(
-          peerCand.admin,
-          options.common,
-          monotonic,
-          deadlineMs,
-        );
+      if (origIdx !== undefined) {
+        const verifiedFp = resolved.adminFingerprints?.[j];
+        const resolvedPeer = resolved.peerGitEntries?.[j];
+        const snapPeer = currentPeerEntries[origIdx];
+        if (
+          verifiedFp !== undefined &&
+          resolvedPeer !== undefined &&
+          snapPeer !== undefined &&
+          peerEntryEquals(snapPeer, resolvedPeer) &&
+          capturePeerAdminFingerprint(peerCand.admin, options.common, monotonic, deadlineMs) ===
+            verifiedFp
+        ) {
+          currentAdminFingerprints[origIdx] = verifiedFp;
+        }
+      }
     }
   }
   const updatedPeerGitBaseline: PeerGitBaseline = {

@@ -1,21 +1,10 @@
-import { createHash } from "node:crypto";
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readSync,
-  type BigIntStats,
-} from "node:fs";
-import { join } from "node:path";
-
 import { shellQuote } from "../shared/output.ts";
 import { nodeProgram, type GitProgram } from "./git-program.ts";
 import { isInspectionTimeout, superviseIdentity, type PeerGitEntry } from "./git.ts";
-import { worker, workerFileLimit } from "./identity-worker.ts";
-import { closeOnExec } from "./lock-dir.ts";
+import { capturePeerAdminFingerprint, worker, workerFileLimit } from "./identity-worker.ts";
 import type { Registration } from "./registrations.ts";
+
+export { capturePeerAdminFingerprint };
 
 export type Answer =
   | { kind: "found"; target: string; admin: string; dev: string; ino: string }
@@ -88,6 +77,7 @@ const peerOther = new RegExp(
 );
 const peerMissing = new RegExp("^SR1 PEER " + count + " missing$", "u");
 const peerError = new RegExp("^SR1 PEER " + count + " error ([A-Z][A-Z0-9_]*)$", "u");
+const adminFp = new RegExp("^SR1 FP " + count + " ([0-9a-f]{64})$", "u");
 
 function decode(hex: string): string {
   const raw = Buffer.from(hex, "hex");
@@ -193,13 +183,20 @@ export function parseBatch(
   result: Transport,
   size: number,
 ):
-  | { ok: true; rows: Answer[]; peerEntries?: PeerGitEntry[] }
+  | {
+      ok: true;
+      rows: Answer[];
+      peerEntries?: PeerGitEntry[];
+      adminFingerprints?: (string | undefined)[];
+    }
   | { ok: false; open: number | undefined } {
   const parsed: Answer[] = [];
   const peerEntries: PeerGitEntry[] = [];
+  const adminFingerprints: (string | undefined)[] = [];
   let sawPeer = false;
   let missingPeer = false;
   let awaitPeerFor: number | undefined;
+  let awaitFpFor: number | undefined;
   let open: number | undefined;
   try {
     const lines = result.stdout.toString("latin1").split("\n");
@@ -211,14 +208,22 @@ export function parseBatch(
         const row = answer(line, open);
         if (row === undefined) return { ok: false, open };
         parsed.push(row);
+        adminFingerprints.push(undefined);
         awaitPeerFor = row.kind === "unknown" ? undefined : open;
+        awaitFpFor = undefined;
         open = undefined;
       } else if (awaitPeerFor !== undefined && line.startsWith("SR1 PEER ")) {
         const peer = parsePeerLine(line, awaitPeerFor);
         if (peer === undefined) return { ok: false, open };
         peerEntries.push(peer);
         sawPeer = true;
+        awaitFpFor = parsed[awaitPeerFor]?.kind === "found" ? awaitPeerFor : undefined;
         awaitPeerFor = undefined;
+      } else if (awaitFpFor !== undefined && line.startsWith("SR1 FP ")) {
+        const match = adminFp.exec(line);
+        if (match === null || match[1] !== String(awaitFpFor)) return { ok: false, open };
+        adminFingerprints[awaitFpFor] = match[2];
+        awaitFpFor = undefined;
       } else if (
         begin.exec(line)?.[1] === String(parsed.length) &&
         parsed.length < size &&
@@ -228,12 +233,14 @@ export function parseBatch(
           missingPeer = true;
           awaitPeerFor = undefined;
         }
+        awaitFpFor = undefined;
         open = parsed.length;
       } else if (end.exec(line)?.[1] === String(parsed.length)) {
         if (awaitPeerFor !== undefined) {
           missingPeer = true;
           awaitPeerFor = undefined;
         }
+        awaitFpFor = undefined;
         ended = true;
       } else {
         return { ok: false, open };
@@ -251,7 +258,7 @@ export function parseBatch(
       (parsed.length === size || parsed[parsed.length - 1]?.kind === "unknown")
     ) {
       if (sawPeer && peerEntries.length === parsed.length)
-        return { ok: true, rows: parsed, peerEntries };
+        return { ok: true, rows: parsed, peerEntries, adminFingerprints };
       return { ok: true, rows: parsed };
     }
   } catch {
@@ -361,6 +368,7 @@ export async function classifyAll(
 ): Promise<{
   rows: Answer[];
   peerGitEntries?: PeerGitEntry[];
+  adminFingerprints?: (string | undefined)[];
   timedOut?: true;
   failed: boolean;
   at: number | undefined;
@@ -369,6 +377,7 @@ export async function classifyAll(
   const capturePeerGit = options?.capturePeerGit === true;
   const selectedIndices = options?.selectedIndices;
   let capturedPeers: PeerGitEntry[] | undefined = capturePeerGit ? [] : undefined;
+  let capturedFingerprints: (string | undefined)[] | undefined = capturePeerGit ? [] : undefined;
   const root = Buffer.from(common).toString("hex");
   while (classified.length < raw.length) {
     const start = classified.length;
@@ -403,9 +412,20 @@ export async function classifyAll(
       };
     classified.push(...batch.rows);
     if (capturedPeers !== undefined) {
-      if (batch.peerEntries !== undefined && batch.peerEntries.length === batch.rows.length)
+      if (batch.peerEntries !== undefined && batch.peerEntries.length === batch.rows.length) {
         capturedPeers.push(...batch.peerEntries);
-      else capturedPeers = undefined;
+        if (capturedFingerprints !== undefined) {
+          if (
+            batch.adminFingerprints !== undefined &&
+            batch.adminFingerprints.length === batch.rows.length
+          )
+            capturedFingerprints.push(...batch.adminFingerprints);
+          else capturedFingerprints = undefined;
+        }
+      } else {
+        capturedPeers = undefined;
+        capturedFingerprints = undefined;
+      }
     }
     const last = classified[classified.length - 1];
     if (last?.kind === "unknown")
@@ -420,6 +440,9 @@ export async function classifyAll(
     rows: classified,
     ...(capturedPeers !== undefined && capturedPeers.length === raw.length
       ? { peerGitEntries: capturedPeers }
+      : {}),
+    ...(capturedFingerprints !== undefined && capturedFingerprints.length === raw.length
+      ? { adminFingerprints: capturedFingerprints }
       : {}),
     failed: false,
     at: undefined,
@@ -439,6 +462,7 @@ export async function resolveIdentities(
   shared: boolean[];
   identities: Identity[];
   peerGitEntries?: PeerGitEntry[];
+  adminFingerprints?: (string | undefined)[];
 }> {
   // Immediate RAM guard for non-UTF-8 registrations (WL-non-utf8-registration):
   // when index 0 is invalid, fail closed immediately with zero worker spawns;
@@ -513,175 +537,12 @@ export async function resolveIdentities(
     ...(!result.failed && result.peerGitEntries !== undefined
       ? { peerGitEntries: result.peerGitEntries }
       : {}),
+    ...(!result.failed && result.adminFingerprints !== undefined
+      ? {
+          adminFingerprints: result.adminFingerprints.map((fp, index) =>
+            identities[index]?.candidate === undefined ? undefined : fp,
+          ),
+        }
+      : {}),
   };
-}
-
-const adminFileReadFlags =
-  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec;
-
-function sameRegularStat(a: BigIntStats, b: BigIntStats): boolean {
-  return (
-    a.dev === b.dev &&
-    a.ino === b.ino &&
-    a.size === b.size &&
-    a.mtimeNs === b.mtimeNs &&
-    a.ctimeNs === b.ctimeNs
-  );
-}
-
-function hashRegularAdminFile(
-  hash: ReturnType<typeof createHash>,
-  label: string,
-  filePath: string,
-  allowEmpty: boolean,
-  monotonic?: () => number,
-  deadlineMs?: number,
-): boolean {
-  if (monotonic !== undefined && deadlineMs !== undefined && monotonic() >= deadlineMs)
-    return false;
-  let fd: number;
-  try {
-    fd = openSync(filePath, adminFileReadFlags);
-  } catch {
-    return false;
-  }
-  try {
-    const opened = fstatSync(fd, { bigint: true });
-    if (
-      !opened.isFile() ||
-      (!allowEmpty && opened.size === 0n) ||
-      opened.size > BigInt(workerFileLimit)
-    )
-      return false;
-    const expectedSize = Number(opened.size);
-    const data = Buffer.alloc(expectedSize);
-    for (let offset = 0; offset < expectedSize;) {
-      if (monotonic !== undefined && deadlineMs !== undefined && monotonic() >= deadlineMs)
-        return false;
-      const count = readSync(fd, data, offset, expectedSize - offset, null);
-      if (count <= 0) return false;
-      offset += count;
-    }
-    if (readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0) return false;
-    if (!sameRegularStat(opened, fstatSync(fd, { bigint: true }))) return false;
-    hash.update(
-      label +
-        "\0file\0" +
-        String(opened.dev) +
-        ":" +
-        String(opened.ino) +
-        ":" +
-        String(opened.size) +
-        ":" +
-        String(opened.mtimeNs) +
-        ":" +
-        String(opened.ctimeNs) +
-        "\0",
-    );
-    hash.update(data);
-    hash.update("\0");
-    return true;
-  } catch {
-    return false;
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function hashOptionalAdminFile(
-  hash: ReturnType<typeof createHash>,
-  label: string,
-  filePath: string,
-  monotonic?: () => number,
-  deadlineMs?: number,
-): boolean {
-  try {
-    const st = lstatSync(filePath, { bigint: true });
-    if (!st.isFile()) return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      hash.update(label + "\0absent\0");
-      return true;
-    }
-    return false;
-  }
-  return hashRegularAdminFile(hash, label, filePath, true, monotonic, deadlineMs);
-}
-
-function hashOptionalAdminDir(
-  hash: ReturnType<typeof createHash>,
-  label: string,
-  dirPath: string,
-): boolean {
-  try {
-    const st = lstatSync(dirPath, { bigint: true });
-    if (!st.isDirectory()) return false;
-    hash.update(label + "\0dir\0" + String(st.dev) + ":" + String(st.ino) + "\0");
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      hash.update(label + "\0absent\0");
-      return true;
-    }
-    return false;
-  }
-}
-
-// Capture a bounded, symlink-refusing SHA-256 fingerprint of a verified peer
-// admin directory's identity metadata (HEAD, commondir, gitdir, config.worktree,
-// reftable) so Step 6.3 can confirm unchanged non-standard peers in memory
-// without re-spawning git rev-parse while still escalating any mutation.
-export function capturePeerAdminFingerprint(
-  admin: string,
-  common: string,
-  monotonic?: () => number,
-  deadlineMs?: number,
-): string | undefined {
-  if (monotonic !== undefined && deadlineMs !== undefined && monotonic() >= deadlineMs)
-    return undefined;
-  let adminSt: BigIntStats;
-  try {
-    adminSt = lstatSync(admin, { bigint: true });
-  } catch {
-    return undefined;
-  }
-  if (!adminSt.isDirectory()) return undefined;
-  const hash = createHash("sha256");
-  hash.update("admin\0" + String(adminSt.dev) + ":" + String(adminSt.ino) + "\0");
-  if (admin === common) {
-    try {
-      const objSt = lstatSync(join(common, "objects"), { bigint: true });
-      if (!objSt.isDirectory()) return undefined;
-      hash.update("objects\0" + String(objSt.dev) + ":" + String(objSt.ino) + "\0");
-    } catch {
-      return undefined;
-    }
-    if (!hashOptionalAdminDir(hash, "refs", join(common, "refs"))) return undefined;
-    if (!hashOptionalAdminDir(hash, "reftable", join(common, "reftable"))) return undefined;
-    if (!hashRegularAdminFile(hash, "HEAD", join(common, "HEAD"), false, monotonic, deadlineMs))
-      return undefined;
-    if (!hashRegularAdminFile(hash, "config", join(common, "config"), true, monotonic, deadlineMs))
-      return undefined;
-    return hash.digest("hex");
-  }
-  if (!hashRegularAdminFile(hash, "HEAD", join(admin, "HEAD"), false, monotonic, deadlineMs))
-    return undefined;
-  if (
-    !hashRegularAdminFile(hash, "commondir", join(admin, "commondir"), false, monotonic, deadlineMs)
-  )
-    return undefined;
-  if (!hashRegularAdminFile(hash, "gitdir", join(admin, "gitdir"), false, monotonic, deadlineMs))
-    return undefined;
-  if (
-    !hashOptionalAdminFile(
-      hash,
-      "config.worktree",
-      join(admin, "config.worktree"),
-      monotonic,
-      deadlineMs,
-    )
-  )
-    return undefined;
-  if (!hashOptionalAdminDir(hash, "reftable", join(admin, "reftable"))) return undefined;
-  return hash.digest("hex");
 }
