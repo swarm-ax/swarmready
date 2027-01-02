@@ -18,7 +18,12 @@ import { test } from "node:test";
 
 import { shellQuote } from "../shared/output.ts";
 import { ageTree, first, idleProcessMount, makeFixture } from "../test/retire-e2e-fixture.ts";
-import { execFileSync, testGitPath, withTestGit } from "../test/worktree-process.ts";
+import {
+  execFileSync,
+  lockFixtureRoot,
+  testGitPath,
+  withTestGit,
+} from "../test/worktree-process.ts";
 import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
 import { evaluateEligibility } from "./eligibility.ts";
 import { emptyOptions } from "./gate.ts";
@@ -1867,7 +1872,7 @@ void test("PR-23a (2): non-standard linked worktrees (config.worktree, reftable,
     },
   ) => {
     await t.test(label, async (st) => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "pr23a-fb-")));
+      const root = realpathSync(mkdtempSync(join(lockFixtureRoot(), "pr23a-fb-")));
       st.after(() => rmSync(root, { recursive: true, force: true }));
       const repo = join(root, "repo");
       if (opts.reftable === true) {
@@ -1986,7 +1991,7 @@ void test("PR-23a (2): non-standard linked worktrees (config.worktree, reftable,
   await t.test(
     "direct mismatched admin/gitdir without collision falls back to git rev-parse (Node + native parity)",
     async (st) => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "pr23a-gitdir-direct-")));
+      const root = realpathSync(mkdtempSync(join(lockFixtureRoot(), "pr23a-gitdir-direct-")));
       st.after(() => rmSync(root, { recursive: true, force: true }));
       const repo = join(root, "repo");
       runGit(root, "init", "-q", "-b", "main", repo);
