@@ -13,11 +13,16 @@ import { github } from "../worktree/forge.ts";
 import { emptyOptions, type Options, type ProcessMountSnapshotter } from "../worktree/gate.ts";
 import { discoverGit, outside, protectTransports } from "../worktree/git.ts";
 import { emptyIgnoredPolicy, ignoredFlags, ignoredOption } from "../worktree/ignored-policy.ts";
-import { runDetailedInventory, checkIndex } from "../worktree/inventory.ts";
+import {
+  formatInventoryRowHuman,
+  runDetailedInventory,
+  checkIndex,
+} from "../worktree/inventory.ts";
 import { recover } from "../worktree/missing-admin-release.ts";
 import { registrations } from "../worktree/registrations.ts";
 import { hasUserinfo } from "../worktree/remote-url.ts";
 import { parseResourceArgs, runWorktreeResource } from "../worktree/resource-cli.ts";
+import { formatRetireRowHuman } from "../worktree/retire-run.ts";
 import { retire } from "../worktree/retire.ts";
 import { defaultCommitBudgetMs, defaultSealBudgetMs } from "../worktree/revalidation.ts";
 import { t3Sessions } from "../worktree/sessions-t3.ts";
@@ -313,29 +318,7 @@ export async function run(
         (missing
           ? new ToolError(actionRequired, "Action required: registration-missing.", missing.next)
           : null);
-      const human = result.rows
-        .map((row) =>
-          [
-            row.verdict,
-            ...(row.id === undefined ? [] : [row.id]),
-            row.reason,
-            ...(row.ownership === undefined ? [] : ["ownership=" + row.ownership]),
-            ...(row.container_inspection === undefined
-              ? []
-              : ["container_inspection=" + row.container_inspection]),
-            ...(row.message === undefined || row.message === "" ? [] : [row.message]),
-            ...(row.process_visibility === undefined
-              ? []
-              : [
-                  "process_visibility=" + row.process_visibility,
-                  "process_evidence=" + JSON.stringify(row.process_evidence ?? null),
-                  row.exclusions,
-                ]),
-            ...(row.diagnostic === undefined ? [] : ["diagnostic=" + row.diagnostic]),
-            row.next,
-          ].join(" "),
-        )
-        .join("\n");
+      const human = result.rows.map((row) => formatRetireRowHuman(row)).join("\n");
       return new ToolResult(result.rows, human, error, [...result.warnings]);
     } finally {
       cleanup();
@@ -408,18 +391,7 @@ export async function run(
       return error === null && warnings.length === 0
         ? rows
         : new ToolResult(rows, "", error, warnings);
-    const human = rows.map((row) =>
-      [
-        row.verdict,
-        row.id,
-        row.reason,
-        "ownership=" + row.ownership,
-        row.next,
-        ...(row.secondary === undefined
-          ? []
-          : ["secondary=" + row.secondary.reason, row.secondary.next]),
-      ].join(" "),
-    );
+    const human = rows.map((row) => formatInventoryRowHuman(row));
     return warnings.length === 0 ? human : new ToolResult(rows, human.join("\n"), null, warnings);
   } finally {
     cleanup();

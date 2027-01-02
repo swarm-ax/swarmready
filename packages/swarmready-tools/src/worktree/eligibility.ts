@@ -1,5 +1,5 @@
 import { shellQuote, type Warning } from "../shared/output.ts";
-import { emptyOptions, type Context, type Failure, type Options } from "./gate.ts";
+import { emptyOptions, type Context, type Options } from "./gate.ts";
 import { policyRetry, validPolicy } from "./gates/protected-branch.ts";
 import { gitProgram, requireProgram } from "./git-program.ts";
 import {
@@ -23,7 +23,13 @@ import {
   type ClassifyOptions,
   type Identity,
 } from "./identity-batch.ts";
-import { checkIndex, gateVerdicts, gateWaveSize } from "./inventory.ts";
+import {
+  checkIndex,
+  formatTimeoutDiagnostic,
+  gateVerdicts,
+  gateWaveSize,
+  type TimeoutStage,
+} from "./inventory.ts";
 import { latin1PathBytes } from "./journal.ts";
 import { defaultWitnessDir } from "./lock-dir.ts";
 import type { Table } from "./mounts.ts";
@@ -171,7 +177,12 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export type EligibilityDecision =
   | { readonly verdict: "pass" }
-  | ({ readonly verdict: "keep" } & Failure);
+  | {
+      readonly verdict: "keep";
+      readonly reason: string;
+      readonly next: string;
+      readonly diagnostic?: string;
+    };
 
 export interface CandidateEligibility {
   readonly entry: Registration;
@@ -373,10 +384,10 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     const output = await discover("common-dir");
     if (output[output.length - 1] !== 10) throw new Error("Incomplete Git common directory");
     const cap = remainingTimeout();
-    if (cap <= 0) throw new Error("Discovery exceeded monotonic deadline");
+    if (cap <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
     const discoveredCommon = await outside("real", utf8.decode(output.subarray(0, -1)), "", cap);
     const cwdCap = remainingTimeout();
-    if (cwdCap <= 0) throw new Error("Discovery exceeded monotonic deadline");
+    if (cwdCap <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
     const discoveredCwd = await outside("real", options.cwd, "", cwdCap);
     entries = discoveredEntries;
     common = discoveredCommon;
@@ -459,6 +470,11 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     effective.excludedSubtrees = options.excludedSubtrees;
     effective.deadlineMs = deadlineMs;
     effective.containersConfig = options.containersConfig;
+    const elapsedMs = () => Math.max(0, monotonic() - passStart);
+    const budgetMs = () => Math.max(0, deadlineMs - passStart);
+    let timeoutStage: TimeoutStage | undefined;
+    let repoConfigTimedOutAt: number | undefined;
+    let repoConfigBudget: number | undefined;
     let repoConfig: RepoWorktreeConfigResult | undefined;
     try {
       repoConfig = await loadRepoWorktreeConfig(
@@ -471,6 +487,9 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         !(options.onRepoConfigInvalid === "keep" && error instanceof StalledWitnessError)
       )
         throw error;
+      timeoutStage = "repo-config";
+      repoConfigTimedOutAt = elapsedMs();
+      repoConfigBudget = budgetMs();
     }
     const merged = mergeRepoWorktreeConfig(
       options,
@@ -525,6 +544,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         throw new InspectionTimeoutError("Eligibility pass exceeded monotonic deadline");
       return lookupIdentities(data, program ?? null, cap);
     };
+    const identityBudgetSnapshot = budgetMs();
     const { targets, shared, identities, peerGitEntries, adminFingerprints } =
       await resolveIdentities(
         entries,
@@ -533,6 +553,15 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         program === undefined ? lookup : (options.identityLookup ?? lookup),
         classifyOptions,
       );
+    const identityDiagnostic = identities.some((id) => id.timedOut === true)
+      ? formatTimeoutDiagnostic("identity-batch", elapsedMs(), identityBudgetSnapshot)
+      : undefined;
+    if (
+      timeoutStage === undefined &&
+      explicitDeadline !== undefined &&
+      monotonic() >= explicitDeadline
+    )
+      timeoutStage = "identity-batch";
 
     const verifiedExcluded = verifyValidationSubtrees(
       options.validationChildren,
@@ -564,6 +593,10 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
       repoScope,
     );
     const ownershipTimedOut = explicitDeadline !== undefined && monotonic() >= explicitDeadline;
+    if (ownershipTimedOut && timeoutStage === undefined) {
+      timeoutStage =
+        ownership.budget?.hasPendingPrs === true ? "ownership-pr-lookup" : "ownership-adapter";
+    }
 
     const contexts = entries.map((entry, index): Context => {
       return {
@@ -650,6 +683,9 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
         });
       effective.deadlineMs = deadlineMs;
     }
+    let gateExpiredStage: TimeoutStage | undefined;
+    let gateExpiredElapsed: number | undefined;
+    let gateExpiredBudget: number | undefined;
     let decisions: Map<Context, EligibilityDecision>;
     if (repoConfig !== undefined && (configFix !== undefined || configChanged)) {
       decisions = new Map<Context, EligibilityDecision>();
@@ -663,26 +699,64 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     } else if (repoConfig === undefined || ownershipTimedOut || monotonic() >= deadlineMs) {
       decisions = new Map<Context, EligibilityDecision>();
       const timeoutNext = hasUserinfo(effectiveRetry) ? "swarmready help worktree" : effectiveRetry;
+      const stage: TimeoutStage =
+        repoConfig === undefined
+          ? "repo-config"
+          : (timeoutStage ??
+            (identityDiagnostic !== undefined
+              ? "identity-batch"
+              : ownership.budget?.hasPendingPrs === true
+                ? "ownership-pr-lookup"
+                : ownership.budget?.mode === "command" || ownership.budget?.mode === "file"
+                  ? "ownership-adapter"
+                  : "identity-batch"));
+      const diagnostic =
+        repoConfig === undefined &&
+        repoConfigTimedOutAt !== undefined &&
+        repoConfigBudget !== undefined
+          ? formatTimeoutDiagnostic("repo-config", repoConfigTimedOutAt, repoConfigBudget)
+          : formatTimeoutDiagnostic(stage, elapsedMs(), budgetMs());
       for (const context of activeContexts) {
         decisions.set(context, {
           verdict: "keep",
           reason: "inspection-timeout",
           next: timeoutNext,
+          diagnostic,
         });
       }
     } else {
       try {
-        decisions = await gateVerdicts(activeContexts);
+        decisions = await gateVerdicts(activeContexts, {
+          passStart,
+          deadlineMs,
+          monotonic,
+          identityDiagnostic,
+          onDeadlineExceeded: (stage, elapsed, budget) => {
+            if (gateExpiredStage === undefined) {
+              gateExpiredStage = stage;
+              gateExpiredElapsed = elapsed;
+              gateExpiredBudget = budget;
+            }
+          },
+        });
       } catch (error) {
-        const reason =
-          error instanceof StalledWitnessError ? "inspection-timeout" : "inspection-incomplete";
+        const timedOut = error instanceof StalledWitnessError;
+        const reason = timedOut ? "inspection-timeout" : "inspection-incomplete";
         const errNext = hasUserinfo(effectiveRetry) ? "swarmready help worktree" : effectiveRetry;
+        const diagnostic = timedOut
+          ? formatTimeoutDiagnostic(
+              gateExpiredStage ?? "gate-40-git-identity",
+              elapsedMs(),
+              budgetMs(),
+            )
+          : undefined;
         decisions = new Map<Context, EligibilityDecision>();
         for (const context of activeContexts) {
           decisions.set(context, {
             verdict: "keep",
             reason,
             next: errNext,
+            ...(diagnostic === undefined ? {} : { diagnostic }),
           });
         }
       }
@@ -723,6 +797,11 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     // If local monotonic deadline expired during gate evaluation, downgrade any
     // pass to inspection-timeout -> R.
     if (monotonic() >= deadlineMs) {
+      const downgradeDiag = formatTimeoutDiagnostic(
+        gateExpiredStage ?? "gate-40-git-identity",
+        gateExpiredElapsed ?? elapsedMs(),
+        gateExpiredBudget ?? budgetMs(),
+      );
       for (const context of activeContexts) {
         if (decisions.get(context)?.verdict === "pass") {
           const retryNext = options.singlePathRetry?.(context) ?? context.retry;
@@ -730,6 +809,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
             verdict: "keep",
             reason: "inspection-timeout",
             next: hasUserinfo(retryNext) ? "swarmready help worktree" : retryNext,
+            diagnostic: downgradeDiag,
           });
         }
       }
@@ -742,6 +822,11 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     ) {
       const cap = remainingTimeout();
       if (cap <= 0) {
+        const peerDiag = formatTimeoutDiagnostic(
+          "step5-peer-git-snapshot",
+          elapsedMs(),
+          budgetMs(),
+        );
         for (const context of activeContexts) {
           if (decisions.get(context)?.verdict === "pass") {
             const retryNext = options.singlePathRetry?.(context) ?? context.retry;
@@ -749,6 +834,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
               verdict: "keep",
               reason: "inspection-timeout",
               next: hasUserinfo(retryNext) ? "swarmready help worktree" : retryNext,
+              diagnostic: peerDiag,
             });
           }
         }
