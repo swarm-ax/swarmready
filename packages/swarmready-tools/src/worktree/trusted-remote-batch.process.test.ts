@@ -234,3 +234,19 @@ void test("trusted-remote batched trusted-remote mode only runs --contains for r
   assert.equal(containsCalls[0]?.includes("--contains=" + f.featureAncestor), true);
   assert.deepEqual(containsCalls[0].slice(0, 2), ["-c", "core.commitGraph=false"]);
 });
+
+void test("trusted-remote rejects non-commit blob SHA in refs/worktree/ in both modes", async (t) => {
+  const f = setupMultiWorktreeFixture(t);
+  writeFileSync(join(f.root, "blob.txt"), "non-commit-payload\n");
+  const realBlob = f.git("-C", f.repo, "hash-object", "-w", join(f.root, "blob.txt"));
+  f.git("-C", f.wtTip, "update-ref", "refs/worktree/blob-ref", realBlob);
+
+  for (const mode of ["local-tracking", "trusted-remote"] as const) {
+    const { rows } = await f.runInventory({ remoteReachability: mode });
+    assert.equal(
+      rows.find((r) => r.path === f.wtTip)?.reason,
+      "unpublished-commit",
+      "blob ref must be rejected in " + mode,
+    );
+  }
+});

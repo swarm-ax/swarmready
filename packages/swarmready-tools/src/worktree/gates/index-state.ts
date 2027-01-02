@@ -9,14 +9,54 @@ import { checkoutCeiling, inspectGitInput } from "../git.ts";
 import { treeGate } from "../tree.ts";
 
 const maxIndexBytes = 64 * 1024 * 1024;
+const knownOptionalExtensions = new Set(["TREE", "REUC", "UNTR", "FSMN", "EOIE", "IEOT"]);
 
 interface FastIndexCheck {
   readonly handled: boolean;
   readonly failure: Failure | undefined;
 }
 
+// Verify every trailing index extension is in the known optional set.
+// Any unknown or mandatory (lowercase) extension fails closed to git ls-files.
+function hasOnlyKnownExtensions(data: Buffer, oidByteLength: 20 | 32): boolean {
+  const version = data.readUInt32BE(4);
+  const entryCount = data.readUInt32BE(8);
+  const bodyEnd = data.length - oidByteLength;
+  const fixedSize = 40 + oidByteLength + 2;
+  let offset = 12;
+  for (let i = 0; i < entryCount; i++) {
+    const entryStart = offset;
+    const flags = data.readUInt16BE(offset + 40 + oidByteLength);
+    offset += fixedSize;
+    if ((flags & 0x4000) !== 0) offset += 2;
+    if (version === 4) {
+      let byte = data[offset++] ?? 0;
+      while ((byte & 0x80) !== 0) byte = data[offset++] ?? 0;
+      const nul = data.indexOf(0, offset);
+      if (nul < 0 || nul >= bodyEnd) return false;
+      offset = nul + 1;
+    } else {
+      const nul = data.indexOf(0, offset);
+      if (nul < 0 || nul >= bodyEnd) return false;
+      offset = nul + 1;
+      const pad = (8 - ((offset - entryStart) % 8)) % 8;
+      offset += pad;
+    }
+  }
+  while (offset < bodyEnd) {
+    if (offset + 8 > bodyEnd) return false;
+    const sig = data.subarray(offset, offset + 4).toString("latin1");
+    const extLen = data.readUInt32BE(offset + 4);
+    offset += 8;
+    if (!knownOptionalExtensions.has(sig)) return false;
+    if (offset + extLen > bodyEnd) return false;
+    offset += extLen;
+  }
+  return offset === bodyEnd;
+}
+
 // Parse <admin>/index in memory when supported and free of skip-worktree entries.
-// Any unsupported format, parse error, or skip-worktree entry falls back to git ls-files.
+// Any unsupported format, unknown extension, parse error, or skip-worktree entry falls back to git ls-files.
 function checkIndexInMemory(
   admin: string,
   head: string,
@@ -34,7 +74,8 @@ function checkIndexInMemory(
   }
   const oidByteLength: 20 | 32 = head.length === 64 ? 32 : 20;
   const parsed = parseGitIndex(raw, oidByteLength);
-  if (!parsed.ok) return { handled: false, failure: undefined };
+  if (!parsed.ok || !hasOnlyKnownExtensions(raw, oidByteLength))
+    return { handled: false, failure: undefined };
   for (const idxEntry of parsed.entries) {
     if ((idxEntry.mode & 0o170000) === 0o160000) {
       return {
@@ -45,7 +86,7 @@ function checkIndexInMemory(
     if (idxEntry.skipWorktree || (idxEntry.mode & 0o170000) === 0o040000) {
       return { handled: false, failure: undefined };
     }
-    if (idxEntry.assumeValid) {
+    if (idxEntry.assumeValid || idxEntry.stage !== 0) {
       return { handled: true, failure: hidden };
     }
   }

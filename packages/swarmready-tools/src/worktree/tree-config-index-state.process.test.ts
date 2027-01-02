@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -186,4 +187,46 @@ void test("index-state falls back to git ls-files on skip-worktree and corrupt/u
   );
   assert.equal(unreadableLs.length, 2);
   chmodSync(idxPath, 0o644);
+});
+
+void test("index-state parseGitIndex detects conflicted stage-2 entry as hidden-index-edits", async (t) => {
+  const f = setupWorktrees(t, 1);
+  const wt0 = f.trees[0] ?? "";
+  const blobOid = f.git("-C", wt0, "rev-parse", "HEAD:file.txt");
+  execFileSync("git", ["-C", wt0, "update-index", "--index-info"], {
+    input: "100644 " + blobOid + " 2\tfile.txt\n",
+    encoding: "utf8",
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const { rows, commands } = await f.runInventory();
+  assert.equal(rows.find((r) => r.path === wt0)?.reason, "hidden-index-edits");
+  const lsFilesStage = commands.filter(
+    ({ args }) => args.includes("ls-files") && args.includes("--stage"),
+  );
+  assert.equal(lsFilesStage.length, 0);
+});
+
+void test("index-state falls back to git ls-files on unknown mandatory extension with valid checksum", async (t) => {
+  const f = setupWorktrees(t, 1);
+  const wt0 = f.trees[0] ?? "";
+  const admin0 = f.git("-C", wt0, "rev-parse", "--absolute-git-dir");
+  const idxPath = join(admin0, "index");
+  const original = readFileSync(idxPath);
+  const body = original.subarray(0, original.length - 20);
+  const extHeader = Buffer.alloc(8);
+  extHeader.write("abcd", 0, "latin1");
+  extHeader.writeUInt32BE(0, 4);
+  const nextBody = Buffer.concat([body, extHeader]);
+  const checksum = createHash("sha1").update(nextBody).digest();
+  writeFileSync(idxPath, Buffer.concat([nextBody, checksum]));
+
+  const { rows, commands } = await f.runInventory();
+  // Git rejects unknown mandatory lowercase extension `abcd` => inspection-incomplete.
+  assert.equal(rows.find((r) => r.path === wt0)?.reason, "inspection-incomplete");
+  const lsFilesStage = commands.filter(
+    ({ args }) => args.includes("ls-files") && args.includes("--stage"),
+  );
+  assert.equal(lsFilesStage.length, 1);
 });
