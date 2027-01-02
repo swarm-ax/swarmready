@@ -147,25 +147,48 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
       continue;
     }
     const matched: typeof rows = [];
+    let stalled = false;
     for (let i = 0; i < rows.length; i += 5) {
-      await Promise.all(
-        rows.slice(i, i + 5).map(async (row, j) => {
+      const groupStalled = await Promise.all(
+        rows.slice(i, i + 5).map(async (row, j): Promise<boolean> => {
           const { candidate, context } = row;
           const index = 2 * (i + j);
           if (
             resolved[index] !== candidate.admin ||
             resolved[index + 1] !== join(candidate.target, ".git")
           )
-            return;
+            return false;
           try {
             if (await matches(context.entry, candidate, context.common, context.git))
               matched.push(row);
           } catch (error) {
+            if (error instanceof StalledWitnessError && error.witnessPath !== undefined) {
+              outcomes.set(context, { kind: "timeout" });
+              return true;
+            }
             if (isInspectionTimeout(error)) outcomes.set(context, { kind: "timeout" });
           }
+          return false;
         }),
       );
+      if (groupStalled.includes(true)) {
+        stalled = true;
+        for (const row of matched) outcomes.set(row.context, { kind: "timeout" });
+        for (let r = i + 5; r < rows.length; r++) {
+          const row = rows[r];
+          if (row === undefined) continue;
+          const index = 2 * r;
+          if (
+            resolved[index] === row.candidate.admin &&
+            resolved[index + 1] === join(row.candidate.target, ".git")
+          )
+            outcomes.set(row.context, { kind: "timeout" });
+        }
+        markRemainingTimeouts(start + 32);
+        break;
+      }
     }
+    if (stalled) break;
     if (!matched.length) continue;
     const statPaths: Buffer[] = [];
     for (const { candidate } of matched) {

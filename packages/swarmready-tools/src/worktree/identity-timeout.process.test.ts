@@ -258,8 +258,12 @@ void test("git-identity reports inspection-timeout on StalledWitnessError and bl
     const stalledFailure = await gitIdentityGate.check(stalledCtx, pass);
     assert.deepEqual(stalledFailure, { reason: "inspection-timeout", next: stalledCtx.retry });
 
-    assert.equal(await gitIdentityGate.check(peer, pass), undefined);
-    assert.equal(peer.admin, fixture.secondCandidate.admin);
+    // Repo-scoped StalledWitnessError short-circuits outsideLstatBatch, so peers in the same pass fail closed.
+    assert.deepEqual(await gitIdentityGate.check(peer, pass), {
+      reason: "inspection-timeout",
+      next: peer.retry,
+    });
+    assert.equal(peer.admin, undefined);
     const blockedCtx = makeContext(
       fixture,
       fixture.secondEntry,
@@ -1620,5 +1624,126 @@ void test("T6b: verifyBatch resolves repo-scoped StalledWitnessError short-circu
     for (const ctx of chunk0Active) assert.deepEqual(outcomes.get(ctx), { kind: "timeout" });
     assert.deepEqual(outcomes.get(chunk1Active), { kind: "timeout" });
     assert.deepEqual(outcomes.get(chunk1NoCand), { kind: "unreadable" });
+  });
+});
+
+void test("T6c (F1): verifyBatch short-circuits matches() on repo-scoped StalledWitnessError with 0 extra rev-parse/lstat/chunk-1 spawns", async (t) => {
+  const fixture = makeFixture(t);
+  await withGitSelection(async () => {
+    const okGit = fastMatchingGit(fixture.firstEntry, fixture.firstCandidate, fixture.common);
+    let laterGroupGitCalls = 0;
+    let chunk1GitCalls = 0;
+    let pathsSpawns = 0;
+    let lstatSpawns = 0;
+
+    // Chunk 0 (32 contexts):
+    // - row 0 (skipped before rows[]): links() fails -> unreadable
+    const linksFail = makeContext(
+      fixture,
+      fixture.firstEntry,
+      { ...fixture.firstCandidate, admin: join(fixture.root, "not-in-worktrees") },
+      okGit,
+    );
+    // - rows[0] (group 0): passes links(), fails outsideBatch("paths") resolved check -> unreadable
+    const resolvedFailGroup0 = makeContext(
+      fixture,
+      fixture.firstEntry,
+      { ...fixture.firstCandidate, target: fixture.second },
+      () => assert.fail("resolved-failed row must not invoke git"),
+    );
+    // - rows[1] (group 0): matches() returns false -> unreadable
+    const matchesFalseGroup0 = makeContext(
+      fixture,
+      fixture.firstEntry,
+      fixture.firstCandidate,
+      () => Promise.resolve(Buffer.from("wrong-output\n")),
+    );
+    // - rows[2] (group 0): matches() throws repo-scoped StalledWitnessError -> triggers short-circuit
+    const stalledGroup0 = makeContext(fixture, fixture.firstEntry, fixture.firstCandidate, () =>
+      Promise.reject(
+        new StalledWitnessError("repo-stalled", "/var/lock/stalled.lock", "fuser -v /lock"),
+      ),
+    );
+    // - rows[3..4] (group 0): matches() succeeds in same group, skipped before outsideLstatBatch -> timeout
+    const matchedGroup0 = Array.from({ length: 2 }, () =>
+      makeContext(fixture, fixture.firstEntry, fixture.firstCandidate, okGit),
+    );
+    // - rows[5] (group 1, r >= 5): passes links(), fails resolved check -> MUST stay unreadable
+    const resolvedFailLaterGroup = makeContext(
+      fixture,
+      fixture.firstEntry,
+      { ...fixture.firstCandidate, target: fixture.second },
+      () => {
+        laterGroupGitCalls++;
+        return okGit(fixture.first, []);
+      },
+    );
+    // - rows[6..30] (groups 1..6, 25 rows): healthy rows after group 0 -> 0 git calls, timeout
+    const laterGroupsHealthy = Array.from({ length: 25 }, () =>
+      makeContext(fixture, fixture.firstEntry, fixture.firstCandidate, () => {
+        laterGroupGitCalls++;
+        return okGit(fixture.first, []);
+      }),
+    );
+
+    // Chunk 1 (2 contexts: 1 candidate-bearing + 1 without candidate):
+    const chunk1Active = makeContext(fixture, fixture.secondEntry, fixture.secondCandidate, () => {
+      chunk1GitCalls++;
+      return fastMatchingGit(
+        fixture.secondEntry,
+        fixture.secondCandidate,
+        fixture.common,
+      )(fixture.second, []);
+    });
+    const chunk1NoCand: Context = {
+      ...makeContext(fixture, fixture.secondEntry, fixture.secondCandidate, () => {
+        chunk1GitCalls++;
+        return Promise.resolve(Buffer.alloc(0));
+      }),
+      candidate: undefined,
+    };
+
+    const all = [
+      linksFail,
+      resolvedFailGroup0,
+      matchesFalseGroup0,
+      stalledGroup0,
+      ...matchedGroup0,
+      resolvedFailLaterGroup,
+      ...laterGroupsHealthy,
+      chunk1Active,
+      chunk1NoCand,
+    ];
+    assert.equal(all.length, 34);
+
+    const realSpawn = childProcess.spawn.bind(childProcess);
+    t.mock.method(childProcess, "spawn", (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
+      if (isPathsHelperArgv(spawnArgs[1])) pathsSpawns++;
+      else if (isLstatHelperArgv(spawnArgs[1])) lstatSpawns++;
+      return realSpawn(...spawnArgs);
+    });
+    syncBuiltinESMExports();
+    try {
+      const outcomes = await verifyBatch(all);
+
+      assert.equal(pathsSpawns, 1, "must not spawn chunk 1 outsideBatch(paths)");
+      assert.equal(laterGroupGitCalls, 0, "must not run remaining rev-parse groups");
+      assert.equal(lstatSpawns, 0, "must skip outsideLstatBatch for stalled chunk");
+      assert.equal(chunk1GitCalls, 0, "must not run chunk 1 rev-parse");
+
+      assert.deepEqual(outcomes.get(linksFail), { kind: "unreadable" });
+      assert.deepEqual(outcomes.get(resolvedFailGroup0), { kind: "unreadable" });
+      assert.deepEqual(outcomes.get(matchesFalseGroup0), { kind: "unreadable" });
+      assert.deepEqual(outcomes.get(stalledGroup0), { kind: "timeout" });
+      for (const ctx of matchedGroup0) assert.deepEqual(outcomes.get(ctx), { kind: "timeout" });
+      assert.deepEqual(outcomes.get(resolvedFailLaterGroup), { kind: "unreadable" });
+      for (const ctx of laterGroupsHealthy)
+        assert.deepEqual(outcomes.get(ctx), { kind: "timeout" });
+      assert.deepEqual(outcomes.get(chunk1Active), { kind: "timeout" });
+      assert.deepEqual(outcomes.get(chunk1NoCand), { kind: "unreadable" });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
   });
 });
