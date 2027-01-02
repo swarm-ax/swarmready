@@ -189,11 +189,118 @@ function canonical(socket: string, value: unknown, kind: string, containerId: st
     );
   }
 }
-async function volume(socket: string, mount: Record<string, unknown>, containerId: string) {
-  const { Driver, Options } = object(
-    socket,
-    await query(socket, "/volumes/" + name(socket, mount.Name)),
-  );
+const MAX_CONCURRENT_QUERIES = 8;
+
+interface SocketClient {
+  inspectContainer: (id: string) => Promise<unknown>;
+  getVolume: (volumeName: string) => Promise<unknown>;
+  getInfo: () => Promise<unknown>;
+  abort: (error: unknown) => void;
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+function createSocketClient(socket: string): SocketClient {
+  let active = 0;
+  let failed = false;
+  let firstError: Error | undefined;
+  const waiting: (() => void)[] = [];
+  let infoPromise: Promise<unknown> | undefined;
+  const volumeCache = new Map<string, Promise<unknown>>();
+
+  const drain = () => {
+    while (waiting.length > 0 && (failed || active < MAX_CONCURRENT_QUERIES)) {
+      const next = waiting.shift();
+      if (next !== undefined) next();
+    }
+  };
+  const abort = (error: unknown) => {
+    if (!failed) {
+      failed = true;
+      firstError = toError(error);
+    }
+    drain();
+  };
+  const runLimited = (path: string): Promise<unknown> =>
+    new Promise((resolve, reject) => {
+      const start = () => {
+        if (failed) {
+          reject(firstError ?? new Error("container runtime request aborted"));
+          return;
+        }
+        active += 1;
+        query(socket, path).then(
+          (value) => {
+            active -= 1;
+            drain();
+            resolve(value);
+          },
+          (error: unknown) => {
+            active -= 1;
+            abort(error);
+            reject(toError(error));
+          },
+        );
+      };
+      if (failed) reject(firstError ?? new Error("container runtime request aborted"));
+      else if (active < MAX_CONCURRENT_QUERIES) start();
+      else waiting.push(start);
+    });
+
+  return {
+    inspectContainer: (id: string) => runLimited("/containers/" + id + "/json"),
+    getVolume: (volumeName: string) => {
+      let cached = volumeCache.get(volumeName);
+      if (cached === undefined) {
+        cached = runLimited("/volumes/" + volumeName);
+        volumeCache.set(volumeName, cached);
+      }
+      return cached;
+    },
+    getInfo: () => {
+      infoPromise ??= runLimited("/info");
+      return infoPromise;
+    },
+    abort,
+  };
+}
+
+async function mapBounded(
+  items: readonly unknown[],
+  limit: number,
+  fn: (item: unknown) => Promise<ContainerMount[]>,
+): Promise<ContainerMount[][]> {
+  const results: ContainerMount[][] = items.map(() => []);
+  let nextIndex = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        results[index] = await fn(items[index]);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  const count = Math.min(limit, items.length);
+  const workers: Promise<void>[] = [];
+  for (let i = 0; i < count; i += 1) workers.push(worker());
+  await Promise.all(workers);
+  return results;
+}
+
+async function volume(
+  client: SocketClient,
+  socket: string,
+  volumeName: string,
+  containerId: string,
+) {
+  const { Driver, Options } = object(socket, await client.getVolume(volumeName));
   name(socket, Driver);
   const options = Options === null ? {} : object(socket, Options);
   if (Driver === "local" && options.o !== undefined) {
@@ -204,7 +311,7 @@ async function volume(socket: string, mount: Record<string, unknown>, containerI
   }
   return canonical(
     socket,
-    object(socket, await query(socket, "/info")).DockerRootDir,
+    object(socket, await client.getInfo()).DockerRootDir,
     "runtime data root",
     containerId,
   );
@@ -229,56 +336,89 @@ export async function containerMounts(
     inspected = true;
     if (!Array.isArray(containers))
       throw fail("container runtime socket " + socket + ": missing container list");
-    for (const container of containers) {
-      const { Id, Names, Image } = object(socket, container);
-      const id = name(socket, Id);
-      const inspect = object(socket, await query(socket, "/containers/" + id + "/json"));
-      const { Mounts } = inspect;
-      const names =
-        Array.isArray(Names) &&
-        Names.every(
-          (n: unknown): n is string =>
-            typeof n === "string" && /^\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(n),
-        )
-          ? Names.map((n) => n.replace(/^\//u, "")).sort()
-          : [];
-      const image = typeof Image === "string" ? Image : undefined;
-      // Inspect.Image is an image ID. Match the exact reference from the list.
-      const identity =
-        image !== undefined &&
-        image.trim() !== "" &&
-        names.length === 1 &&
-        (inspect.Id === undefined || inspect.Id === id) &&
-        (inspect.Name === undefined ||
-          (typeof inspect.Name === "string" && names[0] === inspect.Name.replace(/^\//u, "")));
-      if (!Array.isArray(Mounts))
-        throw fail("container runtime socket " + socket + ": missing mount list");
-      for (const value of Mounts) {
-        const mount = object(socket, value);
-        if (mount.Type === "tmpfs") continue;
-        if (mount.Type !== "bind" && mount.Type !== "volume")
-          throw fail("container runtime socket " + socket + ": unknown mount type");
-        const source =
-          mount.Type === "bind"
-            ? canonical(socket, mount.Source, "bind source", id)
-            : await volume(socket, mount, id);
-        const destination = typeof mount.Destination === "string" ? mount.Destination : undefined;
-        const mode = mount.RW === false ? "ro" : mount.RW === true ? "rw" : "unknown";
-        if (
-          mount.Type === "bind" &&
-          identity &&
-          mode === "ro" &&
-          allowlist.some(
-            (rule) =>
-              rule.source === source &&
-              rule.destination === destination &&
-              (rule.image === undefined || rule.image === image) &&
-              (rule.name === undefined || names[0] === rule.name.replace(/^\//u, "")),
+    const client = createSocketClient(socket);
+    const perContainer = await mapBounded(containers, MAX_CONCURRENT_QUERIES, async (container) => {
+      try {
+        const { Id, Names, Image } = object(socket, container);
+        const id = name(socket, Id);
+        const inspect = object(socket, await client.inspectContainer(id));
+        const { Mounts } = inspect;
+        const names =
+          Array.isArray(Names) &&
+          Names.every(
+            (n: unknown): n is string =>
+              typeof n === "string" && /^\/?[a-zA-Z0-9][a-zA-Z0-9_.-]*$/u.test(n),
           )
-        )
-          continue;
-        mounts.push({ id, names, image, source, destination, mode });
+            ? Names.map((n) => n.replace(/^\//u, "")).sort()
+            : [];
+        const image = typeof Image === "string" ? Image : undefined;
+        // Inspect.Image is an image ID. Match the exact reference from the list.
+        const identity =
+          image !== undefined &&
+          image.trim() !== "" &&
+          names.length === 1 &&
+          (inspect.Id === undefined || inspect.Id === id) &&
+          (inspect.Name === undefined ||
+            (typeof inspect.Name === "string" && names[0] === inspect.Name.replace(/^\//u, "")));
+        if (!Array.isArray(Mounts))
+          throw fail("container runtime socket " + socket + ": missing mount list");
+        const validated: { mount: Record<string, unknown>; value: string; isVolume: boolean }[] =
+          [];
+        for (const value of Mounts) {
+          const mount = object(socket, value);
+          if (mount.Type === "tmpfs") continue;
+          if (mount.Type !== "bind" && mount.Type !== "volume")
+            throw fail("container runtime socket " + socket + ": unknown mount type");
+          if (mount.Type === "bind") {
+            validated.push({
+              mount,
+              value: canonical(socket, mount.Source, "bind source", id),
+              isVolume: false,
+            });
+          } else {
+            validated.push({
+              mount,
+              value: name(socket, mount.Name),
+              isVolume: true,
+            });
+          }
+        }
+        const resolvedSources = await Promise.all(
+          validated.map((entry) =>
+            entry.isVolume ? volume(client, socket, entry.value, id) : Promise.resolve(entry.value),
+          ),
+        );
+        const containerList: ContainerMount[] = [];
+        for (let i = 0; i < validated.length; i += 1) {
+          const entry = validated[i];
+          const source = resolvedSources[i];
+          if (entry === undefined || source === undefined) continue;
+          const { mount, isVolume } = entry;
+          const destination = typeof mount.Destination === "string" ? mount.Destination : undefined;
+          const mode = mount.RW === false ? "ro" : mount.RW === true ? "rw" : "unknown";
+          if (
+            !isVolume &&
+            identity &&
+            mode === "ro" &&
+            allowlist.some(
+              (rule) =>
+                rule.source === source &&
+                rule.destination === destination &&
+                (rule.image === undefined || rule.image === image) &&
+                (rule.name === undefined || names[0] === rule.name.replace(/^\//u, "")),
+            )
+          )
+            continue;
+          containerList.push({ id, names, image, source, destination, mode });
+        }
+        return containerList;
+      } catch (error) {
+        client.abort(error);
+        throw error;
       }
+    });
+    for (const list of perContainer) {
+      for (const item of list) mounts.push(item);
     }
   }
   if (!inspected) onAbsent?.();
