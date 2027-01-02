@@ -12,6 +12,16 @@ function lines(bytes: Buffer) {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes).split("\n").filter(Boolean);
 }
 
+// Strict line parser for `git rev-list` stdout: empty buffer means 0 commits,
+// while any bare newline or blank line is preserved so the caller rejects it as
+// unexpected output and falls back to per-SHA `--contains`.
+function revListLines(bytes: Buffer): string[] {
+  const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  if (decoded === "") return [];
+  const trimmed = decoded.endsWith("\n") ? decoded.slice(0, -1) : decoded;
+  return trimmed.split("\n");
+}
+
 // Invert exact and single-wildcard fetch mappings. Reject overlapping destinations.
 function serverRef(specs: string[], tracking: string) {
   const sources: string[] = [];
@@ -58,6 +68,17 @@ function checkLooseRefs(path: string, prefix: string, names: Set<string>) {
   } else if (stat?.isFile() !== true || !names.has(prefix)) {
     throw new Error("Incomplete worktree refs");
   }
+}
+
+const shaPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const remoteRowPattern = /^refs\/remotes\/[^\t]+\t(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const revListChunkSize = 500;
+const residualContainsConcurrency = 8;
+
+interface RemoteRefSnapshot {
+  readonly hasReachableRemoteRef: boolean;
+  readonly refTipByName: Map<string, string>;
+  readonly tipRowsBySha: Map<string, string[]>;
 }
 
 function isEnoent(path: string): boolean {
@@ -236,6 +257,202 @@ async function verifyTrustedRemotes(
   return retries;
 }
 
+async function fetchContainsBounded(
+  git: Context["git"],
+  repo: string,
+  shas: readonly string[],
+): Promise<Map<string, string[]>> {
+  const result = new Map<string, string[]>();
+  let nextIndex = 0;
+  const workerCount = Math.min(residualContainsConcurrency, shas.length);
+  const workers: Promise<void>[] = [];
+  for (let w = 0; w < workerCount; w++) {
+    workers.push(
+      (async () => {
+        while (nextIndex < shas.length) {
+          const sha = shas[nextIndex++];
+          if (sha === undefined) break;
+          try {
+            const rows = lines(
+              await git(repo, [
+                "-c",
+                "core.commitGraph=false",
+                "for-each-ref",
+                "--contains=" + sha,
+                "--format=%(refname)%09%(objectname)",
+                "refs/remotes/",
+              ]),
+            );
+            result.set(sha, rows);
+          } catch {
+            result.set(sha, []);
+          }
+        }
+      })(),
+    );
+  }
+  await Promise.all(workers);
+  return result;
+}
+
+// Partition `shas` into confirmed commit SHAs vs non-commit SHAs (blobs, trees,
+// annotated tags, or invalid strings) using `rev-list --no-walk=unsorted`.
+// Only confirmed commits may be checked with `rev-list --not`, because `rev-list`
+// silently omits non-commits from its output.
+async function partitionConfirmedCommits(
+  git: Context["git"],
+  repo: string,
+  shas: readonly string[],
+): Promise<{ readonly commits: string[]; readonly nonCommits: string[] } | undefined> {
+  const commits: string[] = [];
+  const nonCommits: string[] = [];
+  const valid: string[] = [];
+  for (const sha of shas) {
+    if (shaPattern.test(sha)) valid.push(sha);
+    else nonCommits.push(sha);
+  }
+  for (let i = 0; i < valid.length; i += revListChunkSize) {
+    const chunk = valid.slice(i, i + revListChunkSize);
+    let output: string[];
+    try {
+      output = revListLines(
+        await git(repo, [
+          "-c",
+          "core.commitGraph=false",
+          "rev-list",
+          "--no-walk=unsorted",
+          ...chunk,
+        ]),
+      );
+    } catch {
+      return undefined;
+    }
+    const seen = new Set<string>();
+    for (const line of output) {
+      if (!shaPattern.test(line)) return undefined;
+      seen.add(line);
+    }
+    for (const sha of chunk) {
+      if (seen.has(sha)) commits.push(sha);
+      else nonCommits.push(sha);
+    }
+  }
+  return { commits, nonCommits };
+}
+
+// Returns the subset of confirmed commit `shas` that ARE reachable from `notArgs`
+// (i.e. excluded by `git rev-list <shas> --not <notArgs>`), or undefined on error
+// or unexpected output.
+async function revListReachable(
+  git: Context["git"],
+  repo: string,
+  shas: readonly string[],
+  notArgs: readonly string[],
+): Promise<Set<string> | undefined> {
+  if (shas.length === 0) return new Set<string>();
+  const reachable = new Set<string>();
+  for (let i = 0; i < shas.length; i += revListChunkSize) {
+    const chunk = shas.slice(i, i + revListChunkSize);
+    let output: string[];
+    try {
+      output = revListLines(
+        await git(repo, [
+          "-c",
+          "core.commitGraph=false",
+          "rev-list",
+          ...chunk,
+          "--not",
+          ...notArgs,
+        ]),
+      );
+    } catch {
+      return undefined;
+    }
+    const excluded = new Set<string>();
+    for (const line of output) {
+      if (!shaPattern.test(line)) return undefined;
+      excluded.add(line);
+    }
+    for (const sha of chunk) {
+      if (!excluded.has(sha)) reachable.add(sha);
+    }
+  }
+  return reachable;
+}
+
+function pickDefaultRemoteRef(
+  first: Context,
+  refTipByName: ReadonlyMap<string, string>,
+): { readonly ref: string; readonly tip: string } | undefined {
+  const defaultBranch = first.options.defaultBranch;
+  if (defaultBranch === undefined || defaultBranch === "") return undefined;
+  const remotes = first.options.trustedRemotes;
+  if (remotes !== undefined) {
+    for (const [remote] of Array.from(remotes)) {
+      const ref = "refs/remotes/" + remote + "/" + defaultBranch;
+      const tip = refTipByName.get(ref);
+      if (tip !== undefined) return { ref, tip };
+    }
+  }
+  const originRef = "refs/remotes/origin/" + defaultBranch;
+  const originTip = refTipByName.get(originRef);
+  if (originTip !== undefined) return { ref: originRef, tip: originTip };
+  return undefined;
+}
+
+async function listRemoteRefs(
+  git: Context["git"],
+  repo: string,
+): Promise<RemoteRefSnapshot | undefined> {
+  let remoteRows: string[];
+  try {
+    remoteRows = lines(
+      await git(repo, [
+        "-c",
+        "core.commitGraph=false",
+        "for-each-ref",
+        "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(*objecttype)",
+        "refs/remotes/",
+      ]),
+    );
+  } catch {
+    return undefined;
+  }
+  const tipRowsBySha = new Map<string, string[]>();
+  const refTipByName = new Map<string, string>();
+  let hasReachableRemoteRef = false;
+  for (const rawRow of remoteRows) {
+    const parts = rawRow.split("\t");
+    if (parts.length !== 5) return undefined;
+    const ref = parts[0] ?? "";
+    const tip = parts[1] ?? "";
+    const objectType = parts[2] ?? "";
+    const peeledOid = parts[3] ?? "";
+    const peeledType = parts[4] ?? "";
+    const row = ref + "\t" + tip;
+    if (!remoteRowPattern.test(row)) return undefined;
+    if (objectType === "commit") {
+      hasReachableRemoteRef = true;
+      refTipByName.set(ref, tip);
+      const list = tipRowsBySha.get(tip);
+      if (list !== undefined) list.push(row);
+      else tipRowsBySha.set(tip, [row]);
+    } else if (objectType === "tag") {
+      if (peeledType === "commit" && shaPattern.test(peeledOid)) {
+        hasReachableRemoteRef = true;
+        const list = tipRowsBySha.get(peeledOid);
+        if (list !== undefined) list.push(row);
+        else tipRowsBySha.set(peeledOid, [row]);
+      } else if (peeledType !== "blob" && peeledType !== "tree") {
+        return undefined;
+      }
+    } else if (objectType !== "blob" && objectType !== "tree") {
+      return undefined;
+    }
+  }
+  return { hasReachableRemoteRef, refTipByName, tipRowsBySha };
+}
+
 async function verifyMode(contexts: Context[]) {
   const failures = new Map<Context, Failure>();
   const first = contexts[0];
@@ -246,27 +463,14 @@ async function verifyMode(contexts: Context[]) {
     options: { repo, remoteReachability },
   } = first;
   const needed = new Map<Context, Set<string>>();
-  const tracking = new Map<string, string[]>();
+  const allShas = new Set<string>();
   for (const context of contexts) {
     try {
       const shas = await commits(context);
-      for (const sha of shas) {
-        if (!tracking.has(sha))
-          tracking.set(
-            sha,
-            lines(
-              await git(repo, [
-                "-c",
-                "core.commitGraph=false",
-                "for-each-ref",
-                "--contains=" + sha,
-                "--format=%(refname)%09%(objectname)",
-                "refs/remotes/",
-              ]),
-            ),
-          );
+      if (shas.size) {
+        needed.set(context, shas);
+        for (const sha of shas) allShas.add(sha);
       }
-      if (shas.size) needed.set(context, shas);
     } catch {
       failures.set(context, {
         reason: "unpublished-commit",
@@ -274,21 +478,155 @@ async function verifyMode(contexts: Context[]) {
       });
     }
   }
+
   let retries: Map<string, Set<string>> | undefined;
-  if (remoteReachability === "local-tracking") {
-    const reachable = new Set<string>();
-    for (const [sha, rows] of Array.from(tracking)) {
-      if (rows.some((row) => /^refs\/remotes\/[^\t]+\t(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(row)))
-        reachable.add(sha);
-    }
-    for (const shas of needed.values()) {
-      for (const sha of shas) {
-        if (reachable.has(sha)) shas.delete(sha);
+  if (allShas.size > 0) {
+    const snapshot = await listRemoteRefs(git, repo);
+    if (snapshot === undefined) {
+      const fallback = await fetchContainsBounded(git, repo, Array.from(allShas));
+      if (remoteReachability === "local-tracking") {
+        const reachable = new Set<string>();
+        for (const [sha, rows] of Array.from(fallback)) {
+          if (rows.some((row) => remoteRowPattern.test(row))) reachable.add(sha);
+        }
+        for (const shas of needed.values()) {
+          for (const sha of Array.from(shas)) {
+            if (reachable.has(sha)) shas.delete(sha);
+          }
+        }
+      } else {
+        retries = await verifyTrustedRemotes(first, needed, fallback);
+      }
+    } else if (snapshot.hasReachableRemoteRef) {
+      const { refTipByName, tipRowsBySha } = snapshot;
+      if (remoteReachability === "local-tracking") {
+        const reachable = new Set<string>();
+        const remaining: string[] = [];
+        for (const sha of allShas) {
+          if (tipRowsBySha.has(sha)) reachable.add(sha);
+          else remaining.push(sha);
+        }
+        if (remaining.length > 0) {
+          const partitioned = await partitionConfirmedCommits(git, repo, remaining);
+          let fallbackShas: string[];
+          if (partitioned === undefined) {
+            fallbackShas = remaining;
+          } else {
+            fallbackShas = [...partitioned.nonCommits];
+            if (partitioned.commits.length > 0) {
+              const revReachable = await revListReachable(git, repo, partitioned.commits, [
+                "--remotes",
+              ]);
+              if (revReachable !== undefined) {
+                for (const sha of revReachable) reachable.add(sha);
+              } else {
+                fallbackShas.push(...partitioned.commits);
+              }
+            }
+          }
+          if (fallbackShas.length > 0) {
+            const fallback = await fetchContainsBounded(git, repo, fallbackShas);
+            for (const [sha, rows] of Array.from(fallback)) {
+              if (rows.some((row) => remoteRowPattern.test(row))) reachable.add(sha);
+            }
+          }
+        }
+        for (const shas of needed.values()) {
+          for (const sha of Array.from(shas)) {
+            if (reachable.has(sha)) shas.delete(sha);
+          }
+        }
+      } else {
+        const tracking = new Map<string, string[]>();
+        const expandedContains = new Set<string>();
+        let remaining: string[] = [];
+        for (const sha of allShas) {
+          const tipRows = tipRowsBySha.get(sha);
+          if (tipRows !== undefined) tracking.set(sha, tipRows);
+          else remaining.push(sha);
+        }
+        if (remaining.length > 0) {
+          const partitioned = await partitionConfirmedCommits(git, repo, remaining);
+          let residual: string[];
+          if (partitioned === undefined) {
+            residual = remaining;
+          } else {
+            let commitShas = partitioned.commits;
+            let defaultLookupFailed = false;
+            const defaultRemote = pickDefaultRemoteRef(first, refTipByName);
+            if (defaultRemote !== undefined && commitShas.length > 0) {
+              const defaultAncestors = await revListReachable(git, repo, commitShas, [
+                defaultRemote.tip,
+              ]);
+              if (defaultAncestors === undefined) {
+                defaultLookupFailed = true;
+              } else {
+                const nextCommits: string[] = [];
+                const defaultRow = defaultRemote.ref + "\t" + defaultRemote.tip;
+                for (const sha of commitShas) {
+                  if (defaultAncestors.has(sha)) tracking.set(sha, [defaultRow]);
+                  else nextCommits.push(sha);
+                }
+                commitShas = nextCommits;
+              }
+            }
+            if (!defaultLookupFailed && commitShas.length > 0) {
+              const remoteReachable = await revListReachable(git, repo, commitShas, ["--remotes"]);
+              if (remoteReachable !== undefined) {
+                const reachableCommits: string[] = [];
+                for (const sha of commitShas) {
+                  if (remoteReachable.has(sha)) reachableCommits.push(sha);
+                  else {
+                    tracking.set(sha, []);
+                    expandedContains.add(sha);
+                  }
+                }
+                commitShas = reachableCommits;
+              }
+            }
+            residual = [...commitShas, ...partitioned.nonCommits];
+          }
+          remaining = residual;
+        }
+        if (remaining.length > 0) {
+          const residualRows = await fetchContainsBounded(git, repo, remaining);
+          for (const [sha, rows] of Array.from(residualRows)) {
+            tracking.set(sha, rows);
+            expandedContains.add(sha);
+          }
+        }
+        retries = await verifyTrustedRemotes(first, needed, tracking);
+
+        // Exact-parity fallback: if a SHA resolved via tip/default fast-path was not
+        // verified on any trusted remote (e.g. deleted/rewound branch or untrusted tip),
+        // expand full --contains once for those leftover SHAs and re-verify.
+        const unexpanded = new Set<string>();
+        for (const shas of needed.values()) {
+          for (const sha of shas) {
+            if (!expandedContains.has(sha)) unexpanded.add(sha);
+          }
+        }
+        if (unexpanded.size > 0) {
+          const extraRows = await fetchContainsBounded(git, repo, Array.from(unexpanded));
+          const extraTracking = new Map<string, string[]>();
+          for (const [sha, rows] of Array.from(extraRows)) {
+            const seen = new Set<string>(tracking.get(sha) ?? []);
+            const fresh = rows.filter((row) => !seen.has(row));
+            if (fresh.length > 0) extraTracking.set(sha, fresh);
+          }
+          if (extraTracking.size > 0) {
+            const extraRetries = await verifyTrustedRemotes(first, needed, extraTracking);
+            for (const [sha, cmds] of Array.from(extraRetries)) {
+              const existing = retries.get(sha) ?? new Set<string>();
+              for (const cmd of cmds) existing.add(cmd);
+              retries.set(sha, existing);
+            }
+          }
+        }
       }
     }
-  } else {
-    retries = await verifyTrustedRemotes(first, needed, tracking);
   }
+
   for (const [context, shas] of Array.from(needed)) {
     for (const sha of shas) {
       failures.set(context, {
