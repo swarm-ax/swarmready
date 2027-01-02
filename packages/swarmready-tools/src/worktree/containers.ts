@@ -174,12 +174,18 @@ function name(socket: string, value: unknown) {
     throw fail("container runtime socket " + socket + ": invalid runtime ID");
   return value;
 }
-function canonical(socket: string, value: unknown, kind: string, containerId: string) {
+function canonical(
+  socket: string,
+  value: unknown,
+  kind: string,
+  containerId: string,
+  resolve: (path: string) => string,
+) {
   const context = "container runtime socket " + socket + ": container " + containerId + " ";
   if (typeof value !== "string" || !value.startsWith("/"))
     throw fail(context + "expected absolute " + kind + " path");
   try {
-    return scanRealpath(value);
+    return resolve(value);
   } catch (error) {
     const code = errorCode(error);
     throw fail(
@@ -299,6 +305,7 @@ async function volume(
   socket: string,
   volumeName: string,
   containerId: string,
+  resolve: (path: string) => string,
 ) {
   const { Driver, Options } = object(socket, await client.getVolume(volumeName));
   name(socket, Driver);
@@ -307,22 +314,32 @@ async function volume(
     if (typeof options.o !== "string")
       throw fail("container runtime socket " + socket + ": invalid volume options");
     if (options.o.split(",").some((flag) => flag === "bind" || flag === "rbind"))
-      return canonical(socket, options.device, "volume device", containerId);
+      return canonical(socket, options.device, "volume device", containerId, resolve);
   }
   return canonical(
     socket,
     object(socket, await client.getInfo()).DockerRootDir,
     "runtime data root",
     containerId,
+    resolve,
   );
 }
 export async function containerMounts(
   sockets: string[],
   onAbsent?: () => void,
   allowlist: readonly ContainerMountRule[] = [],
+  resolveRealpath: (path: string) => string = scanRealpath,
 ): Promise<((target: string) => boolean) & { matches: (targets: string[]) => ContainerMount[] }> {
   let inspected = false;
   const mounts: ContainerMount[] = [];
+  const realpathCache = new Map<string, string>();
+  const resolvePath = (path: string): string => {
+    const cached = realpathCache.get(path);
+    if (cached !== undefined) return cached;
+    const resolved = resolveRealpath(path);
+    realpathCache.set(path, resolved);
+    return resolved;
+  };
   for (const socket of sockets) {
     if (!socket.startsWith("/") || Buffer.byteLength(socket) > 107)
       throw new Error("Invalid runtime socket");
@@ -372,7 +389,7 @@ export async function containerMounts(
           if (mount.Type === "bind") {
             validated.push({
               mount,
-              value: canonical(socket, mount.Source, "bind source", id),
+              value: canonical(socket, mount.Source, "bind source", id, resolvePath),
               isVolume: false,
             });
           } else {
@@ -385,7 +402,9 @@ export async function containerMounts(
         }
         const resolvedSources = await Promise.all(
           validated.map((entry) =>
-            entry.isVolume ? volume(client, socket, entry.value, id) : Promise.resolve(entry.value),
+            entry.isVolume
+              ? volume(client, socket, entry.value, id, resolvePath)
+              : Promise.resolve(entry.value),
           ),
         );
         const containerList: ContainerMount[] = [];

@@ -25,10 +25,13 @@ import {
   withTestGit,
 } from "../test/worktree-process.ts";
 import { adminAdmissionKey, createLinuxAdmissionProvider, pathAdmissionKey } from "./admission.ts";
+import { defaultProcessScanBudgetMs } from "./eligibility.ts";
 import { parseGitIndex } from "./git-index.ts";
 import { withGitSelection } from "./git-program.ts";
+import { InspectionTimeoutError, type PeerGitEntry } from "./git.ts";
 import {
   dispatchRecordPath,
+  latin1PathBytes,
   readDispatchRecord,
   readTerminalRecord,
   terminalRecordPath,
@@ -43,7 +46,7 @@ import {
   validateRecoveryRecord,
 } from "./recovery-record.ts";
 import { captureCheckoutPins } from "./recovery.ts";
-import { revalidateCandidates } from "./revalidation.ts";
+import { defaultSealBudgetMs, revalidateCandidates } from "./revalidation.ts";
 import { hashIndexSnapshot, sealCandidate, type SealCandidateResult } from "./seal.ts";
 import { createLinuxStallWitness } from "./stall-witness.ts";
 
@@ -2085,4 +2088,317 @@ void test("r1 Item 8 (unusable-environment matrix): unreadable index, unreadable
   assert.ok(row !== undefined, "sealed checkout must appear in CLI inventory");
   assert.equal(row.verdict, "keep");
   assert.equal(existsSync(wt), true, "CLI inventory never deletes the checkout");
+});
+
+void test("Step 6.3 peerCap and hasMountExceptions D_seal headroom: 1,073-peer 2,500ms snapshot succeeds while >deadlineMs stalls return inspection-timeout", async (t) => {
+  const { root, repo, common, head, lockDir, journalDir, cfgPath, git, witness } = makeFixture(t);
+  const realGit = await testGitPath();
+  assert.ok(realGit !== undefined);
+  const wt = join(root, "wt-peer-cap");
+  git(repo, "worktree", "add", "-b", "peer-cap-b", wt);
+  const admin = realpathSync(git(wt, "rev-parse", "--absolute-git-dir"));
+  agedTree(wt);
+  agedTree(admin);
+
+  const pinned = await captureCheckoutPins(utf8PathBytes(wt), utf8PathBytes(admin));
+  assert.equal(pinned.ok, true);
+  const admission = createLinuxAdmissionProvider({ lockDir });
+  const hold = await admission.acquire(
+    [pathAdmissionKey(common, wt), adminAdmissionKey(common, admin)],
+    "exclusive",
+    performance.now() + 2000,
+  );
+  assert.ok(hold);
+  t.after(() => admission.release(hold));
+
+  const releasedAt = Date.now() - 2000;
+  const now = () => releasedAt + 500;
+  const baseMount = "10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n";
+
+  const reval = await withTestGit(() =>
+    revalidateCandidates({
+      repo,
+      cwd: repo,
+      defaultBranch: "main",
+      refs: [],
+      patterns: [],
+      ownership: "none",
+      minIdleHours: 24,
+      releasedAt,
+      now,
+      stallWitness: witness,
+      forge: makePassForge(head, releasedAt, now),
+      processMount: makeCleanProcMount(baseMount),
+      expectedPinsByTarget: new Map([[wt, pinned.pins]]),
+    }),
+  );
+  const cand = reval.candidates.find((c) => c.target === wt);
+  assert.ok(cand !== undefined && cand.decision.verdict === "pass");
+  const basePeerBaseline = reval.peerGitBaseline;
+  assert.ok(basePeerBaseline !== undefined);
+
+  // Synthesize 1,071 prunable peer registrations alongside repo + wt (1,073 total).
+  const peerCount = 1071;
+  const syntheticPeers = Array.from({ length: peerCount }, (_, i) =>
+    join(root, "peers", "peer-" + String(i).padStart(4, "0")),
+  );
+  const porcelainFile = join(root, "worktree-list-1073.bin");
+  const porcelainChunks = [
+    `worktree ${repo}\0HEAD ${head}\0branch refs/heads/main\0\0`,
+    `worktree ${wt}\0HEAD ${head}\0branch refs/heads/peer-cap-b\0\0`,
+    ...syntheticPeers.map(
+      (p) =>
+        `worktree ${p}\0HEAD ${head}\0detached\0prunable gitdir file points to non-existent location\0\0`,
+    ),
+  ];
+  writeFileSync(porcelainFile, Buffer.from(porcelainChunks.join(""), "latin1"));
+
+  const listBin = join(root, "list-1073-bin");
+  mkdirSync(listBin, { mode: 0o700 });
+  writeFileSync(
+    join(listBin, "git"),
+    `#!/bin/sh\ncase "$*" in\n  *"worktree list --porcelain -z"*) exec /bin/cat ${JSON.stringify(porcelainFile)} ;;\nesac\nexec ${JSON.stringify(realGit)} "$@"\n`,
+    { mode: 0o700 },
+  );
+
+  const repoIdx = basePeerBaseline.rawPaths.findIndex((p) => p.toString("utf8") === repo);
+  const wtIdx = basePeerBaseline.rawPaths.findIndex((p) => p.toString("utf8") === wt);
+  assert.ok(repoIdx >= 0 && wtIdx >= 0);
+  const repoEntry = basePeerBaseline.entries[repoIdx];
+  const wtEntry = basePeerBaseline.entries[wtIdx];
+  assert.ok(repoEntry !== undefined && wtEntry !== undefined);
+  const baseline1073 = {
+    rawPaths: [
+      latin1PathBytes(repo),
+      latin1PathBytes(wt),
+      ...syntheticPeers.map((p) => latin1PathBytes(p)),
+    ],
+    entries: [
+      repoEntry,
+      wtEntry,
+      ...syntheticPeers.map((): PeerGitEntry => ({ status: "missing" })),
+    ],
+    adminFingerprints: [
+      basePeerBaseline.adminFingerprints?.[repoIdx],
+      basePeerBaseline.adminFingerprints?.[wtIdx],
+      ...syntheticPeers.map((): string | undefined => undefined),
+    ],
+  };
+
+  const savedPath = process.env.PATH;
+  process.env.PATH = listBin + ":" + (savedPath ?? "");
+  try {
+    // 1. 1,073-peer sealCandidate with peerGitSnapshot taking 2,500 ms succeeds (no false timeout at 2,000 ms).
+    let clock = 1000;
+    let observedPaths = 0;
+    let observedCap = 0;
+    const makePeerSnapshot =
+      (simulatedMs: number) =>
+      async (rawPaths: readonly Buffer[], timeoutMs: number): Promise<PeerGitEntry[]> => {
+        observedPaths = rawPaths.length;
+        observedCap = timeoutMs;
+        if (simulatedMs > timeoutMs) {
+          clock += timeoutMs;
+          throw new InspectionTimeoutError("simulated peerGitSnapshot timeout");
+        }
+        clock += simulatedMs;
+        return [...baseline1073.entries];
+      };
+
+    const ok2500 = await withGitSelection(() =>
+      sealCandidate({
+        candidateIndex: 0,
+        repo,
+        common,
+        candidate: cand,
+        pins: pinned.pins,
+        baselineMountTable: parseMounts(baseMount),
+        processScanObservedAt: 1000,
+        peerGitBaseline: baseline1073,
+        releasedAt,
+        admission,
+        hold,
+        processMount: makeCleanProcMount(baseMount),
+        journalDir,
+        userConfigPath: cfgPath,
+        monotonic: () => clock,
+        now,
+        peerSnapshot: makePeerSnapshot(2500),
+        retryCommand: "R",
+        recoveryCommand: "H",
+        exportCommand: "E",
+      }),
+    );
+    assert.equal(ok2500.ok, true, ok2500.ok ? "" : ok2500.reason + ": " + ok2500.detail);
+    assert.equal(observedPaths, 1073);
+    assert.ok(observedCap >= 2500 && observedCap <= 5000, `unexpected peerCap=${observedCap}`);
+    rmSync(ok2500.dispatchPath, { force: true });
+
+    // 2. Stall > deadlineMs still fails closed with inspection-timeout.
+    clock = 1000;
+    const stalled = await withGitSelection(() =>
+      sealCandidate({
+        candidateIndex: 0,
+        repo,
+        common,
+        candidate: cand,
+        pins: pinned.pins,
+        baselineMountTable: parseMounts(baseMount),
+        processScanObservedAt: 1000,
+        peerGitBaseline: baseline1073,
+        releasedAt,
+        admission,
+        hold,
+        processMount: makeCleanProcMount(baseMount),
+        journalDir,
+        userConfigPath: cfgPath,
+        monotonic: () => clock,
+        now,
+        peerSnapshot: makePeerSnapshot(6000),
+        retryCommand: "R",
+        recoveryCommand: "H",
+        exportCommand: "E",
+      }),
+    );
+    assert.equal(stalled.ok, false);
+    assert.equal(stalled.reason, "inspection-timeout");
+
+    // 3. hasMountExceptions === true budgets sealBudgetMs with processScanBudgetMs headroom
+    //    so a 3,500 ms Step 6.0b scan + 2,500 ms 1,073-peer snapshot succeeds (including when
+    //    retire-run passes sealBudgetMs: defaultSealBudgetMs), while > deadlineMs still times out.
+    for (const explicitBudget of [undefined, defaultSealBudgetMs] as const) {
+      clock = 1000;
+      let scanDeadlineSeen: number | undefined;
+      const baseProvider = makeCleanProcMount(baseMount);
+      const exceptionsProvider = {
+        ...baseProvider,
+        hasMountExceptions: true,
+        scanBatchWithSnapshot: async (
+          candidates: readonly {
+            readonly target: string | undefined;
+            readonly admin?: string | undefined;
+          }[],
+          allowlist?: string[],
+          scanOptions?: { readonly deadlineMs?: number | undefined },
+        ) => {
+          scanDeadlineSeen = scanOptions?.deadlineMs;
+          clock += 3500;
+          return baseProvider.scanBatchWithSnapshot(candidates, allowlist, scanOptions);
+        },
+      };
+      const withExceptions = await withGitSelection((): Promise<SealCandidateResult> =>
+        sealCandidate({
+          candidateIndex: 0,
+          repo,
+          common,
+          candidate: cand,
+          pins: pinned.pins,
+          baselineMountTable: parseMounts(baseMount),
+          processScanObservedAt: 1000,
+          peerGitBaseline: baseline1073,
+          releasedAt,
+          admission,
+          hold,
+          processMount: exceptionsProvider,
+          journalDir,
+          userConfigPath: cfgPath,
+          ...(explicitBudget === undefined ? {} : { sealBudgetMs: explicitBudget }),
+          monotonic: () => clock,
+          now,
+          peerSnapshot: makePeerSnapshot(2500),
+          retryCommand: "R",
+          recoveryCommand: "H",
+          exportCommand: "E",
+        }),
+      );
+      assert.equal(
+        scanDeadlineSeen,
+        1000 + defaultSealBudgetMs + defaultProcessScanBudgetMs,
+        "hasMountExceptions must include defaultProcessScanBudgetMs headroom",
+      );
+      assert.equal(
+        withExceptions.ok,
+        true,
+        withExceptions.ok ? "" : withExceptions.reason + ": " + withExceptions.detail,
+      );
+      assert.ok(observedCap >= 2500 && observedCap <= 5000);
+      rmSync(withExceptions.dispatchPath, { force: true });
+    }
+
+    // 4. hasMountExceptions === true still returns inspection-timeout when total work exceeds deadlineMs.
+    clock = 1000;
+    const baseProvider4 = makeCleanProcMount(baseMount);
+    const stalledWithExceptions = await withGitSelection(() =>
+      sealCandidate({
+        candidateIndex: 0,
+        repo,
+        common,
+        candidate: cand,
+        pins: pinned.pins,
+        baselineMountTable: parseMounts(baseMount),
+        processScanObservedAt: 1000,
+        peerGitBaseline: baseline1073,
+        releasedAt,
+        admission,
+        hold,
+        processMount: {
+          ...baseProvider4,
+          hasMountExceptions: true,
+          scanBatchWithSnapshot: async (candidates, allowlist, scanOptions) => {
+            clock += defaultProcessScanBudgetMs + 500;
+            return baseProvider4.scanBatchWithSnapshot(candidates, allowlist, scanOptions);
+          },
+        },
+        journalDir,
+        userConfigPath: cfgPath,
+        monotonic: () => clock,
+        now,
+        peerSnapshot: makePeerSnapshot(5000),
+        retryCommand: "R",
+        recoveryCommand: "H",
+        exportCommand: "E",
+      }),
+    );
+    assert.equal(stalledWithExceptions.ok, false);
+    assert.equal(stalledWithExceptions.reason, "inspection-timeout");
+
+    // 5. Without hasMountExceptions, sealBudgetMs is NOT inflated (3,500ms 6.0b + 2,500ms 6.3 > 5,000ms).
+    clock = 1000;
+    const baseProvider5 = makeCleanProcMount(baseMount);
+    const noHeadroom = await withGitSelection(() =>
+      sealCandidate({
+        candidateIndex: 1,
+        repo,
+        common,
+        candidate: cand,
+        pins: pinned.pins,
+        baselineMountTable: parseMounts(baseMount),
+        processScanObservedAt: 1000,
+        peerGitBaseline: baseline1073,
+        releasedAt,
+        admission,
+        hold,
+        processMount: {
+          ...baseProvider5,
+          hasMountExceptions: false,
+          scanBatchWithSnapshot: async (candidates, allowlist, scanOptions) => {
+            clock += 3500;
+            return baseProvider5.scanBatchWithSnapshot(candidates, allowlist, scanOptions);
+          },
+        },
+        journalDir,
+        userConfigPath: cfgPath,
+        monotonic: () => clock,
+        now,
+        peerSnapshot: makePeerSnapshot(2500),
+        retryCommand: "R",
+        recoveryCommand: "H",
+        exportCommand: "E",
+      }),
+    );
+    assert.equal(noHeadroom.ok, false);
+    assert.equal(noHeadroom.reason, "inspection-timeout");
+  } finally {
+    process.env.PATH = savedPath;
+  }
 });
