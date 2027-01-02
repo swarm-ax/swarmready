@@ -418,4 +418,53 @@ void test("trusted-remote falls back to per-SHA --contains when rev-list fails o
     );
     assert.equal(containsCalls.length, 3);
   }
+
+  // Subcase C (F1): isolated rev-list --not <defaultTip> failure must fall back immediately to
+  // per-SHA --contains for all remaining candidates without continuing to rev-list --not --remotes.
+  {
+    const { rows, commands } = await f.runInventory(
+      { remoteReachability: "trusted-remote" },
+      (cwd, args) => {
+        if (args.includes("rev-list") && args.includes("--not") && args.includes(f.mainTip)) {
+          return Promise.reject(new Error("simulated defaultTip rev-list failure"));
+        }
+        return inspectGit(cwd, args);
+      },
+    );
+    assert.equal(rows.find((r) => r.path === f.wtTip)?.reason, "inspection-incomplete");
+    assert.equal(rows.find((r) => r.path === f.wtMainAnc)?.reason, "inspection-incomplete");
+    assert.equal(rows.find((r) => r.path === f.wtResidual)?.reason, "inspection-incomplete");
+    assert.equal(rows.find((r) => r.path === f.wtUnpushed)?.reason, "unpublished-commit");
+    const remotesRevListCalls = commands.filter(
+      (args) => args.includes("rev-list") && args.includes("--not") && args.includes("--remotes"),
+    );
+    assert.equal(remotesRevListCalls.length, 0);
+    const containsCalls = commands.filter(
+      (args) => args.includes("for-each-ref") && args.some((a) => a.startsWith("--contains=")),
+    );
+    assert.equal(containsCalls.length, 3);
+  }
+
+  // Subcase D (F2): rev-list returning a bare newline ("\n") must be treated as unexpected output
+  // and fall back to per-SHA --contains rather than treating the empty line as 0 excluded commits.
+  for (const mode of ["local-tracking", "trusted-remote"] as const) {
+    const { rows, commands } = await f.runInventory({ remoteReachability: mode }, (cwd, args) => {
+      if (args.includes("rev-list") && args.includes("--not")) {
+        return Promise.resolve(Buffer.from("\n"));
+      }
+      return inspectGit(cwd, args);
+    });
+    assert.equal(rows.find((r) => r.path === f.wtTip)?.reason, "inspection-incomplete");
+    assert.equal(rows.find((r) => r.path === f.wtMainAnc)?.reason, "inspection-incomplete");
+    assert.equal(rows.find((r) => r.path === f.wtResidual)?.reason, "inspection-incomplete");
+    assert.equal(
+      rows.find((r) => r.path === f.wtUnpushed)?.reason,
+      "unpublished-commit",
+      "bare newline rev-list output must not accept unpushed commit in " + mode,
+    );
+    const containsCalls = commands.filter(
+      (args) => args.includes("for-each-ref") && args.some((a) => a.startsWith("--contains=")),
+    );
+    assert.equal(containsCalls.length, 3);
+  }
 });

@@ -12,6 +12,16 @@ function lines(bytes: Buffer) {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes).split("\n").filter(Boolean);
 }
 
+// Strict line parser for `git rev-list` stdout: empty buffer means 0 commits,
+// while any bare newline or blank line is preserved so the caller rejects it as
+// unexpected output and falls back to per-SHA `--contains`.
+function revListLines(bytes: Buffer): string[] {
+  const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  if (decoded === "") return [];
+  const trimmed = decoded.endsWith("\n") ? decoded.slice(0, -1) : decoded;
+  return trimmed.split("\n");
+}
+
 // Invert exact and single-wildcard fetch mappings. Reject overlapping destinations.
 function serverRef(specs: string[], tracking: string) {
   const sources: string[] = [];
@@ -305,7 +315,7 @@ async function partitionConfirmedCommits(
     const chunk = valid.slice(i, i + revListChunkSize);
     let output: string[];
     try {
-      output = lines(
+      output = revListLines(
         await git(repo, [
           "-c",
           "core.commitGraph=false",
@@ -345,7 +355,7 @@ async function revListReachable(
     const chunk = shas.slice(i, i + revListChunkSize);
     let output: string[];
     try {
-      output = lines(
+      output = revListLines(
         await git(repo, [
           "-c",
           "core.commitGraph=false",
@@ -542,12 +552,15 @@ async function verifyMode(contexts: Context[]) {
             residual = remaining;
           } else {
             let commitShas = partitioned.commits;
+            let defaultLookupFailed = false;
             const defaultRemote = pickDefaultRemoteRef(first, refTipByName);
             if (defaultRemote !== undefined && commitShas.length > 0) {
               const defaultAncestors = await revListReachable(git, repo, commitShas, [
                 defaultRemote.tip,
               ]);
-              if (defaultAncestors !== undefined) {
+              if (defaultAncestors === undefined) {
+                defaultLookupFailed = true;
+              } else {
                 const nextCommits: string[] = [];
                 const defaultRow = defaultRemote.ref + "\t" + defaultRemote.tip;
                 for (const sha of commitShas) {
@@ -557,7 +570,7 @@ async function verifyMode(contexts: Context[]) {
                 commitShas = nextCommits;
               }
             }
-            if (commitShas.length > 0) {
+            if (!defaultLookupFailed && commitShas.length > 0) {
               const remoteReachable = await revListReachable(git, repo, commitShas, ["--remotes"]);
               if (remoteReachable !== undefined) {
                 const reachableCommits: string[] = [];
