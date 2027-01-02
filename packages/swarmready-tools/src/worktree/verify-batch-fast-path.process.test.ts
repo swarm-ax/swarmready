@@ -609,3 +609,212 @@ void test("PR-23b (4): chunk-0 timeout isolates to chunk 0 while chunk 1 (index 
     }
   });
 });
+
+void test("PR-23b (F1): ambiguous HEAD refs (all 5 loose locations + packed-refs) fall back to git rev-parse and fail closed for detached and attached checkouts", async (t) => {
+  await withGitSelection(async () => {
+    const program = requireProgram(gitProgram());
+    const runPair = async (fx: BatchFixture, items: readonly WorktreeItem[]) => {
+      let gitCalls = 0;
+      const contexts = items.map((item) =>
+        fx.makeContext(item, (cwd, args) => {
+          gitCalls++;
+          return inspectGit(program, cwd, args, checkoutCeiling(item.target), 2000);
+        }),
+      );
+      const outcomes = await verifyBatch(contexts);
+      return { gitCalls, outcomes, contexts };
+    };
+
+    // 1. All 5 ambiguous loose HEAD locations must fall back to git rev-parse and fail closed.
+    const looseAmbiguous = [
+      "refs/HEAD",
+      "refs/heads/HEAD",
+      "refs/tags/HEAD",
+      "refs/remotes/HEAD",
+      "refs/remotes/HEAD/HEAD",
+    ] as const;
+    for (const refPath of looseAmbiguous) {
+      const fx = makeFixture(t);
+      const detached = fx.addFastWorktree("amb-det", null);
+      const attached = fx.addFastWorktree("amb-att", "topic-amb");
+      const fullPath = join(fx.common, ...refPath.split("/"));
+      mkdirSync(join(fullPath, ".."), { recursive: true });
+      writeFileSync(fullPath, fx.head + "\n");
+
+      const { gitCalls, outcomes, contexts } = await runPair(fx, [detached, attached]);
+      assert.equal(gitCalls, 2, "loose " + refPath + " must fall back to git rev-parse");
+      for (const ctx of contexts) {
+        assert.deepEqual(
+          outcomes.get(ctx),
+          { kind: "unreadable" },
+          "loose " + refPath + " must reject ambiguous HEAD like Git",
+        );
+      }
+    }
+
+    // 2. Ambiguous HEAD in packed-refs (e.g. refs/tags/HEAD and refs/remotes/HEAD/HEAD) must fall back
+    //    even for detached checkouts and attached checkouts with loose branch refs.
+    for (const packedRef of ["refs/tags/HEAD", "refs/remotes/HEAD/HEAD"] as const) {
+      const fx = makeFixture(t);
+      const detached = fx.addFastWorktree("pamb-det", null);
+      const attached = fx.addFastWorktree("pamb-att", "topic-pamb");
+      writeFileSync(
+        join(fx.common, "packed-refs"),
+        "# pack-refs with: peeled fully-peeled sorted\n" + fx.head + " " + packedRef + "\n",
+      );
+
+      const { gitCalls, outcomes, contexts } = await runPair(fx, [detached, attached]);
+      assert.equal(gitCalls, 2, "packed " + packedRef + " must fall back to git rev-parse");
+      for (const ctx of contexts) {
+        assert.deepEqual(
+          outcomes.get(ctx),
+          { kind: "unreadable" },
+          "packed " + packedRef + " must reject ambiguous HEAD like Git",
+        );
+      }
+    }
+  });
+});
+
+void test("PR-23b (F3): foreign or non-leading packed-refs comments fall back to git rev-parse while normal repo config keeps 0 rev-parse calls", async (t) => {
+  await withGitSelection(async () => {
+    const program = requireProgram(gitProgram());
+
+    // Foreign header on line 0 and mid-file/trailing # comment must both fall back to Git.
+    const badPackedVariants = [
+      {
+        label: "foreign-header",
+        content: "# foreign header\n" + "0".repeat(40) + " refs/heads/packed-f3\n",
+      },
+      {
+        label: "mid-file-comment",
+        content:
+          "# pack-refs with: peeled fully-peeled sorted\n" +
+          "0".repeat(40) +
+          " refs/heads/packed-f3\n" +
+          "# trailing note\n",
+      },
+    ] as const;
+
+    for (const variant of badPackedVariants) {
+      const fx = makeFixture(t);
+      const detached = fx.addFastWorktree("f3-det", null);
+      const attached = fx.addFastWorktree("f3-att", "packed-f3");
+      rmSync(join(fx.common, "refs", "heads", "packed-f3"));
+      writeFileSync(
+        join(fx.common, "packed-refs"),
+        variant.content.replace("0".repeat(40), fx.head),
+      );
+      let gitCalls = 0;
+      const contexts = [detached, attached].map((item) =>
+        fx.makeContext(item, (cwd, args) => {
+          gitCalls++;
+          return inspectGit(program, cwd, args, checkoutCeiling(item.target), 2000);
+        }),
+      );
+      await verifyBatch(contexts);
+      assert.equal(gitCalls, 2, variant.label + " packed-refs must fall back to git rev-parse");
+    }
+
+    // Healthy repo with normal [remote], [branch], and [user] config entries keeps 0 rev-parse calls.
+    {
+      const fx = makeFixture(t);
+      fx.git("-C", fx.repo, "config", "remote.origin.url", "https://example.invalid/repo.git");
+      fx.git("-C", fx.repo, "config", "branch.main.remote", "origin");
+      fx.git("-C", fx.repo, "config", "branch.main.merge", "refs/heads/main");
+      fx.git("-C", fx.repo, "config", "user.name", "Test Agent");
+      fx.git("-C", fx.repo, "config", "user.email", "test@localhost");
+      const detached = fx.addFastWorktree("cfg-det", null);
+      const attached = fx.addFastWorktree("cfg-att", "cfg-branch");
+      let gitCalls = 0;
+      const contexts = [detached, attached].map((item) =>
+        fx.makeContext(item, () => {
+          gitCalls++;
+          return Promise.reject(new Error("normal config must not invoke git rev-parse"));
+        }),
+      );
+      const outcomes = await verifyBatch(contexts);
+      assert.equal(gitCalls, 0);
+      for (const ctx of contexts) assert.equal(outcomes.get(ctx)?.kind, "verified");
+    }
+  });
+});
+
+void test("PR-23b (F4): chunks by actual outsideBatch(paths) JSON bytes and isolates single oversized .git rows from healthy neighbors", async (t) => {
+  await withGitSelection(async () => {
+    // 1. 130 worktrees with 400-level relative pointers (~1,700 B per row in outsideBatch JSON):
+    //    total > 220 KiB (> 128 KiB MAX_ARG_STRLEN), so chunking by actual paths JSON bytes verifies 130/130.
+    {
+      const fx = makeFixture(t);
+      const items: WorktreeItem[] = [];
+      const padRel = "./".repeat(400);
+      for (let i = 0; i < 130; i++) {
+        const name = "rel-" + String(i).padStart(3, "0");
+        const item = fx.addFastWorktree(name, i % 2 === 0 ? null : "br-" + name);
+        writeFileSync(
+          join(item.target, ".git"),
+          "gitdir: " + padRel + "../repo/.git/worktrees/" + name + "\n",
+        );
+        writeFileSync(join(item.admin, "gitdir"), padRel + "../../../../" + name + "/.git\n");
+        items.push(item);
+      }
+      let gitCalls = 0;
+      const contexts = items.map((item) =>
+        fx.makeContext(item, () => {
+          gitCalls++;
+          return Promise.reject(new Error("healthy relative pointers must stay on fast-path"));
+        }),
+      );
+      const outcomes = await verifyBatch(contexts);
+      assert.equal(gitCalls, 0);
+      let verifiedCount = 0;
+      for (const ctx of contexts) {
+        if (outcomes.get(ctx)?.kind === "verified") verifiedCount++;
+      }
+      assert.equal(verifiedCount, 130, "all 130 deep-relative worktrees must verify without E2BIG");
+    }
+
+    // 2. Single 140 KiB .git pointer row must be isolated so all 127 healthy neighbors still verify.
+    {
+      const fx = makeFixture(t);
+      const healthyBefore = Array.from({ length: 50 }, (_, i) =>
+        fx.addFastWorktree("hb-" + String(i).padStart(2, "0"), null),
+      );
+      const oversized = fx.addFastWorktree("huge-dot-git", null);
+      writeFileSync(
+        join(oversized.target, ".git"),
+        "gitdir: " + "./".repeat(70_000) + "../repo/.git/worktrees/huge-dot-git\n",
+      );
+      const healthyAfter = Array.from({ length: 77 }, (_, i) =>
+        fx.addFastWorktree("ha-" + String(i).padStart(2, "0"), null),
+      );
+      const allItems = [...healthyBefore, oversized, ...healthyAfter];
+      assert.equal(allItems.length, 128);
+      let gitCalls = 0;
+      const contexts = allItems.map((item) =>
+        fx.makeContext(item, () => {
+          gitCalls++;
+          return Promise.reject(new Error("unexpected git rev-parse"));
+        }),
+      );
+      const outcomes = await verifyBatch(contexts);
+      assert.equal(gitCalls, 0);
+      for (let i = 0; i < contexts.length; i++) {
+        const ctx = contexts[i] as Context;
+        if (i === 50) {
+          assert.deepEqual(
+            outcomes.get(ctx),
+            { kind: "unreadable" },
+            "oversized row must fail closed as unreadable",
+          );
+        } else {
+          assert.equal(
+            outcomes.get(ctx)?.kind,
+            "verified",
+            "healthy neighbor at index " + String(i) + " must not be poisoned by oversized row",
+          );
+        }
+      }
+    }
+  });
+});

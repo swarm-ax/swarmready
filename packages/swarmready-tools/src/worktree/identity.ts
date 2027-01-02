@@ -37,6 +37,13 @@ const noFollowReadFlags =
   constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | closeOnExec;
 const lowerHex = /^[0-9a-f]+$/u;
 const safeBranchRef = /^[A-Za-z0-9._/@+-]+$/u;
+const ambiguousHeadRefs = [
+  "refs/HEAD",
+  "refs/heads/HEAD",
+  "refs/tags/HEAD",
+  "refs/remotes/HEAD",
+  "refs/remotes/HEAD/HEAD",
+] as const;
 
 function errnoCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null
@@ -71,6 +78,16 @@ function isAbsentNoFollow(path: string): boolean {
   } catch (error) {
     return errnoCode(error) === "ENOENT";
   }
+}
+
+function isOptionalDirFreeOfHead(dirPath: string, myUid: bigint | undefined): boolean {
+  try {
+    const dirStat = lstatSync(dirPath, big);
+    if (!ownedDir(dirStat, myUid)) return false;
+  } catch (error) {
+    return errnoCode(error) === "ENOENT";
+  }
+  return isAbsentNoFollow(join(dirPath, "HEAD"));
 }
 
 type ReadNoFollowResult =
@@ -154,7 +171,7 @@ interface CommonHealth {
   readonly oidLen: number;
   readonly myUid: bigint | undefined;
   readonly commonStat: BigIntStats | undefined;
-  packedRefs: PackedRefsCache | null | undefined;
+  readonly packedRefs: PackedRefsCache | undefined;
 }
 
 function inspectCommonHealth(common: string, myUid: bigint | undefined): CommonHealth {
@@ -163,7 +180,7 @@ function inspectCommonHealth(common: string, myUid: bigint | undefined): CommonH
     oidLen: 40,
     myUid,
     commonStat: undefined,
-    packedRefs: null,
+    packedRefs: undefined,
   };
   try {
     const commonStat = lstatSync(common, big);
@@ -173,6 +190,15 @@ function inspectCommonHealth(common: string, myUid: bigint | undefined): CommonH
     if (!isAbsentNoFollow(join(common, "reftable"))) return bad;
     const refsStat = lstatSync(join(common, "refs"), big);
     if (!ownedDir(refsStat, myUid)) return bad;
+    // Any ambiguous loose HEAD ref causes `git rev-parse --symbolic-full-name HEAD`
+    // to warn/diverge; require all 5 Git lookup locations to be strictly absent.
+    if (
+      !isAbsentNoFollow(join(common, "refs", "HEAD")) ||
+      !isOptionalDirFreeOfHead(join(common, "refs", "heads"), myUid) ||
+      !isOptionalDirFreeOfHead(join(common, "refs", "tags"), myUid) ||
+      !isOptionalDirFreeOfHead(join(common, "refs", "remotes"), myUid)
+    )
+      return bad;
     const worktreesStat = lstatSync(join(common, "worktrees"), big);
     if (!ownedDir(worktreesStat, myUid)) return bad;
     const configRes = readRegularNoFollow(join(common, "config"), myUid, maxMetaBytes, true);
@@ -228,7 +254,28 @@ function inspectCommonHealth(common: string, myUid: bigint | undefined): CommonH
       }
     }
     if (sawExtensions && repoFormatVersion === 0) return bad;
-    return { ok: true, oidLen, myUid, commonStat, packedRefs: undefined };
+    // Eagerly parse packed-refs so ambiguous HEAD refs and invalid packed-refs
+    // trigger fallback for both detached and attached checkouts.
+    const packedRes = readRegularNoFollow(
+      join(common, "packed-refs"),
+      myUid,
+      maxPackedRefsBytes,
+      true,
+    );
+    let packedRefs: PackedRefsCache;
+    if (packedRes.kind === "missing") {
+      packedRefs = { stat: undefined, refs: new Map() };
+    } else if (packedRes.kind === "ok") {
+      const parsed = parsePackedRefs(packedRes.data, oidLen);
+      if (parsed === null) return bad;
+      for (const ref of ambiguousHeadRefs) {
+        if (parsed.has(ref)) return bad;
+      }
+      packedRefs = { stat: packedRes.stat, refs: parsed };
+    } else {
+      return bad;
+    }
+    return { ok: true, oidLen, myUid, commonStat, packedRefs };
   } catch {
     return bad;
   }
@@ -243,8 +290,10 @@ function parsePackedRefs(data: Buffer, oidLen: number): Map<string, string> | nu
   if (!text.endsWith("\n")) return null;
   const lines = text.slice(0, -1).split("\n");
   let prevRefName: string | undefined;
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
     if (line.startsWith("#")) {
+      if (i !== 0 || !line.startsWith("# pack-refs with:")) return null;
       prevRefName = undefined;
       continue;
     }
@@ -275,39 +324,15 @@ function lookupPackedRef(
   refName: string,
   commonHealth: CommonHealth,
 ): string | undefined {
-  if (commonHealth.packedRefs === null) return undefined;
-  const packedPath = join(common, "packed-refs");
-  if (commonHealth.packedRefs !== undefined) {
-    const cached = commonHealth.packedRefs;
-    if (cached.stat === undefined) {
-      if (isAbsentNoFollow(packedPath)) return undefined;
-      commonHealth.packedRefs = undefined;
-    } else {
-      try {
-        const currentStat = lstatSync(packedPath, big);
-        if (!sameRegularStat(currentStat, cached.stat)) return undefined;
-      } catch {
-        return undefined;
-      }
-      return cached.refs.get(refName);
-    }
-  }
-  const res = readRegularNoFollow(packedPath, commonHealth.myUid, maxPackedRefsBytes, true);
-  if (res.kind === "missing") {
-    commonHealth.packedRefs = { stat: undefined, refs: new Map() };
+  const cached = commonHealth.packedRefs;
+  if (cached?.stat === undefined) return undefined;
+  try {
+    const currentStat = lstatSync(join(common, "packed-refs"), big);
+    if (!sameRegularStat(currentStat, cached.stat)) return undefined;
+  } catch {
     return undefined;
   }
-  if (res.kind !== "ok") {
-    commonHealth.packedRefs = null;
-    return undefined;
-  }
-  const parsed = parsePackedRefs(res.data, commonHealth.oidLen);
-  if (parsed === null) {
-    commonHealth.packedRefs = null;
-    return undefined;
-  }
-  commonHealth.packedRefs = { stat: res.stat, refs: parsed };
-  return parsed.get(refName);
+  return cached.refs.get(refName);
 }
 
 function matchesBranchRef(
@@ -495,11 +520,25 @@ function verifyHelperTimeoutMs(pathCount: number): number {
   return Math.min(maxVerifyHelperMs, Math.max(inspectionTimeout, 1500 + pathCount * 75));
 }
 
-function estimatedRowLstatBytes(candidate: Candidate | undefined): number {
-  if (candidate === undefined) return 0;
+function rowPathsJsonBytes(paths: readonly string[]): number {
+  let total = 0;
+  for (const path of paths) total += Buffer.byteLength(JSON.stringify(path), "utf8") + 1;
+  return total;
+}
+
+function rowLstatJsonBytes(candidate: Candidate): number {
   const targetBytes = Buffer.byteLength(candidate.target, "utf8");
+  const dotGitBytes = Buffer.byteLength(join(candidate.target, ".git"), "utf8");
   const adminBytes = Buffer.byteLength(candidate.admin, "utf8");
-  return 2 * (targetBytes + targetBytes + 5 + adminBytes) + 12;
+  return 2 * (targetBytes + dotGitBytes + adminBytes) + 9;
+}
+
+interface VerifyRow<T extends Input> {
+  readonly context: T;
+  readonly candidate: Candidate;
+  readonly paths: string[];
+  readonly gitPin: InodePin;
+  readonly gitLink: string;
 }
 
 export type VerifyOutcome =
@@ -543,35 +582,65 @@ export async function verifyBatch<T extends Input>(contexts: T[]): Promise<Map<T
       markRemainingTimeouts(start);
       break;
     }
+    const rows: VerifyRow<T>[] = [];
     let end = start;
-    let chunkBytes = 2;
+    let chunkPathsBytes = 2;
+    let chunkLstatBytes = 2;
     while (end < contexts.length && end - start < verifyChunkSize) {
-      const nextBytes = estimatedRowLstatBytes(contexts[end]?.candidate);
-      if (end > start && chunkBytes + nextBytes > maxVerifyArgvBytes) break;
-      chunkBytes += nextBytes;
+      const context = contexts[end];
+      if (context === undefined) {
+        end++;
+        continue;
+      }
+      const { candidate, entry, common } = context;
+      if (!candidate) {
+        end++;
+        continue;
+      }
+      let result: ReturnType<typeof links>;
+      try {
+        result = links(entry, candidate, common);
+      } catch {
+        end++;
+        continue;
+      }
+      if (result === false) {
+        end++;
+        continue;
+      }
+      const pathsBytes = rowPathsJsonBytes(result.paths);
+      const lstatBytes = rowLstatJsonBytes(candidate);
+      const oversized = 2 + pathsBytes > maxVerifyArgvBytes || 2 + lstatBytes > maxVerifyArgvBytes;
+      if (oversized) {
+        if (rows.length > 0) break;
+        rows.push({
+          context,
+          candidate,
+          paths: result.paths,
+          gitPin: result.gitPin,
+          gitLink: result.link,
+        });
+        end++;
+        break;
+      }
+      if (
+        rows.length > 0 &&
+        (chunkPathsBytes + pathsBytes > maxVerifyArgvBytes ||
+          chunkLstatBytes + lstatBytes > maxVerifyArgvBytes)
+      )
+        break;
+      rows.push({
+        context,
+        candidate,
+        paths: result.paths,
+        gitPin: result.gitPin,
+        gitLink: result.link,
+      });
+      chunkPathsBytes += pathsBytes;
+      chunkLstatBytes += lstatBytes;
       end++;
     }
     const nextStart = end;
-    const rows = contexts.slice(start, nextStart).flatMap((context) => {
-      const { candidate, entry, common } = context;
-      if (!candidate) return [];
-      try {
-        const result = links(entry, candidate, common);
-        return result !== false
-          ? [
-              {
-                context,
-                candidate,
-                paths: result.paths,
-                gitPin: result.gitPin,
-                gitLink: result.link,
-              },
-            ]
-          : [];
-      } catch {
-        return [];
-      }
-    });
     start = nextStart;
     if (!rows.length) continue;
     const paths = rows.flatMap((row) => row.paths);
