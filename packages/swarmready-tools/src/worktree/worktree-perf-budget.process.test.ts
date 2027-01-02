@@ -348,6 +348,9 @@ void test("operation-budget regression guard across 65-worktree fleet preview, s
       );
       const gitCalls = counter.readLog();
       const localGitCalls = gitCalls.filter((c) => !isTrustedRemoteGitCall(c));
+      const remoteGitCalls = gitCalls.filter(isTrustedRemoteGitCall);
+      const lsRemoteCalls = gitCalls.filter((c) => c.args.includes("ls-remote "));
+      const forEachRefCalls = gitCalls.filter((c) => c.args.includes("for-each-ref "));
       const worktreeListCalls = gitCalls.filter((c) => c.args.includes("worktree list"));
       const revParseGitDirCalls = gitCalls.filter((c) =>
         c.args.includes("rev-parse --absolute-git-dir"),
@@ -382,6 +385,13 @@ void test("operation-budget regression guard across 65-worktree fleet preview, s
         `expected <= 7 local git calls on clean detached --path preview, got ${localGitCalls.length}`,
       );
       // Exact measured total (14 calls): 7 local + 7 Gate 210 trusted-remote calls.
+      assert.equal(
+        remoteGitCalls.length,
+        7,
+        "preview must execute the full Gate 210 trusted-remote check (7 git calls)",
+      );
+      assert.equal(lsRemoteCalls.length, 1, "preview must execute 1 live ls-remote call");
+      assert.equal(forEachRefCalls.length, 1, "preview must execute 1 for-each-ref call");
       assert.ok(
         gitCalls.length <= 14,
         `expected <= 14 total git calls on clean detached --path preview, got ${gitCalls.length}`,
@@ -431,6 +441,18 @@ void test("operation-budget regression guard across 65-worktree fleet preview, s
       );
       const gitCalls = counter.readLog();
       const localGitCalls = gitCalls.filter((c) => !isTrustedRemoteGitCall(c));
+      const remoteGitCalls = gitCalls.filter(isTrustedRemoteGitCall);
+      const lsRemoteCalls = gitCalls.filter((c) => c.args.includes("ls-remote "));
+      const forEachRefCalls = gitCalls.filter((c) => c.args.includes("for-each-ref "));
+      const sealRevParseCalls = gitCalls.filter(
+        (c) =>
+          c.args.includes("rev-parse") &&
+          c.args.includes("--show-toplevel") &&
+          c.args.includes("--absolute-git-dir") &&
+          c.args.includes("--git-common-dir") &&
+          c.args.includes("HEAD") &&
+          c.args.includes("--symbolic-full-name"),
+      );
       const worktreeListCalls = gitCalls.filter((c) => c.args.includes("worktree list"));
       const statusCalls = gitCalls.filter((c) => c.args.includes("status --porcelain"));
       const ignoredCalls = gitCalls.filter((c) => c.args.includes("ls-files --others --ignored"));
@@ -470,12 +492,32 @@ void test("operation-budget regression guard across 65-worktree fleet preview, s
       );
       assert.equal(statusCalls.length, 2, "Step 3 and Step 5 must each run fresh Gate 62 edits");
       assert.equal(ignoredCalls.length, 2, "Step 3 and Step 5 must each run fresh Gate 80 ignored");
+      assert.equal(
+        remoteGitCalls.length,
+        14,
+        "Step 3 and Step 5 must each execute the full Gate 210 trusted-remote pass (7 git calls each)",
+      );
+      assert.equal(
+        lsRemoteCalls.length,
+        2,
+        "Step 3 and Step 5 must each run an independent live ls-remote check",
+      );
+      assert.equal(
+        forEachRefCalls.length,
+        2,
+        "Step 3 and Step 5 must each run an independent for-each-ref check",
+      );
       assert.ok(sealEvents.includes("helper:6.0b-scan"), "Step 6.0b fresh scan must execute");
       assert.ok(sealEvents.includes("diff:6.0b-adopt"), "Step 6.0b mount diff must execute");
       assert.ok(sealEvents.includes("read:6.3-before"), "Step 6.3 pre-rev-parse read must execute");
       assert.ok(
         sealEvents.includes("helper:6.3-rev-parse"),
-        "Step 6.3 live git rev-parse must execute",
+        "Step 6.3 live git rev-parse event must fire",
+      );
+      assert.equal(
+        sealRevParseCalls.length,
+        1,
+        "Step 6.3 must execute 1 live git rev-parse (--show-toplevel --absolute-git-dir --git-common-dir HEAD --symbolic-full-name)",
       );
       assert.ok(sealEvents.includes("read:6.3-after"), "Step 6.3 post-rev-parse read must execute");
       assert.ok(removeEvents.includes("mutator:spawn"), "Step 7 removal mutator must execute");
