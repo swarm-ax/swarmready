@@ -286,6 +286,7 @@ export interface OwnershipBudgetInfo {
   readonly mode: "none" | "file" | "command" | "unknown";
   readonly timeoutMs?: number;
   readonly hasPendingPrs?: boolean;
+  readonly pendingPrCount?: number;
   readonly lastStage?: OwnershipTimeoutStage;
   readonly timedOutStage?: OwnershipTimeoutStage;
 }
@@ -319,6 +320,7 @@ export async function ownershipPass(
   let sourceMode: "file" | "command" | "unknown" = "unknown";
   let sourceTimeoutMs: number | undefined;
   let hasPendingPrs = false;
+  let pendingPrCount = 0;
   let lastStage: OwnershipTimeoutStage = "ownership-adapter";
   let timedOutStage: OwnershipTimeoutStage | undefined;
   const noteDeadline = (stage: OwnershipTimeoutStage) => {
@@ -334,6 +336,7 @@ export async function ownershipPass(
     mode: sourceMode,
     ...(sourceTimeoutMs === undefined ? {} : { timeoutMs: sourceTimeoutMs }),
     ...(hasPendingPrs ? { hasPendingPrs: true } : {}),
+    ...(pendingPrCount > 0 ? { pendingPrCount } : {}),
     lastStage,
     ...(timedOutStage === undefined ? {} : { timedOutStage }),
   });
@@ -425,6 +428,8 @@ export async function ownershipPass(
     const first = pending[0];
     if (first !== undefined) {
       hasPendingPrs = true;
+      const uniquePendingIds = [...new Set(pending.map(({ id }) => id))];
+      pendingPrCount = uniquePendingIds.length;
       const { forge } = options;
       const slug = repo.toLowerCase().replace(/^github\.com\//u, "");
       const describe = ({ pr, owner_ref }: (typeof pending)[number]) =>
@@ -461,7 +466,7 @@ export async function ownershipPass(
       const retry = next;
       next = lookupFailure([first]);
       lastStage = "ownership-pr-lookup";
-      const batch = await forge.lookupPulls([...new Set(pending.map(({ id }) => id))]);
+      const batch = await forge.lookupPulls(uniquePendingIds);
       noteDeadline("ownership-pr-lookup");
       const maxPullAge = forge.maxAgeMs;
       freshPulls = (now) =>

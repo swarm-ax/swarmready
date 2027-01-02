@@ -310,6 +310,7 @@ export interface RetireRuntimeOverrides {
   readonly admission?: RetireAdmissionProvider;
   readonly stallWitness?: StallWitnessProvider;
   readonly runner?: GitInspection;
+  readonly identityLookup?: Options["identityLookup"];
   readonly onOutside?: Options["onOutside"];
   readonly now?: () => number;
   readonly monotonic?: () => number;
@@ -868,6 +869,7 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
   if (overrides.forge !== undefined) options.forge = overrides.forge;
   if (overrides.remoteLookup !== undefined) options.remoteLookup = overrides.remoteLookup;
   if (overrides.processes !== undefined) options.processes = overrides.processes;
+  if (overrides.identityLookup !== undefined) options.identityLookup = overrides.identityLookup;
   if (overrides.onOutside !== undefined) options.onOutside = overrides.onOutside;
   const resolvedJournalDir = overrides.journalDir ?? defaultJournalDir(processEnv);
   if (resolvedJournalDir !== undefined) options.journalDir = resolvedJournalDir;
@@ -1175,6 +1177,20 @@ export async function executeRetire(execOptions: ExecuteRetireOptions): Promise<
           ? error.message
           : error.message + " " + diagnostic;
       if (diagnostic === "") {
+        if (reason === "inspection-timeout") {
+          return stampProcessVisibility({
+            rows: [
+              {
+                verdict: "keep",
+                reason,
+                message,
+                next: listCmd,
+                diagnostic: formatTimeoutDiagnostic("discovery", 0, defaultDiscoverBudgetMs),
+              },
+            ],
+            warnings,
+          });
+        }
         return stampProcessVisibility({
           rows: [{ verdict: "keep", reason, message, next: listCmd }],
           warnings,
@@ -1280,7 +1296,8 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     createProcessMount,
   } = ctx;
   const program = gitProgram();
-  const discoverDeadline = monotonic() + defaultDiscoverBudgetMs;
+  const discoverStart = monotonic();
+  const discoverDeadline = discoverStart + defaultDiscoverBudgetMs;
   const discoverRemaining = () =>
     Math.min(inspectionTimeout, Math.max(0, Math.floor(discoverDeadline - monotonic())));
 
@@ -1309,11 +1326,13 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
   try {
     await witness.wrapHelper<void>(discoverWitnessScope(options.repo), async () => {
       const discoveredEntries = registrations(await discover("registrations"));
+      if (discoverRemaining() <= 0)
+        throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
       const commonOut = await discover("common-dir");
       if (commonOut[commonOut.length - 1] !== 10)
         throw new Error("Incomplete Git common directory");
       const cap1 = discoverRemaining();
-      if (cap1 <= 0) throw new Error("Discovery exceeded monotonic deadline");
+      if (cap1 <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
       const discoveredCommon = await outside(
         "real",
         utf8.decode(commonOut.subarray(0, -1)),
@@ -1321,7 +1340,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
         cap1,
       );
       const cap2 = discoverRemaining();
-      if (cap2 <= 0) throw new Error("Discovery exceeded monotonic deadline");
+      if (cap2 <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
       const discoveredCwd = await outside("real", options.cwd, "", cap2);
       entries = discoveredEntries;
       common = discoveredCommon;
@@ -1329,6 +1348,24 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
     });
   } catch (error) {
     if (error instanceof StalledWitnessError) throw error;
+    if (error instanceof InspectionTimeoutError) {
+      return {
+        rows: [
+          {
+            verdict: "keep",
+            reason: "inspection-timeout",
+            message: "Git registration discovery exceeded deadline.",
+            next: listCmd,
+            diagnostic: formatTimeoutDiagnostic(
+              "discovery",
+              monotonic() - discoverStart,
+              defaultDiscoverBudgetMs,
+            ),
+          },
+        ],
+        warnings,
+      };
+    }
     return {
       rows: [
         {
@@ -1941,9 +1978,17 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
           parsed.paths.map(async (raw) => ({ raw, canonical: await canonicalPath(raw) })),
         )
       : [];
-  const { targets, identities } = await resolveEntries(
-    selectStep1Indices(requestedApply.flatMap(({ raw, canonical }) => [raw, canonical])),
+  const step1Selected = selectStep1Indices(
+    requestedApply.flatMap(({ raw, canonical }) => [raw, canonical]),
   );
+  const step1Start = monotonic();
+  const { targets, identities } = await resolveEntries(step1Selected);
+  const step1Elapsed = Math.max(0, monotonic() - step1Start);
+  const step1Count = step1Selected === undefined ? entries.length : step1Selected.size;
+  const step1Budget =
+    step1Count <= 3
+      ? inspectionTimeout
+      : Math.min(30_500, Math.max(inspectionTimeout, step1Count * 500 + 500));
   const finalRows: RetireRow[] = [];
   const admittedItems: CandidateItem[] = [];
   const directKeepIndices: number[] = [];
@@ -2177,7 +2222,7 @@ async function retireSelectedBody(ctx: RetireSelectionContext): Promise<RetireRe
             ? {
                 reason: "inspection-timeout",
                 next: singlePathRetry(c.target ?? c.entry.path),
-                diagnostic: formatTimeoutDiagnostic("identity-batch", 0, inspectionTimeout),
+                diagnostic: formatTimeoutDiagnostic("identity-batch", step1Elapsed, step1Budget),
               }
             : { reason: "unreadable-git-identity", next: listCmd, diagnostic: undefined };
       recordRepoConfigWarnings(directEval, decision.reason === "unknown-ignored-limit");

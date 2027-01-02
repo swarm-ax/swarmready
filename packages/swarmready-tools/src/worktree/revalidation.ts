@@ -15,6 +15,7 @@ import {
 } from "./export-proof.ts";
 import { createOptions } from "./gate.ts";
 import { inspectionTimeout, outsideLstatBatch } from "./git.ts";
+import { formatTimeoutDiagnostic } from "./inventory.ts";
 import { utf8PathBytes, type CheckoutPins } from "./journal.ts";
 import { captureCheckoutPins, pinsEqual, type LstatBatchFn } from "./recovery.ts";
 import { hasUserinfo } from "./remote-url.ts";
@@ -112,9 +113,10 @@ export async function revalidateCandidates(
 ): Promise<EligibilityResult> {
   const now = options.now ?? Date.now;
   const monotonic = options.monotonic ?? (() => performance.now());
+  const revalStart = monotonic();
   const explicitDeadlineMs =
     options.deadlineMs ??
-    (options.passBudgetMs !== undefined ? monotonic() + options.passBudgetMs : undefined);
+    (options.passBudgetMs !== undefined ? revalStart + options.passBudgetMs : undefined);
   const sealBudgetMs = options.sealBudgetMs ?? defaultSealBudgetMs;
   const commitBudgetMs = options.commitBudgetMs ?? defaultCommitBudgetMs;
   const neededUntil = now() + sealBudgetMs + commitBudgetMs;
@@ -183,6 +185,8 @@ export async function revalidateCandidates(
   };
   const eligibility = await evaluateEligibility(evalOptions);
   const deadlineMs = explicitDeadlineMs ?? eligibility.deadlineMs;
+  const revalBudgetMs = Math.max(0, deadlineMs - revalStart);
+  const revalElapsedMs = () => Math.max(0, monotonic() - revalStart);
 
   const rawListNext = "git -C " + shellQuote(options.repo) + " worktree list --porcelain";
   const listNext = hasUserinfo(rawListNext) ? "swarmready help worktree" : rawListNext;
@@ -197,12 +201,16 @@ export async function revalidateCandidates(
     item: CandidateEligibility,
     reason: string,
     next: string,
+    diagnostic?: string,
   ): CandidateEligibility => ({
     entry: item.entry,
     target: item.target,
     admin: item.admin,
     context: item.context,
-    decision: { verdict: "keep", reason, next },
+    decision:
+      diagnostic === undefined
+        ? { verdict: "keep", reason, next }
+        : { verdict: "keep", reason, next, diagnostic },
   });
 
   for (const item of eligibility.candidates) {
@@ -223,7 +231,14 @@ export async function revalidateCandidates(
     }
     const remaining = Math.min(inspectionTimeout, Math.floor(deadlineMs - monotonic()));
     if (remaining <= 0) {
-      updated.push(withKeep(item, "inspection-timeout", safeRetryFor(item)));
+      updated.push(
+        withKeep(
+          item,
+          "inspection-timeout",
+          safeRetryFor(item),
+          formatTimeoutDiagnostic("step5-peer-git-snapshot", revalElapsedMs(), revalBudgetMs),
+        ),
+      );
       continue;
     }
     const livePins = await captureCheckoutPins(utf8PathBytes(target), utf8PathBytes(admin), {
@@ -238,6 +253,9 @@ export async function revalidateCandidates(
           item,
           timedOut ? "inspection-timeout" : "checkout-changed",
           timedOut ? safeRetryFor(item) : listNext,
+          timedOut
+            ? formatTimeoutDiagnostic("gate-40-git-identity", revalElapsedMs(), revalBudgetMs)
+            : undefined,
         ),
       );
       continue;
@@ -269,7 +287,11 @@ export async function revalidateCandidates(
           exportNext,
         );
         if (!refreshed.ok) {
-          updated.push(withKeep(item, refreshed.reason, refreshed.next));
+          const diag =
+            refreshed.reason === "inspection-timeout"
+              ? formatTimeoutDiagnostic("gate-80-ignored", revalElapsedMs(), revalBudgetMs)
+              : undefined;
+          updated.push(withKeep(item, refreshed.reason, refreshed.next, diag));
           continue;
         }
         const nextOptions = createOptions(item.context.options);

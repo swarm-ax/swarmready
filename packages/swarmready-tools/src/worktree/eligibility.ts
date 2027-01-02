@@ -59,6 +59,7 @@ export const defaultProcessScanBudgetMs = 4000;
 
 const maxAdaptiveBudgetMs = 2_147_483_647;
 const forgeBatchSize = 25;
+const prLookupBatchSize = 50;
 const defaultWalkBudgetMs = 1000;
 const defaultLookupTimeoutMs = 15_000;
 const defaultIdentityWorkerMs = 1500;
@@ -67,9 +68,10 @@ const perEntryIdentityBudgetMs = 500;
 const maxIdentityWorkerMs = 30_000;
 
 function addCapped(base: number, extra: number): number {
-  if (!Number.isFinite(extra) || extra <= 0) return base;
+  if (Number.isNaN(extra) || extra <= 0) return base;
+  if (!Number.isFinite(extra)) return maxAdaptiveBudgetMs;
   const total = base + extra;
-  return total > maxAdaptiveBudgetMs ? maxAdaptiveBudgetMs : total;
+  return !Number.isFinite(total) || total > maxAdaptiveBudgetMs ? maxAdaptiveBudgetMs : total;
 }
 
 export interface AdaptivePassBudgetInput {
@@ -80,6 +82,7 @@ export interface AdaptivePassBudgetInput {
   readonly ownershipMode?: "none" | "file" | "command" | undefined;
   readonly ownershipTimeoutMs?: number | undefined;
   readonly ownershipHasPendingPrs?: boolean | undefined;
+  readonly ownershipPendingPrCount?: number | undefined;
   readonly processScanBudgetMs?: number | undefined;
   readonly activeCount: number;
   readonly walkBudgetMs?: number | undefined;
@@ -94,7 +97,7 @@ export interface AdaptivePassBudgetInput {
 
 // Scale the default monotonic pass budget explicitly across each inspection
 // stage (base, identity batches, ownership adapter + PR lookups, process scan,
-// gate waves, GraphQL forge batches, and remote lookups). Explicit
+// gate waves, GraphQL forge batches, and remote lookups). Explicit programmatic
 // passBudgetMs or deadlineMs overrides bypass this calculation.
 export function adaptivePassBudgetMs(input: AdaptivePassBudgetInput): number {
   let budget = defaultPassBudgetMs;
@@ -130,7 +133,15 @@ export function adaptivePassBudgetMs(input: AdaptivePassBudgetInput): number {
   } else if (input.ownershipTimeoutMs !== undefined) {
     budget = addCapped(budget, Math.max(0, input.ownershipTimeoutMs));
   }
-  if (input.ownershipHasPendingPrs === true) budget = addCapped(budget, lookupMs);
+  const pendingPrCount =
+    input.ownershipPendingPrCount !== undefined
+      ? Math.max(0, input.ownershipPendingPrCount)
+      : input.ownershipHasPendingPrs === true
+        ? 1
+        : 0;
+  if (pendingPrCount > 0) {
+    budget = addCapped(budget, Math.ceil(pendingPrCount / prLookupBatchSize) * lookupMs);
+  }
   const active = Math.max(0, input.activeCount);
   if (active > 0) {
     const processScanMs = input.processScanBudgetMs ?? defaultProcessScanBudgetMs;
@@ -366,10 +377,10 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
     const output = await discover("common-dir");
     if (output[output.length - 1] !== 10) throw new Error("Incomplete Git common directory");
     const cap = remainingTimeout();
-    if (cap <= 0) throw new Error("Discovery exceeded monotonic deadline");
+    if (cap <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
     const discoveredCommon = await outside("real", utf8.decode(output.subarray(0, -1)), "", cap);
     const cwdCap = remainingTimeout();
-    if (cwdCap <= 0) throw new Error("Discovery exceeded monotonic deadline");
+    if (cwdCap <= 0) throw new InspectionTimeoutError("Discovery exceeded monotonic deadline");
     const discoveredCwd = await outside("real", options.cwd, "", cwdCap);
     entries = discoveredEntries;
     common = discoveredCommon;
@@ -654,6 +665,7 @@ export async function evaluateEligibility(options: EligibilityOptions): Promise<
           ownershipMode,
           ownershipTimeoutMs: ownBudget?.timeoutMs,
           ownershipHasPendingPrs: ownBudget?.hasPendingPrs,
+          ownershipPendingPrCount: ownBudget?.pendingPrCount,
           activeCount: activeContexts.length,
           walkBudgetMs: options.walkBudgetMs,
           proofTimeoutMs: options.proof?.timeoutMs,

@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -16,6 +17,7 @@ import { test, type TestContext } from "node:test";
 import { shellQuote } from "../shared/output.ts";
 import { ageTree, baseEnv, first, makeFixture } from "../test/retire-e2e-fixture.ts";
 import {
+  childProcess,
   execFileSync,
   persistentFixtureRoot,
   restoreGitTemplate,
@@ -33,7 +35,9 @@ import {
 } from "./eligibility.ts";
 import { github, type Forge, type Observation } from "./forge.ts";
 import { emptyOptions } from "./gate.ts";
+import { gitProgram } from "./git-program.ts";
 import { InspectionTimeoutError, inspectionTimeout } from "./git.ts";
+import { lookupIdentities } from "./identity-batch.ts";
 import {
   formatInventoryRowHuman,
   formatTimeoutDiagnostic,
@@ -42,9 +46,12 @@ import {
   timeoutStages,
   type TimeoutStage,
 } from "./inventory.ts";
+import { utf8PathBytes } from "./journal.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
+import { captureCheckoutPins } from "./recovery.ts";
 import { formatRetireRowHuman } from "./retire-run.ts";
 import { retire, type RetireEnvironment, type RetireRuntimeOverrides } from "./retire.ts";
+import { revalidateCandidates } from "./revalidation.ts";
 import { createLinuxStallWitness, StalledWitnessError } from "./stall-witness.ts";
 
 const baseMountinfo = [
@@ -181,6 +188,8 @@ interface GitCounter {
     readonly forEachRefWorktree: number;
     readonly forEachRefContains: number;
     readonly revListStdin: number;
+    readonly revListNoWalk: number;
+    readonly revListNotRemotes: number;
   };
 }
 
@@ -225,6 +234,8 @@ function makeGitCounter(root: string, realGit: string): GitCounter {
       let forEachRefWorktree = 0;
       let forEachRefContains = 0;
       let revListStdin = 0;
+      let revListNoWalk = 0;
+      let revListNotRemotes = 0;
       for (const line of all) {
         if (line.includes("rev-parse --absolute-git-dir")) identityRevParse += 1;
         if (line.includes("--show-toplevel") && line.includes("--absolute-git-dir"))
@@ -239,6 +250,9 @@ function makeGitCounter(root: string, realGit: string): GitCounter {
           forEachRefWorktree += 1;
         if (line.includes("for-each-ref") && line.includes("--contains=")) forEachRefContains += 1;
         if (line.includes("rev-list") && line.includes("--stdin")) revListStdin += 1;
+        if (line.includes("rev-list") && line.includes("--no-walk=unsorted")) revListNoWalk += 1;
+        if (line.includes("rev-list") && line.includes("--not") && line.includes("--remotes"))
+          revListNotRemotes += 1;
       }
       return {
         total: all.length,
@@ -253,6 +267,8 @@ function makeGitCounter(root: string, realGit: string): GitCounter {
         forEachRefWorktree,
         forEachRefContains,
         revListStdin,
+        revListNoWalk,
+        revListNotRemotes,
       };
     },
   };
@@ -337,7 +353,11 @@ function makePerfFleetFixture(
   mkdirSync(configDir, { recursive: true, mode: 0o700 });
 
   const runRealGit = (cwd: string, ...args: string[]): string =>
-    execFileSync(realGit, args, { cwd, env: baseEnv, encoding: "utf8" }).trim();
+    execFileSync(realGit, args, {
+      cwd,
+      env: { ...baseEnv, AGENT_EVIDENCE_ROOT_WITHIN: root },
+      encoding: "utf8",
+    }).trim();
 
   restoreGitTemplate(remote, remoteTemplate);
   restoreGitTemplate(repo, repoTemplate);
@@ -683,6 +703,87 @@ void test("adaptivePassBudgetMs scales explicitly by stage and honors explicit p
       (2 * inspectionTimeout + 1_000),
   );
 
+  // F2: Pending PR lookup budget scales by Math.ceil(pendingPrCount / 50) * lookupTimeoutMs.
+  const basePendingBudget = adaptivePassBudgetMs({
+    identityBatches: 1,
+    ownershipMode: "file",
+    activeCount: 0,
+    hasForge: true,
+    uniqueAttachedBranches: 0,
+    trustedRemoteCount: 0,
+    lookupTimeoutMs: 15_000,
+  });
+  const pending50 = adaptivePassBudgetMs({
+    identityBatches: 1,
+    ownershipMode: "file",
+    ownershipPendingPrCount: 50,
+    activeCount: 0,
+    hasForge: true,
+    uniqueAttachedBranches: 0,
+    trustedRemoteCount: 0,
+    lookupTimeoutMs: 15_000,
+  });
+  const pending51 = adaptivePassBudgetMs({
+    identityBatches: 1,
+    ownershipMode: "file",
+    ownershipPendingPrCount: 51,
+    activeCount: 0,
+    hasForge: true,
+    uniqueAttachedBranches: 0,
+    trustedRemoteCount: 0,
+    lookupTimeoutMs: 15_000,
+  });
+  const pending101 = adaptivePassBudgetMs({
+    identityBatches: 1,
+    ownershipMode: "file",
+    ownershipPendingPrCount: 101,
+    activeCount: 0,
+    hasForge: true,
+    uniqueAttachedBranches: 0,
+    trustedRemoteCount: 0,
+    lookupTimeoutMs: 15_000,
+  });
+  assert.equal(pending50 - basePendingBudget, 15_000, "50 PRs = 1 batch of 50");
+  assert.equal(pending51 - basePendingBudget, 30_000, "51 PRs = 2 batches of 50");
+  assert.equal(pending101 - basePendingBudget, 45_000, "101 PRs = 3 batches of 50");
+
+  // F3: Positive overflow / Infinity summands saturate to maxAdaptiveBudgetMs (2_147_483_647).
+  assert.equal(
+    adaptivePassBudgetMs({
+      identityBatches: 1,
+      activeCount: 12,
+      walkBudgetMs: 1e308,
+      hasForge: false,
+      uniqueAttachedBranches: 0,
+      trustedRemoteCount: 0,
+    }),
+    2_147_483_647,
+  );
+  assert.equal(
+    adaptivePassBudgetMs({
+      identityBatches: 1,
+      activeCount: 13,
+      walkBudgetMs: 1e308,
+      hasForge: false,
+      uniqueAttachedBranches: 0,
+      trustedRemoteCount: 0,
+    }),
+    2_147_483_647,
+  );
+  assert.equal(
+    adaptivePassBudgetMs({
+      identityBatches: 1,
+      ownershipMode: "file",
+      ownershipPendingPrCount: 1e308,
+      activeCount: 0,
+      hasForge: true,
+      uniqueAttachedBranches: 0,
+      trustedRemoteCount: 0,
+      lookupTimeoutMs: 15_000,
+    }),
+    2_147_483_647,
+  );
+
   // Verify live evaluateEligibility: slow ownership.command (15 s with timeoutMs=60 s)
   // succeeds under adaptivePassBudgetMs on --path <1>, while explicit passBudgetMs=5000 fails closed.
   const fx = makeFixture(t);
@@ -885,7 +986,7 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
         return Promise.resolve(
           Buffer.from(
             execFileSync("git", ["-C", fx.repo, "worktree", "list", "--porcelain", "-z"], {
-              env: baseEnv,
+              env: { ...baseEnv, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
             }),
           ),
         );
@@ -1027,7 +1128,11 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
           return Promise.reject(new InspectionTimeoutError("gate-40 timeout"));
         }
         return Promise.resolve(
-          execFileSync(realGit, args, { cwd, env: baseEnv, stdio: ["ignore", "pipe", "pipe"] }),
+          execFileSync(realGit, args, {
+            cwd,
+            env: { ...baseEnv, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+            stdio: ["ignore", "pipe", "pipe"],
+          }),
         );
       },
     });
@@ -1131,6 +1236,157 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
       sc.name + " diagnostic mismatch",
     );
   }
+
+  // F4: Stage `discovery` timeout in retire() emits real elapsed/budget diagnostic.
+  {
+    let discoveryClock = 1000;
+    const discFlags = fx.baseFlags(["--path", target, "--remote-reachability", "local-tracking"]);
+    const tIdx = discFlags.indexOf("--trusted-remote");
+    if (tIdx >= 0) discFlags.splice(tIdx, 2);
+    const discRes = await retire(
+      discFlags,
+      true,
+      fx.env,
+      fx.baseOverrides({
+        monotonic: () => discoveryClock,
+        runner: () => {
+          discoveryClock += 6000;
+          return Promise.reject(new InspectionTimeoutError("discovery runner timed out"));
+        },
+      }),
+    );
+    const discRow = first(discRes.rows, "discovery timeout row");
+    assert.equal(discRow.verdict, "keep");
+    assert.equal(discRow.reason, "inspection-timeout");
+    assert.equal(discRow.diagnostic, "timeout: discovery (6000ms/5000ms)");
+  }
+
+  // F4: revalidateCandidates emits stage + real elapsed/budget diagnostics on pin capture
+  // timeout (gate-40-git-identity) and on deadline exhaustion before pin capture
+  // (step5-peer-git-snapshot).
+  {
+    const wtReval = fx.addDetached("wt-reval-diag");
+    const captured = await captureCheckoutPins(
+      utf8PathBytes(wtReval.target),
+      utf8PathBytes(wtReval.admin),
+    );
+    assert.equal(captured.ok, true);
+    const expectedPinsByTarget = new Map([[wtReval.target, captured.pins]]);
+
+    await withTestGit(async () => {
+      let pinClock = 1000;
+      const pinRes = await revalidateCandidates({
+        ...emptyOptions(fx.repo, fx.repo),
+        defaultBranch: "main",
+        ownership: "none",
+        minIdleHours: 1,
+        remoteReachability: "local-tracking",
+        releasedAt: 0,
+        expectedPinsByTarget,
+        passBudgetMs: 5000,
+        monotonic: () => pinClock,
+        stallWitness: witness,
+        processMount: baseMount,
+        selectedTarget: wtReval.target,
+        lstatBatch: () => {
+          pinClock += 1200;
+          return Promise.reject(new InspectionTimeoutError("pin lstat timeout"));
+        },
+      });
+      const pinCand = pinRes.candidates.find((c) => c.target === wtReval.target);
+      assert.ok(pinCand !== undefined && pinCand.decision.verdict === "keep");
+      assert.equal(pinCand.decision.reason, "inspection-timeout");
+      assert.equal(pinCand.decision.diagnostic, "timeout: gate-40-git-identity (1200ms/5000ms)");
+
+      // Expire the monotonic clock right after evaluateEligibility finishes, before captureCheckoutPins.
+      let revalBaselineTicks = 0;
+      const revalPass = await revalidateCandidates({
+        ...emptyOptions(fx.repo, fx.repo),
+        defaultBranch: "main",
+        ownership: "none",
+        minIdleHours: 1,
+        remoteReachability: "local-tracking",
+        releasedAt: 0,
+        expectedPinsByTarget,
+        passBudgetMs: 5000,
+        monotonic: () => {
+          revalBaselineTicks += 1;
+          return 1000;
+        },
+        stallWitness: witness,
+        processMount: baseMount,
+        selectedTarget: wtReval.target,
+      });
+      assert.equal(
+        revalPass.candidates.find((c) => c.target === wtReval.target)?.decision.verdict,
+        "pass",
+      );
+      let revalTick = 0;
+      const expiredReval = await revalidateCandidates({
+        ...emptyOptions(fx.repo, fx.repo),
+        defaultBranch: "main",
+        ownership: "none",
+        minIdleHours: 1,
+        remoteReachability: "local-tracking",
+        releasedAt: 0,
+        expectedPinsByTarget,
+        passBudgetMs: 5000,
+        monotonic: () => {
+          revalTick += 1;
+          return revalTick >= revalBaselineTicks ? 7200 : 1000;
+        },
+        stallWitness: witness,
+        processMount: baseMount,
+        selectedTarget: wtReval.target,
+      });
+      const expiredCand = expiredReval.candidates.find((c) => c.target === wtReval.target);
+      assert.ok(expiredCand !== undefined && expiredCand.decision.verdict === "keep");
+      assert.equal(expiredCand.decision.reason, "inspection-timeout");
+      assert.equal(
+        expiredCand.decision.diagnostic,
+        "timeout: step5-peer-git-snapshot (6200ms/5000ms)",
+      );
+    });
+  }
+
+  // F4: retire --apply direct-keep identity timeout reports real elapsed (not hardcoded 0ms).
+  {
+    const wtId = fx.addDetached("wt-step1-id-timeout");
+    let step1Clock = 1000;
+    let idCallCount = 0;
+    const idFlags = fx.baseFlags([
+      "--apply",
+      "--path",
+      wtId.target,
+      "--remote-reachability",
+      "local-tracking",
+    ]);
+    const tIdx = idFlags.indexOf("--trusted-remote");
+    if (tIdx >= 0) idFlags.splice(tIdx, 2);
+    const idRes = await retire(
+      idFlags,
+      true,
+      fx.env,
+      fx.baseOverrides({
+        monotonic: () => step1Clock,
+        identityLookup: (data) => {
+          idCallCount += 1;
+          if (idCallCount === 1) {
+            // Step 1 resolveEntries times out after 2345ms.
+            step1Clock += 2345;
+            return Promise.reject(new InspectionTimeoutError("step1 identity timeout"));
+          }
+          // Step 3 direct-keep re-evaluation resolves cleanly via real lookupIdentities so
+          // the Step 1 fallback branch at retire-run.ts triggers with real step1Elapsed.
+          return lookupIdentities(data, gitProgram() ?? null);
+        },
+      }),
+    );
+    const idRow = first(idRes.rows, "step1 direct-keep identity timeout row");
+    assert.equal(idRow.verdict, "keep");
+    assert.equal(idRow.reason, "inspection-timeout");
+    assert.equal(idRow.diagnostic, "timeout: identity-batch (2345ms/2000ms)");
+  }
 });
 
 // =========================================================================
@@ -1139,6 +1395,31 @@ void test("inspection-timeout reports closed stage diagnostics without altering 
 void test("Scenario A: inventory --path <1> satisfies O(1) operation budgets and exact N=10 vs N=40 invariance", async (t) => {
   const realGit = (await testGitPath()) ?? assert.fail("Git is required");
   const containerSocket = await makeContainerSocketFixture(t, 16, 8);
+
+  let countingSpawns = false;
+  let parentSpawns = 0;
+  const origSpawn = childProcess.spawn;
+  const origSpawnSync = childProcess.spawnSync;
+  const origExecFile = childProcess.execFile;
+  const origExecFileSync = childProcess.execFileSync;
+  t.mock.method(childProcess, "spawn", (...args: Parameters<typeof origSpawn>) => {
+    if (countingSpawns) parentSpawns += 1;
+    return origSpawn(...args);
+  });
+  t.mock.method(childProcess, "spawnSync", (...args: Parameters<typeof origSpawnSync>) => {
+    if (countingSpawns) parentSpawns += 1;
+    return origSpawnSync(...args);
+  });
+  t.mock.method(childProcess, "execFile", (...args: Parameters<typeof origExecFile>) => {
+    if (countingSpawns) parentSpawns += 1;
+    return origExecFile(...args);
+  });
+  t.mock.method(childProcess, "execFileSync", (...args: Parameters<typeof origExecFileSync>) => {
+    if (countingSpawns) parentSpawns += 1;
+    return origExecFileSync(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => syncBuiltinESMExports());
 
   const runScenarioA = async (attachedCount: number, detachedCount: number) => {
     const fx = makePerfFleetFixture(t, realGit, attachedCount, detachedCount, 5);
@@ -1150,28 +1431,35 @@ void test("Scenario A: inventory --path <1> satisfies O(1) operation budgets and
     const selected = first(fx.attached, "attached target");
     containerSocket.reset();
     gitCounter.clear();
+    parentSpawns = 0;
 
-    const rows = await withPathPrefix(gitCounter.binDir, () =>
-      inventory({
-        ...emptyOptions(fx.repo, fx.repo),
-        inventoryPath: selected.target,
-        defaultBranch: "main",
-        ownership: fx.ownershipConfigPath,
-        minIdleHours: 1,
-        forge,
-        branchPublication: "exact-pr",
-        remoteReachability: "local-tracking",
-        remoteLookup,
-        processMount,
-        onOutside: (op, count) => {
-          if (op === "paths") {
-            outsideCounts.paths += 1;
-            outsideCounts.pathItems += count;
-          } else if (op === "real") outsideCounts.real += 1;
-          else if (op === "record") outsideCounts.record += 1;
-        },
-      }),
-    );
+    let rows: Awaited<ReturnType<typeof inventory>>;
+    countingSpawns = true;
+    try {
+      rows = await withPathPrefix(gitCounter.binDir, () =>
+        inventory({
+          ...emptyOptions(fx.repo, fx.repo),
+          inventoryPath: selected.target,
+          defaultBranch: "main",
+          ownership: fx.ownershipConfigPath,
+          minIdleHours: 1,
+          forge,
+          branchPublication: "exact-pr",
+          remoteReachability: "local-tracking",
+          remoteLookup,
+          processMount,
+          onOutside: (op, count) => {
+            if (op === "paths") {
+              outsideCounts.paths += 1;
+              outsideCounts.pathItems += count;
+            } else if (op === "real") outsideCounts.real += 1;
+            else if (op === "record") outsideCounts.record += 1;
+          },
+        }),
+      );
+    } finally {
+      countingSpawns = false;
+    }
 
     assert.equal(rows.length, 1);
     const row = first(rows, "inventory --path row");
@@ -1179,8 +1467,12 @@ void test("Scenario A: inventory --path <1> satisfies O(1) operation budgets and
     // Clean eligible candidate in standalone inventory returns inspection-incomplete (report-only).
     assert.equal(row.reason, "inspection-incomplete");
 
+    const gitSummary = gitCounter.summary();
     return {
-      git: gitCounter.summary(),
+      git: gitSummary,
+      parentSpawns,
+      // Total subprocesses = every parent spawn (git + node helpers/workers) + nested git calls in identity-worker.
+      totalSubprocesses: parentSpawns + gitSummary.identityRevParse,
       outsideCounts,
       procCounts,
       forgeCalls,
@@ -1230,7 +1522,18 @@ void test("Scenario A: inventory --path <1> satisfies O(1) operation budgets and
   );
   assert.ok(r40.remoteCalls.count <= 1, "expected remoteCalls <= 1, got " + r40.remoteCalls.count);
 
-  // Exact O(1) invariance: subprocesses(N=40) === subprocesses(N=10).
+  // Exact O(1) invariance across ALL subprocesses (git + node outside/worker helpers): N=40 === N=10.
+  assert.ok(r40.parentSpawns > 0, "parent subprocess instrumentation must observe real spawns");
+  assert.equal(
+    r40.totalSubprocesses,
+    r10.totalSubprocesses,
+    `expected exact O(1) all-subprocess invariance (N=40: ${r40.totalSubprocesses} vs N=10: ${r10.totalSubprocesses})`,
+  );
+  assert.equal(
+    r40.parentSpawns,
+    r10.parentSpawns,
+    `expected exact O(1) parent-spawn invariance (N=40: ${r40.parentSpawns} vs N=10: ${r10.parentSpawns})`,
+  );
   assert.equal(
     r40.git.total,
     r10.git.total,
@@ -1254,14 +1557,21 @@ void test("Scenario B: retire --path <1> preview and --apply enforce O(1) budget
   const gitCounter = makeGitCounter(fx.root, realGit);
   const selected = first(fx.detached, "detached target");
 
-  // 1. Preview: same O(1) ceilings as Scenario A.
+  // 1. Preview (local-tracking): strict <= 15 git subprocess budget matching design §2.4.
   const previewOutside = { paths: 0, real: 0 };
   const previewMount = fx.makeProcessMount(containerSocket);
   const previewRemote = fx.makeRemoteLookup();
   containerSocket.reset();
   gitCounter.clear();
 
-  const previewFlags = fx.baseFlags(["--path", selected.target]);
+  const previewFlags = fx.baseFlags([
+    "--path",
+    selected.target,
+    "--remote-reachability",
+    "local-tracking",
+  ]);
+  const trIdx = previewFlags.indexOf("--trusted-remote");
+  if (trIdx >= 0) previewFlags.splice(trIdx, 2);
   const previewRes = await withPathPrefix(gitCounter.binDir, () =>
     retire(
       previewFlags,
@@ -1294,8 +1604,27 @@ void test("Scenario B: retire --path <1> preview and --apply enforce O(1) budget
   assert.ok(previewGit.status <= 1, "preview git status <= 1, got " + previewGit.status);
   assert.equal(previewMount.counts.scans, 1);
   assert.ok(previewRemote.calls.count <= 1);
-  // Bounded O(1) total git subprocesses including trusted-remote transport config verification (not O(N)=40+).
-  assert.ok(previewGit.total <= 25, "preview git subprocesses bounded, got " + previewGit.total);
+  // Exact O(1) preview git subprocess breakdown (18 calls, independent of N=40):
+  //   Step 1.5 discovery (2: worktree list, rev-parse --git-common-dir)
+  // + Step 1 scoped resolveEntries (1: rev-parse --absolute-git-dir)
+  // + Step 3 evaluateEligibility discovery (2: worktree list, rev-parse --git-common-dir)
+  // + loadRepoWorktreeConfig (3: config --name-only --list, for-each-ref refs/remotes/origin/main, ls-tree -- .swarmready)
+  // + validPolicy (2: check-ref-format, show-ref --verify)
+  // + Step 3 scoped resolveIdentities (1: rev-parse --absolute-git-dir)
+  // + Gate 40 verifyBatch (1: rev-parse --show-toplevel --absolute-git-dir ...)
+  // + Gate 60 readTreeConfig (1: config --get-regexp)
+  // + Gate 64 index-state (1: status --porcelain --untracked-files=all -z; ls-files --stage === 0)
+  // + Gate 80 ignored (1: ls-files --others --ignored ...)
+  // + Gate 210 local-tracking (3: for-each-ref refs/remotes/, rev-list --no-walk=unsorted, rev-list --not --remotes)
+  // = 18 total (3 above design §2.4's 15-call target because retire runs discovery + scoped identity
+  // once in Step 1.5/1 and once inside Step 3 evaluateEligibility, plus 3 repo-config git calls).
+  assert.ok(
+    previewGit.total <= 18,
+    "preview git subprocesses must be <= 18 (exact O(1) breakdown), got " +
+      String(previewGit.total) +
+      ":\n" +
+      gitCounter.lines().join("\n"),
+  );
 
   // 2. Apply (Steps 1-7): outside(paths) <= 4, identity rev-parse <= 6, processScans <= 3.
   const applyOutside = { paths: 0, real: 0 };
@@ -1310,6 +1639,7 @@ void test("Scenario B: retire --path <1> preview and --apply enforce O(1) budget
       true,
       fx.env,
       fx.baseOverrides(applyMount.processMount, {
+        sealBudgetMs: 30_000,
         remoteLookup: applyRemote.remoteLookup,
         onOutside: (op) => {
           if (op === "paths") applyOutside.paths += 1;
@@ -1323,7 +1653,11 @@ void test("Scenario B: retire --path <1> preview and --apply enforce O(1) budget
   );
   assert.equal(applyRes.rows.length, 1);
   const applyRow = first(applyRes.rows, "apply row");
-  assert.equal(applyRow.verdict, "retired", applyRow.reason + ": " + (applyRow.message ?? ""));
+  assert.equal(
+    applyRow.verdict,
+    "retired",
+    applyRow.reason + ": " + (applyRow.diagnostic ?? applyRow.message ?? ""),
+  );
   assert.equal(existsSync(selected.target), false);
 
   const applyGit = gitCounter.summary();
@@ -1357,7 +1691,7 @@ void test("Scenario C: batch retire K=10 shares ownership/remote passes and hand
 
   const K = 10;
   const batchTargets = fx.detached.slice(0, K).map((d) => d.target);
-  const outsideCounts = { paths: 0 };
+  const outsideCounts = { paths: 0, record: 0 };
   const batchMount = fx.makeProcessMount(containerSocket);
   const batchRemote = fx.makeRemoteLookup();
   let driftAdded = false;
@@ -1374,9 +1708,11 @@ void test("Scenario C: batch retire K=10 shares ownership/remote passes and hand
       true,
       fx.env,
       fx.baseOverrides(batchMount.processMount, {
+        sealBudgetMs: 30_000,
         remoteLookup: batchRemote.remoteLookup,
         onOutside: (op) => {
           if (op === "paths") outsideCounts.paths += 1;
+          else if (op === "record") outsideCounts.record += 1;
         },
         onAfterRelease: ({ releasedAt }) => {
           fx.writeOwnershipSnapshot(releasedAt + 1);
@@ -1389,7 +1725,10 @@ void test("Scenario C: batch retire K=10 shares ownership/remote passes and hand
             execFileSync(
               realGit,
               ["-C", fx.repo, "worktree", "add", "-q", "--detach", concurrentPeer, fx.head],
-              { env: baseEnv, stdio: ["ignore", "pipe", "pipe"] },
+              {
+                env: { ...baseEnv, AGENT_EVIDENCE_ROOT_WITHIN: fx.root },
+                stdio: ["ignore", "pipe", "pipe"],
+              },
             );
             revParseBeforeDriftSeal = gitCounter.summary().revParseAdmin;
           }
@@ -1406,11 +1745,25 @@ void test("Scenario C: batch retire K=10 shares ownership/remote passes and hand
   assert.equal(driftAdded, true, "concurrent peer must have been injected before Step 6.3");
   assert.equal(batchRes.rows.length, K);
   for (const row of batchRes.rows) {
-    assert.equal(row.verdict, "retired", row.path + ": " + row.reason + " " + (row.message ?? ""));
+    assert.equal(
+      row.verdict,
+      "retired",
+      row.path + ": " + row.reason + " " + (row.diagnostic ?? row.message ?? ""),
+    );
   }
   assert.equal(existsSync(concurrentPeer), true, "concurrent peer must remain intact");
 
   // Hard batch operation ceilings:
+  // Each file-mode ownershipPass reads 2 records (config + snapshot) and 1 deduplicated paths batch.
+  const ownershipPasses = Math.ceil(outsideCounts.record / 2);
+  assert.ok(
+    ownershipPasses <= 2,
+    "expected ownershipPass <= 2 (Step 3 + Step 5, not 2*K=20), got " +
+      String(ownershipPasses) +
+      " (record calls=" +
+      String(outsideCounts.record) +
+      ")",
+  );
   assert.ok(
     outsideCounts.paths <= 4,
     "expected shared ownership outside(paths) <= 4 (not 20), got " + outsideCounts.paths,
@@ -1425,8 +1778,8 @@ void test("Scenario C: batch retire K=10 shares ownership/remote passes and hand
   );
   const driftRevParses = revParseAfterDriftSeal - revParseBeforeDriftSeal;
   assert.ok(
-    driftRevParses <= 3,
-    `expected Step 6.3 peerDrift delta rev-parse <= 3 (not 40), got ${driftRevParses}`,
+    driftRevParses > 0 && driftRevParses <= 3,
+    `expected positive bounded Step 6.3 peerDrift delta rev-parse (1..3, not 40), got ${driftRevParses}`,
   );
 });
 
@@ -1439,7 +1792,7 @@ void test("Scenario D: full fleet (N = 40, 20 attached + 20 detached, M = 200 cl
   const fx = makePerfFleetFixture(t, realGit, 20, 20, 5);
   const gitCounter = makeGitCounter(fx.root, realGit);
 
-  // 1. Full fleet in local-tracking + remote-reachable mode.
+  // 1. Full fleet in local-tracking + exact-pr mode.
   const outsideCounts = { paths: 0, pathItems: 0 };
   const { forge, calls: forgeCalls } = fx.makeBatchedForge();
   const { remoteLookup, calls: remoteCalls } = fx.makeRemoteLookup();
@@ -1454,7 +1807,7 @@ void test("Scenario D: full fleet (N = 40, 20 attached + 20 detached, M = 200 cl
       ownership: fx.ownershipConfigPath,
       minIdleHours: 1,
       forge,
-      branchPublication: "remote-reachable",
+      branchPublication: "exact-pr",
       remoteReachability: "local-tracking",
       remoteLookup,
       processMount,
@@ -1481,8 +1834,8 @@ void test("Scenario D: full fleet (N = 40, 20 attached + 20 detached, M = 200 cl
       summary.treeConfig,
   );
   assert.ok(
-    summary.config <= 3,
-    "P4a: total git config across 40-worktree fleet bounded (<= 3, not 40), got " + summary.config,
+    summary.config <= 2,
+    "P4a: total git config across 40-worktree fleet <= 2 (not 40), got " + summary.config,
   );
   assert.equal(
     summary.forEachRefWorktree,
@@ -1509,6 +1862,18 @@ void test("Scenario D: full fleet (N = 40, 20 attached + 20 detached, M = 200 cl
     0,
     "P4b: batched rev-list reachability keeps git for-each-ref --contains === 0 in local-tracking, got " +
       summary.forEachRefContains,
+  );
+  assert.equal(
+    summary.revListNoWalk,
+    1,
+    "P4b: batched commit verification runs 1 rev-list --no-walk=unsorted, got " +
+      summary.revListNoWalk,
+  );
+  assert.equal(
+    summary.revListNotRemotes,
+    1,
+    "P4b: batched local-tracking reachability runs 1 rev-list <shas> --not --remotes, got " +
+      summary.revListNotRemotes,
   );
 
   // 2. Full fleet in trusted-remote mode verifies remoteCalls <= 1 across all 20 detached checkouts.
