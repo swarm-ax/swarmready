@@ -106,7 +106,7 @@ export function checkUnpublishedHeadPreview(command: readonly string[]): void {
       }),
     );
     const claim = (locator: object) => ({ owner_ref: "task", state: "active", ...locator });
-    function writeSnapshot(claims: object[], unclaimed?: "unknown", requireClearPin?: boolean) {
+    function writeSnapshot(claims: object[], unclaimed?: "unknown") {
       const now = Date.now();
       writeFileSync(
         snapshot,
@@ -118,7 +118,6 @@ export function checkUnpublishedHeadPreview(command: readonly string[]): void {
           sources: [{ id: "plans", status: "ok" }],
           claims,
           unclaimed,
-          ...(requireClearPin === undefined ? {} : { require_clear_pin: requireClearPin }),
         }),
       );
     }
@@ -227,13 +226,32 @@ export function checkUnpublishedHeadPreview(command: readonly string[]): void {
     const stalePin = checkoutPin(pinRecreated);
     run(["worktree", "remove", "--force", pinRecreated]);
     run(["worktree", "add", "-q", "--detach", pinRecreated, "HEAD"]);
-    writeSnapshot(
-      [
+    const applyOwnership = join(root, "ownership-apply.json");
+    const applyClaims = join(root, "claims-apply.json");
+    writeFileSync(
+      applyClaims,
+      JSON.stringify([
         claim({ state: "clear", path: pinMatched, checkout_pin: matchedPin }),
         claim({ state: "clear", path: pinRecreated, checkout_pin: stalePin }),
-      ],
-      "unknown",
-      true,
+      ]),
+    );
+    writeFileSync(
+      applyOwnership,
+      JSON.stringify({
+        repo: claimRepo,
+        requiredSources: ["plans"],
+        maxAgeMs: 600_000,
+        timeoutMs: 5_000,
+        // Step 5 revalidation requires observed_at >= releasedAt; emit a fresh
+        // observation on each pass (Step 3 and Step 5), matching a real producer.
+        command: [
+          process.execPath,
+          "-e",
+          "const now=Date.now(),claims=JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8'));process.stdout.write(JSON.stringify({repo:process.argv[2],observed_at:new Date(now).toISOString(),valid_until:new Date(now+600000).toISOString(),complete:true,sources:[{id:'plans',status:'ok'}],unclaimed:'unknown',require_clear_pin:true,claims}))",
+          applyClaims,
+          claimRepo,
+        ],
+      }),
     );
     const applyResult = runCommand(
       "/usr/bin/env",
@@ -247,7 +265,7 @@ export function checkUnpublishedHeadPreview(command: readonly string[]): void {
         "--default-branch",
         "main",
         "--ownership",
-        ownership,
+        applyOwnership,
         "--github-repo",
         slug,
         "--branch-publication",
@@ -276,8 +294,10 @@ export function checkUnpublishedHeadPreview(command: readonly string[]): void {
         }
       ).data.map((row) => [row.path, row]),
     );
+    assert.equal(applyRows.get(pinMatched)?.ownership, "snapshot", applyDetail);
     assert.equal(applyRows.get(pinMatched)?.reason, "retired", applyDetail);
     assert.equal(existsSync(pinMatched), false, applyDetail);
+    assert.equal(applyRows.get(pinRecreated)?.ownership, "snapshot", applyDetail);
     assert.equal(applyRows.get(pinRecreated)?.reason, "unknown-orchestration-owner", applyDetail);
     assert.match(
       applyRows.get(pinRecreated)?.next ?? "",

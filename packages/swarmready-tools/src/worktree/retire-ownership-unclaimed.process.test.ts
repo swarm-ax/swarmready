@@ -278,3 +278,68 @@ void test("WL-unknown-orchestration-owner checkout_pin blocks recreated checkout
     assert.ok(existsSync(retained));
   }
 });
+
+void test("WL-unknown-orchestration-owner checkout_pin apply refreshes via command producer across Step 5", async (t) => {
+  const { fx, flags } = openWorld(t);
+  const matching = fx.addDetached("wt-pin-cmd-match");
+  const recreated = fx.addDetached("wt-pin-cmd-recreated");
+  const matchPin = {
+    target: pinFor(matching.target),
+    git_file: pinFor(join(matching.target, ".git")),
+  };
+  const oldRecreatedPin = {
+    target: pinFor(recreated.target),
+    git_file: pinFor(join(recreated.target, ".git")),
+  };
+  fx.git(fx.repo, "worktree", "remove", "--force", recreated.target);
+  fx.git(fx.repo, "worktree", "add", "-q", "--detach", recreated.target, "HEAD");
+  ageTree(
+    recreated.target,
+    realpathSync(fx.git(recreated.target, "rev-parse", "--absolute-git-dir")),
+  );
+  const claimsFile = join(fx.root, "claims-apply.json");
+  const cmdConfig = join(fx.root, "ownership-apply.json");
+  writeFileSync(
+    claimsFile,
+    JSON.stringify([
+      { state: "clear", owner_ref: "task", path: matching.target, checkout_pin: matchPin },
+      {
+        state: "clear",
+        owner_ref: "task",
+        path: recreated.target,
+        checkout_pin: oldRecreatedPin,
+      },
+    ]),
+  );
+  writeFileSync(
+    cmdConfig,
+    JSON.stringify({
+      repo: repository,
+      requiredSources: [source],
+      maxAgeMs: 60_000,
+      timeoutMs: 5_000,
+      command: [
+        process.execPath,
+        "-e",
+        "const now=Date.now(),claims=JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8'));process.stdout.write(JSON.stringify({repo:process.argv[2],observed_at:new Date(now).toISOString(),valid_until:new Date(now+60000).toISOString(),complete:true,sources:[{id:process.argv[3],status:'ok'}],unclaimed:'unknown',require_clear_pin:true,claims}))",
+        claimsFile,
+        repository,
+        source,
+      ],
+    }),
+  );
+  const cmdFlags = flags("--path", matching.target, "--path", recreated.target).map((v, i, all) =>
+    all[i - 1] === "--ownership" ? cmdConfig : v,
+  );
+  // Real advancing wall clock (no frozen now override), matching retire-publication.ts.
+  const result = await retire(cmdFlags, true, fx.env, fx.baseOverrides());
+  const rows = new Map(result.rows.map((row) => [row.path, row]));
+  assert.equal(rows.get(matching.target)?.ownership, "snapshot", JSON.stringify(result.rows));
+  assert.equal(rows.get(matching.target)?.reason, "retired", JSON.stringify(result.rows));
+  assert.equal(existsSync(matching.target), false);
+  const kept = rows.get(recreated.target);
+  assert.equal(kept?.ownership, "snapshot", JSON.stringify(kept));
+  assert.equal(kept.reason, "unknown-orchestration-owner", JSON.stringify(kept));
+  assert.match(kept.next, / # checkout_pin mismatch; attribute live checkout generation/u);
+  assert.ok(existsSync(recreated.target));
+});
