@@ -275,11 +275,11 @@ void test("git-identity reports inspection-timeout on StalledWitnessError and bl
   });
 });
 
-for (const phase of ["paths", "inodes"] as const)
+for (const phase of ["paths", "lstat"] as const)
   void test(
-    "git-identity fails closed with inspection-timeout when shared outsideBatch(" +
-      phase +
-      ") hits its deadline",
+    "git-identity fails closed with inspection-timeout when shared " +
+      (phase === "paths" ? "outsideBatch(paths)" : "outsideLstatBatch") +
+      " hits its deadline",
     async (t) => {
       const fixture = makeFixture(t);
       await withGitSelection(async () => {
@@ -305,7 +305,12 @@ for (const phase of ["paths", "inodes"] as const)
           "spawn",
           (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
             const argv = spawnArgs[1];
-            const isTargetBatch = Array.isArray(argv) && argv.includes(phase);
+            const isTargetBatch =
+              Array.isArray(argv) &&
+              (phase === "paths"
+                ? argv.includes("paths")
+                : argv.includes("lstat-batch") ||
+                  argv.some((item) => typeof item === "string" && item.includes("lstatSync(raw")));
             const child = realSpawn(...spawnArgs);
             if (isTargetBatch) clock += 3000;
             return child;
@@ -356,9 +361,28 @@ void test("verifyBatch returns typed outcomes, preserves verified() contract, an
     );
     const outcomes = await verifyBatch([timedOutCtx, healthyCtx]);
     assert.deepEqual(outcomes.get(timedOutCtx), { kind: "timeout" });
-    assert.deepEqual(outcomes.get(healthyCtx), {
-      kind: "verified",
-      admin: fixture.secondCandidate.admin,
+    const healthyOutcome = outcomes.get(healthyCtx);
+    assert.equal(healthyOutcome?.kind, "verified");
+    assert.equal(healthyOutcome.admin, fixture.secondCandidate.admin);
+    const targetStat = statSync(fixture.secondCandidate.target, { bigint: true });
+    const gitStat = statSync(join(fixture.secondCandidate.target, ".git"), { bigint: true });
+    const adminStat = statSync(fixture.secondCandidate.admin, { bigint: true });
+    assert.deepEqual(healthyOutcome.pins, {
+      target: {
+        dev: String(targetStat.dev),
+        ino: String(targetStat.ino),
+        birthtimeNs: String(targetStat.birthtimeNs),
+      },
+      gitFile: {
+        dev: String(gitStat.dev),
+        ino: String(gitStat.ino),
+        birthtimeNs: String(gitStat.birthtimeNs),
+      },
+      admin: {
+        dev: String(adminStat.dev),
+        ino: String(adminStat.ino),
+        birthtimeNs: String(adminStat.birthtimeNs),
+      },
     });
 
     // Existing verified() callers keep their string | false contract.

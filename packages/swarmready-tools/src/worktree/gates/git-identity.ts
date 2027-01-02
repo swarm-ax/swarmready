@@ -15,6 +15,7 @@ export const gate: Gate = {
       const outcome = (await pass.verified).get(context);
       if (outcome?.kind === "verified") {
         context.admin = outcome.admin;
+        context.pins = outcome.pins;
         return undefined;
       }
       if (outcome?.kind === "timeout") return timeout;

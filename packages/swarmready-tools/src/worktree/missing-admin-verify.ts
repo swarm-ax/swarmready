@@ -767,7 +767,15 @@ export async function verifyMissingAdmin(
             unchanged(root, lstatSync(target, { bigint: true })) &&
             readlinkSync(fdPath(targetFd)) === target,
         );
-        requireProof(ctx.ownership.check({ entry: ctx.entry, target, admin }) === "clear");
+        requireProof(
+          ctx.ownership.check({
+            entry: ctx.entry,
+            target,
+            admin,
+            targetPin: proof.pins.target,
+            gitFilePin: proof.pins.gitFile,
+          }) === "clear",
+        );
         const obs = ctx.forgeObservation;
         if (proof.branch !== null) {
           const now = ctx.options.forge?.now();

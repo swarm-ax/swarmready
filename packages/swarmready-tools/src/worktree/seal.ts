@@ -857,7 +857,7 @@ export async function sealCandidate(options: SealCandidateOptions): Promise<Seal
       };
     }
   }
-  const own = ctx.ownership.inspect({ entry, target, admin });
+  const own = ctx.ownership.inspect({ entry, target, admin, pins: ctx.pins });
   if (own.state !== "clear") {
     return {
       ok: false,
