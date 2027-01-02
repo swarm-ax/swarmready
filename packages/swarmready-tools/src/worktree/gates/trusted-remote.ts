@@ -60,7 +60,43 @@ function checkLooseRefs(path: string, prefix: string, names: Set<string>) {
   }
 }
 
-async function commits({ entry, git, admin }: Context) {
+function isEnoent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+// Skip git for-each-ref refs/worktree/ only on files refStorage when
+// <common>/packed-refs, <admin>/packed-refs, and <admin>/refs/worktree are confirmed ENOENT.
+function canSkipWorktreeRefs(common: string, admin: string): boolean {
+  try {
+    if (!lstatSync(join(common, "refs")).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  if (!isEnoent(join(common, "reftable")) || !isEnoent(join(admin, "reftable"))) return false;
+  if (!isEnoent(join(common, "packed-refs"))) return false;
+  if (!isEnoent(join(admin, "packed-refs"))) return false;
+  try {
+    const adminRefs = lstatSync(join(admin, "refs"));
+    if (!adminRefs.isDirectory()) return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+  return isEnoent(join(admin, "refs/worktree"));
+}
+
+async function commits({ entry, git, admin, common }: Context) {
+  // The identity gate verified this admin directory before this gate runs.
+  if (admin === undefined) throw new Error("Unverified worktree admin directory");
+  if (canSkipWorktreeRefs(common, admin)) {
+    const result = new Set<string>();
+    if (entry.branch === null) result.add(entry.head);
+    return result;
+  }
   const refs = lines(
     await git(entry.path, [
       "for-each-ref",
@@ -76,8 +112,6 @@ async function commits({ entry, git, admin }: Context) {
     names.add(name);
     result.add(sha);
   }
-  // The identity gate verified this admin directory before this gate runs.
-  if (admin === undefined) throw new Error("Unverified worktree admin directory");
   checkLooseRefs(join(admin, "refs/worktree"), "refs/worktree", names);
   if (entry.branch === null) result.add(entry.head);
   return result;

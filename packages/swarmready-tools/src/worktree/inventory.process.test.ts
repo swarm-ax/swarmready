@@ -706,13 +706,26 @@ void test("WL-unreadable-git-identity bounds Git discovery in each checkout", as
   assert.ok(direct.length > 0);
   for (const ceiling of direct) assert.equal(ceiling, dirname(topic));
   // A checkout registered through a link stops at its physical parent at either spelling.
+  // Populate refs/worktree/ so Gate 210 runs git at the registered path instead of skipping via lstat.
+  git("-C", topic, "update-ref", "refs/worktree/bound", "HEAD");
   const admin = join(repo, ".git", "worktrees", "child");
   const alias = join(root, "alias");
   symlinkSync(join(root, "harness"), alias);
   writeFileSync(join(admin, "gitdir"), join(alias, "child", ".git") + "\n");
-  const spelled = await calls(join(alias, "child"));
+  const aliasedPhysical: (string | undefined)[] = [];
+  const spelled: (string | undefined)[] = [];
+  const aliasedRows = await inventory(options, (cwd: string, args: string[], ceiling?: string) => {
+    if (cwd === join(alias, "child")) spelled.push(ceiling);
+    if (cwd === topic) aliasedPhysical.push(ceiling);
+    return inspectGit(cwd, args, ceiling);
+  });
+  assert.equal(
+    aliasedRows.find((row) => row.path === join(alias, "child"))?.reason,
+    "unpublished-commit",
+  );
   assert.ok(spelled.length > 0);
-  for (const ceiling of spelled) assert.equal(ceiling, dirname(topic));
+  assert.ok(aliasedPhysical.length > 0);
+  for (const ceiling of [...spelled, ...aliasedPhysical]) assert.equal(ceiling, dirname(topic));
   // Without the ceiling Git climbs from a checkout without .git to a pointer above it.
   rmSync(join(topic, ".git"));
   writeFileSync(join(root, "harness", ".git"), "gitdir: " + admin + "\n");
