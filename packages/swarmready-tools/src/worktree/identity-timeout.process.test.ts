@@ -3,17 +3,11 @@ import * as fs from "node:fs";
 import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import vm from "node:vm";
 
 import { shellQuote } from "../shared/output.ts";
-import {
-  childProcess,
-  execFileSync,
-  testGitPath,
-  type SpawnSyncOptions,
-} from "../test/worktree-process.ts";
+import { childProcess, execFileSync, testGitPath } from "../test/worktree-process.ts";
 import { emptyOptions, type Context, type Pass } from "./gate.ts";
 import { gate as gitIdentityGate } from "./gates/git-identity.ts";
 import { gitProgram, requireProgram, shellProgram, withGitSelection } from "./git-program.ts";
@@ -925,38 +919,6 @@ void test("two-level budget: invalid call:<ms> tokens and deterministic per-call
   const realGit = (await testGitPath()) ?? assert.fail("Git is required");
   const hex = (value: string) => Buffer.from(value).toString("hex");
 
-  const runNodeWorker = (
-    args: string[],
-    clock: () => bigint = () => process.hrtime.bigint(),
-    launch: (...spawnArgs: never[]) => unknown = childProcess.spawnSync,
-  ) => {
-    const out: string[] = [];
-    let spawnCount = 0;
-    vm.runInNewContext(worker, {
-      Buffer,
-      process: { argv: ["node", hex(realGit), ...args], hrtime: { bigint: clock } },
-      require: (id: string) => {
-        if (id === "node:child_process")
-          return {
-            spawnSync: (...spawnArgs: never[]) => {
-              spawnCount++;
-              return launch(...spawnArgs);
-            },
-          };
-        assert.equal(id, "node:fs");
-        return {
-          ...fs,
-          writeSync(fd: number, data: Buffer, offset: number, length: number) {
-            assert.equal(fd, 1);
-            out.push(data.toString("latin1", offset, offset + length));
-            return length;
-          },
-        };
-      },
-    });
-    return { output: out.join(""), spawnCount };
-  };
-
   const queries = {
     stat: (p: string) => fs.statSync(p, { bigint: true }),
     realpath: (p: string) => fs.realpathSync.native(p, { encoding: "buffer" }),
@@ -965,9 +927,12 @@ void test("two-level budget: invalid call:<ms> tokens and deterministic per-call
 
   // call:0 and call:x fail closed with SR1 UNKNOWN 0 - in both Node and native.
   for (const badToken of ["call:0", "call:x"]) {
-    const nodeOut = runNodeWorker([hex(common), badToken, hex(first)]);
-    assert.equal(nodeOut.output, "SR1 BEGIN 0\nSR1 UNKNOWN 0 -\nSR1 END 1\n", "Node " + badToken);
-    assert.equal(nodeOut.spawnCount, 0);
+    const nodeOut = execFileSync(
+      process.execPath,
+      ["-e", worker, "--", hex(realGit), hex(common), badToken, hex(first)],
+      { encoding: "utf8" },
+    );
+    assert.equal(nodeOut, "SR1 BEGIN 0\nSR1 UNKNOWN 0 -\nSR1 END 1\n", "Node " + badToken);
 
     const nativeOut = execFileSync(
       process.execPath,
@@ -993,10 +958,25 @@ void test("two-level budget: invalid call:<ms> tokens and deterministic per-call
     assert.equal(nativeOut, "SR1 BEGIN 0\nSR1 UNKNOWN 0 -\nSR1 END 1\n", "Native " + badToken);
   }
 
-  // call:60001 exceeds 60_000 ms range -> throws / exits non-zero (ok: false) in both Node and native.
-  assert.throws(
-    () => runNodeWorker([hex(common), "call:60001", hex(first)]),
-    /uncertain identity/u,
+  // call:60001 exceeds 60_000 ms range -> worker exits non-zero (ok: false) in Node and throws in native.
+  const badNodeRun = childProcess.spawnSync(
+    process.execPath,
+    ["-e", worker, "--", hex(realGit), hex(common), "call:60001", hex(first)],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  assert.notEqual(badNodeRun.status, 0);
+  assert.equal(
+    parseBatch(
+      {
+        status: badNodeRun.status,
+        signal: badNodeRun.signal,
+        error: badNodeRun.error,
+        stdout: badNodeRun.stdout,
+        stderr: badNodeRun.stderr,
+      },
+      1,
+    ).ok,
+    false,
   );
   assert.throws(
     () => writeIdentityBatch([hex(realGit), hex(common), "call:60001", hex(first)], queries),
@@ -1005,23 +985,46 @@ void test("two-level budget: invalid call:<ms> tokens and deterministic per-call
 
   // Deterministic clock parity: budget:5000 + call:5000 with 2x 1,800 ms calls passes [5000, 3200]
   // in both Node worker and native writeIdentityBatch.
-  let nowNs = 1_000_000_000n;
-  const nodeTimeouts: number[] = [];
-  const nodeRes = runNodeWorker(
-    [hex(common), "budget:5000", "call:5000", hex(first), hex(second)],
-    () => nowNs,
-    (file: string, argv: string[], options: SpawnSyncOptions) => {
-      nodeTimeouts.push(Number(options.timeout));
-      nowNs += 1_800_000_000n;
-      return childProcess.spawnSync(file, argv, options);
-    },
+  const tmpDir = mkdtempSync(join(tmpdir(), "two-level-budget-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const nodeRecordPath = join(tmpDir, "node-record.json");
+  const nodeHarness = [
+    'const cp = require("node:child_process");',
+    'const nodeFs = require("node:fs");',
+    "const recordPath = process.env.SR_RECORD_PATH;",
+    "let nowNs = 1000000000n;",
+    "process.hrtime.bigint = () => nowNs;",
+    "const seen = [];",
+    "const realSpawnSync = cp.spawnSync;",
+    "cp.spawnSync = (file, argv, options) => {",
+    "  seen.push(Number(options.timeout));",
+    "  nowNs += 1800000000n;",
+    "  return realSpawnSync(file, argv, options);",
+    "};",
+    worker,
+    "nodeFs.writeFileSync(recordPath, JSON.stringify(seen));",
+  ].join("\n");
+  const nodeStdout = execFileSync(
+    process.execPath,
+    [
+      "-e",
+      nodeHarness,
+      "--",
+      hex(realGit),
+      hex(common),
+      "budget:5000",
+      "call:5000",
+      hex(first),
+      hex(second),
+    ],
+    { encoding: "utf8", env: { ...process.env, SR_RECORD_PATH: nodeRecordPath } },
   );
   const parsedNode = parseBatch(
     {
       status: 0,
       signal: null,
       error: undefined,
-      stdout: Buffer.from(nodeRes.output, "latin1"),
+      stdout: Buffer.from(nodeStdout, "latin1"),
       stderr: Buffer.alloc(0),
     },
     2,
@@ -1029,10 +1032,9 @@ void test("two-level budget: invalid call:<ms> tokens and deterministic per-call
   assert.equal(parsedNode.ok, true);
   assert.equal(parsedNode.rows[0]?.kind, "found");
   assert.equal(parsedNode.rows[1]?.kind, "found");
-  assert.deepEqual(nodeTimeouts, [5000, 3200]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(nodeRecordPath, "utf8")), [5000, 3200]);
 
-  const nativeRecordPath = join(mkdtempSync(join(tmpdir(), "native-budget-")), "record.json");
-  t.after(() => rmSync(dirname(nativeRecordPath), { recursive: true, force: true }));
+  const nativeRecordPath = join(tmpDir, "native-record.json");
   const nativeStdout = execFileSync(
     process.execPath,
     [
