@@ -81,13 +81,18 @@ type GateVerdict = { verdict: "pass" } | ({ verdict: "keep" } & Failure);
 // advance to retirement. Inventory still reports incomplete for a clean pass.
 // Only verified candidates reach the next gate. Share a pass across bounded
 // groups so every remote sees all required patterns in a single lookup.
+export const gateWaveSize = 12;
+const forgeGateWaveSize = 5;
+
 export async function gateVerdicts(contexts: Context[]): Promise<Map<Context, GateVerdict>> {
   const decisions = new Map<Context, GateVerdict>();
   let remaining = contexts;
   for (const gate of gates) {
     const pass: Pass = { candidates: remaining };
-    for (let i = 0; i < remaining.length; i += 5) {
-      const group = remaining.slice(i, i + 5);
+    // Keep forge publication lookups (Gate 200) capped at 5 concurrent queries.
+    const waveSize = gate.order === 200 ? forgeGateWaveSize : gateWaveSize;
+    for (let i = 0; i < remaining.length; i += waveSize) {
+      const group = remaining.slice(i, i + waveSize);
       await Promise.all(
         group.map(async (context) => {
           try {
@@ -205,8 +210,8 @@ async function secondaryWorkingTreeReasons(
   for (const gate of treeGates) {
     if (remaining.length === 0) break;
     const pass: Pass = { candidates: remaining };
-    for (let i = 0; i < remaining.length; i += 5) {
-      const group = remaining.slice(i, i + 5);
+    for (let i = 0; i < remaining.length; i += gateWaveSize) {
+      const group = remaining.slice(i, i + gateWaveSize);
       await Promise.all(
         group.map(async (context) => {
           try {

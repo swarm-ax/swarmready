@@ -63,6 +63,13 @@ export type RemovabilityRootResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly next: string };
 
+function isReadableRegularFile(stat: TreeStat, euid: number | undefined): boolean {
+  if (stat.isDir || (stat.mode & 0o170000) !== 0o100000) return false;
+  if (euid === undefined) return false;
+  if (stat.uid === euid) return (stat.mode & 0o400) !== 0;
+  return (stat.mode & 0o004) !== 0;
+}
+
 function ownedWritableDir(stat: TreeStat, euid: number | undefined): boolean {
   if (!stat.isDir) return false;
   if (euid !== undefined && stat.uid !== euid) return false;
@@ -154,7 +161,6 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
   const mountTable = context.mountTable ?? options.mountTable;
   const rootCheck = checkRemovabilityRoot(target, admin, mountTable, options.treeLstat);
   if (!rootCheck.ok) return { reason: "unremovable-entry", next: rootCheck.next };
-  const stack = [target, admin];
   const adminLogs = join(admin, "logs");
   const headLog = join(adminLogs, "HEAD");
   const adminHead = join(admin, "HEAD");
@@ -163,6 +169,42 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
     reason: "recent-activity",
     next: recentActivityNext(retry, path, adminIndex),
   });
+  // Fail-closed fast path: a recent checkout root or readable regular admin/index
+  // guarantees recent-activity without walking subdirectories. Missing, unreadable,
+  // non-regular (e.g. symlink/dir/special), or aged entries fall through to the full walk.
+  if (clock() >= deadline) return incomplete;
+  if (!insideExcluded(target, excluded)) {
+    const targetStat = statMtime(target, options.treeLstat);
+    if (
+      targetStat !== undefined &&
+      ownedWritableDir(targetStat, euid) &&
+      targetStat.mtimeMs > cutoff
+    )
+      return recent(target);
+  }
+  if (!insideExcluded(admin, excluded) && !insideExcluded(adminIndex, excluded)) {
+    const indexStat = statMtime(adminIndex, options.treeLstat);
+    if (
+      indexStat !== undefined &&
+      isReadableRegularFile(indexStat, euid) &&
+      indexStat.mtimeMs > cutoff
+    ) {
+      const adminStat = statMtime(admin, options.treeLstat);
+      if (adminStat !== undefined && ownedWritableDir(adminStat, euid)) {
+        if (adminStat.mtimeMs > cutoff) {
+          const headStat = statMtime(adminHead, options.treeLstat);
+          if (
+            headStat !== undefined &&
+            isReadableRegularFile(headStat, euid) &&
+            headStat.mtimeMs > cutoff
+          )
+            return recent(adminHead);
+        }
+        return recent(adminIndex);
+      }
+    }
+  }
+  const stack = [target, admin];
   // A reflog rewrite can refresh these three mtimes. Keep walking so every
   // other visited path must pass its existing mtime check before reading it.
   let possibleRewrite: string | undefined;

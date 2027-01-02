@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -11,9 +11,9 @@ import {
   makeFixture as localFixture,
   type RepoFixture,
 } from "../test/retire-e2e-fixture.ts";
-import { childProcess, inspectGit, inspectRemote } from "../test/worktree-process.ts";
+import { childProcess, inspectGit, inspectRemote, testGitPath } from "../test/worktree-process.ts";
 import { parseOptions, schema } from "../tools/worktree.ts";
-import type { Forge, Observation, Pull } from "./forge.ts";
+import { github, type Forge, type Observation, type Pull } from "./forge.ts";
 import type { Options } from "./gate.ts";
 import { inventory } from "./inventory.ts";
 import { retire, type RetireRow } from "./retire.ts";
@@ -1048,7 +1048,15 @@ void test("branch-publication CLI flags validate values, keep schema under 1024 
     "#!/bin/sh\nexec " + cli.map(shellQuote).join(" ") + ' "$@"\n',
     { mode: 0o755 },
   );
-  writeFileSync(join(fx.root, "gh"), "#!/bin/sh\nprintf '[]\\n'\n", { mode: 0o755 });
+  writeFileSync(
+    join(fx.root, "gh"),
+    "#!/bin/sh\n" +
+      'case " $* " in\n' +
+      '  *" graphql "*) printf \'%s\\n\' \'{"data":{"repository":{"b0":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}\';;\n' +
+      "  *) printf '[]\\n';;\n" +
+      "esac\n",
+    { mode: 0o755 },
+  );
   const cliEnv = {
     ...env,
     PATH: fx.root + ":" + (process.env.PATH ?? ""),
@@ -1197,4 +1205,319 @@ void test("branch-publication checks GitHub identity even with an exact PR and l
     (await runInventoryRow({ ...options, branchPublication: "exact-pr" }, wt.target)).reason,
     pending,
   );
+});
+
+void test("P5 batches GraphQL branch lookups (>25 branches) without redundant REST calls under remote-reachable", async (t) => {
+  const fx = makeFixture(t);
+  const wts: { target: string; branch: string; head: string }[] = [];
+  for (let i = 0; i < 27; i++) {
+    const branch = "batch-" + String(i).padStart(2, "0");
+    const wt = fx.addBranch("wt-" + branch, branch);
+    ageTree(wt.target, wt.admin);
+    wts.push({ target: wt.target, branch, head: wt.head });
+  }
+  const graphqlChunks: number[] = [];
+  const restCalls: string[] = [];
+  const forge = github(
+    repository,
+    1000,
+    60_000,
+    () => 100,
+    async (args) => {
+      if (args[3] !== "graphql") {
+        restCalls.push(args.join(" "));
+        return "null";
+      }
+      let count = 0;
+      const repoData: Record<string, unknown> = {};
+      for (let i = 0; i < 25; i++) {
+        const flag = args.find((arg) => arg.startsWith("b" + i + "="));
+        if (flag === undefined) break;
+        const branch = flag.slice(("b" + i + "=").length);
+        count++;
+        repoData["b" + i] = {
+          pageInfo: { hasNextPage: false },
+          nodes: [
+            {
+              number: 100 + i,
+              state: "MERGED",
+              headRefOid: fx.head,
+              headRefName: branch,
+              headRepository: { name: "project" },
+              headRepositoryOwner: { login: "example" },
+              labels: { totalCount: 0, pageInfo: { hasNextPage: false }, nodes: [] },
+            },
+          ],
+        };
+      }
+      graphqlChunks.push(count);
+      return JSON.stringify({ data: { repository: repoData } });
+    },
+  );
+  const { options } = inventoryOptions(fx, forge, {
+    branchPublication: "remote-reachable",
+  });
+  const rows = await inventory(options, (cwd, args) => inspectGit(cwd, args));
+  assert.deepEqual(graphqlChunks, [25, 2]);
+  assert.deepEqual(restCalls, []);
+  for (const wt of wts) {
+    assert.equal(rows.find((r) => r.path === wt.target)?.reason, pending, wt.branch);
+  }
+});
+
+void test("P5 batches exact-pr multi-branch lookups via GraphQL and uses REST only for deleted branches", async (t) => {
+  const fx = makeFixture(t);
+  const present = addAgedBranchWithCommit(fx, "wt-ex-present", "ex-present", "p.txt", "p\n", true);
+  const retained = addAgedBranchWithCommit(
+    fx,
+    "wt-ex-retained",
+    "ex-retained",
+    "r.txt",
+    "r\n",
+    false,
+  );
+  const missing = addAgedBranchWithCommit(fx, "wt-ex-missing", "ex-missing", "m.txt", "m\n", false);
+  const ghCalls: string[][] = [];
+  const headByBranch = new Map([
+    ["ex-present", present.head],
+    ["ex-retained", retained.head],
+    ["ex-missing", missing.head],
+  ]);
+  const numByBranch = new Map([
+    ["ex-present", 201],
+    ["ex-retained", 202],
+    ["ex-missing", 203],
+  ]);
+  const forge = github(
+    repository,
+    1000,
+    60_000,
+    () => 100,
+    async (args) => {
+      ghCalls.push(args);
+      if (args[3] === "graphql") {
+        const repoData: Record<string, unknown> = {};
+        for (let i = 0; i < 3; i++) {
+          const flag = args.find((arg) => arg.startsWith("b" + i + "="));
+          if (flag === undefined) break;
+          const branch = flag.slice(("b" + i + "=").length);
+          repoData["b" + i] = {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              {
+                number: numByBranch.get(branch) ?? 0,
+                state: "MERGED",
+                headRefOid: headByBranch.get(branch) ?? "",
+                headRefName: branch,
+                headRepository: { name: "project" },
+                headRepositoryOwner: { login: "example" },
+                labels: { totalCount: 0, pageInfo: { hasNextPage: false }, nodes: [] },
+              },
+            ],
+          };
+          repoData["r" + i] =
+            branch === "ex-present"
+              ? {
+                  prefix: "refs/heads/",
+                  name: branch,
+                  target: { __typename: "Commit", oid: present.head },
+                }
+              : null;
+        }
+        return JSON.stringify({ data: { repository: repoData } });
+      }
+      if (args[3] === "repos/" + repository + "/git/ref/pull/202/head")
+        return JSON.stringify({
+          ref: "refs/pull/202/head",
+          object: { type: "commit", sha: retained.head },
+        });
+      throw new Error("not found");
+    },
+  );
+  const { options } = inventoryOptions(fx, forge, { branchPublication: "exact-pr" });
+  const rows = await inventory(options, (cwd, args) => inspectGit(cwd, args));
+  assert.equal(rows.find((r) => r.path === present.target)?.reason, pending);
+  assert.equal(rows.find((r) => r.path === retained.target)?.reason, pending);
+  assert.equal(rows.find((r) => r.path === missing.target)?.reason, "unknown-pr");
+  assert.equal(ghCalls.filter((args) => args[3] === "graphql").length, 1);
+  assert.equal(
+    ghCalls.some((args) => (args[3] ?? "").includes("matching-refs")),
+    false,
+  );
+  assert.deepEqual(
+    ghCalls.filter((args) => args[3] !== "graphql").map((args) => args[3]),
+    [
+      "repos/" + repository + "/git/ref/pull/203/head",
+      "repos/" + repository + "/git/ref/pull/202/head",
+    ],
+  );
+});
+
+void test("P5 fails closed when lookupBranches omits a branch or rejects", async (t) => {
+  const { fx, wt } = makeBranchFixture(t);
+  const other = addAgedBranchWithCommit(fx, "wt-other", "other", "o.txt", "o\n", true);
+  const partialForge: Forge = {
+    repository,
+    maxAgeMs: 60_000,
+    now: () => 100,
+    lookup() {
+      throw new Error("should use lookupBranches");
+    },
+    lookupBranches() {
+      return new Map([
+        [
+          "other",
+          {
+            pulls: [],
+            complete: true,
+            observedAt: 95,
+            expiresAt: 150,
+            upstream: "unknown",
+          },
+        ],
+      ]);
+    },
+  };
+  const partialOpts = inventoryOptions(fx, partialForge, {
+    branchPublication: "remote-reachable",
+  });
+  const rows = await inventory(partialOpts.options, (cwd, args) => inspectGit(cwd, args));
+  assert.equal(rows.find((r) => r.path === other.target)?.reason, pending);
+  assert.equal(rows.find((r) => r.path === wt.target)?.reason, "unknown-pr");
+
+  const failingForge: Forge = {
+    ...partialForge,
+    lookupBranches() {
+      throw new Error("batch failed");
+    },
+  };
+  const failOpts = inventoryOptions(fx, failingForge, {
+    branchPublication: "remote-reachable",
+  });
+  const failRows = await inventory(failOpts.options, (cwd, args) => inspectGit(cwd, args));
+  assert.equal(failRows.find((r) => r.path === other.target)?.reason, "unknown-pr");
+  assert.equal(failRows.find((r) => r.path === wt.target)?.reason, "unknown-pr");
+});
+
+void test("P5 batches publication ancestry via rev-list --stdin with parity and fallback", async (t) => {
+  const fx = makeFixture(t);
+  const baseHead = fx.head;
+  // 1. Strict ancestor merged into origin/main via --no-ff (branch deleted on origin).
+  const merged = addAgedBranchWithCommit(fx, "wt-anc-merged", "anc-merged", "m.txt", "m\n", false);
+  fx.git(fx.repo, ...commitArgs, "merge", "-q", "--no-ff", "anc-merged", "-m", "merge anc-merged");
+  fx.git(fx.repo, "push", "-q", "origin", "main");
+  const mainTip = fx.git(fx.repo, "rev-parse", "refs/remotes/origin/main");
+
+  // 2. Older ancestor equal to initial baseHead.
+  const atBase = fx.addBranch("wt-anc-base", "anc-base");
+  fx.git(atBase.target, "reset", "-q", "--hard", baseHead);
+  fx.git(fx.remote, "update-ref", "-d", "refs/heads/anc-base");
+  fx.git(fx.repo, "fetch", "-q", "--prune", "origin");
+  ageTree(atBase.target, atBase.admin);
+
+  // 3. Exact origin/main tip.
+  const atTip = fx.addBranch("wt-anc-tip", "anc-tip");
+  fx.git(atTip.target, "reset", "-q", "--hard", mainTip);
+  fx.git(fx.remote, "update-ref", "-d", "refs/heads/anc-tip");
+  fx.git(fx.repo, "fetch", "-q", "--prune", "origin");
+  ageTree(atTip.target, atTip.admin);
+
+  // 4. Diverged unpushed branch.
+  const diverged = addAgedBranchWithCommit(fx, "wt-anc-div", "anc-div", "d.txt", "d\n", false);
+
+  // 5. Orphan unpushed branch.
+  const orphan = fx.addBranch("wt-anc-orphan", "anc-orphan");
+  fx.git(orphan.target, "checkout", "-q", "--orphan", "anc-orphan-2");
+  writeFileSync(join(orphan.target, "o.txt"), "o\n");
+  fx.git(orphan.target, "add", "o.txt");
+  fx.git(orphan.target, ...commitArgs, "commit", "-q", "-m", "orphan");
+  ageTree(orphan.target, orphan.admin);
+  const orphanHead = fx.git(orphan.target, "rev-parse", "HEAD");
+
+  // 6. Pushed exact branch ref not on origin/main.
+  const pushed = addAgedBranchWithCommit(fx, "wt-anc-pushed", "anc-pushed", "p.txt", "p\n", true);
+
+  // Wrap git to log rev-list and merge-base calls (and optionally fail rev-list to verify fallback).
+  const realGit = (await testGitPath()) ?? assert.fail("Git is required");
+  const logFile = join(fx.root, "git-ancestry.log");
+  const wrapperDir = join(fx.root, "git-bin");
+  fx.git(fx.root, "init", "-q", wrapperDir); // create directory
+  rmSync(join(wrapperDir, ".git"), { recursive: true, force: true });
+  writeFileSync(
+    join(wrapperDir, "git"),
+    "#!/bin/sh\n" +
+      'case " $* " in\n' +
+      '  *" rev-list "*) printf \'%s\\n\' "$*" >> ' +
+      shellQuote(logFile) +
+      '; if [ "$FAIL_REV_LIST" = "1" ]; then exit 128; fi;;\n' +
+      '  *" merge-base "*) printf \'%s\\n\' "$*" >> ' +
+      shellQuote(logFile) +
+      ";;\n" +
+      "esac\n" +
+      "exec " +
+      shellQuote(realGit) +
+      ' "$@"\n',
+    { mode: 0o755 },
+  );
+
+  const emptyForge = makeCustomForge(() => ({
+    pulls: [],
+    complete: true,
+    observedAt: 95,
+    expiresAt: 105,
+    upstream: "unknown",
+  })).forge;
+
+  const originalPath = process.env.PATH ?? "";
+  process.env.PATH = wrapperDir + ":" + originalPath;
+  try {
+    // Batched path: exactly one rev-list ^mainTip --stdin and zero merge-base --is-ancestor calls.
+    const { options } = inventoryOptions(fx, emptyForge, {
+      branchPublication: "remote-reachable",
+      remoteReachability: "local-tracking",
+      trustedRemotes: undefined,
+    });
+    const rows = await inventory(options);
+    const reasonOf = (p: string) => rows.find((r) => r.path === p)?.reason;
+    assert.equal(reasonOf(merged.target), pending);
+    assert.equal(reasonOf(atBase.target), pending);
+    assert.equal(reasonOf(atTip.target), pending);
+    assert.equal(reasonOf(pushed.target), pending);
+    assert.equal(reasonOf(diverged.target), "unpublished-head");
+    assert.equal(reasonOf(orphan.target), "unpublished-head");
+    assert.notEqual(orphanHead, mainTip);
+
+    const logLines = readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean);
+    const revListCalls = logLines.filter((line) =>
+      line.includes("rev-list ^" + mainTip + " --stdin"),
+    );
+    const mergeBaseCalls = logLines.filter((line) => line.includes("merge-base --is-ancestor"));
+    assert.equal(
+      revListCalls.length,
+      1,
+      "expected 1 batched rev-list, got:\n" + logLines.join("\n"),
+    );
+    assert.equal(
+      mergeBaseCalls.length,
+      0,
+      "expected 0 merge-base calls, got:\n" + logLines.join("\n"),
+    );
+
+    // Fallback path: when rev-list fails, falls back to merge-base --is-ancestor with exact parity.
+    rmSync(logFile, { force: true });
+    process.env.FAIL_REV_LIST = "1";
+    const fallbackRows = await inventory(options);
+    for (const wt of [merged, atBase, atTip, pushed, diverged, orphan]) {
+      assert.equal(
+        fallbackRows.find((r) => r.path === wt.target)?.reason,
+        reasonOf(wt.target),
+        wt.target,
+      );
+    }
+    const fallbackLines = readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean);
+    assert.ok(fallbackLines.some((line) => line.includes("merge-base --is-ancestor")));
+  } finally {
+    delete process.env.FAIL_REV_LIST;
+    process.env.PATH = originalPath;
+  }
 });

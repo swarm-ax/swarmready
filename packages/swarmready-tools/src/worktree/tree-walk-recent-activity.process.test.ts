@@ -541,3 +541,134 @@ void test("WL-recent-activity recentActivityNext redacts userinfo, escapes line 
   execFileSync("sh", ["-c", injected], { encoding: "utf8" });
   assert.throws(() => lstatSync(sentinel));
 });
+
+void test("WL-recent-activity symlinked recent admin/index does not short-circuit denied readdir", async (t) => {
+  const { root, admin, index, ageAll, checkTree } = fixture(t);
+  ageAll(48);
+  const realIndex = join(root, "real-index");
+  writeFileSync(realIndex, readFileSync(index));
+  rmSync(index);
+  symlinkSync(realIndex, index);
+  assert.equal(lstatSync(index).isSymbolicLink(), true);
+
+  const realReaddir = fs.readdirSync;
+  let deniedAdminRead = false;
+  t.mock.method(fs, "readdirSync", (...args: Parameters<typeof realReaddir>) => {
+    if (args[0] === admin) {
+      deniedAdminRead = true;
+      const err = new Error("EACCES: permission denied, scandir '" + admin + "'") as Error & {
+        code: string;
+      };
+      err.code = "EACCES";
+      throw err;
+    }
+    return realReaddir(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const result = await checkTree();
+  assert.equal(deniedAdminRead, true, "tree-walk must fall through and call readdirSync(admin)");
+  assert.equal(result?.reason, "inspection-incomplete");
+});
+
+void test("WL-recent-activity foreign 0400 recent admin/index does not short-circuit denied readdir", async (t) => {
+  const { admin, index, ageAll, checkTree } = fixture(t);
+  ageAll(48);
+  const euid = process.geteuid?.() ?? 1000;
+  const foreignUid = euid + 1;
+  const nowMs = Date.now();
+
+  const realReaddir = fs.readdirSync;
+  let deniedAdminRead = false;
+  t.mock.method(fs, "readdirSync", (...args: Parameters<typeof realReaddir>) => {
+    if (args[0] === admin) {
+      deniedAdminRead = true;
+      const err = new Error("EACCES: permission denied, scandir '" + admin + "'") as Error & {
+        code: string;
+      };
+      err.code = "EACCES";
+      throw err;
+    }
+    return realReaddir(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const result = await checkTree({
+    treeLstat: (p) => {
+      const st = lstatSync(p);
+      if (p === index) {
+        return { isDir: false, uid: foreignUid, mode: 0o100400, mtimeMs: nowMs };
+      }
+      return { isDir: st.isDirectory(), uid: st.uid, mode: st.mode, mtimeMs: st.mtimeMs };
+    },
+  });
+  assert.equal(deniedAdminRead, true, "tree-walk must fall through for foreign 0400 admin/index");
+  assert.equal(result?.reason, "inspection-incomplete");
+});
+
+void test("WL-recent-activity failing second lstat(admin) falls through instead of returning recent(admin/index)", async (t) => {
+  const { admin, index, ageAll, checkTree } = fixture(t);
+  ageAll(48);
+  const euid = process.geteuid?.() ?? 1000;
+  const nowMs = Date.now();
+
+  // 1. Second lstat(admin) throws ENOENT/EACCES -> must fall through to full walk.
+  let adminLstatCalls = 0;
+  const thrownResult = await checkTree({
+    treeLstat: (p) => {
+      const st = lstatSync(p);
+      if (p === index) {
+        return { isDir: false, uid: euid, mode: 0o100644, mtimeMs: nowMs };
+      }
+      if (p === admin) {
+        adminLstatCalls += 1;
+        if (adminLstatCalls >= 2) {
+          const err = new Error("EACCES: permission denied, lstat '" + admin + "'") as Error & {
+            code: string;
+          };
+          err.code = "EACCES";
+          throw err;
+        }
+      }
+      return { isDir: st.isDirectory(), uid: st.uid, mode: st.mode, mtimeMs: st.mtimeMs };
+    },
+  });
+  assert.ok(adminLstatCalls >= 3);
+  assert.equal(
+    thrownResult?.reason,
+    "inspection-incomplete",
+    "throwing second lstat(admin) must not return recent(admin/index)",
+  );
+
+  // 2. Second lstat(admin) returns non-readable dir (mode 0o040000) -> must fall through.
+  adminLstatCalls = 0;
+  const unreadableResult = await checkTree({
+    treeLstat: (p) => {
+      const st = lstatSync(p);
+      if (p === index) {
+        return { isDir: false, uid: euid, mode: 0o100644, mtimeMs: nowMs };
+      }
+      if (p === admin) {
+        adminLstatCalls += 1;
+        if (adminLstatCalls >= 2) {
+          return { isDir: true, uid: euid, mode: 0o040000, mtimeMs: st.mtimeMs };
+        }
+      }
+      return { isDir: st.isDirectory(), uid: st.uid, mode: st.mode, mtimeMs: st.mtimeMs };
+    },
+  });
+  assert.ok(adminLstatCalls >= 3);
+  assert.equal(
+    unreadableResult?.reason,
+    "inspection-incomplete",
+    "unreadable second lstat(admin) must not return recent(admin/index)",
+  );
+});
