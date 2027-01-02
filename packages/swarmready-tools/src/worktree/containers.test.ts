@@ -1140,3 +1140,197 @@ void test(
     }
   },
 );
+
+void test("WL-process-container-volume caches GET /info once per socket and deduplicates /volumes/<name>", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rt-cache-")));
+  const dataRootA = join(root, "data-a");
+  const dataRootB = join(root, "data-b");
+  const bindDir = join(root, "bind-dir");
+  mkdirSync(dataRootA);
+  mkdirSync(dataRootB);
+  mkdirSync(bindDir);
+
+  const makeSocket = async (label: string, dataRoot: string) => {
+    const sock = join(root, label + ".sock");
+    const counts = new Map<string, number>();
+    const bump = (url: string) => counts.set(url, (counts.get(url) ?? 0) + 1);
+    const server = createServer((req, res) => {
+      const url = req.url ?? "";
+      bump(url);
+      const data: Record<string, unknown> = {
+        "/containers/json": [{ Id: "c1" }, { Id: "c2" }, { Id: "c3" }],
+        "/containers/c1/json": {
+          Mounts: [
+            { Type: "volume", Name: "shared", Source: "/unreadable" },
+            { Type: "volume", Name: "shared", Source: "/unreadable" },
+            { Type: "volume", Name: "unique1", Source: "/unreadable" },
+          ],
+        },
+        "/containers/c2/json": {
+          Mounts: [
+            { Type: "volume", Name: "shared", Source: "/unreadable" },
+            { Type: "volume", Name: "localbind", Source: "/unreadable" },
+          ],
+        },
+        "/containers/c3/json": {
+          Mounts: [
+            { Type: "volume", Name: "unique1", Source: "/unreadable" },
+            { Type: "volume", Name: "localbind", Source: "/unreadable" },
+          ],
+        },
+        "/volumes/shared": { Driver: "local", Options: null },
+        "/volumes/unique1": { Driver: "local", Options: {} },
+        "/volumes/localbind": { Driver: "local", Options: { o: "bind", device: bindDir } },
+        "/info": { DockerRootDir: dataRoot },
+      };
+      if (!Object.hasOwn(data, url)) {
+        res.statusCode = 404;
+        res.end("{}");
+        return;
+      }
+      res.end(JSON.stringify(data[url]));
+    });
+    t.after(() => server.close());
+    server.listen(sock);
+    await once(server, "listening");
+    return { sock, counts };
+  };
+
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const first = await makeSocket("first", dataRootA);
+  const second = await makeSocket("second", dataRootB);
+  const { containerMounts } = await import("./containers.ts");
+
+  const mounts = await containerMounts([first.sock, second.sock]);
+  for (const { counts } of [first, second]) {
+    assert.equal(counts.get("/info"), 1, "GET /info must be called once per socket");
+    assert.equal(counts.get("/volumes/shared"), 1, "duplicate volume 'shared' fetched once");
+    assert.equal(counts.get("/volumes/unique1"), 1, "duplicate volume 'unique1' fetched once");
+    assert.equal(counts.get("/volumes/localbind"), 1, "duplicate volume 'localbind' fetched once");
+  }
+  // Exact mount results preserved: 7 mounts per socket (14 total).
+  assert.equal(mounts(dataRootA), true);
+  assert.equal(mounts(dataRootB), true);
+  assert.equal(mounts(bindDir), true);
+  assert.equal(mounts.matches([dataRootA]).length, 5);
+  assert.equal(mounts.matches([dataRootB]).length, 5);
+  assert.equal(mounts.matches([bindDir]).length, 4);
+  assert.deepEqual(
+    mounts.matches([dataRootA]).map((m) => m.id),
+    ["c1", "c1", "c1", "c2", "c3"],
+  );
+  assert.deepEqual(
+    mounts.matches([bindDir]).map((m) => m.id),
+    ["c2", "c3", "c2", "c3"],
+  );
+});
+
+void test("WL-process-container-mount inspects containers with bounded concurrency and preserves order and fail-closed errors", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rt-par-")));
+  const dirs = Array.from({ length: 20 }, (_, i) => {
+    const dir = join(root, "wt-" + i);
+    mkdirSync(dir);
+    return dir;
+  });
+  const sock = join(root, "docker.sock");
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let holdResponses = true;
+  let failId: string | undefined;
+  let failVolume = false;
+  const volumeCalls = new Map<string, number>();
+  const pending: (() => void)[] = [];
+  let onWaveFull: (() => void) | undefined;
+  const flushPending = () => {
+    while (pending.length > 0) pending.shift()?.();
+  };
+
+  const server = createServer((req, res) => {
+    const url = req.url ?? "";
+    if (url === "/containers/json") {
+      res.end(JSON.stringify(dirs.map((_, i) => ({ Id: "c" + i }))));
+      return;
+    }
+    if (url.startsWith("/volumes/")) {
+      volumeCalls.set(url, (volumeCalls.get(url) ?? 0) + 1);
+      if (failVolume) {
+        res.statusCode = 500;
+        res.end("boom");
+        return;
+      }
+      res.end(JSON.stringify({ Driver: "local", Options: { o: "bind", device: dirs[0] } }));
+      return;
+    }
+    const match = /^\/containers\/c(\d+)\/json$/u.exec(url);
+    if (match !== null) {
+      const idx = Number(match[1]);
+      const id = "c" + idx;
+      inFlight += 1;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      const respond = () => {
+        inFlight -= 1;
+        if (failId === id) {
+          res.statusCode = 500;
+          res.end("error");
+          return;
+        }
+        const mountsList =
+          failVolume && idx < 4
+            ? [{ Type: "volume", Name: "broken", Source: "/unreadable" }]
+            : [{ Type: "bind", Source: dirs[idx] }];
+        res.end(JSON.stringify({ Mounts: mountsList }));
+      };
+      if (holdResponses) {
+        pending.push(respond);
+        if (pending.length === 8) onWaveFull?.();
+      } else {
+        respond();
+      }
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+
+  t.after(() => {
+    flushPending();
+    server.closeAllConnections();
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  server.listen(sock);
+  await once(server, "listening");
+  const { containerMounts } = await import("./containers.ts");
+
+  const waveReady = new Promise<void>((resolve) => {
+    onWaveFull = resolve;
+  });
+  const mountsPromise = containerMounts([sock]);
+  await waveReady;
+  assert.equal(inFlight, 8, "expected first wave capped at 8 in-flight container inspects");
+  assert.equal(pending.length, 8);
+  holdResponses = false;
+  flushPending();
+  const mounts = await mountsPromise;
+  assert.ok(
+    maxInFlight > 1,
+    "expected parallel container inspection, got maxInFlight=" + maxInFlight,
+  );
+  assert.ok(maxInFlight <= 8, "expected bounded concurrency <= 8, got maxInFlight=" + maxInFlight);
+  assert.equal(mounts.matches([root]).length, 20);
+  assert.deepEqual(
+    mounts.matches([root]).map((m) => m.id),
+    dirs.map((_, i) => "c" + i),
+  );
+
+  // Fail closed when one container inspect fails.
+  failId = "c5";
+  await assert.rejects(containerMounts([sock]), /HTTP status 500/u);
+
+  // Fail closed when a deduplicated volume lookup fails, fetching it at most once.
+  failId = undefined;
+  failVolume = true;
+  volumeCalls.clear();
+  await assert.rejects(containerMounts([sock]), /HTTP status 500/u);
+  assert.equal(volumeCalls.get("/volumes/broken"), 1);
+});
