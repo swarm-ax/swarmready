@@ -63,8 +63,11 @@ export type RemovabilityRootResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly next: string };
 
-function isReadableRegularFile(stat: TreeStat): boolean {
-  return !stat.isDir && (stat.mode & 0o170000) === 0o100000 && (stat.mode & 0o444) !== 0;
+function isReadableRegularFile(stat: TreeStat, euid: number | undefined): boolean {
+  if (stat.isDir || (stat.mode & 0o170000) !== 0o100000) return false;
+  if (euid === undefined) return false;
+  if (stat.uid === euid) return (stat.mode & 0o400) !== 0;
+  return (stat.mode & 0o004) !== 0;
 }
 
 function ownedWritableDir(stat: TreeStat, euid: number | undefined): boolean {
@@ -174,27 +177,31 @@ export const gate = treeGate(64, ["recent-activity", "unremovable-entry"], (cont
     const targetStat = statMtime(target, options.treeLstat);
     if (
       targetStat !== undefined &&
-      targetStat.isDir &&
-      (targetStat.mode & 0o444) !== 0 &&
+      ownedWritableDir(targetStat, euid) &&
       targetStat.mtimeMs > cutoff
     )
       return recent(target);
   }
   if (!insideExcluded(admin, excluded) && !insideExcluded(adminIndex, excluded)) {
     const indexStat = statMtime(adminIndex, options.treeLstat);
-    if (indexStat !== undefined && isReadableRegularFile(indexStat) && indexStat.mtimeMs > cutoff) {
+    if (
+      indexStat !== undefined &&
+      isReadableRegularFile(indexStat, euid) &&
+      indexStat.mtimeMs > cutoff
+    ) {
       const adminStat = statMtime(admin, options.treeLstat);
-      if (
-        adminStat !== undefined &&
-        adminStat.isDir &&
-        (adminStat.mode & 0o444) !== 0 &&
-        adminStat.mtimeMs > cutoff
-      ) {
-        const headStat = statMtime(adminHead, options.treeLstat);
-        if (headStat !== undefined && isReadableRegularFile(headStat) && headStat.mtimeMs > cutoff)
-          return recent(adminHead);
+      if (adminStat !== undefined && ownedWritableDir(adminStat, euid)) {
+        if (adminStat.mtimeMs > cutoff) {
+          const headStat = statMtime(adminHead, options.treeLstat);
+          if (
+            headStat !== undefined &&
+            isReadableRegularFile(headStat, euid) &&
+            headStat.mtimeMs > cutoff
+          )
+            return recent(adminHead);
+        }
+        return recent(adminIndex);
       }
-      return recent(adminIndex);
     }
   }
   const stack = [target, admin];
