@@ -9,6 +9,7 @@ import {
   readFileSync,
   statSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, suite, test } from "node:test";
@@ -31,6 +32,7 @@ import { lookupIdentities } from "./identity-batch.ts";
 import { gateVerdicts, inventory } from "./inventory.ts";
 import { linuxPaths, processObservation } from "./observation.ts";
 import { ownershipPass } from "./ownership.ts";
+import type { StallWitnessProvider } from "./platform.ts";
 import { registrations } from "./registrations.ts";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "ownership-")));
@@ -1977,3 +1979,300 @@ void test("WL-gate-agreement gateVerdicts sanitizes userinfo in next (F7)", asyn
     next: "swarmready help worktree",
   });
 });
+
+void test(
+  unknown + "deduplicates and batches path and admin_dir claims via outsideBatch",
+  async (t) => {
+    const batchRoot = join(root, "batch-paths");
+    mkdirSync(batchRoot, { recursive: true });
+    const extraDirs = Array.from({ length: 15 }, (_, i) => {
+      const dir = join(batchRoot, "dir-" + String(i));
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    });
+    const uniquePaths = [topic, sub, detached, ...extraDirs];
+    const uniqueAdmins = [admin(topic), admin(detached)];
+    const claims200 = Array.from({ length: 200 }, (_, i) =>
+      i % 10 === 0
+        ? { ...active, owner_ref: "admin-" + String(i), admin_dir: uniqueAdmins[i % 2] }
+        : {
+            ...active,
+            owner_ref: "path-" + String(i),
+            path: uniquePaths[i % uniquePaths.length],
+          },
+    );
+
+    let realSpawns = 0;
+    let pathsSpawns = 0;
+    const realSpawn = childProcess.spawn.bind(childProcess);
+    t.mock.method(childProcess, "spawn", (...spawnArgs: Parameters<typeof childProcess.spawn>) => {
+      const argv = spawnArgs[1];
+      if (Array.isArray(argv)) {
+        if (argv.includes("real")) realSpawns++;
+        if (argv.includes("paths")) pathsSpawns++;
+      }
+      return realSpawn(...spawnArgs);
+    });
+    syncBuiltinESMExports();
+
+    const witnessScopes: string[] = [];
+    const witness: StallWitnessProvider = {
+      probeStalled: () => Promise.resolve("clear"),
+      wrapHelper: <T>(scope: string, fn: () => Promise<T>) => {
+        witnessScopes.push(scope);
+        return fn();
+      },
+      handleTimeout: () => Promise.resolve(),
+      gcStaleActive: () => Promise.resolve(),
+    };
+
+    try {
+      // 1. 200 claims over 20 unique paths/admin_dirs -> <= 2 batched outsideBatch("paths") calls, 0 outside("real").
+      writeFileSync(config, JSON.stringify(policy));
+      writeFileSync(file, JSON.stringify({ ...snapshot, claims: claims200 }));
+      const pass = await ownershipPass(options, head.length, witness, repo);
+      assert.equal(pass.mode, "snapshot");
+      assert.equal(realSpawns, 0);
+      assert.ok(pathsSpawns >= 1 && pathsSpawns <= 2, "pathsSpawns=" + String(pathsSpawns));
+      assert.equal(witnessScopes.filter((s) => s === repo).length, pathsSpawns);
+
+      // 2. Syntactic pre-validation rejects in RAM with 0 path-resolution spawns.
+      for (const badSnapshot of [
+        {
+          ...snapshot,
+          claims: [...claims200.slice(0, 50), { ...active, branch: "refs/heads/a..b" }],
+        },
+        {
+          ...snapshot,
+          require_clear_pin: true,
+          claims: [...claims200.slice(0, 50), { ...clear, path: topic }],
+        },
+      ]) {
+        realSpawns = 0;
+        pathsSpawns = 0;
+        writeFileSync(file, JSON.stringify(badSnapshot));
+        const rejected = await ownershipPass(options, head.length, witness, repo);
+        assert.equal(rejected.mode, "unknown");
+        assert.equal(realSpawns, 0);
+        assert.equal(pathsSpawns, 0);
+      }
+
+      // 3. Single non-canonical or missing path among 200 claims rejects the whole snapshot.
+      for (const badPath of [topic + "/.", join(root, "missing-batch-path")]) {
+        realSpawns = 0;
+        pathsSpawns = 0;
+        writeFileSync(
+          file,
+          JSON.stringify({
+            ...snapshot,
+            claims: [...claims200.slice(0, 199), { ...active, path: badPath }],
+          }),
+        );
+        const rejected = await ownershipPass(options, head.length, witness, repo);
+        assert.equal(rejected.mode, "unknown");
+        assert.equal(realSpawns, 0);
+        assert.ok(pathsSpawns >= 1 && pathsSpawns <= 2);
+      }
+
+      // 4. > 64 KiB of unique paths splits across multiple outsideBatch("paths") chunks.
+      const chunkRoot = join(root, "chunk-paths");
+      mkdirSync(chunkRoot, { recursive: true });
+      const pad = "x".repeat(160);
+      const longPaths = Array.from({ length: 400 }, (_, i) => {
+        const dir = join(chunkRoot, pad + "-" + String(i));
+        mkdirSync(dir, { recursive: true });
+        return dir;
+      });
+      realSpawns = 0;
+      pathsSpawns = 0;
+      writeFileSync(
+        file,
+        JSON.stringify({
+          ...snapshot,
+          claims: longPaths.map((p, i) => ({ ...active, owner_ref: "c-" + String(i), path: p })),
+        }),
+      );
+      const chunked = await ownershipPass(options, head.length, witness, repo);
+      assert.equal(chunked.mode, "snapshot");
+      assert.equal(realSpawns, 0);
+      assert.ok(pathsSpawns >= 2, "expected chunking across >64 KiB, got " + String(pathsSpawns));
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+void test(
+  owned + "indexed inspect preserves nested paths, exact clear, checkout_pin, branch, and pr",
+  async () => {
+    const deep = join(sub, "deep", "leaf");
+    mkdirSync(deep, { recursive: true });
+    const sibling = topic + "-other";
+    mkdirSync(sibling, { recursive: true });
+    const [entry] = registrations(await cachedGit(repo, ["worktree", "list", "--porcelain", "-z"]));
+    assert.ok(entry);
+    const otherHead = (head[0] === "a" ? "b" : "a").repeat(head.length);
+    const g1 = {
+      target: { dev: "10", ino: "100", birthtimeNs: "1000" },
+      gitFile: { dev: "10", ino: "101", birthtimeNs: "1001" },
+      admin: { dev: "10", ino: "102", birthtimeNs: "1002" },
+    };
+    const g2 = {
+      target: { dev: "10", ino: "200", birthtimeNs: "2000" },
+      gitFile: { dev: "10", ino: "201", birthtimeNs: "2001" },
+      admin: { dev: "10", ino: "202", birthtimeNs: "2002" },
+    };
+    const pinJson = (p: typeof g1) => ({
+      target: { dev: p.target.dev, ino: p.target.ino, birthtime_ns: p.target.birthtimeNs },
+      git_file: { dev: p.gitFile.dev, ino: p.gitFile.ino, birthtime_ns: p.gitFile.birthtimeNs },
+    });
+    const makePass = async (
+      claims: object[],
+      unclaimed: "clear" | "unknown" = "unknown",
+      extraOptions: object = {},
+    ) => {
+      writeFileSync(config, JSON.stringify(policy));
+      writeFileSync(file, JSON.stringify({ ...snapshot, unclaimed, claims }));
+      const pass = await ownershipPass({ ...options, ...extraOptions }, head.length);
+      assert.equal(pass.mode, "snapshot");
+      return pass;
+    };
+
+    // Deep nested active and unknown claims match ancestor root; sibling does not.
+    for (const st of ["active", "unknown"] as const) {
+      const pass = await makePass([
+        { ...active, state: st, path: deep },
+        { ...active, path: sibling },
+      ]);
+      assert.equal(
+        pass.check({
+          entry: { ...entry, branch: null, head: otherHead },
+          target: topic,
+          admin: undefined,
+        }),
+        st,
+      );
+      assert.equal(
+        pass.check({
+          entry: { ...entry, branch: null, head: otherHead },
+          target: detached,
+          admin: undefined,
+        }),
+        "unknown",
+      );
+    }
+
+    // Nested clear never clears parent; exact root clear with matching pin clears; mismatch fails closed.
+    const pinPass = await makePass([
+      { ...clear, path: deep },
+      { ...clear, owner_ref: "stale", path: topic, checkout_pin: pinJson(g1) },
+      { ...clear, owner_ref: "live", path: topic, checkout_pin: pinJson(g2) },
+    ]);
+    assert.deepEqual(
+      pinPass.inspect({
+        entry: { ...entry, branch: null, head: otherHead },
+        target: topic,
+        admin: admin(topic),
+        pins: g2,
+      }),
+      { state: "clear", next: query },
+    );
+    assert.deepEqual(
+      pinPass.inspect({
+        entry: { ...entry, branch: null, head: otherHead },
+        target: topic,
+        admin: admin(topic),
+        pins: g1,
+      }),
+      { state: "clear", next: query },
+    );
+    const mismatchPass = await makePass([{ ...clear, path: topic, checkout_pin: pinJson(g1) }]);
+    assert.deepEqual(
+      mismatchPass.inspect({
+        entry: { ...entry, branch: null, head: otherHead },
+        target: topic,
+        admin: admin(topic),
+        pins: g2,
+      }),
+      {
+        state: "unknown",
+        next: query + " # checkout_pin mismatch; attribute live checkout generation",
+      },
+    );
+
+    // Branch + PR (head_sha and pendingPulls) + admin_dir indexed lookups.
+    const forge = github(
+      policy.repo,
+      100,
+      500,
+      () => now,
+      async () =>
+        JSON.stringify({
+          data: {
+            repository: {
+              p7: {
+                number: 7,
+                headRefName: "pr-branch",
+                headRefOid: head.toUpperCase(),
+                isCrossRepository: false,
+                state: "OPEN",
+              },
+            },
+          },
+        }),
+    );
+    const mixedPass = await makePass(
+      [
+        { ...active, branch: "refs/heads/feat-x" },
+        { ...active, pr: { ...pr, id: "9", head_sha: head.toUpperCase() } },
+        { ...active, pr: { forge: "github", repo: policy.repo, id: 7 } },
+        { ...active, pr: { ...pr, repo: "other/repo", head_sha: otherHead } },
+        { ...clear, admin_dir: admin(detached) },
+      ],
+      "clear",
+      { forge },
+    );
+    assert.equal(
+      mixedPass.check({
+        entry: { ...entry, branch: "feat-x", head: otherHead },
+        target: undefined,
+        admin: admin(topic),
+      }),
+      "active",
+    );
+    assert.equal(
+      mixedPass.check({
+        entry: { ...entry, branch: "pr-branch", head: otherHead },
+        target: undefined,
+        admin: admin(topic),
+      }),
+      "active",
+    );
+    assert.equal(
+      mixedPass.check({
+        entry: { ...entry, branch: null, head },
+        target: undefined,
+        admin: admin(topic),
+      }),
+      "active",
+    );
+    // Foreign PR at otherHead does not match; missing admin fails closed because an admin_dir claim exists.
+    assert.equal(
+      mixedPass.check({
+        entry: { ...entry, branch: null, head: otherHead },
+        target: undefined,
+        admin: admin(topic),
+      }),
+      "clear",
+    );
+    assert.equal(
+      mixedPass.check({
+        entry: { ...entry, branch: null, head: otherHead },
+        target: undefined,
+        admin: undefined,
+      }),
+      "unknown",
+    );
+  },
+);
