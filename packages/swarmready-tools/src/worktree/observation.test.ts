@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { first, idleProcessMount, makeFixture } from "../test/retire-e2e-fixture.ts";
+import { lockFixtureRoot } from "../test/worktree-process.ts";
 import { gate as checkoutProcessGate } from "./gates/checkout-process.ts";
 import * as observation from "./observation.ts";
 import { createLinuxProcessMountProvider } from "./process-mount.ts";
@@ -708,6 +709,7 @@ void test(
       [["--stdin"], JSON.stringify({ targets: ["/a"], allow: ["ok\0bad"] })],
       [["--stdin"], JSON.stringify({ targets: ["/a"], visibility: "bogus" })],
       [["--stdin"], JSON.stringify({ targets: ["/a"], retryBudgetMs: -1 })],
+      [["--stdin"], JSON.stringify({ targets: ["/a"], unknownField: 1 })],
     ] as const) {
       assert.throws(
         () => observation.writeProcessScan([...args], undefined, () => stdin),
@@ -715,6 +717,15 @@ void test(
         stdin,
       );
     }
+
+    // F1: stdin payload exceeding 16 MiB must be rejected.
+    const oversized = '{"targets":["/' + "a".repeat(16 * 1024 * 1024) + '"]}';
+    assert.ok(Buffer.byteLength(oversized, "utf8") > 16 * 1024 * 1024);
+    assert.throws(
+      () => observation.writeProcessScan(["--stdin"], undefined, () => oversized),
+      SyntaxError,
+      "oversized >16 MiB stdin",
+    );
   },
 );
 
@@ -763,12 +774,13 @@ void test(
       "none",
       [],
       "same-uid-visible",
-      performance.now() + 1,
+      1005,
+      () => 1000,
     )([{ target: "/tmp" }]);
     assert.equal(timedOut.complete, false);
     assert.match(
       timedOut.failure ?? "",
-      /^Process scan exceeded 1 ms \(elapsed=\d+ms, procs=\d+, targets=1\)$/u,
+      /^Process scan exceeded 5 ms \(elapsed=\d+ms, procs=\d+, targets=1\)$/u,
     );
 
     const bad = await observation.processObservation(
@@ -793,9 +805,94 @@ void test(
       "none",
     )([{ target: "/tmp" }]);
     assert.equal(witnessBlocked.complete, false);
-    assert.equal(
-      witnessBlocked.failure,
-      "Process scan blocked by stalled witness (fuser -v /tmp/witness)",
+    assert.match(
+      witnessBlocked.failure ?? "",
+      /^Process scan blocked by stalled witness \(elapsed=\d+ms, budget=\d+ms, procs=\d+, targets=1\)$/u,
+    );
+    assert.ok(!(witnessBlocked.failure ?? "").includes("/tmp/witness"));
+    assert.ok(!(witnessBlocked.failure ?? "").includes("fuser"));
+
+    const resultBlocked = await observation.processObservation(
+      undefined,
+      {
+        wrapHelper: () =>
+          Promise.resolve({
+            ok: false,
+            kind: "blocked",
+            scope: procWitnessScope,
+            diagnostic: "fuser -v /tmp/witness-result",
+          }),
+      } as never,
+      "none",
+    )([{ target: "/tmp" }]);
+    assert.equal(resultBlocked.complete, false);
+    assert.match(
+      resultBlocked.failure ?? "",
+      /^Process scan blocked by stalled witness \(elapsed=\d+ms, budget=\d+ms, procs=\d+, targets=1\)$/u,
+    );
+    assert.ok(!(resultBlocked.failure ?? "").includes("/tmp/witness-result"));
+    assert.ok(!(resultBlocked.failure ?? "").includes("fuser"));
+  },
+);
+
+void test(
+  busy +
+    "F2: effectiveBudgetMs is recomputed after wrapHelper (0 spawns when expired, narrowed on partial advance)",
+  { skip: process.platform !== "linux" },
+  async () => {
+    // Clock advances past deadlineMs during wrapHelper -> 0 child spawns and immediate exceeded diagnostic.
+    let now = 1000;
+    const expiredDuringWrap = await observation.processObservation(
+      undefined,
+      {
+        wrapHelper: async (_scope: string, run: () => Promise<unknown>) => {
+          now += 5000;
+          return run();
+        },
+      } as never,
+      "none",
+      [],
+      "strict",
+      1500,
+      () => now,
+    )([{ target: "/invalid\0argument" }]);
+    assert.equal(expiredDuringWrap.complete, false);
+    assert.match(
+      expiredDuringWrap.failure ?? "",
+      /^Process scan exceeded 0 ms \(elapsed=5000ms, procs=\d+, targets=1\)$/u,
+    );
+
+    // Partial advance during wrapHelper narrows both effectiveBudgetMs and retryBudgetMs.
+    assert.deepEqual(observation.resolveScanBudget(6000, 1500, 1000), {
+      effectiveBudgetMs: 500,
+      retryBudgetMs: 300,
+    });
+    assert.deepEqual(observation.resolveScanBudget(6000, 1500, 1300), {
+      effectiveBudgetMs: 200,
+      retryBudgetMs: 120,
+    });
+    assert.equal(observation.resolveScanBudget(6000, 1500, 1500), undefined);
+    assert.equal(observation.resolveScanBudget(6000, 1500, 1499.6), undefined);
+
+    let partialNow = 1000;
+    const narrowedDuringWrap = await observation.processObservation(
+      undefined,
+      {
+        wrapHelper: async (_scope: string, run: () => Promise<unknown>) => {
+          partialNow += 1500;
+          return run();
+        },
+      } as never,
+      "none",
+      [],
+      "strict",
+      4000,
+      () => partialNow,
+    )([{ target: "/invalid\0argument" }]);
+    assert.equal(narrowedDuringWrap.complete, false);
+    assert.match(
+      narrowedDuringWrap.failure ?? "",
+      /^(?:Process scan failed \(elapsed=\d+ms, budget=1500ms|Process scan exceeded 1500 ms \(elapsed=\d+ms), procs=\d+, targets=1\)$/u,
     );
   },
 );
@@ -805,7 +902,7 @@ void test(
     "T8 (adversarial): tight deadlineMs kills stalled helper, trips stall witness, and fails closed",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const root = mkdtempSync(join(tmpdir(), "scan-timeout-"));
+    const root = mkdtempSync(join(lockFixtureRoot(), "scan-timeout-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const witness = createLinuxStallWitness({ witnessDir: root });
     const now = performance.now();

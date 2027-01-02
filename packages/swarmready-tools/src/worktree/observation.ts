@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, readSync } from "node:fs";
 
 import { containerMounts, runtimeSockets } from "./containers.ts";
 import { runtimeProgram } from "./git-program.ts";
@@ -25,6 +25,20 @@ export function processScanBudgetMs(procCount: number, targetCount: number): num
     maxProcessScanBudgetMs,
     Math.max(minProcessScanBudgetMs, 3000 + procs * 3 + Math.ceil(targets * 0.5)),
   );
+}
+
+export function resolveScanBudget(
+  baseBudgetMs: number,
+  deadlineMs: number | undefined,
+  now: number,
+): { readonly effectiveBudgetMs: number; readonly retryBudgetMs: number } | undefined {
+  let effectiveBudgetMs = baseBudgetMs;
+  if (deadlineMs !== undefined && !Number.isNaN(deadlineMs)) {
+    const remainingMs = Math.floor(deadlineMs - now);
+    if (remainingMs <= 0) return undefined;
+    effectiveBudgetMs = Math.min(baseBudgetMs, remainingMs);
+  }
+  return { effectiveBudgetMs, retryBudgetMs: Math.floor(effectiveBudgetMs * 0.6) };
 }
 
 export function countProcEntries(list?: (path: string) => string[]): number {
@@ -221,6 +235,38 @@ export async function scanBatch(
 
 export const scanFlag = "--worktree-process-scan";
 
+const maxScanStdinBytes = 16 * 1024 * 1024;
+const scanStdinChunkBytes = 64 * 1024;
+const scanStdinKeys = new Set([
+  "allow",
+  "admins",
+  "sockets",
+  "rules",
+  "visibility",
+  "targets",
+  "retryBudgetMs",
+]);
+
+function readBoundedStdin(): string {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (total <= maxScanStdinBytes) {
+      const remaining = maxScanStdinBytes + 1 - total;
+      const chunk = Buffer.alloc(Math.min(scanStdinChunkBytes, remaining));
+      const count = readSync(0, chunk, 0, chunk.length, null);
+      if (count === 0) break;
+      total += count;
+      if (total > maxScanStdinBytes) throw new SyntaxError("Process scan stdin exceeds limit");
+      chunks.push(count === chunk.length ? chunk : chunk.subarray(0, count));
+    }
+  } catch (error) {
+    if (error instanceof SyntaxError) throw error;
+    throw new SyntaxError("Invalid process scan stdin");
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 function isScanPath(value: unknown): value is string {
   return typeof value === "string" && value.startsWith("/") && !value.includes("\0");
 }
@@ -257,15 +303,24 @@ export function writeProcessScan(
   if (args[0] === "--stdin") {
     if (args.length !== 1) throw new SyntaxError("Invalid process scan arguments");
     let raw: string;
-    try {
-      raw = readStdin ? readStdin() : readFileSync(0, "utf8");
-    } catch {
-      throw new SyntaxError("Invalid process scan stdin");
+    if (readStdin === undefined) {
+      raw = readBoundedStdin();
+    } else {
+      try {
+        raw = readStdin();
+      } catch {
+        throw new SyntaxError("Invalid process scan stdin");
+      }
+      if (Buffer.byteLength(raw, "utf8") > maxScanStdinBytes)
+        throw new SyntaxError("Process scan stdin exceeds limit");
     }
     const payload: unknown = JSON.parse(raw);
     if (typeof payload !== "object" || payload === null || Array.isArray(payload))
       throw new SyntaxError("Invalid process scan arguments");
     const request = payload as Record<string, unknown>;
+    for (const key of Object.keys(request)) {
+      if (!scanStdinKeys.has(key)) throw new SyntaxError("Invalid process scan arguments");
+    }
     if (!Array.isArray(request.targets) || !request.targets.every(isScanPath))
       throw new SyntaxError("Invalid process scan arguments");
     targets = request.targets;
@@ -364,58 +419,72 @@ async function batch(
   const startedAt = monotonic();
   const procCount = countProcEntries();
   const baseBudgetMs = processScanBudgetMs(procCount, targets.length);
-  let effectiveBudgetMs = baseBudgetMs;
-  if (deadlineMs !== undefined && !Number.isNaN(deadlineMs)) {
-    const remainingMs = deadlineMs - startedAt;
-    if (remainingMs <= 0) {
+  const initial = resolveScanBudget(baseBudgetMs, deadlineMs, startedAt);
+  if (initial === undefined) {
+    return {
+      paths: [],
+      complete: false,
+      failure:
+        "Process scan exceeded 0 ms (elapsed=0ms, procs=" +
+        String(procCount) +
+        ", targets=" +
+        String(targets.length) +
+        ")",
+    };
+  }
+  const sockets: string[] = containersConfig === "none" ? [] : runtimeSockets(process.env);
+  // Native builds re-enter their CLI. Node can load the worker module directly.
+  const args =
+    process.argv[0] === "scriptc"
+      ? [scanFlag, "--stdin"]
+      : ["-e", nodeWorker, "--", import.meta.url, "--stdin"];
+  let effectiveBudgetMs = initial.effectiveBudgetMs;
+  let result: SuperviseResult;
+  try {
+    const launch = (): Promise<SuperviseResult> => {
+      const current = resolveScanBudget(baseBudgetMs, deadlineMs, monotonic());
+      if (current === undefined) {
+        effectiveBudgetMs = 0;
+        return Promise.resolve({ ok: false, kind: "timeout" });
+      }
+      effectiveBudgetMs = current.effectiveBudgetMs;
+      const input = Buffer.from(
+        JSON.stringify({
+          allow: allow ?? null,
+          admins,
+          sockets,
+          rules,
+          visibility,
+          targets,
+          retryBudgetMs: current.retryBudgetMs,
+        }),
+      );
+      return superviseProcessResult(runtimeProgram(), args, effectiveBudgetMs, undefined, {
+        input,
+        keepLockEnv: true,
+      });
+    };
+    result = await (witness === undefined
+      ? launch()
+      : witness.wrapHelper(procWitnessScope, launch));
+  } catch (error) {
+    if (error instanceof StalledWitnessError) {
+      const elapsedMs = Math.max(0, Math.round(monotonic() - startedAt));
       return {
         paths: [],
         complete: false,
         failure:
-          "Process scan exceeded 0 ms (elapsed=0ms, procs=" +
+          "Process scan blocked by stalled witness (elapsed=" +
+          String(elapsedMs) +
+          "ms, budget=" +
+          String(effectiveBudgetMs) +
+          "ms, procs=" +
           String(procCount) +
           ", targets=" +
           String(targets.length) +
           ")",
       };
     }
-    effectiveBudgetMs = Math.min(baseBudgetMs, Math.max(1, Math.floor(remainingMs)));
-  }
-  const retryBudgetMs = Math.floor(effectiveBudgetMs * 0.6);
-  const sockets: string[] = containersConfig === "none" ? [] : runtimeSockets(process.env);
-  const input = Buffer.from(
-    JSON.stringify({
-      allow: allow ?? null,
-      admins,
-      sockets,
-      rules,
-      visibility,
-      targets,
-      retryBudgetMs,
-    }),
-  );
-  // Native builds re-enter their CLI. Node can load the worker module directly.
-  const args =
-    process.argv[0] === "scriptc"
-      ? [scanFlag, "--stdin"]
-      : ["-e", nodeWorker, "--", import.meta.url, "--stdin"];
-  let result: SuperviseResult;
-  try {
-    const launch = () =>
-      superviseProcessResult(runtimeProgram(), args, effectiveBudgetMs, undefined, {
-        input,
-        keepLockEnv: true,
-      });
-    result = await (witness === undefined
-      ? launch()
-      : witness.wrapHelper(procWitnessScope, launch));
-  } catch (error) {
-    if (error instanceof StalledWitnessError)
-      return {
-        paths: [],
-        complete: false,
-        failure: "Process scan blocked by stalled witness (" + error.diagnostic + ")",
-      };
     throw error;
   }
   const elapsedMs = Math.max(0, Math.round(monotonic() - startedAt));
@@ -424,7 +493,16 @@ async function batch(
       return {
         paths: [],
         complete: false,
-        failure: "Process scan blocked by stalled witness (" + (result.diagnostic ?? "") + ")",
+        failure:
+          "Process scan blocked by stalled witness (elapsed=" +
+          String(elapsedMs) +
+          "ms, budget=" +
+          String(effectiveBudgetMs) +
+          "ms, procs=" +
+          String(procCount) +
+          ", targets=" +
+          String(targets.length) +
+          ")",
       };
     if (result.kind === "timeout")
       return {
